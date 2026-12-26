@@ -22,6 +22,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - You stay signed in when the web token that Lyra gets from Apple runs out, which happens every 70 days. Lyra gets the next one by itself. It used to end your library session and stop Apple Music songs until you signed in again.
 - When Apple does end your library session, Lyra always says so, and Apple Music songs keep playing.
 - Signing in again always renews the library session too. It used to keep the old one, also for another Apple Account.
+- With AutoMix, a song plays to its end when the next one can't be loaded. Its last seconds used to be cut off.
+- After one of your uploaded songs, the Apple Music songs that follow change quality with your connection again.
 - Turning Offline Mode off while Lyra is still starting works. Apple Music songs used to fail until you turned it on and off again.
 - Turning Offline Mode on stops a running download. It used to go on using the network.
 - Trying an interrupted playlist download again no longer downloads finished songs a second time after the playlist was changed.
