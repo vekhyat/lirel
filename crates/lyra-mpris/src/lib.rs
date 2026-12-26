@@ -278,7 +278,7 @@ mod tests {
     use lyra_core::{Artwork, AudioTraits, PlayerState, PlayerStatus, StreamQuality, Track};
 
     use crate::state::{MetadataSnapshot, PlaybackStatus, PlayerSnapshot, track_object_path};
-    use crate::{Command, Mpris, MprisError};
+    use crate::{Command, Mpris, MprisError, RepeatMode};
 
     fn sample_track() -> Track {
         Track {

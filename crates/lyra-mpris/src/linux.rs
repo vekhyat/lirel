@@ -300,7 +300,6 @@ impl MediaPlayer2Player {
 
 struct LyraControl {
     state: Arc<Mutex<PlayerSnapshot>>,
-    emit_lock: Arc<Mutex<()>>,
     on_command: CommandHandler,
 }
 
@@ -394,7 +393,6 @@ impl PlatformMpris {
         };
         let control_iface = LyraControl {
             state: Arc::clone(&state),
-            emit_lock: Arc::clone(&emit_lock),
             on_command,
         };
 
