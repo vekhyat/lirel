@@ -53,7 +53,7 @@ pub struct DuplicateState {
 /// don't fail in a single request. Validates that the returned playlist ID is non-empty.
 ///
 /// Apple has no call to delete a playlist, so when a later batch fails the playlist stays, with
-/// the songs saved so far. It is returned with that error.
+/// the songs confirmed so far. It is returned with that error.
 pub(super) fn create_library_playlist_chunked(
     be: &crate::backend::Backend,
     name: &str,
@@ -568,7 +568,7 @@ impl Lyra {
     pub(super) fn show_partly_saved(&mut self, title: &str, saved: usize, total: usize, err: &str) {
         self.note_session_text(err);
         self.show_error_toast(format!(
-            "Saved only {saved} of {total} songs to \u{201c}{title}\u{201d}: {err}"
+            "Apple Music confirmed only {saved} of {total} songs in \u{201c}{title}\u{201d}: {err}"
         ));
     }
 

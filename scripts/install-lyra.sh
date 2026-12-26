@@ -320,10 +320,12 @@ remove_legacy_data_assets
 
 # The desktop session and portal may not have the user's shell PATH. Quote
 # the absolute launcher for Exec, then escape backslashes for the key file.
+# Written beside the installed entry and renamed, so a failure keeps that one.
+new_entry="$APPS_DIR/.lyra.desktop.new"
 launcher="$(cd "$BIN_DIR" && pwd)/lyra-desktop"
 if [[ "$launcher" == *[=%]* || "$launcher" == *[$'\r\n']* ]]; then
     echo "note: unusual prefix, using PATH to find lyra-desktop in the desktop session" >&2
-    install -m 644 "$PKG_DIR/lyra.desktop" "$APPS_DIR/lyra.desktop"
+    install -m 644 "$PKG_DIR/lyra.desktop" "$new_entry"
 else
     quoted="$(printf '%s' "$launcher" | sed 's/["`$\\]/\\&/g; s/\\/\\\\/g')"
     while IFS= read -r line; do
@@ -332,8 +334,9 @@ else
         else
             printf '%s\n' "$line"
         fi
-    done < "$PKG_DIR/lyra.desktop" | install -m 644 /dev/stdin "$APPS_DIR/lyra.desktop"
+    done < "$PKG_DIR/lyra.desktop" | install -m 644 /dev/stdin "$new_entry"
 fi
+mv -f -- "$new_entry" "$APPS_DIR/lyra.desktop"
 
 # Hicolor icons (scalable SVG + 64/128/256/512 PNGs)
 install -m 644 "$PKG_DIR/lyra.svg" "$ICON_THEME_DIR/scalable/apps/lyra.svg"

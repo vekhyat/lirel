@@ -134,6 +134,13 @@ fn main() {
         .color_scheme(initial_scheme)
         .on_placement(on_placement)
         .on_focus(on_focus)
+        // A second launch. Rune shows a hidden window; one that is only covered needs this.
+        .on_reopen(|s, _, _| {
+            if let Some(window) = &s.window_handle {
+                window.focus();
+            }
+            false
+        })
         // Covers handle.quit(), tx.quit() and the last window closing before _exit.
         .on_quit(|s, _| s.close_history())
         .menu_item(
@@ -207,8 +214,8 @@ fn main() {
 }
 
 /// Lyra writes its settings and history as whole files, so only one process may own a settings
-/// folder. A second launch brings the first one's window forward. A copy with its own
-/// `XDG_CONFIG_HOME` is separate.
+/// folder. A second launch shows the first one's window. A copy with its own `XDG_CONFIG_HOME`
+/// runs beside it, for testing: give it its own `XDG_STATE_HOME` too, where the history is.
 fn instance_id() -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hasher = DefaultHasher::new();

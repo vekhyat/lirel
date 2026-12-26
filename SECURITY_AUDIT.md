@@ -107,7 +107,9 @@ All production `unsafe` code in the Linux build is confined to `crates/lyra-fair
 | `crates/lyra-bionic/src/{elf,event,fs,hooks,mem,net,sys,thread}.rs` | ELF loader and Linux system calls for Apple's Android libraries |
 | `crates/lyra-fairplay/src/android/loader_windows.rs` | Loads those libraries through `lyra-bionic` |
 | `crates/lyra-audio/src/devices_windows.rs`, `crates/lyra-audio/src/output/windows.rs` | Windows audio devices and output |
-| `crates/lyra-app/src/discord.rs` | Checks who owns the Discord pipe |
+| `crates/lyra-fairplay/src/android/dns.rs` | Answers those libraries' host lookups with the Windows resolver |
+| `crates/lyra-app/src/discord.rs` | Checks that the Discord pipe's server runs in the same Windows session |
+| `crates/lyra-audio/tests/windows_output.rs` | Test only |
 
 To list every file with `unsafe` code, run `grep -rlE '\bunsafe\b *(\{|fn|impl|extern)' crates --include='*.rs'`.
 

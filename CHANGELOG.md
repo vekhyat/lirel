@@ -8,12 +8,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Changed
-- Opening Lyra while it is already running brings its window forward. A second copy used to start, and the two overwrote each other's settings.
+- Opening Lyra while it is already running shows the window you already have. A second copy used to start, and the two overwrote each other's settings.
 
 ### Fixed
 - An update that fails partway, for example on a full disk, leaves the installed version working.
 - Lyra says so when songs can't be added to a playlist or a playlist can't be created. Before, the songs disappeared from the list again without a word.
-- When only part of a long playlist can be saved to Apple Music, Lyra says how many songs made it. It used to say that the playlist couldn't be created, and trying again made a second one.
+- When only part of a long playlist can be saved to Apple Music, Lyra says how many songs Apple Music confirmed. It used to say that the playlist couldn't be created, and trying again made a second one.
 - Lyra no longer replaces your play counts, listening history, smart playlists, hidden duplicates or waiting Last.fm plays with empty ones when it can't read their file.
 - Up to 5,000 plays wait for Last.fm while you are offline, up from 500.
 
