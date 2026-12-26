@@ -181,7 +181,7 @@ apple! {
     key_is_offline = "_ZNK14SVFootHillPKey12isOfflineKeyEv": fn(P) -> u8;
     foothill_decrypt_context = "_ZN21SVFootHillSessionCtrl14decryptContextERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEERKN11SVDecryptor15SVDecryptorTypeERKb": fn(*mut SharedPtr, P, P, *const c_int, *const u8);
     context_kd = "_ZNK18SVFootHillPContext9kdContextEv": fn(P) -> *const P;
-    decrypt_sample = "NfcRKVnxuKZy04KWbdFu71Ou": fn(P, u32, *mut u8, *mut u8, usize) -> i64;
+    decrypt_sample = "NfcRKVnxuKZy04KWbdFu71Ou": fn(P, u32, *mut u8, *mut u8, usize) -> c_int;
 }
 
 // SAFETY: function pointers and vtable addresses in libraries that stay loaded.
