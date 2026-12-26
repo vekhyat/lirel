@@ -56,6 +56,23 @@ impl RepeatMode {
             Self::One => "one",
         }
     }
+
+    /// MPRIS2's name for it.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) const fn loop_status(self) -> &'static str {
+        match self {
+            Self::Off => "None",
+            Self::All => "Playlist",
+            Self::One => "Track",
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn from_loop_status(value: &str) -> Option<Self> {
+        [Self::Off, Self::All, Self::One]
+            .into_iter()
+            .find(|mode| mode.loop_status() == value)
+    }
 }
 
 /// Stream quality metadata returned inside [`ControlStatus`].
@@ -160,6 +177,8 @@ pub enum Command {
     SetPosition(Duration),
     /// Volume in `0.0..=1.0`.
     SetVolume(f64),
+    SetShuffle(bool),
+    SetRepeat(RepeatMode),
     /// Start playback of a track by catalog/library ID (`org.lyra.Control.PlayTrack`).
     PlayTrack(String),
     /// Start playback of a list of tracks by catalog/library IDs beginning at `start`
@@ -667,6 +686,43 @@ mod tests {
             t0 + Duration::from_millis(200),
         );
         assert_eq!(diff.seeked_us, Some(1_000_000));
+    }
+
+    #[test]
+    fn seek_moves_within_the_song_and_goes_to_the_next_one_past_its_end() {
+        let track = sample_track();
+        let status = PlayerStatus {
+            state: PlayerState::Paused,
+            position: Duration::from_secs(10),
+            duration: Duration::from_millis(track.duration_ms),
+            ..Default::default()
+        };
+        let mut snap = PlayerSnapshot::default();
+        let now = Instant::now();
+        assert_eq!(snap.seek(1_000_000, now), None);
+        snap.apply_update(Some(&track), &status, 1.0, true, false, now);
+        let past_the_end = track.duration_ms as i64 * 1_000;
+        assert_eq!(snap.seek(past_the_end, now), Some(Command::Next));
+        assert_eq!(snap.live_position_us(now), 10_000_000);
+        assert_eq!(snap.seek(-4_000_000, now), Some(Command::Seek(-4_000_000)));
+        assert_eq!(snap.live_position_us(now), 6_000_000);
+    }
+
+    #[test]
+    fn shuffle_and_repeat_changes_are_announced_once() {
+        let mut snap = PlayerSnapshot::default();
+        let diff = snap.apply_control(true, RepeatMode::One, None, &[]);
+        assert_eq!(
+            (diff.shuffle, diff.repeat),
+            (Some(true), Some(RepeatMode::One))
+        );
+        assert_eq!(RepeatMode::One.loop_status(), "Track");
+        assert_eq!(
+            RepeatMode::from_loop_status("Playlist"),
+            Some(RepeatMode::All)
+        );
+        let diff = snap.apply_control(true, RepeatMode::One, None, &[]);
+        assert!(!diff.has_property_changes());
     }
 
     #[test]

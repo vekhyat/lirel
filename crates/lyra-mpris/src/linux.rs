@@ -155,19 +155,13 @@ impl MediaPlayer2Player {
     }
 
     fn seek(&self, offset: i64) {
-        {
-            // Hold the extrapolated target so a stale status tick cannot emit Seeked backwards.
+        let command = {
             let _emit = lock_unpoisoned(&self.emit_lock);
-            let mut state = lock_unpoisoned(&self.state);
-            let now = Instant::now();
-            let target = state
-                .live_position_us(now)
-                .max(0)
-                .saturating_add(offset)
-                .max(0) as u64;
-            state.hold_position(Duration::from_micros(target), now);
+            lock_unpoisoned(&self.state).seek(offset, Instant::now())
+        };
+        if let Some(command) = command {
+            (self.on_command)(command);
         }
-        (self.on_command)(Command::Seek(offset));
     }
 
     fn set_position(&self, track_id: ObjectPath<'_>, position: i64) {
@@ -202,6 +196,32 @@ impl MediaPlayer2Player {
 
     #[zbus(property)]
     fn set_rate(&self, _rate: f64) {}
+
+    #[zbus(property)]
+    fn shuffle(&self) -> bool {
+        lock_unpoisoned(&self.state).shuffle
+    }
+
+    #[zbus(property)]
+    fn set_shuffle(&self, on: bool) {
+        // zbus announces the value right after this. The player corrects it if it refuses.
+        lock_unpoisoned(&self.state).shuffle = on;
+        (self.on_command)(Command::SetShuffle(on));
+    }
+
+    #[zbus(property)]
+    fn loop_status(&self) -> &'static str {
+        lock_unpoisoned(&self.state).repeat.loop_status()
+    }
+
+    #[zbus(property)]
+    fn set_loop_status(&self, value: &str) -> zbus::fdo::Result<()> {
+        let repeat = RepeatMode::from_loop_status(value)
+            .ok_or_else(|| zbus::fdo::Error::InvalidArgs("unknown LoopStatus".into()))?;
+        lock_unpoisoned(&self.state).repeat = repeat;
+        (self.on_command)(Command::SetRepeat(repeat));
+        Ok(())
+    }
 
     #[zbus(property(emits_changed_signal = "const"))]
     fn minimum_rate(&self) -> f64 {
@@ -323,12 +343,9 @@ impl LyraControl {
                 "volume must be finite".into(),
             ));
         }
-        let clamped = volume.clamp(0.0, 1.0);
-        {
-            let _emit = lock_unpoisoned(&self.emit_lock);
-            lock_unpoisoned(&self.state).hold_volume(clamped, Instant::now());
-        }
-        (self.on_command)(Command::SetVolume(clamped));
+        // Unlike the MPRIS property, this sends no signal itself: the player's next update does,
+        // so it has to see the change.
+        (self.on_command)(Command::SetVolume(volume.clamp(0.0, 1.0)));
         Ok(())
     }
 }
@@ -430,8 +447,12 @@ impl PlatformMpris {
         current: Option<&Track>,
         upcoming: &[&Track],
     ) {
-        let mut state = lock_unpoisoned(&self.inner.state);
-        state.apply_control(shuffle, repeat, current, upcoming);
+        let _emit_guard = lock_unpoisoned(&self.inner.emit_lock);
+        let diff =
+            lock_unpoisoned(&self.inner.state).apply_control(shuffle, repeat, current, upcoming);
+        if diff.has_property_changes() {
+            self.emit_diff(&diff);
+        }
     }
 
     fn emit_diff(&self, diff: &UpdateDiff) {
@@ -447,6 +468,11 @@ impl PlatformMpris {
             {
                 changed.insert("Metadata", val);
             }
+            if let Some(repeat) = diff.repeat
+                && let Ok(val) = OwnedValue::try_from(Value::from(repeat.loop_status()))
+            {
+                changed.insert("LoopStatus", val);
+            }
             if let Some(volume) = diff.volume {
                 changed.insert("Volume", OwnedValue::from(volume));
             }
@@ -456,6 +482,7 @@ impl PlatformMpris {
                 ("CanPlay", diff.can_play),
                 ("CanPause", diff.can_pause),
                 ("CanSeek", diff.can_seek),
+                ("Shuffle", diff.shuffle),
             ] {
                 if let Some(v) = val {
                     changed.insert(name, OwnedValue::from(v));

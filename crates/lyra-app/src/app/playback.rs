@@ -924,10 +924,14 @@ impl Lyra {
     }
 
     pub fn cycle_repeat(&mut self) {
+        self.set_repeat(self.queue.repeat.cycle());
+    }
+
+    pub fn set_repeat(&mut self, repeat: Repeat) {
         if self.queue.station().is_some() {
             return;
         }
-        self.queue.repeat = self.queue.repeat.cycle();
+        self.queue.repeat = repeat;
         // Repeat drops the waiting picks but keeps the station, which carries on afterwards.
         if self.repeat() != Repeat::Off {
             self.queue.clear_suggestions();
