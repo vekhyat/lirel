@@ -335,6 +335,13 @@ impl Store {
         Ok(Some(track))
     }
 
+    /// Whether `track`, which [`Self::track`] gave for `id`, is still the file on disk. It may have
+    /// been removed or replaced in another quality since. Does not read the audio.
+    pub fn still_has(&self, id: &str, track: &Track) -> bool {
+        read_receipt(&self.pack(id))
+            .is_ok_and(|receipt| track.is_library_file() || receipt.variant == track.variant)
+    }
+
     /// Records or updates offline DRM lease metadata for `id` in `leases.json`.
     pub fn record_lease(&self, id: &str, requires_drm: bool, lease_cached: bool) -> Result<()> {
         let cached_at = (requires_drm && lease_cached).then(now_unix_secs);

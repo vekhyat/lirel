@@ -462,6 +462,45 @@ mod tests {
     }
 
     #[test]
+    fn seeking_after_the_download_was_removed_streams_the_song() {
+        let root = temp_dir("removed");
+        let store = Store::in_dir(root.clone());
+        let song = pin_fixture_upload(&store, "i.Removed1");
+        let pb = NativePlayback::with_store(store.clone());
+        let pref = PlaybackPref::new(QualityPref::Lossless, false);
+        // Past the end, so that no output is needed.
+        let play = || pb.play_with_lookup(&song, pref, 5_000, |_, _, _, _| panic!("downloaded"));
+        let open = || match &*lock(&pb.state) {
+            PlaybackState::Ended(open) => Some(open.renditions.track.clone()),
+            _ => None,
+        };
+        play().unwrap();
+        let pinned = open().unwrap();
+        pb.seek(6_000).unwrap();
+        assert!(open().unwrap().is_downloaded());
+
+        store
+            .remove(&Pin {
+                kind: Kind::Song,
+                id: song.id.clone(),
+            })
+            .unwrap();
+        // The next song found ahead of time does not bring the file back.
+        let key = (song.id.clone(), pref);
+        lock(&pb.resolved).tracks.insert(key.clone(), pinned);
+        let mut streamed = open().unwrap();
+        streamed.variant = Selected::File {
+            url: "https://cdn.test/song".into(),
+        };
+        let now = std::time::SystemTime::now();
+        lock(&pb.recent).insert(key, &streamed, now);
+        pb.seek(7_000).unwrap();
+        assert!(!open().unwrap().is_downloaded());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn startup_preserve_key_store_honors_offline_mode_and_fresh_leases() {
         let root = temp_dir("preserve-policy");
         let store = Store::in_dir(root.clone());
