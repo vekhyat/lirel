@@ -1098,7 +1098,11 @@ impl Lyra {
     /// Reloads built-in palettes and user JSON themes from `~/.config/lyra/themes/`.
     pub fn reload_custom_themes(&mut self) {
         let dir = crate::custom_theme::themes_dir();
-        let user_count = self.reload_custom_themes_from(dir.as_deref());
+        let (user_count, problems) = self.reload_custom_themes_from(dir.as_deref());
+        if let Some(problem) = problems.first() {
+            self.show_error_toast(format!("Couldn't load a theme. {problem}"));
+            return;
+        }
         let msg = match user_count {
             0 => "Themes reloaded (no user JSON files found).".into(),
             1 => "Reloaded 1 user theme.".into(),
@@ -1107,16 +1111,33 @@ impl Lyra {
         self.show_toast(msg);
     }
 
-    /// Reloads built-in palettes and user JSON themes from `dir`, returning the user theme count.
-    pub fn reload_custom_themes_from(&mut self, dir: Option<&std::path::Path>) -> usize {
-        self.available_themes = crate::custom_theme::load_all_themes_in(dir);
-        if let Some(id) = self.custom_theme.as_deref()
+    /// Reloads built-in palettes and user JSON themes from `dir`. How many user themes there are,
+    /// and what is wrong with the files that couldn't be loaded.
+    pub fn reload_custom_themes_from(
+        &mut self,
+        dir: Option<&std::path::Path>,
+    ) -> (usize, Vec<String>) {
+        let (user, problems) = dir
+            .map(crate::custom_theme::load_user_themes)
+            .unwrap_or_default();
+        let count = user.len();
+        let before = std::mem::take(&mut self.available_themes);
+        self.available_themes = crate::custom_theme::load_all_themes_in(None);
+        self.available_themes.extend(user);
+        if let Some(id) = self.custom_theme.clone()
             && !self.available_themes.iter().any(|t| t.id == id)
         {
-            self.custom_theme = None;
-            self.save_soon();
+            // A mistake while editing the theme in use: go on with the last version that worked.
+            let last = before.into_iter().find(|t| t.id == id);
+            match last.filter(|_| !problems.is_empty()) {
+                Some(last) => self.available_themes.push(last),
+                None => {
+                    self.custom_theme = None;
+                    self.save_soon();
+                }
+            }
         }
-        self.available_themes.iter().filter(|t| !t.builtin).count()
+        (count, problems)
     }
 
     /// Creates a starter JSON theme in `~/.config/lyra/themes/`, reloads themes, and shows a toast.
@@ -2582,5 +2603,20 @@ mod tests {
                 .is_some_and(|t| t.text.contains("isn't available")),
             "ambiguous artist click should inform user without searching"
         );
+    }
+
+    #[test]
+    fn a_mistake_in_the_theme_in_use_is_reported_and_keeps_the_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.create_sample_theme_in(dir.path());
+        app.custom_theme = Some("user:my-theme".into());
+        std::fs::write(dir.path().join("my-theme.json"), r##"{ "bg": "#14182" }"##).unwrap();
+        let (count, problems) = app.reload_custom_themes_from(Some(dir.path()));
+        assert_eq!(count, 0);
+        assert!(problems[0].starts_with("my-theme.json: "), "{problems:?}");
+        assert_eq!(app.custom_theme.as_deref(), Some("user:my-theme"));
+        assert!(app.available_themes.iter().any(|t| t.id == "user:my-theme"));
     }
 }

@@ -112,6 +112,11 @@ if [ "$UNINSTALL" -eq 1 ]; then
     done
     echo "Lyra has been uninstalled from $PREFIX."
     echo "Your settings and session data in ~/.config/lyra were left untouched."
+    left="$(du -shc "${XDG_DATA_HOME:-$HOME/.local/share}/lyra" "${XDG_CACHE_HOME:-$HOME/.cache}/lyra" 2>/dev/null | sed '$d' || true)"
+    if [ -n "$left" ]; then
+        echo "Downloads and cached music are still here. Delete these folders if you don't need them:"
+        echo "$left"
+    fi
     exit 0
 fi
 
