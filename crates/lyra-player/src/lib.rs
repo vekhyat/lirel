@@ -1279,7 +1279,7 @@ impl NativePlayback {
         {
             Ok(Some(fp)) => fp,
             Ok(None) => return None,
-            Err(_) if renditions.track.is_downloaded() => {
+            Err(Error::Unauthorized) if renditions.track.is_downloaded() => {
                 return Some(Err(stream_err(lyra_stream::Error::DownloadKey)));
             }
             Err(e) => return Some(Err(playback_open_error(e))),
@@ -2189,6 +2189,10 @@ impl NativePlayback {
             self.retire(old);
             stamp
         };
+        // The session may have failed to start, for example while another Lyra had it.
+        if let Some(account) = self.account_opt() {
+            account.restore();
+        }
         let superseded = || self.track_gen.load(Ordering::Acquire) != stamp.track;
         let desired = self.pref_for_output(pref, superseded);
         let (mut resolved, replay) = match self.find(&track.id, desired, superseded, lookup) {
@@ -3440,6 +3444,21 @@ mod tests {
         assert_eq!(found.load(Ordering::SeqCst), 1, "the new address was kept");
     }
 
+    #[test]
+    fn playing_a_song_starts_a_session_that_failed_to_start_again() {
+        let (pb, dir) = signed_out_playback();
+        std::fs::write(dir.join("session-ready"), "1").unwrap();
+        let account = pb.account().unwrap();
+        account.restore();
+        wait_until("the failed start", || !account.status().restoring);
+        assert!(account.status().detail.contains("device-id is missing"));
+
+        // The next start gets further, and the user hears what it says.
+        std::fs::write(dir.join("device-id"), "wrong").unwrap();
+        let error = pb.play_resolving(&song(), HIGH_PREF, 0, ok_track);
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("does not hold"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
