@@ -3116,10 +3116,10 @@ mod tests {
         assert!(rt.find("playlist-filter-empty").is_none());
         assert!(rt.find("trk-a-0").is_some());
 
-        // Hero Play still works seamlessly
+        // Hero Play starts with the first song shown, not the playlist's own first one.
         rt.click("hero-play");
         rt.frame(0.05);
-        assert_eq!(rt.state.now.as_ref().map(|t| t.id.as_str()), Some("trk-z"));
+        assert_eq!(rt.state.now.as_ref().map(|t| t.id.as_str()), Some("trk-a"));
 
         // Return sort to Manual asc -> reorder re-enabled
         rt.click("playlist-sort-btn");
