@@ -194,12 +194,12 @@ impl crate::account::AccountServices for Linking<'_> {
         self.be.developer_token()
     }
     fn apply_credentials(&self, creds: &Credentials) -> lyra_core::Result<()> {
-        if !(self.is_current)() {
-            return Err(lyra_core::Error::Other(
-                "another sign-in replaced it".into(),
-            ));
-        }
-        self.be.apply_credentials(creds)
+        crate::account::change_session(self.is_current, || self.be.apply_credentials(creds))
+            .unwrap_or_else(|| {
+                Err(lyra_core::Error::Other(
+                    "another sign-in replaced it".into(),
+                ))
+            })
     }
     fn account_storefront(&self) -> lyra_core::Result<String> {
         self.be.account_storefront()
@@ -282,16 +282,14 @@ impl Lyra {
             move |be| {
                 // The user may have signed in again meanwhile.
                 let is_current = || guard.load(Ordering::Acquire) == epoch;
-                if !mock && is_current() {
-                    crate::account::forget();
+                if !mock {
+                    crate::account::change_session(is_current, crate::account::forget);
                 }
                 let signed_out = Credentials {
                     developer_token: be.developer_token().unwrap_or_default(),
                     ..Default::default()
                 };
-                if is_current() {
-                    let _ = be.apply_credentials(&signed_out);
-                }
+                crate::account::change_session(is_current, || be.apply_credentials(&signed_out));
             },
             |_, _| false,
         );
@@ -704,9 +702,11 @@ impl Lyra {
                 // by an in-flight link completion.
                 if let Ok(creds) = &linked
                     && !be.mock
-                    && epoch_guard.load(Ordering::Acquire) == epoch
                 {
-                    crate::account::store(creds);
+                    crate::account::change_session(
+                        || epoch_guard.load(Ordering::Acquire) == epoch,
+                        || crate::account::store(creds),
+                    );
                 }
                 linked
             },
@@ -790,8 +790,10 @@ impl Lyra {
         self.spawn(
             "apple sign-out",
             move |be| {
+                let is_current = || guard.load(Ordering::Acquire) == epoch;
                 if !be.mock {
-                    crate::account::forget();
+                    // Also when the user is signing in again, which may fail.
+                    crate::account::change_session(|| true, crate::account::forget);
                 }
                 let drm_out = if drm {
                     be.playback.drm_sign_out()
@@ -802,9 +804,7 @@ impl Lyra {
                     developer_token: be.developer_token().unwrap_or_default(),
                     ..Default::default()
                 };
-                if guard.load(Ordering::Acquire) == epoch {
-                    let _ = be.apply_credentials(&signed_out);
-                }
+                crate::account::change_session(is_current, || be.apply_credentials(&signed_out));
                 drm_out
             },
             move |s, drm_out| {

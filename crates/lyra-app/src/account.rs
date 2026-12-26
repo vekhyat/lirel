@@ -178,6 +178,18 @@ fn current_generation(vault: &impl Vault, config: Option<&Path>) -> u64 {
     from_vault.max(from_file)
 }
 
+/// Makes one change to the session at a time, and only while `is_current`: another sign-in or
+/// sign-out may have come first. The keyring can take long to answer, so the check and the change
+/// belong together.
+pub fn change_session<T>(
+    is_current: impl FnOnce() -> bool,
+    change: impl FnOnce() -> T,
+) -> Option<T> {
+    static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    is_current().then(change)
+}
+
 pub fn store(creds: &Credentials) {
     store_in(
         &SystemVault,
@@ -452,6 +464,29 @@ mod tests {
         svc.account = Err(|| Error::Unauthorized);
         assert!(matches!(link_drm_account(&svc), Err(LinkError::Failed(_))));
         assert!(svc.applied.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_late_sign_out_waits_for_the_change_before_it_and_checks_again() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::mpsc;
+        let epoch = AtomicU64::new(1);
+        let (started, wait) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                change_session(
+                    || true,
+                    || {
+                        started.send(()).unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        epoch.store(2, Ordering::Release);
+                    },
+                );
+            });
+            wait.recv().unwrap();
+            let late = change_session(|| epoch.load(Ordering::Acquire) == 1, || ());
+            assert!(late.is_none(), "the new sign-in stays");
+        });
     }
 
     #[test]
