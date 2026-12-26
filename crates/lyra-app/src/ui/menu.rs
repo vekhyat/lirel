@@ -221,6 +221,9 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 Line::Sep,
                 item("find-duplicates", "Find Duplicates…"),
             ];
+            if s.can_add_rest(id) {
+                v.push(item("add-rest", "Add the Rest"));
+            }
             let library = s
                 .playlists
                 .get(id)
@@ -494,6 +497,7 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
         ("pin", MenuTarget::Playlist(p)) => s.toggle_playlist_pin(p),
         ("reset", MenuTarget::Playlist(p)) => s.reset_track_order(p),
         ("find-duplicates", MenuTarget::Playlist(p)) => s.open_playlist_duplicates(p),
+        ("add-rest", MenuTarget::Playlist(_)) => s.add_rest_of_playlist(),
         ("add", target) => {
             let anchor = s
                 .menu

@@ -8,7 +8,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
-- When only part of a long playlist reaches Apple Music, "Add the Rest" adds the songs that aren't in it. It can take half a minute, because Apple Music shows new songs with a delay and Lyra checks what arrived first.
+- When only part of a long playlist reaches Apple Music, "Add the Rest" adds the songs that aren't in it. The button is in the message and in the playlist's "…" menu until you close Lyra. It can take half a minute, because Apple Music shows new songs with a delay and Lyra checks what arrived first.
 
 ### Changed
 - Plays wait for Last.fm for two weeks, which is how long Last.fm accepts them, however many there are.

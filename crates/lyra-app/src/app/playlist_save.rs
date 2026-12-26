@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use lyra_core::{Error, Playlist, Track};
 
-use super::{Lyra, Toast, ToastAction, ToastKind};
+use super::{Load, Lyra, Toast, ToastAction, ToastKind};
 use crate::backend::Backend;
 
 const BATCH: usize = 100;
@@ -144,6 +144,14 @@ fn ids(track: &Track) -> impl Iterator<Item = &str> {
 }
 
 impl Lyra {
+    /// Whether songs are missing in this playlist. Its menu offers to add them, also after the
+    /// message is gone.
+    pub fn can_add_rest(&self, id: &str) -> bool {
+        self.unfinished_playlist
+            .as_ref()
+            .is_some_and(|list| list.id == id)
+    }
+
     /// Says that a playlist is incomplete and why, with a button that adds the rest.
     pub(super) fn offer_rest(&mut self, list: Unfinished, err: &Error) {
         self.note_session_error(err);
@@ -200,7 +208,16 @@ impl Lyra {
             move |be| finish(be, list),
             move |s, missing| {
                 let now = missing.as_ref().map_or(&all, |(list, _)| &list.confirmed);
-                s.append_tracks(&id, &now[before..]);
+                let mut added = now[before..].to_vec();
+                // The user may have added some of them here in the meantime.
+                if let Some(playlist) = s.playlists.get(&id).and_then(Load::ready) {
+                    let mut listed = Copies::of(&playlist.tracks);
+                    for track in &now[..before] {
+                        listed.take(track);
+                    }
+                    added.retain(|track| !listed.take(track));
+                }
+                s.append_tracks(&id, &added);
                 match missing {
                     Some((list, err)) => s.offer_rest(list, &err),
                     None => s.show_toast(format!("Added the rest to \u{201c}{title}\u{201d}")),
@@ -252,6 +269,34 @@ mod tests {
             assert!(finish(&be, list).is_none());
             assert_eq!(be.catalog.playlist(&id).unwrap().tracks, wanted);
         }
+    }
+
+    #[test]
+    fn the_playlist_on_screen_matches_apple_and_its_menu_offers_the_rest() {
+        let mut s = Lyra::new(Backend::mock(), super::super::Saved::default());
+        s.sync = true;
+        s.boot();
+        let list = cut_off(&s.be, songs(0..250), 100);
+        let id = list.id.clone();
+        s.load_library_playlists();
+        s.load_playlist(&id);
+        s.offer_rest(list, &Error::NotFound);
+        s.show_info_toast("Something else");
+        assert!(s.can_add_rest(&id));
+
+        s.add_tracks_to_playlist(&id, songs(100..101));
+        s.add_rest_of_playlist();
+        assert!(!s.can_add_rest(&id));
+        let on_screen: Vec<&str> = s.playlists[&id]
+            .ready()
+            .unwrap()
+            .tracks
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        let at_apple = s.be.catalog.playlist(&id).unwrap().tracks;
+        assert_eq!(on_screen.len(), 250);
+        assert!(at_apple.iter().map(|t| t.id.as_str()).eq(on_screen));
     }
 
     #[test]
