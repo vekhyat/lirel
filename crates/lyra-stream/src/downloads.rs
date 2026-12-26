@@ -912,11 +912,26 @@ fn save_plain_pack(
     atomic_write(&staging.path().join("song.json"), |file| {
         write_json(file, &receipt)
     })?;
-    if target.is_dir() {
-        fs::remove_dir_all(target)?;
-    }
-    fs::rename(staging.path(), target)?;
+    replace_pack(staging.path(), target)?;
     crate::folder::sync(dir)?;
+    Ok(())
+}
+
+/// Puts a finished pack in the place of the one there, which stays if that fails.
+fn replace_pack(staged: &Path, target: &Path) -> io::Result<()> {
+    let old = target.with_extension("old");
+    if target.is_dir() {
+        if old.exists() {
+            fs::remove_dir_all(&old)?;
+        }
+        fs::rename(target, &old)?;
+    }
+    if let Err(e) = fs::rename(staged, target) {
+        let _ = fs::rename(&old, target);
+        return Err(e);
+    }
+    // One that a player still reads can stay behind: the next download clears it away.
+    let _ = fs::remove_dir_all(&old);
     Ok(())
 }
 
@@ -1033,10 +1048,7 @@ fn save_stream_pack(
     atomic_write(&staging.path().join("song.json"), |file| {
         write_json(file, &receipt)
     })?;
-    if target.is_dir() {
-        fs::remove_dir_all(target)?;
-    }
-    fs::rename(staging.path(), target)?;
+    replace_pack(staging.path(), target)?;
     crate::folder::sync(dir)?;
     Ok(())
 }
@@ -1411,6 +1423,21 @@ mod tests {
         assert_eq!((result.unwrap().len(), asked), (0, 1));
         let path = saved().local_file_path().unwrap();
         assert_eq!(fs::read(path).unwrap(), b"a better rendition");
+    }
+
+    #[test]
+    fn a_pack_that_cannot_be_replaced_stays() {
+        let (dir, store, _song) = fixture();
+        let pack = store.pack("42");
+        assert!(replace_pack(&dir.path().join("missing"), &pack).is_err());
+        assert!(load_pack(&pack).is_ok());
+
+        let staged = dir.path().join("staged");
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("new"), b"new").unwrap();
+        replace_pack(&staged, &pack).unwrap();
+        assert!(pack.join("new").is_file() && !pack.join(MEDIA).exists());
+        assert!(!pack.with_extension("old").exists());
     }
 
     #[test]
