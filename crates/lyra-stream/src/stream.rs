@@ -1339,6 +1339,10 @@ impl<D: SampleDecryptor> AudioStream<D> {
                     self.open_key(&key)?;
                     packet.copy_from_slice(&self.batch_data[range.clone()]);
                 }
+                // The new key has run out too: it is the kept one, as Apple gave no other.
+                Err(Error::StaleKey) if self.media.file_url.starts_with("file:") => {
+                    return Err(Error::DownloadKey);
+                }
                 Err(e) => return Err(e),
             }
         }
