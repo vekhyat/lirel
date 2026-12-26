@@ -26,6 +26,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A station asks Apple again when its next songs couldn't be loaded. It used to stop for good after a short connection problem.
 - Ctrl+L scrolls to the playing song in sorted and filtered lists, and works from the MiniPlayer.
 - Ctrl+F, Ctrl+L, Ctrl+N and Ctrl+Alt+M no longer open something behind a dialog or the first setup.
+- With AutoMix, a song plays to its end when the next one can't be loaded. Its last seconds used to be cut off.
+- After one of your uploaded songs, the Apple Music songs that follow change quality with your connection again.
 - Turning Offline Mode off while Lyra is still starting works. Apple Music songs used to fail until you turned it on and off again.
 - Turning Offline Mode on stops a running download. It used to go on using the network.
 - Trying an interrupted playlist download again no longer downloads finished songs a second time after the playlist was changed.
