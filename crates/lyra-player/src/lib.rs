@@ -251,9 +251,10 @@ impl KnownLoudness {
 pub(crate) fn resolve_known_loudness(
     cache: &Mutex<LoudnessCache>,
     track_id: &str,
+    atmos: bool,
     sound_check: Option<SoundCheck>,
 ) -> Option<KnownLoudness> {
-    if let Some((integrated_lufs, peak)) = lock(cache).get(track_id) {
+    if let Some((integrated_lufs, peak)) = lock(cache).get(&loudness_cache::key(track_id, atmos)) {
         return Some(KnownLoudness {
             integrated_lufs,
             peak: Some(peak),
@@ -309,6 +310,7 @@ pub(crate) fn eligible_loudness_coverage(
 pub(crate) fn record_measurement_if_eligible(
     cache: &Mutex<LoudnessCache>,
     track_id: &str,
+    atmos: bool,
     integrated_lufs: f32,
     peak: f32,
     start: Duration,
@@ -322,7 +324,8 @@ pub(crate) fn record_measurement_if_eligible(
     else {
         return false;
     };
-    lock(cache).record_with_coverage(track_id.to_owned(), integrated_lufs, peak, coverage)
+    let key = loudness_cache::key(track_id, atmos);
+    lock(cache).record_with_coverage(key, integrated_lufs, peak, coverage)
 }
 
 pub(crate) fn record_completed_if_eligible(
@@ -333,6 +336,7 @@ pub(crate) fn record_completed_if_eligible(
     record_measurement_if_eligible(
         cache,
         &m.track_id,
+        m.atmos,
         m.integrated_lufs,
         m.peak,
         m.start_offset,
@@ -511,11 +515,7 @@ impl Current {
     fn record_measurements(&mut self, cache: &Mutex<LoudnessCache>, finished: bool) -> bool {
         let completed = self.player.take_completed_measurements();
         let active_reading = (!self.measurement_persisted)
-            .then(|| {
-                let (lufs, peak) = self.player.measured_lufs()?;
-                let secs = self.player.measured_secs();
-                Some((lufs, peak, secs))
-            })
+            .then(|| self.player.measurement())
             .flatten();
         if completed.is_empty() && active_reading.is_none() {
             return false;
@@ -527,14 +527,15 @@ impl Current {
                 changed = true;
             }
         }
-        if let Some((lufs, peak, secs)) = active_reading {
+        if let Some(m) = active_reading {
             if record_measurement_if_eligible(
                 cache,
                 &self.id,
-                lufs,
-                peak,
+                m.atmos,
+                m.integrated_lufs,
+                m.peak,
                 self.offset,
-                secs,
+                m.measured_secs,
                 self.duration,
                 finished,
                 self.has_sound_check,
@@ -1136,7 +1137,12 @@ impl NativePlayback {
                 return Err(e);
             }
         };
-        let known_loudness = resolve_known_loudness(&self.loudness_cache, id, sound_check);
+        let known_loudness = resolve_known_loudness(
+            &self.loudness_cache,
+            id,
+            decoder.format().is_atmos(),
+            sound_check,
+        );
         // Start only once every retired player is gone. New players retire only under the
         // state lock, so none can start retiring while this one starts.
         let (mut state, output) = loop {
@@ -4204,8 +4210,11 @@ mod tests {
             gain_db: -4.0, // implies -12.0 LUFS relative to -16 LUFS
             peak: Some(0.95),
         };
-        assert_eq!(resolve_known_loudness(&pb.loudness_cache, "t1", None), None);
-        let from_sc = resolve_known_loudness(&pb.loudness_cache, "t1", Some(sc))
+        assert_eq!(
+            resolve_known_loudness(&pb.loudness_cache, "t1", false, None),
+            None
+        );
+        let from_sc = resolve_known_loudness(&pb.loudness_cache, "t1", false, Some(sc))
             .expect("uses iTunNORM when uncached");
         assert!((from_sc.integrated_lufs - (-12.0)).abs() < 1e-4);
         // At target -14 LUFS, a -12 LUFS track wants -2 dB.
@@ -4213,10 +4222,36 @@ mod tests {
 
         // Recording a cached measurement overrides iTunNORM on subsequent plays.
         lock(&pb.loudness_cache).record("t1", -10.0, 0.99);
-        let from_cache = resolve_known_loudness(&pb.loudness_cache, "t1", Some(sc))
+        let from_cache = resolve_known_loudness(&pb.loudness_cache, "t1", false, Some(sc))
             .expect("uses cached LUFS over iTunNORM");
         assert!((from_cache.integrated_lufs - (-10.0)).abs() < 1e-4);
         assert!((from_cache.gain_db(-16.0) - (-6.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn sound_check_keeps_the_levels_of_the_atmos_and_the_stereo_mix_apart() {
+        let cache = Mutex::new(LoudnessCache::in_memory());
+        let atmos = lyra_audio::CompletedMeasurement {
+            track_id: "1".into(),
+            integrated_lufs: -18.0,
+            peak: 0.5,
+            measured_secs: 200.0,
+            atmos: true,
+            start_offset: Duration::ZERO,
+            duration: Some(Duration::from_secs(200)),
+        };
+        assert!(record_completed_if_eligible(&cache, &atmos, true));
+        // Apple says the stereo master is 8 dB too loud.
+        let apple = Some(SoundCheck {
+            gain_db: -8.0,
+            peak: Some(0.99),
+        });
+        let gain = |atmos| {
+            let known = resolve_known_loudness(&cache, "1", atmos, apple).unwrap();
+            known.gain_db(-16.0)
+        };
+        assert!((gain(false) + 8.0).abs() < 0.01, "{}", gain(false));
+        assert!((gain(true) - 2.0).abs() < 0.01, "{}", gain(true));
     }
 
     #[test]
@@ -4228,6 +4263,7 @@ mod tests {
         assert!(!record_measurement_if_eligible(
             &cache,
             "seeked-outro",
+            false,
             -31.0,
             0.12,
             Duration::from_secs(160),
@@ -4242,6 +4278,7 @@ mod tests {
         assert!(!record_measurement_if_eligible(
             &cache,
             "short-skip",
+            false,
             -22.0,
             0.4,
             Duration::ZERO,
@@ -4256,6 +4293,7 @@ mod tests {
         assert!(!record_measurement_if_eligible(
             &cache,
             "has-sc",
+            false,
             -18.0,
             0.7,
             Duration::ZERO,
@@ -4270,6 +4308,7 @@ mod tests {
         assert!(record_measurement_if_eligible(
             &cache,
             "full-play",
+            false,
             -14.2,
             0.95,
             Duration::from_millis(1_500),
@@ -4286,6 +4325,7 @@ mod tests {
             integrated_lufs: -29.0,
             peak: 0.15,
             measured_secs: 15.0,
+            atmos: false,
             start_offset: Duration::from_secs(165),
             duration: Some(dur),
         };
@@ -4302,6 +4342,7 @@ mod tests {
             integrated_lufs: -13.5,
             peak: 0.97,
             measured_secs: 179.0,
+            atmos: false,
             start_offset: Duration::ZERO,
             duration: Some(dur),
         };

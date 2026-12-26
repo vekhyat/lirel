@@ -31,6 +31,13 @@ pub struct Format {
     pub channels: u8,
 }
 
+impl Format {
+    /// Dolby Atmos is a mix of its own, at its own level.
+    pub fn is_atmos(&self) -> bool {
+        self.codec == "atmos"
+    }
+}
+
 /// Compressed packets from outside a container file, e.g. a decrypted Apple Music stream.
 pub trait PacketSource: Send {
     /// Next compressed packet (one ALAC frame / AAC access unit / mp4 sample). Ok(None) at end.
@@ -104,6 +111,8 @@ pub struct Block<'a> {
     pub rate: u32,
     /// Number of interleaved channels per frame (2 for stereo, 6 for 5.1, 8 for 7.1).
     pub channels: u8,
+    /// Whether they come from the song's Dolby Atmos mix.
+    pub atmos: bool,
     /// Interleaved full-scale signed 32-bit PCM.
     pub samples: &'a [i32],
 }
@@ -519,6 +528,7 @@ impl Decoder {
             return Ok(Some(Block {
                 rate: self.format.rate,
                 channels: self.format.channels,
+                atmos: self.format.is_atmos(),
                 samples: &self.samples[drop * channels..],
             }));
         }

@@ -510,6 +510,7 @@ fn feed(
     let mut any = !first;
     let mut segment_produced = 0u64;
     let mut meter = LoudnessMeter::new(rate, channels);
+    let mut atmos = decoder.format().is_atmos();
     let meter_publish_step = (u64::from(rate) * 4 / 10).max(1);
     let mut next_meter_publish = meter_publish_step;
     let eq_lookahead = match controls.equalizer() {
@@ -555,6 +556,7 @@ fn feed(
                         lufs,
                         meter.peak(),
                         meter.measured_secs(),
+                        atmos,
                     );
                 }
                 if !flush_deque(
@@ -579,6 +581,12 @@ fn feed(
                 });
             }
 
+            if block.atmos != atmos {
+                // The network changed the rendition, and the other mix has another level.
+                atmos = block.atmos;
+                meter = LoudnessMeter::new(rate, channels);
+                next_meter_publish = meter_publish_step;
+            }
             meter.add_frames(block.samples);
             if meter.measured_frames() >= next_meter_publish {
                 next_meter_publish = meter.measured_frames() + meter_publish_step;
@@ -588,6 +596,7 @@ fn feed(
                         lufs,
                         meter.peak(),
                         meter.measured_secs(),
+                        atmos,
                     );
                 }
             }
@@ -689,6 +698,7 @@ fn feed(
                 lufs,
                 meter.peak(),
                 meter.measured_secs(),
+                atmos,
             );
         }
         // A song left early is only over once the blend with the next one is ready.
@@ -696,6 +706,7 @@ fn feed(
             controls.record_completed_measurement(
                 current_track_id.as_deref(),
                 meter,
+                atmos,
                 current_start_offset,
                 current_duration,
             );
@@ -800,6 +811,7 @@ fn feed(
                 current_start_offset = Duration::ZERO;
                 current_duration = next_duration;
                 meter = LoudnessMeter::new(rate, channels);
+                atmos = next_fmt.is_atmos();
                 next_meter_publish = meter_publish_step;
                 any = true;
                 continue;
@@ -963,7 +975,13 @@ fn feed(
         let next_duration = next.duration;
         // Stage Track B's initial predecoded loudness without leaking it into Track A.
         if let Some(lufs) = meter_b.integrated_lufs() {
-            controls.update_measurement(next_gen, lufs, meter_b.peak(), meter_b.measured_secs());
+            controls.update_measurement(
+                next_gen,
+                lufs,
+                meter_b.peak(),
+                meter_b.measured_secs(),
+                next_fmt.is_atmos(),
+            );
         }
         if !prepared.b_remainder.is_empty()
             && !push_counted(
@@ -984,6 +1002,7 @@ fn feed(
         current_start_offset = Duration::ZERO;
         current_duration = next_duration;
         meter = meter_b;
+        atmos = next_fmt.is_atmos();
         next_meter_publish = meter.measured_frames() + meter_publish_step;
         any = true;
     }
@@ -2453,6 +2472,70 @@ mod tests {
         }
     }
 
+    /// A quarter of a second of noise-free tone per count, as a WAV decoder.
+    fn tone(rate: u32, quarters: usize) -> Decoder {
+        let pcm: Vec<i32> = (0..rate as usize / 4 * quarters)
+            .flat_map(|i| {
+                let phase = i as f64 / f64::from(rate) * 1_000.0 * std::f64::consts::TAU;
+                [(phase.sin() * 5e8) as i32; 2]
+            })
+            .collect();
+        let bytes = crate::mixer::tests::wav_32bit_stereo(rate, &pcm);
+        Decoder::media(Box::new(std::io::Cursor::new(bytes)), Duration::ZERO, false).unwrap()
+    }
+
+    /// Feeds a song short enough for the ring to its end or its next format.
+    fn feed_short(decoder: Decoder, controls: &Controls) -> Fed {
+        let rate = decoder.format().rate;
+        let (writer, _reader) = RingBuffer::new(BUFFER_SECONDS * rate as usize * 2);
+        let (gains, _gains) = RingBuffer::new(32);
+        feed(
+            decoder,
+            writer,
+            gains,
+            controls,
+            Vec::new(),
+            true,
+            0,
+            Some("a".into()),
+            0,
+            Duration::ZERO,
+            None,
+            rate,
+            2,
+            &FeedSync::new(false),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_switch_to_the_atmos_mix_starts_its_measurement_anew() {
+        struct Eac3(std::slice::Chunks<'static, u8>);
+        impl crate::PacketSource for Eac3 {
+            fn next_packet(
+                &mut self,
+            ) -> std::result::Result<Option<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>>
+            {
+                Ok(self.0.next().map(<[u8]>::to_vec))
+            }
+        }
+        const FRAMES: &[u8] = include_bytes!("../tests/fixtures/eac3-51-48000.eac3");
+        let mut stereo = tone(48_000, 8);
+        let atmos = Decoder::eac3(
+            &[0x0e, 0x00, 0x20, 0x0f, 0x00],
+            crate::ChannelLayout::Stereo,
+            Box::new(Eac3(FRAMES.chunks(FRAMES.len() / 16))),
+        )
+        .unwrap();
+        stereo.handoff().offer(atmos, Duration::from_secs(1));
+        let controls = Controls::new(&Output::default(), stereo.format(), None, None);
+        assert!(matches!(feed_short(stereo, &controls), Fed::End));
+        let measured = controls.take_completed_measurements();
+        assert_eq!(measured.len(), 1);
+        assert!(measured[0].atmos);
+        assert!(measured[0].measured_secs < 0.6, "{measured:?}");
+    }
+
     #[test]
     fn mid_track_rate_switch_preserves_planned_blend_timing() {
         // After 10 s at 96 kHz, switching to 48 kHz must still report 10.0 s (480_000 frames),
@@ -2676,7 +2759,7 @@ mod tests {
             Some(Duration::from_secs(60)),
         );
         // Track A (gen 0) is measured at -10 LUFS (peak 0.9) -> adaptive gain -6 dB.
-        controls.update_measurement(0, -10.0, 0.9, 10.0);
+        controls.update_measurement(0, -10.0, 0.9, 10.0, false);
         let (_, gain_a) = controls.effective_loudness();
         assert!((gain_a - (-6.0)).abs() < 0.05, "gain_a={gain_a}");
 
@@ -2695,7 +2778,7 @@ mod tests {
 
         // Track B (gen 1) decodes ahead and measures -20 LUFS (very quiet, wants +4 dB):
         // this MUST stay staged and MUST NOT affect Track A's audible gain or active measurement!
-        controls.update_measurement(1, -20.0, 0.2, 5.0);
+        controls.update_measurement(1, -20.0, 0.2, 5.0, false);
         assert_eq!(
             controls.loudness_version.load(Ordering::Acquire),
             ver_before

@@ -295,17 +295,22 @@ pub struct CompletedMeasurement {
     pub integrated_lufs: f32,
     pub peak: f32,
     pub measured_secs: f32,
+    /// Whether this is the level of the song's Dolby Atmos mix.
+    pub atmos: bool,
     /// Where playback started inside this track (non-zero on seeks).
     pub start_offset: Duration,
     /// Known total duration of this track, if available.
     pub duration: Option<Duration>,
 }
 
+/// What the online EBU R128 meter read so far for the audible track.
 #[derive(Clone, Copy, Debug)]
-struct LiveMeasurement {
-    integrated_lufs: f32,
-    peak: f32,
-    measured_secs: f32,
+pub struct LiveMeasurement {
+    pub integrated_lufs: f32,
+    pub peak: f32,
+    pub measured_secs: f32,
+    /// Whether this is the level of the song's Dolby Atmos mix.
+    pub atmos: bool,
 }
 
 /// Audible track transition point inside the current PipeWire format segment.
@@ -907,6 +912,7 @@ impl Controls {
         integrated_lufs: f32,
         peak: f32,
         measured_secs: f32,
+        atmos: bool,
     ) {
         if !integrated_lufs.is_finite() || !peak.is_finite() {
             return;
@@ -915,6 +921,7 @@ impl Controls {
             integrated_lufs,
             peak,
             measured_secs,
+            atmos,
         };
         let audible_gen = self.transitions.load(Ordering::Acquire);
         if track_gen > audible_gen {
@@ -948,6 +955,7 @@ impl Controls {
         &self,
         track_id: Option<&str>,
         meter: &LoudnessMeter,
+        atmos: bool,
         start_offset: Duration,
         duration: Option<Duration>,
     ) {
@@ -966,6 +974,7 @@ impl Controls {
             integrated_lufs,
             peak: meter.peak(),
             measured_secs,
+            atmos,
             start_offset,
             duration,
         });
@@ -1253,15 +1262,10 @@ impl Player {
         self.controls.set_sing_along(settings);
     }
 
-    /// Returns the online EBU R128 measured `(integrated_lufs, sample_peak)` for the active track,
-    /// once at least one gated 400 ms block has been measured.
-    pub fn measured_lufs(&self) -> Option<(f32, f32)> {
-        lock(&self.controls.measured).map(|m| (m.integrated_lufs, m.peak))
-    }
-
-    /// Duration in seconds of the active track measured so far by the online EBU R128 meter.
-    pub fn measured_secs(&self) -> f32 {
-        lock(&self.controls.measured).map_or(0.0, |m| m.measured_secs)
+    /// The online EBU R128 measurement of the active track, once at least one gated 400 ms block
+    /// has been measured.
+    pub fn measurement(&self) -> Option<LiveMeasurement> {
+        *lock(&self.controls.measured)
     }
 
     /// Drains any finalized measurements from tracks that finished via seamless transitions.

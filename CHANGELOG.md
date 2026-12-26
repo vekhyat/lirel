@@ -36,6 +36,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Trying an interrupted playlist download again no longer downloads finished songs a second time after the playlist was changed.
 - Messages about playback and downloads no longer begin with "engine:".
 - After you change the quality, Dolby Atmos or Spatial Audio while paused, the next song follows without a gap again, and crossfade and AutoMix work.
+- Sound Check no longer plays the stereo version of a song at the level it measured for the Dolby Atmos version, or the other way round. Lyra measures your songs again as you play them.
 
 ## [0.7.2] - 2026-12-27
 

@@ -393,7 +393,12 @@ impl Prebuffer {
 
         let mut decoder = opened.decoder;
         let handoff = decoder.handoff();
-        let known_loudness = resolve_known_loudness(&self.loudness_cache, &id, opened.sound_check);
+        let known_loudness = resolve_known_loudness(
+            &self.loudness_cache,
+            &id,
+            decoder.format().is_atmos(),
+            opened.sound_check,
+        );
         let loudness_gain_db = known_loudness.map(|k| k.gain_db(target_lufs));
         let live_update = LiveUpdate {
             want: opened.want,

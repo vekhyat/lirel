@@ -1,5 +1,5 @@
 //! Persistent LRU cache of measured EBU R128 loudness (`(integrated_lufs, peak, coverage)`)
-//! per track ID.
+//! per mix of a song (see [`key`]).
 //!
 //! Stored at `~/.local/state/lyra/loudness-cache.json` with owner-only `0700` directory and
 //! atomic `O_EXCL` `0600` file writes, bounded to [`DEFAULT_CAPACITY`] entries.
@@ -14,9 +14,18 @@ use serde::{Deserialize, Serialize};
 
 /// Maximum number of track loudness measurements retained on disk.
 pub const DEFAULT_CAPACITY: usize = 5_000;
-/// On-disk schema version. Legacy v0/v1 files (which could contain partial-seek snippets) are
-/// ignored on load and rebuilt cleanly with full-track measurements.
-pub const CACHE_SCHEMA_VERSION: u32 = 2;
+/// On-disk schema version. Files of another version are ignored on load and rebuilt: v0/v1 could
+/// contain partial-seek snippets, and v2 did not say which mix of a song it had measured.
+pub const CACHE_SCHEMA_VERSION: u32 = 3;
+
+/// The key of a song's Dolby Atmos or stereo mix. Their levels can differ by many dB.
+pub(crate) fn key(track_id: &str, atmos: bool) -> String {
+    if atmos {
+        format!("{track_id}:atmos")
+    } else {
+        track_id.to_owned()
+    }
+}
 
 fn default_coverage() -> f32 {
     1.0
@@ -454,11 +463,11 @@ mod tests {
     }
 
     #[test]
-    fn legacy_unversioned_cache_is_ignored_and_rebuilt_as_schema_v2() {
+    fn legacy_unversioned_cache_is_ignored_and_rebuilt() {
         let dir = temp_cache_dir("v1-ignore");
         let path = dir.join("loudness-cache.json");
         std::fs::create_dir_all(&dir).unwrap();
-        // Legacy v0/v1 format with poisoned entry and no `version: 2`.
+        // Legacy v0/v1 format with poisoned entry and no `version`.
         let legacy = r#"{"entries":{"poison":{"integrated_lufs":-32.0,"peak":0.1,"last_used":1}}}"#;
         std::fs::write(&path, legacy).unwrap();
 
@@ -470,8 +479,8 @@ mod tests {
 
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(
-            raw.contains("\"version\":2"),
-            "saved cache must include version: 2: {raw}"
+            raw.contains("\"version\":3"),
+            "saved cache must include version: 3: {raw}"
         );
 
         let mut reloaded = LoudnessCache::open(path);
