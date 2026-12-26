@@ -1572,10 +1572,11 @@ impl Resolver {
         id: &str,
         pref: PlaybackPref,
     ) -> Result<Option<(StreamTrack, bool)>> {
-        if let Some(track) = downloads::pinned_track_in(self.store.as_ref(), id)? {
+        let offline = self.offline_mode.load(Ordering::Acquire);
+        if let Some(track) = downloads::pinned_track_in(self.store.as_ref(), id, offline)? {
             return Ok(Some((track, false)));
         }
-        if self.offline_mode.load(Ordering::Acquire) {
+        if offline {
             return Err(Error::Engine(downloads::OFFLINE_UNPINNED_MESSAGE.into()));
         }
         let key = (id.to_owned(), pref);
@@ -2577,7 +2578,7 @@ impl Playback for NativePlayback {
         let account = self.account_opt();
         let wants = wants_for(pref);
         self.spawn_prefetch(claim, upcoming, pref, move |id, _| {
-            if let Some(track) = downloads::pinned_track_in(store.as_ref(), id)? {
+            if let Some(track) = downloads::pinned_track_in(store.as_ref(), id, offline)? {
                 return Ok(track);
             }
             if offline {
