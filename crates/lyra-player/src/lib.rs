@@ -23,7 +23,7 @@ use lyra_audio::{
 };
 use lyra_core::{
     AudioOutputDevice, Blend, Credentials, DrmAccount, DrmAuthStep, EqualizerSettings, Error,
-    LosslessStatus, LoudnessSettings, OutputKind, Playback, PlaybackPref, PlayerState,
+    Failure, LosslessStatus, LoudnessSettings, OutputKind, Playback, PlaybackPref, PlayerState,
     PlayerStatus, QualityPref, Result, SingAlongSettings, SpatialMode, StreamQuality, Track,
     TransitionMode,
 };
@@ -635,6 +635,7 @@ impl Opening {
             transition_seq,
             blend: None,
             sing_along_bypassed: false,
+            failure: None,
         }
     }
 }
@@ -666,6 +667,7 @@ impl PlaybackState {
             Self::Opening(o) => o.status(false, transition_seq),
             Self::Ended(o) => o.status(true, transition_seq),
             Self::Active(c) => {
+                let mut failure = None;
                 let state = if c.player.is_stopped() {
                     PlayerState::Loading
                 } else {
@@ -679,6 +681,9 @@ impl PlaybackState {
                                 return Err(Error::DownloadKey);
                             }
                             log::warn!("playback failed: {e}");
+                            let live = lock(&c.live);
+                            let download = live.download.as_ref().filter(|_| !c.downloaded);
+                            failure = Some(failure_of(download, e));
                             PlayerState::Error
                         }
                     }
@@ -708,6 +713,7 @@ impl PlaybackState {
                     transition_seq: seq,
                     blend,
                     sing_along_bypassed: c.player.sing_along_bypassed(),
+                    failure,
                 }
             }
         })
@@ -747,6 +753,16 @@ impl PlaybackState {
             Self::Opening(o) | Self::Ended(o) => o.paused,
             Self::Active(c) => c.player.is_paused(),
         }
+    }
+}
+
+/// Why the song that `download` was for stopped. The connection, if there was nothing left to play.
+fn failure_of(download: Option<&Canceller>, why: String) -> Failure {
+    match download {
+        Some(download) if !download.is_complete() && download.buffered() == 0 => {
+            Failure::Connection
+        }
+        _ => Failure::Other(why),
     }
 }
 
@@ -3386,6 +3402,8 @@ mod tests {
                 }
             }
         }
+    }
+
     #[test]
     fn a_quality_switch_replaces_an_address_the_server_rejects() {
         let pb = playback();
@@ -3443,6 +3461,26 @@ mod tests {
         assert_eq!(lock(&ctx.live).track().codec(), Some(Codec::Aac));
         assert!(switch(found.clone()).is_some());
         assert_eq!(found.load(Ordering::SeqCst), 1, "the new address was kept");
+    }
+
+    #[test]
+    fn a_failure_says_whether_the_song_did_not_arrive() {
+        let failure = |url: String| {
+            let mut track = file_track();
+            track.media.as_mut().unwrap().file_url = url;
+            let media = track.media.as_ref().unwrap();
+            let download = Download::start_media(lyra_stream::agent(), media, 0, 1 << 20).unwrap();
+            let handle = download.canceller();
+            let begun = Instant::now();
+            while !handle.is_failed() && !handle.is_complete() {
+                assert!(begun.elapsed() < Duration::from_secs(20));
+                thread::sleep(Duration::from_millis(20));
+            }
+            failure_of(Some(&handle), "decrypt".into())
+        };
+        assert_eq!(failure("https://127.0.0.1:9/".into()), Failure::Connection);
+        let song = format!("file://{}", fixture_m4a().display());
+        assert_eq!(failure(song), Failure::Other("decrypt".into()));
     }
 
     #[test]

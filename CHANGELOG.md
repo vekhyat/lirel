@@ -27,6 +27,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A song goes on when the network is away for a while, as long as enough of it has arrived. Before, a few seconds without a network could stop it a minute later.
 - Lyra can change the quality again after a long pause, when the address of the song has expired.
 - If the Apple Music session can't start, for example because another Lyra is using it, Lyra tries again when you play a song and tells you the reason. Before, it asked you to sign in until you restarted it.
+- When a song can't be played, Lyra says why and goes on with the next one. Without a connection it stays where it is.
 - A song whose download is damaged is streamed when you are online.
 - Songs play on networks that only have IPv6.
 - On Windows, a song goes on after the PC was asleep instead of failing with "no progress".

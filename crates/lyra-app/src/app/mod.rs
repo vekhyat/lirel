@@ -459,6 +459,8 @@ pub struct Lyra {
     seek_seq: u64,
     /// Where the current song was last reopened after its stream died, in milliseconds.
     reopened_at: Option<f64>,
+    /// The last song was given up on, and none has played since.
+    gave_up: bool,
     play_seq: u64,
     /// Baseline engine `PlayerStatus::transition_seq` observed for the active play
     /// (`None` until the first `Playing`/`Paused` poll establishes the engine's monotonic counter).
@@ -780,6 +782,7 @@ impl Lyra {
             ended_handled: false,
             seek_seq: 0,
             reopened_at: None,
+            gave_up: false,
             play_seq: 0,
             last_transition_seq: None,
             last_prefetched_ids: Vec::new(),
