@@ -101,18 +101,28 @@ pub fn should_notify(
 /// Manages track-change desktop notifications, replacing the previous popup on subsequent tracks.
 #[derive(Default)]
 pub struct Notifier {
+    /// Counts the songs. One whose cover loads slowly must not cover up a newer one.
     #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+    latest: Arc<AtomicU32>,
+    /// The desktop's id of the notification on screen, to replace it.
+    #[cfg(target_os = "linux")]
     last_id: Arc<AtomicU32>,
 }
 
 impl Notifier {
     pub fn send(&self, be: &Backend, notice: TrackNotice) {
+        #[cfg(any(target_os = "linux", windows))]
+        let is_latest = {
+            let latest = Arc::clone(&self.latest);
+            let song = latest.fetch_add(1, Ordering::Relaxed) + 1;
+            move || latest.load(Ordering::Relaxed) == song
+        };
         #[cfg(target_os = "linux")]
         {
             let be = be.clone();
             let last_id = Arc::clone(&self.last_id);
             if let Err(e) = rune::task::spawn("notify", move || {
-                if let Err(err) = send_freedesktop(&be, &last_id, &notice) {
+                if let Err(err) = send_freedesktop(&be, &last_id, &notice, is_latest) {
                     *SESSION_BUS.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     log::debug!("desktop notification unavailable: {err}");
                 }
@@ -123,11 +133,8 @@ impl Notifier {
         #[cfg(windows)]
         {
             let be = be.clone();
-            let last_id = Arc::clone(&self.last_id);
-            let id = last_id.fetch_add(1, Ordering::Relaxed) + 1;
-            if let Err(e) = rune::task::spawn("notify", move || {
-                post_toast(&be, notice, || last_id.load(Ordering::Relaxed) == id)
-            }) {
+            if let Err(e) = rune::task::spawn("notify", move || post_toast(&be, notice, is_latest))
+            {
                 log::warn!("could not spawn notification worker: {e}");
             }
         }
@@ -183,7 +190,12 @@ fn session_bus() -> Result<zbus::blocking::Connection, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn send_freedesktop(be: &Backend, last_id: &AtomicU32, notice: &TrackNotice) -> Result<(), String> {
+fn send_freedesktop(
+    be: &Backend,
+    last_id: &AtomicU32,
+    notice: &TrackNotice,
+    is_latest: impl Fn() -> bool,
+) -> Result<(), String> {
     use std::collections::HashMap;
     use zbus::blocking::Proxy;
     use zbus::zvariant::{OwnedValue, StructureBuilder, Value};
@@ -224,6 +236,21 @@ fn send_freedesktop(be: &Backend, last_id: &AtomicU32, notice: &TrackNotice) -> 
         hints.insert("image-data", Value::from(image_struct));
     }
 
+    // One at a time from here: the next song's has to see this one's id to replace it.
+    static SENDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if !is_latest() {
+        return Ok(());
+    }
+    // Desktops that draw markup in the text would read a name like "Simon & Garfunkel" as such.
+    let markup = proxy
+        .call::<_, _, Vec<String>>("GetCapabilities", &())
+        .is_ok_and(|all| all.iter().any(|one| one == "body-markup"));
+    let body = if markup {
+        escape_markup(&notice.body)
+    } else {
+        notice.body.clone()
+    };
     let replaces_id = last_id.load(Ordering::Relaxed);
     let actions: Vec<&str> = Vec::new();
     let returned: OwnedValue = proxy
@@ -234,7 +261,7 @@ fn send_freedesktop(be: &Backend, last_id: &AtomicU32, notice: &TrackNotice) -> 
                 replaces_id,
                 lyra_core::DESKTOP_ID,
                 notice.title.as_str(),
-                notice.body.as_str(),
+                body.as_str(),
                 actions,
                 hints,
                 4000i32,
@@ -249,8 +276,20 @@ fn send_freedesktop(be: &Backend, last_id: &AtomicU32, notice: &TrackNotice) -> 
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn escape_markup(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn markup_in_names_is_shown_as_text() {
+        assert_eq!(super::escape_markup("A & <3"), "A &amp; &lt;3");
+    }
+
     use lyra_core::{Artwork, Track};
 
     use super::{format_window_title, notice_for, should_notify};

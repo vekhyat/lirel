@@ -17,7 +17,10 @@ impl Lyra {
         let cb = handle.clone();
         if let Err(e) = rune::task::spawn("mpris-init", move || {
             match lyra_mpris::Mpris::start(move |cmd| match cmd {
-                lyra_mpris::Command::Raise => cb.open(),
+                lyra_mpris::Command::Raise => {
+                    cb.open();
+                    cb.focus();
+                }
                 lyra_mpris::Command::Quit => cb.quit(),
                 other => cb.update(move |s, tx| {
                     s.handle_mpris(other);
@@ -60,6 +63,20 @@ impl Lyra {
                 self.set_volume(vol as f32);
                 self.save_soon();
                 self.dirty = true;
+            }
+            lyra_mpris::Command::SetShuffle(on) => {
+                if on != self.queue.shuffle() {
+                    self.toggle_shuffle();
+                }
+                self.sync_mpris();
+            }
+            lyra_mpris::Command::SetRepeat(mode) => {
+                self.set_repeat(match mode {
+                    lyra_mpris::RepeatMode::Off => crate::queue::Repeat::Off,
+                    lyra_mpris::RepeatMode::All => crate::queue::Repeat::All,
+                    lyra_mpris::RepeatMode::One => crate::queue::Repeat::One,
+                });
+                self.sync_mpris();
             }
             lyra_mpris::Command::PlayTrack(id) => self.play_tracks_from_control(vec![id], 0),
             lyra_mpris::Command::PlayTracks { track_ids, start } => {
@@ -195,7 +212,8 @@ impl Lyra {
             &status,
             f64::from(self.volume),
             self.queue.can_next(),
-            self.queue.can_prev(),
+            // Previous starts the first song over.
+            self.now.is_some(),
         );
         let repeat = match self.queue.repeat() {
             crate::queue::Repeat::Off => lyra_mpris::RepeatMode::Off,

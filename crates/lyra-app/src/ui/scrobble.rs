@@ -160,7 +160,9 @@ fn connected_body(card: El, s: &Lyra, username: Option<&str>, t: Theme) -> El {
         Some(name) => format!("Connected as {name}"),
         None => "Connected to Last.fm".to_string(),
     };
-    let (dot, msg) = if s.lastfm.session_invalid {
+    let (dot, msg) = if s.lastfm.halted.is_some() {
+        (t.amber, format!("{account_label} · API key refused"))
+    } else if s.lastfm.session_invalid {
         (t.amber, format!("{account_label} · session expired"))
     } else if !s.lastfm.enabled {
         (t.text3, format!("{account_label} · paused"))
@@ -187,6 +189,20 @@ fn connected_body(card: El, s: &Lyra, username: Option<&str>, t: Theme) -> El {
                 t,
             )
             .key("lastfm-session-invalid"),
+        );
+    }
+
+    if let Some(why) = &s.lastfm.halted {
+        card = card.child(
+            kit::label_wrap(
+                format!(
+                    "Last.fm refuses your API key, so nothing is sent ({why}). Disconnect and connect again with a key that works. Disconnecting deletes the plays that wait."
+                ),
+                theme::SMALL,
+                t.text2,
+            )
+            .key("lastfm-halted")
+            .role("status"),
         );
     }
 
@@ -225,7 +241,10 @@ fn connected_body(card: El, s: &Lyra, username: Option<&str>, t: Theme) -> El {
             },
             t,
         );
-        let disabled = s.lastfm.flushing || s.lastfm.session_invalid;
+        let disabled = s.lastfm.flushing
+            || s.lastfm.session_invalid
+            || s.lastfm.halted.is_some()
+            || s.offline_mode;
         card = card.child(kit::divider_subtle(t)).child(
             row()
                 .key("lastfm-queue-row")
