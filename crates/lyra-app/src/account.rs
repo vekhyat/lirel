@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use lyra_core::{Credentials, DrmAccount, Error};
+use lyra_core::{Credentials, DrmAccount, Error, files};
 
 const SERVICE: &str = "dev.lyra.apple-music";
 // Named for the web sign-in that came first. Kept so saved sessions still load.
@@ -263,105 +263,14 @@ fn fallback_path(dir: &Path) -> PathBuf {
 
 fn read_fallback(dir: &Path) -> Option<StoredSession> {
     let path = fallback_path(dir);
-    tighten_existing_private(dir, &path);
+    files::tighten(&path);
     let bytes = std::fs::read(&path).ok()?;
     decode(&bytes)
 }
 
-/// Creates `dir` (and any missing parents) and enforces owner-only (`0700`) permissions on `dir`.
-pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-        let meta = std::fs::metadata(dir)?;
-        if (meta.permissions().mode() & 0o777) != 0o700 {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
-    }
-}
-
-#[cfg(unix)]
-fn tighten_existing_private(dir: &Path, file: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = std::fs::symlink_metadata(file)
-        && meta.is_file()
-        && (meta.permissions().mode() & 0o777) != 0o600
-    {
-        let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
-    }
-    if let Ok(meta) = std::fs::metadata(dir)
-        && meta.is_dir()
-        && (meta.permissions().mode() & 0o077) != 0
-    {
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
-}
-
-#[cfg(not(unix))]
-fn tighten_existing_private(_dir: &Path, _file: &Path) {}
-
-fn create_private_temp(dir: &Path, prefix: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-    for _ in 0..64 {
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!("{prefix}.{pid}.{seq}.tmp"));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&tmp) {
-            Ok(file) => return Ok((tmp, file)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "could not allocate unique temp file",
-    ))
-}
-
 fn write_fallback(dir: Option<&Path>, json: &[u8]) {
     let Some(dir) = dir else { return };
-    if let Err(e) = ensure_private_dir(dir) {
-        log::warn!("couldn't create config directory: {e}");
-        return;
-    }
-    let path = fallback_path(dir);
-    let mut tmp_path = None;
-    let write_res = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let (tmp, mut file) = create_private_temp(dir, ".credentials.json")?;
-        tmp_path = Some(tmp.clone());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(json)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, &path)?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        if let Some(tmp) = tmp_path {
-            let _ = std::fs::remove_file(&tmp);
-        }
+    if let Err(e) = files::write_private(&fallback_path(dir), json) {
         log::warn!("couldn't save the Apple Music session: {e}");
     }
 }

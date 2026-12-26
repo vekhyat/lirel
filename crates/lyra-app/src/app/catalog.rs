@@ -283,19 +283,16 @@ impl Lyra {
         self.favorites.insert(id.clone());
         self.recommender.note_favorite(track, true);
         self.persist_recommender();
-        self.spawn(
+        self.spawn_change(
             "favorite",
+            "Could not add the favourite",
             {
                 let id = id.clone();
                 move |be| be.add_favorite_song(&id)
             },
-            move |s, result| {
-                let Err(err) = result else { return true };
-                s.note_session_error(&err);
-                log::warn!("could not sync favourite: {err}");
+            |_, ()| {},
+            move |s| {
                 s.favorites.remove(&id);
-                s.show_error_toast(format!("Could not add the favourite: {err}"));
-                true
             },
         );
     }
@@ -421,35 +418,28 @@ impl Lyra {
             return;
         }
         let primary = id.to_string();
-        self.spawn(
+        self.spawn_change(
             "library-add",
+            "Could not add to your library",
             {
                 let primary = primary.clone();
-                move |be| match be.add_to_library(kind, &primary) {
-                    Ok(()) => Ok(()),
-                    Err(err) => Err(err.to_string()),
-                }
+                move |be| be.add_to_library(kind, &primary)
             },
-            move |s, result| {
-                if let Err(err) = result {
-                    log::warn!("could not add to library: {err}");
-                    if s.library_added.contains(&library_mark(kind, &primary)) {
-                        s.revert_library(&fresh);
-                    }
-                } else {
-                    if !added_tracks.is_empty() {
-                        let now = crate::recommend::now_unix_secs();
-                        let mut noted = false;
-                        for tr in &added_tracks {
-                            noted |= s.play_stats.note_added_to_library(tr, now);
-                        }
-                        if noted {
-                            s.persist_play_stats();
-                        }
-                    }
-                    s.refresh_library_lists(kind);
+            move |s, ()| {
+                let now = crate::recommend::now_unix_secs();
+                let mut noted = false;
+                for tr in &added_tracks {
+                    noted |= s.play_stats.note_added_to_library(tr, now);
                 }
-                true
+                if noted {
+                    s.persist_play_stats();
+                }
+                s.refresh_library_lists(kind);
+            },
+            move |s| {
+                if s.library_added.contains(&library_mark(kind, &primary)) {
+                    s.revert_library(&fresh);
+                }
             },
         );
     }
@@ -1934,6 +1924,8 @@ mod tests {
             !lyra.album_id_in_library("fail-library"),
             "a failed library add must clear the optimistic mark"
         );
+        let toast = lyra.toast.take().expect("a failed add says so");
+        assert!(toast.text.starts_with("Could not add to your library"));
         assert!(lyra.recent.is_idle(), "a failed add must not refresh");
         lyra.add_track_to_library(&Track::default());
         assert!(lyra.library_added.is_empty());

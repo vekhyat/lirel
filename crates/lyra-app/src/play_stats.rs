@@ -1,16 +1,13 @@
 //! Local play-statistics and unplayed-song tracking.
 //!
 //! Persists play counts, timestamps, and library-addition tracking to
-//! `~/.local/state/lyra/play-stats.json` using owner-only (`0700` dir / `0600` file)
-//! atomic `O_EXCL` temp-file + rename writes. Tests, `--mock`, and headless runs use
+//! `~/.local/state/lyra/play-stats.json`, a [`StateFile`]. Tests, `--mock`, and headless runs use
 //! either an explicit temporary path or in-memory mode so they never touch user state.
 
 use std::collections::HashMap;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 
+use lyra_core::files::StateFile;
 use lyra_core::play::{PlayEvent, PlaySink};
 use lyra_core::{PlayerStatus, Track};
 use serde::{Deserialize, Serialize};
@@ -21,9 +18,6 @@ const STORE_VERSION: u32 = 1;
 /// Default first-run lookback window (14 days) so recently added unplayed tracks show the
 /// unplayed dot immediately without cluttering older legacy library songs.
 pub const FIRST_RUN_BASELINE_WINDOW_SECS: u64 = 14 * 86_400;
-
-static STORE_WRITE_LOCK: Mutex<()> = Mutex::new(());
-static STORE_WRITE_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Normalized `(title, artist)` tuple used to match catalog vs library copies of the same track.
 pub(crate) fn normalized_track_key(title: &str, artist: &str) -> Option<(String, String)> {
@@ -194,100 +188,12 @@ pub fn default_store_path() -> Option<PathBuf> {
         .map(|d| d.join("lyra").join("play-stats.json"))
 }
 
-fn create_private_temp(dir: &Path, prefix: &str) -> io::Result<(PathBuf, std::fs::File)> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-    for _ in 0..64 {
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!("{prefix}.{pid}.{seq}.tmp"));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&tmp) {
-            Ok(file) => return Ok((tmp, file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate unique temp file for play-stats.json",
-    ))
-}
-
-#[cfg(unix)]
-fn tighten_existing_private(dir: &Path, file: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = std::fs::symlink_metadata(file)
-        && meta.is_file()
-        && (meta.permissions().mode() & 0o777) != 0o600
-    {
-        let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
-    }
-    if let Ok(meta) = std::fs::metadata(dir)
-        && meta.is_dir()
-        && (meta.permissions().mode() & 0o077) != 0
-    {
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
-}
-
-#[cfg(not(unix))]
-fn tighten_existing_private(_dir: &Path, _file: &Path) {}
-
-/// Atomically writes `store` to `path` with `0700` parent directory and `0600` `O_EXCL` temp file.
-pub fn write_store_atomic(path: &Path, store: &PlayStatsStore) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "store path has no parent"))?;
-    crate::account::ensure_private_dir(parent)?;
-    let bytes = serde_json::to_vec(store)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    let (tmp, mut file) = create_private_temp(parent, ".play-stats.json")?;
-    let res = (|| -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
-}
-
-/// Writes a background snapshot unless a newer snapshot generation already superseded it.
-pub fn write_background_snapshot(path: &Path, store: &PlayStatsStore, epoch: u64) {
-    let _guard = STORE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if epoch < STORE_WRITE_GEN.load(Ordering::Acquire) {
-        return;
-    }
-    if let Err(err) = write_store_atomic(path, store) {
-        log::warn!("play_stats: couldn't save play stats: {err}");
-    }
-}
-
-/// Waits for any in-flight background store write to complete before exit.
-pub fn flush_background_writes() {
-    let _guard = STORE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-}
-
 // ── Engine ───────────────────────────────────────────────────────────────────
 
 /// Persisted play-count and unplayed-song engine implementing [`PlaySink`].
 #[derive(Clone, Debug)]
 pub struct PlayStats {
-    path: Option<PathBuf>,
+    file: StateFile,
     store: PlayStatsStore,
     dirty: bool,
     revision: u64,
@@ -309,7 +215,7 @@ impl PlayStats {
     /// Creates an in-memory engine with an explicit baseline timestamp.
     pub fn in_memory_at(baseline_unix: u64) -> Self {
         Self {
-            path: None,
+            file: StateFile::in_memory(),
             store: PlayStatsStore {
                 version: STORE_VERSION,
                 baseline_unix,
@@ -335,87 +241,38 @@ impl PlayStats {
 
     /// Loads from `path`, initializing `baseline_unix` to 14 days before `now_unix` on first launch.
     pub fn load_from_at(path: PathBuf, now_unix: u64) -> Self {
-        if let Some(dir) = path.parent() {
-            tighten_existing_private(dir, &path);
-        }
-        let mut dirty = false;
-        let mut corrupt = false;
-        // A file that exists but can't be read is left alone.
-        let mut readable = true;
-        let mut store = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<PlayStatsStore>(&bytes) {
-                Ok(loaded) => loaded,
-                Err(err) => {
-                    let bak = crate::duplicates::backup_corrupt_file(&path, true);
-                    log::warn!(
-                        "play_stats: could not parse {}: {err} (backup: {:?})",
-                        path.display(),
-                        bak
-                    );
-                    corrupt = true;
-                    PlayStatsStore::default()
-                }
-            },
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                dirty = true;
-                PlayStatsStore::default()
-            }
-            Err(err) => {
-                log::warn!(
-                    "play_stats: could not read {}, so changes aren't saved: {err}",
-                    path.display()
-                );
-                readable = false;
-                PlayStatsStore::default()
-            }
-        };
+        let (saved, file) = StateFile::open::<PlayStatsStore>(path);
+        let mut store = saved.unwrap_or_default();
         store.version = STORE_VERSION;
-        if store.baseline_unix == 0 {
+        // The first launch counts from now, so its date has to be kept.
+        let dirty = store.baseline_unix == 0;
+        if dirty {
             store.baseline_unix = now_unix.saturating_sub(FIRST_RUN_BASELINE_WINDOW_SECS);
-            if !corrupt {
-                dirty = true;
-            }
         }
         Self {
-            path: readable.then_some(path),
+            file,
             store,
             dirty,
             revision: 0,
         }
     }
 
-    /// Persists the store synchronously to its configured path (no-op for in-memory mode).
-    pub fn save(&mut self) -> io::Result<()> {
-        let Some(path) = &self.path else {
-            self.dirty = false;
-            return Ok(());
-        };
-        let _epoch = STORE_WRITE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-        let _guard = STORE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        write_store_atomic(path, &self.store)?;
-        self.dirty = false;
-        Ok(())
-    }
-
-    /// Takes a snapshot for off-UI-thread persistence if there are unsaved changes.
-    pub fn take_background_save(&mut self) -> Option<(PathBuf, PlayStatsStore, u64)> {
-        if !self.dirty {
+    /// Queues unsaved changes and returns the file, whose `write_queued` a worker then calls.
+    pub fn queue_save(&mut self) -> Option<StateFile> {
+        if !self.dirty || !self.file.on_disk() {
             return None;
         }
-        let path = self.path.clone()?;
         self.dirty = false;
-        let epoch = STORE_WRITE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-        Some((path, self.store.clone(), epoch))
+        self.file.queue(self.store.clone());
+        Some(self.file.clone())
     }
 
-    /// Synchronously flushes any dirty state and waits for pending background writes.
+    /// Saves everything before the app ends.
     pub fn flush(&mut self) {
-        if self.dirty
-            && let Err(err) = self.save()
-        {
-            log::warn!("play_stats: couldn't flush play stats: {err}");
+        self.queue_save();
+        if let Err(err) = self.file.write_queued() {
+            log::warn!("couldn't save play stats: {err}");
         }
-        flush_background_writes();
     }
 
     /// First-launch cutoff timestamp in Unix seconds.
@@ -661,19 +518,6 @@ mod tests {
 
     use super::*;
 
-    /// A link to itself can't be read by anyone, root included, but a rename still replaces it.
-    #[cfg(unix)]
-    #[test]
-    fn a_file_that_cannot_be_read_is_not_replaced() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("play-stats.json");
-        std::os::unix::fs::symlink(&path, &path).unwrap();
-        let mut stats = PlayStats::load_from_at(path.clone(), 2_000_000_000);
-        stats.record_play(&sample_track("1", "Song", "Band"), 2_000_000_000);
-        stats.flush();
-        assert!(path.is_symlink());
-    }
-
     fn sample_track(id: &str, title: &str, artist: &str) -> Track {
         Track {
             id: id.into(),
@@ -729,7 +573,7 @@ mod tests {
         stats.record_play(&played, first_launch + 100);
         stats.record_play(&played, first_launch + 500);
         stats.note_added_to_library(&added, first_launch + 200);
-        stats.save().unwrap();
+        stats.flush();
 
         // Atomic write left no temporary files behind.
         let entries: Vec<_> = std::fs::read_dir(&dir)
@@ -754,23 +598,6 @@ mod tests {
         assert!(!reloaded.is_unplayed(&played));
         assert!(reloaded.is_unplayed(&added));
         assert_eq!(reloaded.play_counts_snapshot().get("697195462"), Some(&2));
-    }
-
-    #[test]
-    fn corrupt_play_stats_json_backs_up_to_bak_and_does_not_immediately_overwrite() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("play-stats.json");
-        let corrupt = b"{corrupt play stats";
-        std::fs::write(&path, corrupt).unwrap();
-
-        let mut stats = PlayStats::load_from_at(path.clone(), 1_767_225_600);
-        let bak = root.path().join("play-stats.json.bak");
-        assert!(bak.exists(), "corrupt play-stats.json must back up to .bak");
-        assert_eq!(std::fs::read(&bak).unwrap(), corrupt);
-        assert!(
-            stats.take_background_save().is_none(),
-            "corrupt load must not immediately schedule an empty overwrite"
-        );
     }
 
     #[test]

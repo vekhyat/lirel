@@ -592,10 +592,14 @@ pub fn toast_capsule(
         crate::app::ToastKind::Error => (&icons::ALERT, t.red, t.red.alpha(0.48), "alert"),
     };
     let max_w = (win_w - 32.0).clamp(180.0, 440.0);
-    let undo_reserve = if action.is_some() { 60.0 } else { 0.0 };
-    let text_max_w = (max_w - 28.0 - 14.0 - 8.0 - undo_reserve).max(100.0);
-    let undo_btn = action.map(|act| {
-        el().key("toast-undo")
+    let (action_label, action_reserve) = match action {
+        Some(crate::app::ToastAction::AddRest) => ("Add the Rest", 110.0),
+        Some(_) => ("Undo", 60.0),
+        None => ("", 0.0),
+    };
+    let text_max_w = (max_w - 28.0 - 14.0 - 8.0 - action_reserve).max(100.0);
+    let action_btn = action.map(|act| {
+        el().key("toast-action")
             .h(22.0)
             .px(9.0)
             .center()
@@ -607,7 +611,7 @@ pub fn toast_capsule(
             .press_scale(0.95)
             .motion(theme::SNAP)
             .role("button")
-            .label("Undo")
+            .label(action_label)
             .focusable(true)
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut Lyra| match act {
@@ -617,8 +621,9 @@ pub fn toast_capsule(
                 crate::app::ToastAction::UndoHideDuplicates => {
                     s.undo_hide_duplicates();
                 }
+                crate::app::ToastAction::AddRest => s.add_rest_of_playlist(),
             })
-            .child(label("Undo", theme::SMALL_STRONG, t.accent_text))
+            .child(label(action_label, theme::SMALL_STRONG, t.accent_text))
     });
     let capsule = row()
         .key("toast")
@@ -645,7 +650,7 @@ pub fn toast_capsule(
                 .wrap()
                 .max_lines(2),
         )
-        .child_opt(undo_btn);
+        .child_opt(action_btn);
     if g.solid {
         capsule
     } else {

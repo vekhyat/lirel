@@ -4,18 +4,15 @@
 //! Search ranks with this history. AutoPlay does not: Apple's station picks those songs.
 //!
 //! Persists play history and lightweight artist affinity to
-//! `~/.local/state/lyra/recent-plays.json` using owner-only (`0700` dir / `0600` file)
-//! atomic `O_EXCL` temp-file + rename writes. Tests and headless runs use either an
+//! `~/.local/state/lyra/recent-plays.json`, a [`StateFile`]. Tests and headless runs use either an
 //! explicit temporary path or in-memory mode so they never touch user state.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lyra_core::Track;
+use lyra_core::files::StateFile;
 use serde::{Deserialize, Serialize};
 
 /// Maximum entries retained in the recently-heard ring buffer.
@@ -29,9 +26,6 @@ pub const RECENT_SEARCH_LIMIT: usize = 12;
 
 const STORE_VERSION: u32 = 1;
 const MAX_ARTIST_AFFINITY: usize = 300;
-
-static STORE_WRITE_LOCK: Mutex<()> = Mutex::new(());
-static STORE_WRITE_GEN: AtomicU64 = AtomicU64::new(0);
 
 // ── Text normalization ───────────────────────────────────────────────────────
 
@@ -295,94 +289,6 @@ pub fn default_store_path() -> Option<PathBuf> {
         .map(|d| d.join("lyra").join("recent-plays.json"))
 }
 
-fn create_private_temp(dir: &Path, prefix: &str) -> io::Result<(PathBuf, std::fs::File)> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-    for _ in 0..64 {
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!("{prefix}.{pid}.{seq}.tmp"));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&tmp) {
-            Ok(file) => return Ok((tmp, file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate unique temp file for recent-plays.json",
-    ))
-}
-
-#[cfg(unix)]
-fn tighten_existing_private(dir: &Path, file: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = std::fs::symlink_metadata(file)
-        && meta.is_file()
-        && (meta.permissions().mode() & 0o777) != 0o600
-    {
-        let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
-    }
-    if let Ok(meta) = std::fs::metadata(dir)
-        && meta.is_dir()
-        && (meta.permissions().mode() & 0o077) != 0
-    {
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
-}
-
-#[cfg(not(unix))]
-fn tighten_existing_private(_dir: &Path, _file: &Path) {}
-
-/// Atomically writes `store` to `path` with `0700` parent directory and `0600` `O_EXCL` temp file.
-pub fn write_store_atomic(path: &Path, store: &RecentPlaysStore) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "store path has no parent"))?;
-    crate::account::ensure_private_dir(parent)?;
-    let bytes = serde_json::to_vec(store)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    let (tmp, mut file) = create_private_temp(parent, ".recent-plays.json")?;
-    let res = (|| -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
-}
-
-/// Writes a background snapshot unless a newer snapshot generation already superseded it.
-pub fn write_background_snapshot(path: &Path, store: &RecentPlaysStore, epoch: u64) {
-    let _guard = STORE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if epoch < STORE_WRITE_GEN.load(Ordering::Acquire) {
-        return;
-    }
-    if let Err(err) = write_store_atomic(path, store) {
-        log::warn!("recommend: couldn't save recent plays: {err}");
-    }
-}
-
-/// Waits for any in-flight background store write to complete before exit.
-pub fn flush_background_writes() {
-    let _guard = STORE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-}
-
 // ── Listening history ───────────────────────────────────────────────────────
 
 /// Classification of a playback outcome for artist affinity.
@@ -420,7 +326,7 @@ pub fn classify_outcome(listened_ms: u64, duration_ms: u64, skipped: bool) -> Pl
 /// Listening history and artist affinity backed by `recent-plays.json`.
 #[derive(Clone, Debug, Default)]
 pub struct Recommender {
-    path: Option<PathBuf>,
+    file: StateFile,
     store: RecentPlaysStore,
     dirty: bool,
 }
@@ -445,78 +351,34 @@ impl Recommender {
     }
 
     /// Loads from `path`, pruning entries older than 7 days relative to `now_unix_secs`.
-    /// On corrupt JSON, backs up the file to `recent-plays.json.bak` without overwriting it.
     pub fn load_from_at(path: PathBuf, now_unix_secs: u64) -> Self {
-        if let Some(dir) = path.parent() {
-            tighten_existing_private(dir, &path);
-        }
-        // A file that exists but can't be read is left alone.
-        let mut readable = true;
-        let mut store = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<RecentPlaysStore>(&bytes) {
-                Ok(loaded) => loaded,
-                Err(err) => {
-                    let bak = crate::duplicates::backup_corrupt_file(&path, true);
-                    log::warn!(
-                        "recommend: could not parse {}: {err} (backup: {:?})",
-                        path.display(),
-                        bak
-                    );
-                    RecentPlaysStore::default()
-                }
-            },
-            Err(err) if err.kind() == io::ErrorKind::NotFound => RecentPlaysStore::default(),
-            Err(err) => {
-                log::warn!(
-                    "recommend: could not read {}, so changes aren't saved: {err}",
-                    path.display()
-                );
-                readable = false;
-                RecentPlaysStore::default()
-            }
-        };
+        let (saved, file) = StateFile::open::<RecentPlaysStore>(path);
+        let mut store = saved.unwrap_or_default();
         store.version = STORE_VERSION;
         store.prune(now_unix_secs);
         Self {
-            path: readable.then_some(path),
+            file,
             store,
             dirty: false,
         }
     }
 
-    /// Persists the store synchronously to its configured path (no-op for in-memory mode).
-    pub fn save(&mut self) -> io::Result<()> {
-        let Some(path) = &self.path else {
-            self.dirty = false;
-            return Ok(());
-        };
-        let epoch = STORE_WRITE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-        let _guard = STORE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = epoch;
-        write_store_atomic(path, &self.store)?;
-        self.dirty = false;
-        Ok(())
-    }
-
-    /// Takes a snapshot for off-UI-thread persistence if there are unsaved changes.
-    pub fn take_background_save(&mut self) -> Option<(PathBuf, RecentPlaysStore, u64)> {
-        if !self.dirty {
+    /// Queues unsaved changes and returns the file, whose `write_queued` a worker then calls.
+    pub fn queue_save(&mut self) -> Option<StateFile> {
+        if !self.dirty || !self.file.on_disk() {
             return None;
         }
-        let path = self.path.clone()?;
         self.dirty = false;
-        let epoch = STORE_WRITE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-        Some((path, self.store.clone(), epoch))
+        self.file.queue(self.store.clone());
+        Some(self.file.clone())
     }
 
-    /// Synchronously flushes any dirty state and waits for pending background writes.
+    /// Saves everything before the app ends.
     pub fn flush(&mut self) {
-        if self.dirty
-            && let Err(err) = self.save()
-        {
-            log::warn!("recommend: couldn't flush recent plays: {err}");
+        self.queue_save();
+        if let Err(err) = self.file.write_queued() {
+            log::warn!("couldn't save recent plays: {err}");
         }
-        flush_background_writes();
     }
 
     pub fn recent_plays(&self) -> &VecDeque<RecentPlay> {
@@ -607,19 +469,6 @@ impl Recommender {
 mod tests {
     use super::*;
 
-    /// A link to itself can't be read by anyone, root included, but a rename still replaces it.
-    #[cfg(unix)]
-    #[test]
-    fn a_file_that_cannot_be_read_is_not_replaced() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("recent-plays.json");
-        std::os::unix::fs::symlink(&path, &path).unwrap();
-        Recommender::load_from_at(path.clone(), 2_000_000_000)
-            .save()
-            .unwrap();
-        assert!(path.is_symlink());
-    }
-
     fn mk_track(id: &str, title: &str, artist: &str, album: &str) -> Track {
         Track {
             id: id.into(),
@@ -660,7 +509,7 @@ mod tests {
                 base_time + i as u64,
             );
         }
-        rec.save().unwrap();
+        rec.flush();
 
         // Atomic write must leave no temporary files behind.
         let files: Vec<_> = std::fs::read_dir(&dir)

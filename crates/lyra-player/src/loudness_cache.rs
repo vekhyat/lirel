@@ -5,12 +5,11 @@
 //! atomic `O_EXCL` `0600` file writes, bounded to [`DEFAULT_CAPACITY`] entries.
 
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use lyra_core::files;
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of track loudness measurements retained on disk.
@@ -79,7 +78,7 @@ impl CacheSaver {
             let Some((path, bytes, rev)) = snapshot else {
                 return Ok(());
             };
-            write_private_atomic(&path, &bytes)?;
+            files::write_private(&path, &bytes)?;
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             guard.mark_saved(rev);
             if !guard.is_dirty() {
@@ -177,7 +176,7 @@ impl LoudnessCache {
     /// Loads a cache backed by `path` bounded to `capacity` entries.
     pub fn open_with_capacity(path: PathBuf, capacity: usize) -> Self {
         let capacity = capacity.max(1);
-        tighten_private_file(&path);
+        files::tighten(&path);
         let loaded = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<CacheFile>(&bytes) {
                 Ok(file) if file.version == CACHE_SCHEMA_VERSION => file.entries,
@@ -319,7 +318,7 @@ impl LoudnessCache {
         };
         let json = serde_json::to_vec(&payload)
             .map_err(|e| std::io::Error::other(format!("loudness cache encode: {e}")))?;
-        write_private_atomic(path, &json)?;
+        files::write_private(path, &json)?;
         self.saved_revision = self.revision;
         Ok(())
     }
@@ -339,7 +338,7 @@ impl LoudnessCache {
         Some((path, json, self.revision))
     }
 
-    /// Marks `revision` as durably saved on disk after [`write_private_atomic`] succeeds.
+    /// Marks `revision` as durably saved on disk after [`files::write_private`] succeeds.
     pub fn mark_saved(&mut self, revision: u64) {
         self.saved_revision = self.saved_revision.max(revision);
     }
@@ -366,90 +365,6 @@ fn valid_measurement(lufs: f32, peak: f32) -> bool {
         && (-70.0..=10.0).contains(&lufs)
         && peak.is_finite()
         && (0.0..=4.0).contains(&peak)
-}
-
-pub(crate) fn write_private_atomic(path: &Path, json: &[u8]) -> std::io::Result<()> {
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    ensure_private_dir(dir)?;
-    let (tmp, mut file) = create_private_temp(dir)?;
-    let res = (|| -> std::io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(json)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
-}
-
-fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-        let meta = std::fs::metadata(dir)?;
-        if (meta.permissions().mode() & 0o777) != 0o700 {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
-    }
-}
-
-#[cfg(unix)]
-fn tighten_private_file(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.is_file()
-        && (meta.permissions().mode() & 0o777) != 0o600
-    {
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-}
-
-#[cfg(not(unix))]
-fn tighten_private_file(_path: &Path) {}
-
-fn create_private_temp(dir: &Path) -> std::io::Result<(PathBuf, File)> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-    for _ in 0..64 {
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!(".loudness-cache.{pid}.{seq}.tmp"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&tmp) {
-            Ok(file) => return Ok((tmp, file)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "could not allocate unique loudness cache temp file",
-    ))
 }
 
 #[cfg(test)]

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 pub mod downloads;
+pub mod files;
 pub mod mock;
 mod mock_art;
 pub mod net;

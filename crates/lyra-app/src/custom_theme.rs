@@ -3,9 +3,8 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::Color;
 use serde::de::{self, Deserializer, Visitor};
@@ -597,9 +596,8 @@ const SAMPLE_THEME_JSON: &str = r##"{
 /// Atomically writes a documented starter theme (`my-theme.json`, or `my-theme-N.json` if one
 /// already exists) into `dir` with private permissions (`0700` dir, `0600` file on Unix).
 pub fn write_sample_theme(dir: &Path) -> io::Result<PathBuf> {
-    crate::account::ensure_private_dir(dir)?;
     let target = next_sample_path(dir);
-    atomic_write_private(dir, &target, SAMPLE_THEME_JSON.as_bytes())?;
+    lyra_core::files::write_private(&target, SAMPLE_THEME_JSON.as_bytes())?;
     Ok(target)
 }
 
@@ -615,57 +613,6 @@ fn next_sample_path(dir: &Path) -> PathBuf {
         }
     }
     first
-}
-
-fn atomic_write_private(dir: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-    let mut tmp_path = None;
-    let res = (|| -> io::Result<()> {
-        let mut opened = None;
-        for _ in 0..64 {
-            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate = dir.join(format!(".theme.{pid}.{seq}.tmp"));
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            match opts.open(&candidate) {
-                Ok(file) => {
-                    opened = Some((candidate, file));
-                    break;
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        let (tmp, mut file) = opened.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "could not allocate unique temp file",
-            )
-        })?;
-        tmp_path = Some(tmp.clone());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, target)?;
-        Ok(())
-    })();
-    if res.is_err()
-        && let Some(tmp) = tmp_path
-    {
-        let _ = fs::remove_file(&tmp);
-    }
-    res
 }
 
 #[cfg(test)]

@@ -46,10 +46,8 @@ impl Lyra {
         if self.sync {
             return;
         }
-        if let Some((path, store, epoch)) = self.recommender.take_background_save() {
-            let _ = rune::task::spawn("save recent plays", move || {
-                crate::recommend::write_background_snapshot(&path, &store, epoch);
-            });
+        if let Some(file) = self.recommender.queue_save() {
+            super::write_queued("save recent plays", file);
         }
     }
 

@@ -259,7 +259,7 @@ impl DownloadError {
 /// Downloads every library not already in place and verified, then installs the stubs.
 pub fn install(progress: &Progress) -> Result<(), String> {
     if let Some(cfg) = dirs::config_dir() {
-        let _ = crate::account::ensure_private_dir(&cfg.join("lyra"));
+        let _ = lyra_core::files::private_dir(&cfg.join("lyra"));
     }
     let dest = lib_dir().ok_or("Cannot find your config folder.")?;
     fs::create_dir_all(&dest).map_err(|_| "Cannot create the library folder.".to_string())?;

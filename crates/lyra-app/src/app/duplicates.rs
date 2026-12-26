@@ -5,13 +5,10 @@
 
 use lyra_core::{PlaySource, Playlist, Track};
 
-use super::{Load, Lyra, Page};
+use super::{Load, Lyra, Page, playlist_save};
 use crate::duplicates::{
     DuplicateMode, DuplicateReport, DuplicateSource, scan_duplicates, track_hide_key,
 };
-
-/// Maximum tracks sent per Apple Music playlist create/append request.
-pub(super) const PLAYLIST_TRACK_BATCH: usize = 100;
 
 /// Snapshot identity of the scanned track list so stale positional indices
 /// can never be applied after a background reload or edit.
@@ -46,45 +43,6 @@ pub struct DuplicateState {
     pub snapshot: TrackListSnapshot,
     /// True while creating a deduplicated library playlist in the background.
     pub busy: bool,
-}
-
-/// Creates an Apple Music library playlist with `tracks`, chunking track additions
-/// into batches of at most [`PLAYLIST_TRACK_BATCH`] (`100`) tracks so large playlists
-/// don't fail in a single request. Validates that the returned playlist ID is non-empty.
-///
-/// Apple has no call to delete a playlist, so when a later batch fails the playlist stays, with
-/// the songs confirmed so far. It is returned with that error.
-pub(super) fn create_library_playlist_chunked(
-    be: &crate::backend::Backend,
-    name: &str,
-    description: Option<&str>,
-    tracks: &[Track],
-) -> Result<(Playlist, Option<String>), String> {
-    let first_end = tracks.len().min(PLAYLIST_TRACK_BATCH);
-    let mut created = be
-        .catalog
-        .create_library_playlist(name, description, &tracks[..first_end])
-        .map_err(|err| err.to_string())?;
-    if created.id.trim().is_empty() {
-        return Err("missing playlist id".into());
-    }
-    let mut saved = first_end;
-    let mut failed = None;
-    for chunk in tracks[first_end..].chunks(PLAYLIST_TRACK_BATCH) {
-        if let Err(err) = be.catalog.add_playlist_tracks(&created.id, chunk) {
-            log::warn!(
-                "saved {saved} of {} songs to a playlist: {err}",
-                tracks.len()
-            );
-            failed = Some(err.to_string());
-            break;
-        }
-        saved += chunk.len();
-    }
-    if tracks.len() > first_end {
-        created.tracks = tracks[..saved].to_vec();
-    }
-    Ok((created, failed))
 }
 
 impl Lyra {
@@ -423,31 +381,20 @@ impl Lyra {
         let work_name = name.clone();
         let work_desc = description.clone();
         let work_tracks = kept_tracks.clone();
-        self.spawn(
+        self.spawn_change(
             "create deduplicated playlist",
-            move |be| {
-                create_library_playlist_chunked(be, &work_name, work_desc.as_deref(), &work_tracks)
-            },
-            move |s, result| {
-                match result {
-                    Ok((created, failed)) => {
-                        let (saved, total) = (created.tracks.len(), kept_tracks.len());
-                        let title = name.clone();
-                        s.finish_clean_playlist_created(created, name, description, kept_tracks);
-                        if let Some(err) = failed {
-                            s.show_partly_saved(&title, saved, total, &err);
-                        }
-                    }
-                    Err(err) => {
-                        s.note_session_text(&err);
-                        if let Some(st) = &mut s.duplicates {
-                            st.busy = false;
-                        }
-                        log::warn!("could not create deduplicated playlist: {err}");
-                        s.show_error_toast(format!("Could not create playlist: {err}"));
-                    }
+            "Could not create playlist",
+            move |be| playlist_save::create(be, &work_name, work_desc.as_deref(), &work_tracks),
+            move |s, (created, missing)| {
+                s.finish_clean_playlist_created(created, name, description, kept_tracks);
+                if let Some((list, err)) = missing {
+                    s.offer_rest(list, &err);
                 }
-                true
+            },
+            |s| {
+                if let Some(st) = &mut s.duplicates {
+                    st.busy = false;
+                }
             },
         );
     }
@@ -510,13 +457,6 @@ impl Lyra {
         fallback_desc: Option<String>,
         fallback_tracks: Vec<Track>,
     ) {
-        if created.id.trim().is_empty() {
-            if let Some(st) = &mut self.duplicates {
-                st.busy = false;
-            }
-            self.show_error_toast("Could not create playlist: missing playlist id.");
-            return;
-        }
         if created.title.trim().is_empty() {
             created.title = fallback_name;
         }
@@ -562,14 +502,6 @@ impl Lyra {
         self.duplicates = None;
         self.go(Page::Playlist(id));
         self.show_toast(format!("Created \"{title}\""));
-    }
-
-    /// The playlist exists with only its first songs: saving it again would make a second one.
-    pub(super) fn show_partly_saved(&mut self, title: &str, saved: usize, total: usize, err: &str) {
-        self.note_session_text(err);
-        self.show_error_toast(format!(
-            "Apple Music confirmed only {saved} of {total} songs in \u{201c}{title}\u{201d}: {err}"
-        ));
     }
 
     fn reveal_clean_playlist(&mut self, id: &str) {
@@ -633,19 +565,22 @@ impl Lyra {
     }
 
     fn persist_hidden_duplicates(&mut self) {
-        if self.sync {
-            if let Err(err) = self.hidden_duplicates.save() {
-                log::warn!("duplicates: couldn't save hidden duplicates: {err}");
-            }
-            return;
-        }
-        let Some((path, store, epoch)) = self.hidden_duplicates.snapshot_for_save() else {
-            return;
-        };
-        if let Err(err) = rune::task::spawn("save hidden duplicates", move || {
-            crate::duplicates::write_hidden_background_snapshot(&path, &store, epoch);
-        }) {
-            log::warn!("duplicates: could not spawn save worker: {err}");
+        let file = self.hidden_duplicates.queue_save();
+        self.spawn(
+            "save hidden duplicates",
+            move |_| file.write_queued(),
+            |s, saved| {
+                let Err(err) = saved else { return false };
+                log::warn!("couldn't save hidden duplicates: {err}");
+                s.show_error_toast(format!("Could not save the hidden duplicates: {err}"));
+                true
+            },
+        );
+    }
+
+    pub(super) fn flush_hidden_duplicates(&mut self) {
+        if let Err(err) = self.hidden_duplicates.write_queued() {
+            log::warn!("couldn't save hidden duplicates: {err}");
         }
     }
 }
@@ -761,6 +696,12 @@ mod tests {
         let toast = s.toast.as_ref().unwrap();
         assert_eq!(toast.kind, crate::app::ToastKind::Error);
         assert!(toast.text.contains("100 of 101 songs"), "{}", toast.text);
+
+        let id = id.clone();
+        s.add_rest_of_playlist();
+        let toast = s.toast.as_ref().unwrap();
+        assert_eq!(toast.action, Some(crate::app::ToastAction::AddRest));
+        assert_eq!(s.playlists[&id].ready().unwrap().tracks.len(), 100);
     }
 
     #[test]

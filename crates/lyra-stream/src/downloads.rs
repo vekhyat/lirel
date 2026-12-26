@@ -12,6 +12,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use lyra_core::files::private_dir;
 use lyra_core::{
     Artwork,
     downloads::{Collection, Pin, Progress},
@@ -173,31 +174,12 @@ fn now_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-#[cfg(unix)]
-fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    let meta = fs::metadata(dir)?;
-    if (meta.permissions().mode() & 0o777) != 0o700 {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)
-}
-
 fn atomic_write_private(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
     let parent = path.parent().expect("path has a parent");
-    ensure_private_dir(parent)?;
+    private_dir(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     #[cfg(unix)]
     {
@@ -267,7 +249,7 @@ impl Store {
     }
 
     fn lock_changes(&self) -> Result<File> {
-        ensure_private_dir(&self.root)?;
+        private_dir(&self.root)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -283,7 +265,7 @@ impl Store {
     /// concurrent lease refreshes / evictions never fail or get dropped while a long download
     /// holds `.lock`.
     fn lock_leases(&self) -> Result<File> {
-        ensure_private_dir(&self.root)?;
+        private_dir(&self.root)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)

@@ -2,17 +2,14 @@
 //! private persistence for hidden Library Songs duplicates.
 //!
 //! Hidden library duplicate identifiers are persisted to
-//! `~/.local/state/lyra/hidden-duplicates.json` using owner-only (`0700` dir / `0600` file)
-//! atomic `O_EXCL` temp-file + rename writes. Mock, headless, and unit-test runs use either
+//! `~/.local/state/lyra/hidden-duplicates.json`, a [`StateFile`]. Mock, headless, and unit-test runs use either
 //! an explicit temporary path or in-memory mode so they never touch user state.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 
+use lyra_core::files::StateFile;
 use lyra_core::{Availability, Track};
 use serde::{Deserialize, Serialize};
 
@@ -31,9 +28,6 @@ pub fn duration_tolerance_ms(a_ms: u64, b_ms: u64) -> u64 {
 
 const HIDDEN_STORE_VERSION: u32 = 1;
 const HIDDEN_FILE_NAME: &str = "hidden-duplicates.json";
-
-static HIDDEN_WRITE_LOCK: Mutex<()> = Mutex::new(());
-static HIDDEN_WRITE_GEN: AtomicU64 = AtomicU64::new(0);
 
 // ── Core types ───────────────────────────────────────────────────────────────
 
@@ -814,134 +808,10 @@ pub fn default_hidden_path() -> Option<PathBuf> {
         .map(|d| d.join("lyra").join(HIDDEN_FILE_NAME))
 }
 
-fn create_private_temp(dir: &Path, prefix: &str) -> io::Result<(PathBuf, std::fs::File)> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-    for _ in 0..64 {
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!("{prefix}.{pid}.{seq}.tmp"));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&tmp) {
-            Ok(file) => return Ok((tmp, file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate unique temp file for hidden-duplicates.json",
-    ))
-}
-
-#[cfg(unix)]
-fn tighten_existing_private(dir: &Path, file: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = std::fs::symlink_metadata(file)
-        && meta.is_file()
-        && (meta.permissions().mode() & 0o777) != 0o600
-    {
-        let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
-    }
-    if let Ok(meta) = std::fs::metadata(dir)
-        && meta.is_dir()
-        && (meta.permissions().mode() & 0o077) != 0
-    {
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
-}
-
-#[cfg(not(unix))]
-fn tighten_existing_private(_dir: &Path, _file: &Path) {}
-
-/// Backs up an unreadable/corrupt JSON state file to `<name>.bak` in the same directory
-/// (preserving owner-only `0600` permissions on Unix).
-/// When `move_file` is true, moves the file via atomic rename (falling back to copy);
-/// when false, writes a copy atomically so the original remains readable.
-pub(crate) fn backup_corrupt_file(path: &Path, move_file: bool) -> Option<PathBuf> {
-    let file_name = path.file_name()?;
-    let mut bak_name = file_name.to_os_string();
-    bak_name.push(".bak");
-    let bak = path.with_file_name(bak_name);
-    if move_file && std::fs::rename(path, &bak).is_ok() {
-        #[cfg(unix)]
-        if let Some(dir) = bak.parent() {
-            tighten_existing_private(dir, &bak);
-        }
-        return Some(bak);
-    }
-    let bytes = std::fs::read(path).ok()?;
-    let parent = path.parent()?;
-    let (tmp, mut file) = create_private_temp(parent, ".corrupt-backup").ok()?;
-    let write_res = (|| -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, &bak)?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return None;
-    }
-    if move_file {
-        let _ = std::fs::remove_file(path);
-    }
-    Some(bak)
-}
-
-/// Atomically writes `store` to `path` with `0700` parent directory and `0600` `O_EXCL` temp file.
-pub fn write_hidden_store_atomic(path: &Path, store: &HiddenDuplicatesStore) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "store path has no parent"))?;
-    crate::account::ensure_private_dir(parent)?;
-    let bytes = serde_json::to_vec(store)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    let (tmp, mut file) = create_private_temp(parent, ".hidden-duplicates.json")?;
-    let res = (|| -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
-}
-
-/// Writes a background snapshot unless a newer generation already superseded it.
-pub fn write_hidden_background_snapshot(path: &Path, store: &HiddenDuplicatesStore, epoch: u64) {
-    let _guard = HIDDEN_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if epoch < HIDDEN_WRITE_GEN.load(Ordering::Acquire) {
-        return;
-    }
-    if let Err(err) = write_hidden_store_atomic(path, store) {
-        log::warn!("duplicates: couldn't save hidden duplicates: {err}");
-    }
-}
-
 /// Manages hidden Library Songs duplicates both in memory and on disk.
 #[derive(Clone, Debug, Default)]
 pub struct HiddenDuplicates {
-    path: Option<PathBuf>,
+    file: StateFile,
     store: HiddenDuplicatesStore,
     /// Tracks hidden during this session (for instant restoration without a network reload).
     stashed: Vec<Track>,
@@ -962,39 +832,12 @@ impl HiddenDuplicates {
     }
 
     /// Loads from an explicit file path (and persists updates back to that path).
-    /// On corrupt JSON, backs up the file to `hidden-duplicates.json.bak` without overwriting it.
     pub fn load_from(path: PathBuf) -> Self {
-        if let Some(dir) = path.parent() {
-            tighten_existing_private(dir, &path);
-        }
-        // A file that exists but can't be read is left alone.
-        let mut readable = true;
-        let mut store = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<HiddenDuplicatesStore>(&bytes) {
-                Ok(loaded) => loaded,
-                Err(err) => {
-                    let bak = backup_corrupt_file(&path, true);
-                    log::warn!(
-                        "duplicates: could not parse {}: {err} (backup: {:?})",
-                        path.display(),
-                        bak
-                    );
-                    HiddenDuplicatesStore::default()
-                }
-            },
-            Err(err) if err.kind() == io::ErrorKind::NotFound => HiddenDuplicatesStore::default(),
-            Err(err) => {
-                log::warn!(
-                    "duplicates: could not read {}, so changes aren't saved: {err}",
-                    path.display()
-                );
-                readable = false;
-                HiddenDuplicatesStore::default()
-            }
-        };
+        let (saved, file) = StateFile::open::<HiddenDuplicatesStore>(path);
+        let mut store = saved.unwrap_or_default();
         store.version = HIDDEN_STORE_VERSION;
         Self {
-            path: readable.then_some(path),
+            file,
             store,
             stashed: Vec::new(),
         }
@@ -1039,23 +882,15 @@ impl HiddenDuplicates {
         self.store.hidden_ids.len() + self.store.max_copies.len()
     }
 
-    pub fn snapshot_for_save(&self) -> Option<(PathBuf, HiddenDuplicatesStore, u64)> {
-        let path = self.path.clone()?;
-        let epoch = HIDDEN_WRITE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-        Some((path, self.store.clone(), epoch))
+    /// Queues the store and returns the file, whose `write_queued` a worker then calls.
+    pub fn queue_save(&self) -> StateFile {
+        self.file.queue(self.store.clone());
+        self.file.clone()
     }
 
-    /// Persists synchronously to the configured path (no-op in in-memory mode).
-    pub fn save(&self) -> io::Result<()> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        let epoch = HIDDEN_WRITE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-        let _guard = HIDDEN_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if epoch < HIDDEN_WRITE_GEN.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        write_hidden_store_atomic(path, &self.store)
+    /// Writes what a worker hasn't yet, before the app ends.
+    pub fn write_queued(&self) -> std::io::Result<()> {
+        self.file.write_queued()
     }
 
     /// Records every `!entry.keep` entry from `report` into the hidden store.
@@ -1434,7 +1269,7 @@ mod tests {
         let mut store = HiddenDuplicates::load_from(path.clone());
         assert!(store.is_empty());
         assert_eq!(store.record_report_removals(&report), 2);
-        store.save().unwrap();
+        store.queue_save().write_queued().unwrap();
 
         // Atomic write must leave no temp files behind.
         let names: Vec<String> = std::fs::read_dir(&dir)
@@ -1464,21 +1299,10 @@ mod tests {
         let restored = reloaded.clear_and_take_stashed();
         assert_eq!(restored.len(), 2);
         assert!(reloaded.is_empty());
-        reloaded.save().unwrap();
+        reloaded.queue_save().write_queued().unwrap();
 
         let reloaded_again = HiddenDuplicates::load_from(dir.join(HIDDEN_FILE_NAME));
         assert!(reloaded_again.is_empty());
-    }
-
-    /// A link to itself can't be read by anyone, root included, but a rename still replaces it.
-    #[cfg(unix)]
-    #[test]
-    fn a_file_that_cannot_be_read_is_not_replaced() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(HIDDEN_FILE_NAME);
-        std::os::unix::fs::symlink(&path, &path).unwrap();
-        HiddenDuplicates::load_from(path.clone()).save().unwrap();
-        assert!(path.is_symlink());
     }
 
     #[test]

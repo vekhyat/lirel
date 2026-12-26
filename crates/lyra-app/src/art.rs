@@ -5,13 +5,14 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use lyra_core::Artwork;
+use lyra_core::files::write_private_cache;
 use rune::Pixels;
 use sha2::{Digest, Sha256};
 
@@ -481,9 +482,9 @@ impl DiskArtCache {
     }
 
     #[cfg(test)]
-    fn write_sync(&self, template: &str, side: u32, bytes: &[u8]) -> io::Result<PathBuf> {
+    fn write_sync(&self, template: &str, side: u32, bytes: &[u8]) -> std::io::Result<PathBuf> {
         let dest = self.entry_path(template, side);
-        write_cached_image_atomic(&self.dir, &dest, bytes)?;
+        write_private_cache(&dest, bytes)?;
         prune_disk_cache_dir(&self.dir, self.max_bytes);
         Ok(dest)
     }
@@ -525,51 +526,6 @@ fn read_cached_image_file(path: &Path) -> Option<Vec<u8>> {
         let _ = w.set_modified(SystemTime::now());
     }
     Some(buf)
-}
-
-fn create_private_cache_temp(dir: &Path) -> io::Result<(PathBuf, File)> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-    for _ in 0..32 {
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!(".art.{pid}.{seq}.tmp"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&tmp) {
-            Ok(file) => return Ok((tmp, file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate unique artwork cache temp file",
-    ))
-}
-
-fn write_cached_image_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> io::Result<()> {
-    crate::account::ensure_private_dir(dir)?;
-    let (tmp, mut file) = create_private_cache_temp(dir)?;
-    let res = (|| -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(bytes)?;
-        drop(file);
-        fs::rename(&tmp, dest)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res
 }
 
 fn prune_disk_cache_dir(dir: &Path, max_bytes: u64) {
@@ -690,7 +646,7 @@ fn disk_writer_loop(writer: Arc<DiskCacheWriter>) {
             let checked = std::mem::replace(&mut s.checked, true);
             drop(s);
             let len = job.bytes.len() as u64;
-            if write_cached_image_atomic(&job.dir, &job.dest, &job.bytes).is_ok() {
+            if write_private_cache(&job.dest, &job.bytes).is_ok() {
                 writes_since_prune += 1;
                 bytes_since_prune = bytes_since_prune.saturating_add(len);
                 if !checked || writes_since_prune >= 64 || bytes_since_prune >= 16 * 1024 * 1024 {

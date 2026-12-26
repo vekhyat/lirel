@@ -21,6 +21,7 @@ use crate::ui::add_playlist::{AddPlaylistMenu, can_add};
 use crate::ui::new_playlist::NewPlaylistEditor;
 
 const PENDING_PREFIX: &str = "pending-playlist-";
+const CREATE_FAILED: &str = "Could not create playlist";
 
 impl Lyra {
     /// Opens the new-playlist sheet. `tracks` are attached on Create
@@ -84,20 +85,16 @@ impl Lyra {
         self.reveal_playlist(&pending);
         self.go(Page::Playlist(pending.clone()));
         let desc_for_call = description.clone();
-        self.spawn(
+        let made = pending.clone();
+        self.spawn_change(
             "create playlist",
+            CREATE_FAILED,
             move |be| {
                 be.catalog
                     .create_library_playlist(&name, desc_for_call.as_deref(), &tracks)
-                    .map_err(|err| err.to_string())
             },
-            move |s, result| {
-                match result {
-                    Ok(created) => s.reconcile_created(&pending, created),
-                    Err(err) => s.revert_created(&pending, &err),
-                }
-                true
-            },
+            move |s, created| s.reconcile_created(&made, created),
+            move |s| s.revert_created(&pending),
         );
     }
 
@@ -140,27 +137,15 @@ impl Lyra {
         }
         let before = self.append_tracks(id, &tracks);
         let id = id.to_string();
-        let added = tracks;
-        self.spawn(
+        self.spawn_change(
             "add to playlist",
+            "Could not add to playlist",
             {
-                let id = id.clone();
-                let added = added.clone();
-                move |be| {
-                    be.catalog
-                        .add_playlist_tracks(&id, &added)
-                        .map_err(|err| err.to_string())
-                }
+                let (id, tracks) = (id.clone(), tracks.clone());
+                move |be| be.catalog.add_playlist_tracks(&id, &tracks)
             },
-            move |s, result| {
-                if let Err(err) = result {
-                    log::warn!("could not add to playlist: {err}");
-                    s.revert_added(&id, &added, before);
-                    s.note_session_text(&err);
-                    s.show_error_toast(format!("Could not add to playlist: {err}"));
-                }
-                true
-            },
+            |_, ()| {},
+            move |s| s.revert_added(&id, &tracks, before),
         );
     }
 
@@ -190,7 +175,9 @@ impl Lyra {
 
     fn reconcile_created(&mut self, pending: &str, mut created: Playlist) {
         if created.id.trim().is_empty() {
-            self.revert_created(pending, "the new playlist had no id");
+            self.revert_created(pending);
+            let err = lyra_core::Error::Other("the new playlist had no id".into());
+            self.report_failure(CREATE_FAILED, &err);
             return;
         }
         if let Some(opt) = self.playlists.get(pending).and_then(Load::ready).cloned() {
@@ -227,8 +214,7 @@ impl Lyra {
         upsert_playlist(&mut self.session_playlists, created);
     }
 
-    fn revert_created(&mut self, pending: &str, err: &str) {
-        log::warn!("could not create playlist: {err}");
+    fn revert_created(&mut self, pending: &str) {
         let saved = self.playlists.get(pending).and_then(Load::ready).cloned();
         self.forget_playlist(pending);
         if let Some(playlist) = saved {
@@ -238,8 +224,6 @@ impl Lyra {
                 tracks: playlist.tracks,
             });
         }
-        self.note_session_text(err);
-        self.show_error_toast(format!("Could not create playlist: {err}"));
     }
 
     fn forget_playlist(&mut self, id: &str) {
@@ -298,7 +282,7 @@ impl Lyra {
 
     /// Appends to the open playlist and, when Lyra has a custom order, to that
     /// order. Returns how many songs were there before, when the playlist is open.
-    fn append_tracks(&mut self, id: &str, tracks: &[Track]) -> Option<usize> {
+    pub(super) fn append_tracks(&mut self, id: &str, tracks: &[Track]) -> Option<usize> {
         let Some(Load::Ready(playlist)) = self.playlists.get_mut(id) else {
             return None;
         };

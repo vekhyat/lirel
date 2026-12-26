@@ -25,9 +25,6 @@ pub enum ScrobbleError {
     /// Transport failure. The queue is kept.
     #[error("network: {0}")]
     Network(String),
-    /// The offline queue file could not be read or written.
-    #[error("io: {0}")]
-    Io(String),
     /// A response we could not interpret, or a caller mistake (empty token).
     #[error("{0}")]
     Other(String),

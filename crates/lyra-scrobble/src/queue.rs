@@ -4,23 +4,16 @@
 //! The file never contains the session key, API secret, or request signature.
 
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 
+use lyra_core::files::StateFile;
 use serde::{Deserialize, Serialize};
-
-use crate::error::ScrobbleError;
 
 /// Last.fm accepts at most 50 scrobbles per `track.scrobble` call.
 pub(crate) const BATCH: usize = 50;
 
-/// Last.fm ignores scrobbles older than two weeks.
+/// Last.fm ignores scrobbles older than two weeks. Nothing else limits the queue.
 pub(crate) const MAX_AGE_SECS: u64 = 14 * 24 * 60 * 60;
-
-/// Two weeks of listening around the clock is about this many songs.
-const QUEUE_CAP: usize = 5_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct QueuedScrobble {
@@ -100,11 +93,6 @@ pub(crate) fn push(queue: &mut QueueFile, item: QueuedScrobble) -> bool {
         return false;
     }
     queue.scrobbles.push(item);
-    if queue.scrobbles.len() > QUEUE_CAP {
-        let overflow = queue.scrobbles.len() - QUEUE_CAP;
-        queue.scrobbles.drain(..overflow);
-        log::warn!("scrobble queue is full, dropped the oldest of {QUEUE_CAP} plays");
-    }
     true
 }
 
@@ -117,101 +105,18 @@ pub(crate) fn drop_expired(queue: &mut QueueFile, now: u64) -> bool {
     queue.scrobbles.len() != before
 }
 
-fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-        let meta = std::fs::metadata(dir)?;
-        if (meta.permissions().mode() & 0o777) != 0o700 {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(())
+/// The plays waiting in `path`, and the file to save them to.
+pub(crate) fn load(path: PathBuf) -> (QueueFile, StateFile) {
+    let (queue, file) = StateFile::open::<QueueFile>(path);
+    let mut queue = queue.unwrap_or_default();
+    for item in &mut queue.scrobbles {
+        item.ensure_key();
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
-    }
-}
-
-#[cfg(unix)]
-fn tighten_private_file(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.is_file()
-        && (meta.permissions().mode() & 0o777) != 0o600
-    {
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-}
-
-#[cfg(not(unix))]
-fn tighten_private_file(_path: &Path) {}
-
-fn create_private_temp(dir: &Path) -> std::io::Result<(PathBuf, File)> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-    for _ in 0..64 {
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!(".scrobble-queue.{pid}.{seq}.tmp"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&tmp) {
-            Ok(file) => return Ok((tmp, file)),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "could not allocate unique temp file",
-    ))
-}
-
-/// `None` when the file exists but can't be read. It must not be saved over then.
-pub(crate) fn load(path: &Path) -> Option<QueueFile> {
-    tighten_private_file(path);
-    let data = match std::fs::read(path) {
-        Ok(data) => data,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Some(QueueFile::default());
-        }
-        Err(err) => {
-            log::warn!("scrobble queue unreadable, so plays aren't saved: {err}");
-            return None;
-        }
-    };
-    let queue = match serde_json::from_slice::<QueueFile>(&data) {
-        Ok(mut queue) => {
-            for item in &mut queue.scrobbles {
-                item.ensure_key();
-            }
-            queue
-                .scrobbles
-                .retain(|item| !item.artist.is_empty() && !item.track.is_empty());
-            dedupe_in_place(&mut queue);
-            queue
-        }
-        Err(err) => {
-            log::warn!("scrobble queue corrupt, starting empty: {err}");
-            // Move it aside. The next save writes `path` again and would otherwise
-            // destroy the only copy of plays that failed to parse.
-            let aside = path.with_extension("json.bad");
-            if let Err(rename_err) = std::fs::rename(path, &aside) {
-                log::warn!("couldn't keep the corrupt scrobble queue: {rename_err}");
-            }
-            QueueFile::default()
-        }
-    };
-    Some(queue)
+    queue
+        .scrobbles
+        .retain(|item| !item.artist.is_empty() && !item.track.is_empty());
+    dedupe_in_place(&mut queue);
+    (queue, file)
 }
 
 fn dedupe_in_place(queue: &mut QueueFile) {
@@ -229,40 +134,12 @@ fn dedupe_in_place(queue: &mut QueueFile) {
     });
 }
 
-pub(crate) fn save(path: &Path, queue: &QueueFile) -> Result<(), ScrobbleError> {
+pub(crate) fn save(file: &StateFile, queue: &QueueFile) -> std::io::Result<()> {
     if queue.scrobbles.is_empty() && queue.attempt == 0 && queue.next_attempt_unix == 0 {
-        return match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(ScrobbleError::Io(err.to_string())),
-        };
+        file.remove()
+    } else {
+        file.save(queue)
     }
-    let json = serde_json::to_vec(queue)
-        .map_err(|err| ScrobbleError::Other(format!("queue encode: {err}")))?;
-    let dir = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    ensure_private_dir(dir).map_err(|err| ScrobbleError::Io(err.to_string()))?;
-    let (tmp, mut file) =
-        create_private_temp(dir).map_err(|err| ScrobbleError::Io(err.to_string()))?;
-    let write_res = (|| -> std::io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(&json)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(ScrobbleError::Io(err.to_string()));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -301,7 +178,7 @@ mod tests {
 
         let mut queue = QueueFile::default();
         assert!(push(&mut queue, item(1_700_000_000)));
-        save(&path, &queue).unwrap();
+        save(&load(path.clone()).1, &queue).unwrap();
 
         assert_eq!(
             std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
@@ -322,14 +199,14 @@ mod tests {
         // Simulate looser existing permissions and verify load + save tighten them.
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let reloaded = load(&path).unwrap();
+        let (reloaded, file) = load(path.clone());
         assert_eq!(reloaded.scrobbles.len(), 1);
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
 
-        save(&path, &reloaded).unwrap();
+        save(&file, &reloaded).unwrap();
         assert_eq!(
             std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
             0o700

@@ -53,7 +53,7 @@ fn write_prefs(epoch: u64, saved: &Saved) {
         return;
     }
     if let Some(dir) = dirs::config_dir().map(|d| d.join(PREFS_ID))
-        && let Err(e) = crate::account::ensure_private_dir(&dir)
+        && let Err(e) = lyra_core::files::private_dir(&dir)
     {
         log::warn!("prefs: couldn't secure config directory: {e}");
     }

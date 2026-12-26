@@ -25,6 +25,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
+use lyra_core::files::StateFile;
 use lyra_core::{PlayerStatus, Track};
 
 pub use error::ScrobbleError;
@@ -87,8 +88,7 @@ struct Inner {
     /// Always acquire `session` before `runtime` whenever both locks are needed.
     session: Mutex<SessionState>,
     client: Client,
-    /// `None` leaves a queue file that couldn't be read alone.
-    queue_path: Option<PathBuf>,
+    queue_file: StateFile,
     clock: Arc<dyn Clock>,
     runtime: Mutex<Runtime>,
     /// Serialises [`Scrobbler::flush`] so two workers cannot submit the same batch.
@@ -168,18 +168,18 @@ impl Scrobbler {
     ) -> Self {
         let key = session_key.filter(|key| !key.is_empty());
         let generation = u64::from(key.is_some());
-        let queue = queue::load(&opts.queue_path);
+        let (queue, queue_file) = queue::load(opts.queue_path);
         let client = Client::new(opts.api_base, cfg.api_key.clone(), cfg.api_secret.clone());
         Self {
             inner: Arc::new(Inner {
                 config: cfg,
                 session: Mutex::new(SessionState { key, generation }),
                 client,
-                queue_path: queue.is_some().then_some(opts.queue_path),
+                queue_file,
                 clock: opts.clock,
                 runtime: Mutex::new(Runtime {
                     play: Default::default(),
-                    queue: queue.unwrap_or_default(),
+                    queue,
                     session_invalid: false,
                     permanent_error: None,
                     now_playing_key: None,
@@ -359,15 +359,16 @@ impl Scrobbler {
     }
 
     fn save_queue(&self, queue: &QueueFile) {
-        if let Some(path) = &self.inner.queue_path
-            && let Err(err) = queue::save(path, queue)
-        {
+        if let Err(err) = queue::save(&self.inner.queue_file, queue) {
             log::warn!("scrobble queue save failed: {err}");
         }
     }
 
     fn enqueue(&self, runtime: &mut Runtime, item: queue::QueuedScrobble) {
+        let started = item.timestamp;
         if queue::push(&mut runtime.queue, item) {
+            // Sending drops expired plays too, but nothing is sent while signed out or offline.
+            queue::drop_expired(&mut runtime.queue, started);
             log::debug!(
                 "queued a scrobble ({} waiting)",
                 runtime.queue.scrobbles.len()

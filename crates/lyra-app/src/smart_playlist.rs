@@ -1,13 +1,12 @@
 //! Rule-based Smart Playlists: data model, pure track evaluator, starter presets,
-//! and atomic owner-only JSON persistence (`~/.config/lyra/smart-playlists.json`).
+//! and the [`StateFile`] they are kept in (`~/.config/lyra/smart-playlists.json`).
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::path::PathBuf;
 
 use lyra_core::Track;
+use lyra_core::files::StateFile;
 use serde::{Deserialize, Serialize};
 
 const FILE_NAME: &str = "smart-playlists.json";
@@ -640,111 +639,34 @@ pub fn default_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("lyra").join(FILE_NAME))
 }
 
-/// Loads smart playlists from `path`. Missing files return [`default_smart_playlists`]. A file
-/// that exists but can't be read is an error, and must not be saved over.
+/// The smart playlists in `path`, or the starter ones, and the file to save changes to.
 ///
-/// Parses entry-by-entry (`Vec<serde_json::Value>`) so a single unknown future rule skips
-/// only that entry instead of erasing all playlists. Corrupt or partially unreadable files
-/// are backed up to `smart-playlists.json.bak` without silently overwriting user data.
-pub fn load_smart_playlists(path: &Path) -> Result<Vec<SmartPlaylist>, String> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(default_smart_playlists());
-        }
-        Err(err) => {
-            return Err(format!("couldn't read {}: {err}", path.display()));
-        }
+/// Reads entry by entry, so one that this version doesn't understand skips only itself. The file
+/// is copied to `smart-playlists.json.bak` then, since the next save drops that entry.
+pub fn load(path: Option<PathBuf>) -> (Vec<SmartPlaylist>, StateFile) {
+    let Some(path) = path else {
+        return (default_smart_playlists(), StateFile::in_memory());
     };
-    let values = match serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) {
-        Ok(values) => values,
-        Err(err) => {
-            let bak = crate::duplicates::backup_corrupt_file(path, true);
-            log::warn!(
-                "smart playlists: could not parse {}: {err} (backup: {:?}); using starter presets",
-                path.display(),
-                bak
-            );
-            return Ok(default_smart_playlists());
-        }
+    let (values, file) = StateFile::open::<Vec<serde_json::Value>>(path);
+    let Some(values) = values else {
+        return (default_smart_playlists(), file);
     };
-    let mut recovered = Vec::with_capacity(values.len());
-    let mut skipped = 0usize;
-    for value in &values {
-        match serde_json::from_value::<SmartPlaylist>(value.clone()) {
-            Ok(sp) => recovered.push(sp),
-            Err(err) => {
-                skipped += 1;
-                log::warn!(
-                    "smart playlists: skipping unreadable entry in {}: {err}",
-                    path.display()
-                );
-            }
+    let total = values.len();
+    let known: Vec<SmartPlaylist> = values
+        .into_iter()
+        .filter_map(|value| serde_json::from_value(value).ok())
+        .collect();
+    if known.len() < total {
+        let skipped = total - known.len();
+        log::warn!("skipped {skipped} of {total} smart playlists this version can't read");
+        if let Err(err) = file.back_up() {
+            log::warn!("couldn't keep a copy of the smart playlists: {err}");
         }
     }
-    if skipped > 0 {
-        let bak = crate::duplicates::backup_corrupt_file(path, false);
-        log::warn!(
-            "smart playlists: skipped {skipped} unreadable entry/entries in {} (backup: {:?})",
-            path.display(),
-            bak
-        );
+    if known.is_empty() && total > 0 {
+        return (default_smart_playlists(), file);
     }
-    if recovered.is_empty() && !values.is_empty() {
-        return Ok(default_smart_playlists());
-    }
-    Ok(recovered)
-}
-
-/// Persists `playlists` atomically to `path` with `0700` parent directory and `O_EXCL` `0600` file.
-pub fn save_smart_playlists(path: &Path, playlists: &[SmartPlaylist]) -> Result<(), String> {
-    let Some(dir) = path.parent() else {
-        return Err(format!(
-            "smart playlist path has no parent: {}",
-            path.display()
-        ));
-    };
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("couldn't create smart playlist directory: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("couldn't secure smart playlist directory: {e}"))?;
-    }
-    let json = serde_json::to_vec_pretty(playlists)
-        .map_err(|e| format!("couldn't serialize smart playlists: {e}"))?;
-    let tmp = unique_tmp_path(dir);
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(&json)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("couldn't save smart playlists: {e}"));
-    }
-    Ok(())
-}
-
-fn unique_tmp_path(dir: &Path) -> PathBuf {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    dir.join(format!(".{FILE_NAME}.{}.{seq}.tmp", std::process::id()))
+    (known, file)
 }
 
 // ── Evaluation & sorting helpers ─────────────────────────────────────────────
@@ -1618,7 +1540,7 @@ mod tests {
         let file = dir.join(FILE_NAME);
 
         // Missing file populates starter presets.
-        let defaults = load_smart_playlists(&file).unwrap();
+        let (defaults, saver) = load(Some(file.clone()));
         assert_eq!(defaults.len(), 4);
         assert_eq!(defaults[0].id, "smart-recent-30");
         assert_eq!(defaults[1].id, "smart-lossless");
@@ -1642,9 +1564,9 @@ mod tests {
                 descending: true,
             }),
         });
-        save_smart_playlists(&file, &custom).unwrap();
+        saver.save(&custom).unwrap();
 
-        let reloaded = load_smart_playlists(&file).unwrap();
+        let reloaded = load(Some(file.clone())).0;
         assert_eq!(reloaded, custom);
 
         let entries: Vec<_> = std::fs::read_dir(&dir)
@@ -1672,7 +1594,7 @@ mod tests {
         // 1. Malformed JSON is backed up to smart-playlists.json.bak and falls back to presets.
         let corrupt = b"{not an array!!!";
         std::fs::write(&file, corrupt).unwrap();
-        let loaded = load_smart_playlists(&file).unwrap();
+        let loaded = load(Some(file.clone())).0;
         assert_eq!(loaded.len(), default_smart_playlists().len());
         assert!(
             bak.exists(),
@@ -1704,7 +1626,7 @@ mod tests {
         let raw_partial = serde_json::to_vec_pretty(&partial).unwrap();
         std::fs::write(&file, &raw_partial).unwrap();
 
-        let recovered = load_smart_playlists(&file).unwrap();
+        let recovered = load(Some(file.clone())).0;
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].id, "smart-good");
         assert_eq!(recovered[0].name, "Keep Me");

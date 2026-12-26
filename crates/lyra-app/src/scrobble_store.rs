@@ -9,7 +9,6 @@
 //! `api_secret` and `session_key` are redacted in `Debug` and are never written to logs.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use lyra_scrobble::ScrobbleConfig;
 use serde::{Deserialize, Serialize};
@@ -248,12 +247,6 @@ fn fallback_path(dir: &Path) -> PathBuf {
     dir.join(FALLBACK_FILE)
 }
 
-fn unique_tmp_path(dir: &Path) -> PathBuf {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!(".{FALLBACK_FILE}.{}.{seq}.tmp", std::process::id()))
-}
-
 fn read_fallback(dir: &Path) -> Option<StoredCredentials> {
     let bytes = std::fs::read(fallback_path(dir)).ok()?;
     decode(&bytes)
@@ -263,41 +256,8 @@ fn write_fallback(dir: Option<&Path>, json: &[u8]) -> Result<(), String> {
     let Some(dir) = dir else {
         return Err("couldn't determine config directory for Last.fm credentials".into());
     };
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("couldn't create Last.fm config directory: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("couldn't secure Last.fm config directory: {e}"))?;
-    }
-    let path = fallback_path(dir);
-    let tmp = unique_tmp_path(dir);
-    let write_res = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(json)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, &path)?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("couldn't save Last.fm credentials: {e}"));
-    }
-    Ok(())
+    lyra_core::files::write_private(&fallback_path(dir), json)
+        .map_err(|e| format!("couldn't save Last.fm credentials: {e}"))
 }
 
 fn remove_fallback(dir: Option<&Path>) {

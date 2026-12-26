@@ -305,44 +305,11 @@ fn write_cache(token: &str, exp: u64) -> std::io::Result<()> {
 }
 
 fn write_cache_at(path: &Path, token: &str, exp: u64) -> std::io::Result<()> {
-    if let Some(dir) = path.parent()
-        && !dir.as_os_str().is_empty()
-    {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
-            let meta = std::fs::metadata(dir)?;
-            if (meta.permissions().mode() & 0o777) != 0o700 {
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-            }
-        }
-        #[cfg(not(unix))]
-        std::fs::create_dir_all(dir)?;
-    }
     let body = serde_json::to_vec(&TokenFile {
         token: token.to_string(),
         exp,
-    })
-    .map_err(std::io::Error::other)?;
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    use std::io::Write;
-    tmp.write_all(&body)?;
-    tmp.as_file().sync_all()?;
-    lyra_core::persist(tmp, path)
+    })?;
+    lyra_core::files::write_private(path, &body)
 }
 
 pub(crate) fn unix_now() -> u64 {

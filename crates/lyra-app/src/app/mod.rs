@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
+use lyra_core::files::StateFile;
 use lyra_core::{
     Album, Artist, AudioOutputDevice, BrowseHome, DEFAULT_CROSSFADE_SECS, EqualizerSettings, Genre,
     GenreDetail, Item, LoudnessSettings, Lyrics, PlaybackPref, PlayerStatus, Playlist, QualityPref,
@@ -35,6 +36,7 @@ mod duplicates;
 mod lyrics;
 mod playback;
 mod playlist_edit;
+mod playlist_save;
 mod playlists;
 mod prefs;
 mod scrobble;
@@ -179,6 +181,8 @@ pub enum ToastKind {
 pub enum ToastAction {
     UndoDeleteSmartPlaylist,
     UndoHideDuplicates,
+    /// Adds the songs a long playlist is still missing.
+    AddRest,
 }
 
 /// What [`Lyra::shown`] saw before a change.
@@ -313,11 +317,11 @@ pub struct Lyra {
     pub smart_playlist_editor: Option<SmartPlaylistEditor>,
     /// True while exporting a Smart Playlist to Apple Music (prevents duplicate double-click exports).
     pub export_busy: bool,
+    unfinished_playlist: Option<playlist_save::Unfinished>,
     /// Most recently deleted Smart Playlist `(original_index, playlist)` for Undo support.
     pub last_deleted_smart_playlist: Option<(usize, crate::smart_playlist::SmartPlaylist)>,
     pub(crate) smart_playlist_cache: RefCell<smart_playlists::SmartPlaylistEvalCache>,
-    /// Where smart playlists are saved, or why the file there must not be saved over.
-    smart_playlist_path: Result<Option<std::path::PathBuf>, String>,
+    smart_playlist_file: StateFile,
     smart_playlist_seq: u64,
     pub recent: Load<Vec<Item>>,
     pub radio: Load<RadioHome>,
@@ -542,6 +546,18 @@ pub struct Lyra {
     pub scroll_shade: rune::Live<f32>,
 }
 
+/// Writes what `file` has queued on a worker. Closing Lyra writes it too, if the worker didn't.
+fn write_queued(name: &'static str, file: StateFile) {
+    let spawned = rune::task::spawn(name, move || {
+        if let Err(err) = file.write_queued() {
+            log::warn!("could not {name}: {err}");
+        }
+    });
+    if let Err(err) = spawned {
+        log::warn!("could not start to {name}: {err}");
+    }
+}
+
 impl Lyra {
     pub fn new(be: Backend, saved: Saved) -> Self {
         // Catalog retries sleep. This constructor runs on the UI thread.
@@ -570,11 +586,11 @@ impl Lyra {
         } else {
             crate::play_stats::PlayStats::load_default()
         };
-        let (smart_playlists, smart_playlist_path) = if be.mock || rune::is_headless() {
-            (crate::smart_playlist::default_smart_playlists(), Ok(None))
-        } else {
-            smart_playlists::load(crate::smart_playlist::default_path())
-        };
+        let (smart_playlists, smart_playlist_file) = crate::smart_playlist::load(
+            (!be.mock && !rune::is_headless())
+                .then(crate::smart_playlist::default_path)
+                .flatten(),
+        );
         let transition_mode = saved.transition_mode.normalized();
         let loudness_norm = saved.loudness_norm.normalized();
         let sing_along = saved.sing_along.normalized();
@@ -670,9 +686,10 @@ impl Lyra {
             smart_playlists,
             smart_playlist_editor: None,
             export_busy: false,
+            unfinished_playlist: None,
             last_deleted_smart_playlist: None,
             smart_playlist_cache: RefCell::new(smart_playlists::SmartPlaylistEvalCache::default()),
-            smart_playlist_path,
+            smart_playlist_file,
             smart_playlist_seq: 0,
             radio: Load::Idle,
             station_seq: 0,
@@ -1191,6 +1208,34 @@ impl Lyra {
             log::warn!("could not start {name}: {e}");
             self.fail_inflight(&format!("Could not start {name}: {e}"));
         }
+    }
+
+    /// Runs a change the user asked for. When it fails, `undo` takes it back on screen and a
+    /// message starting with `failed` says why, so use this and not [`Self::spawn`] for one.
+    fn spawn_change<T: Send + 'static>(
+        &mut self,
+        name: &'static str,
+        failed: &'static str,
+        work: impl FnOnce(&Backend) -> lyra_core::Result<T> + Send + 'static,
+        done: impl FnOnce(&mut Lyra, T) + Send + 'static,
+        undo: impl FnOnce(&mut Lyra) + Send + 'static,
+    ) {
+        self.spawn(name, work, move |s, result| {
+            match result {
+                Ok(value) => done(s, value),
+                Err(err) => {
+                    undo(s);
+                    s.report_failure(failed, &err);
+                }
+            }
+            true
+        });
+    }
+
+    fn report_failure(&mut self, failed: &str, err: &lyra_core::Error) {
+        log::warn!("{failed}: {err}");
+        self.note_session_error(err);
+        self.show_error_toast(format!("{failed}: {err}"));
     }
 
     /// A panicked worker never returns, so the apply callback cannot run. Mark every

@@ -222,6 +222,16 @@ pub static SCENES: &[Scene] = &[
             toast.until = s.clock + 86_400.0;
         }
     }),
+    ("playlist-incomplete", |s| {
+        on_page(s, Page::Playlist("pl-0".into()));
+        s.show_error_toast(
+            "Apple Music confirmed only 200 of 250 songs in \u{201c}Night Drive (Deduplicated)\u{201d}.",
+        );
+        if let Some(toast) = &mut s.toast {
+            toast.action = Some(crate::app::ToastAction::AddRest);
+            toast.until = s.clock + 86_400.0;
+        }
+    }),
     ("miniplayer-square", |s| {
         mini_sq(s, 72_000.0, false, false, Panel::None)
     }),

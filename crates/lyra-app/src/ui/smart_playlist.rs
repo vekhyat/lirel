@@ -1305,8 +1305,8 @@ mod tests {
         rt.click("sp-delete");
         rt.frame(0.2);
         assert!(rt.state.smart_playlist("smart-atmos").is_none());
-        assert!(rt.find("toast-undo").is_some());
-        rt.click("toast-undo");
+        assert!(rt.find("toast-action").is_some());
+        rt.click("toast-action");
         rt.frame(0.2);
         assert!(rt.state.smart_playlist("smart-atmos").is_some());
         assert_eq!(rt.state.page, Page::SmartPlaylist("smart-atmos".into()));

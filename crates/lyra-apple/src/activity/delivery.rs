@@ -1,11 +1,12 @@
 use super::{AppleMusic, Credentials, Record, now_ms};
+use lyra_core::files::StateFile;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
-    fs, io,
-    path::{Path, PathBuf},
+    io,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -35,71 +36,18 @@ struct Queue {
     isolate: bool,
 }
 
-fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-        let meta = fs::metadata(dir)?;
-        if (meta.permissions().mode() & 0o777) != 0o700 {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir)
-    }
-}
-
-#[cfg(unix)]
-fn tighten_private_file(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.is_file()
-        && (meta.permissions().mode() & 0o777) != 0o600
-    {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-}
-
-#[cfg(not(unix))]
-fn tighten_private_file(_path: &Path) {}
-
 impl Queue {
-    fn load(path: &Path) -> Self {
-        tighten_private_file(path);
-        fs::File::open(path)
-            .ok()
-            .and_then(|f| serde_json::from_reader(io::BufReader::new(f)).ok())
-            .unwrap_or_default()
+    fn load(path: PathBuf) -> (Self, StateFile) {
+        let (queue, file) = StateFile::open(path);
+        (queue.unwrap_or_default(), file)
     }
 
-    fn save(&self, path: &Path) -> io::Result<()> {
+    fn save(&self, file: &StateFile) -> io::Result<()> {
         if self.items.is_empty() {
-            return match fs::remove_file(path) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                result => result,
-            };
+            file.remove()
+        } else {
+            file.save(self)
         }
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        ensure_private_dir(dir)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tmp.as_file()
-                .set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        serde_json::to_writer(&mut tmp, self)?;
-        tmp.as_file().sync_all()?;
-        lyra_core::persist(tmp, path)
     }
 
     fn configure(&mut self, owner: Option<[u8; 32]>) -> bool {
@@ -288,7 +236,7 @@ fn run(
     replies: mpsc::Sender<Command>,
     state: Arc<State>,
 ) {
-    let mut queue = Queue::load(&path);
+    let (mut queue, file) = Queue::load(path);
     let mut generation = 0;
     let mut sending = false;
     loop {
@@ -347,8 +295,8 @@ fn run(
                         })
                         .is_ok();
                     if sending {
-                        if dirty && queue.save(&path).is_err() {
-                            log::warn!("Could not save Apple Music play activity queue");
+                        if dirty && let Err(err) = queue.save(&file) {
+                            log::warn!("Could not save Apple Music play activity queue: {err}");
                         }
                         continue;
                     }
@@ -358,8 +306,8 @@ fn run(
             }
         }
         dirty |= queue.prune(now_ms());
-        if dirty && queue.save(&path).is_err() {
-            log::warn!("Could not save Apple Music play activity queue");
+        if dirty && let Err(err) = queue.save(&file) {
+            log::warn!("Could not save Apple Music play activity queue: {err}");
         }
     }
 }
@@ -370,10 +318,20 @@ mod tests {
     use crate::activity::{History, Segment, Session};
     use lyra_core::Track;
     use std::{
+        fs,
         io::{BufRead, Read, Write},
         net::{TcpListener, TcpStream},
+        path::Path,
         time::Instant,
     };
+
+    fn stored(path: &Path) -> Queue {
+        Queue::load(path.into()).0
+    }
+
+    fn store(queue: &Queue, path: &Path) {
+        queue.save(&Queue::load(path.into()).1).unwrap();
+    }
 
     fn credentials() -> Credentials {
         Credentials {
@@ -418,10 +376,10 @@ mod tests {
         assert_eq!(q.batch().len(), BATCH);
         assert!(!q.complete(&[], Some(429), now));
         assert_eq!(q.retry_at, now + 15_000);
-        q.save(&path).unwrap();
+        store(&q, &path);
         let raw = fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("fake-listener") && !raw.contains("fake-developer"));
-        let mut loaded = Queue::load(&path);
+        let mut loaded = stored(&path);
         assert_eq!(loaded.items[0].persistent_id, q.items[0].persistent_id);
         assert_eq!(loaded.retry_at, q.retry_at);
         assert!(!loaded.complete(&[], None, q.retry_at));
@@ -515,7 +473,7 @@ mod tests {
         let path = dir.path().join("activity.json");
         let mut q = queue();
         q.items.push_back(record(now_ms()));
-        q.save(&path).unwrap();
+        store(&q, &path);
         let (mut history, listener, apple) = fixture(path.clone());
         history.configure(true, &credentials());
         let (mut stream, body) = request(&listener, "fake-listener");
@@ -528,13 +486,13 @@ mod tests {
         stream
             .write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n")
             .unwrap();
-        wait_for(|| Queue::load(&path).retry_at > now_ms());
+        wait_for(|| stored(&path).retry_at > now_ms());
         assert!(!history.take_home_refresh());
         drop(history);
-        let mut saved = Queue::load(&path);
+        let mut saved = stored(&path);
         assert_eq!(saved.items.len(), 2);
         saved.retry_at = now_ms();
-        saved.save(&path).unwrap();
+        store(&saved, &path);
 
         let (mut history, listener, client) = fixture(path.clone());
         client.cache_recommendations(0, "us", "en", crate::MappedRecommendations::default());
@@ -571,7 +529,7 @@ mod tests {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("activity.json");
-            queue().save(&path).unwrap();
+            store(&queue(), &path);
             let (mut history, listener, apple) = fixture(path.clone());
             apple.set_credentials(creds.clone());
             history.configure(enabled, &creds);
@@ -617,7 +575,7 @@ mod tests {
         let start = Instant::now();
         history.close();
         assert!(start.elapsed() < Duration::from_secs(2));
-        let saved = Queue::load(&path);
+        let saved = stored(&path);
         assert_eq!(saved.items.len(), 2);
         let end = saved.items[1].payload(&credentials(), now_ms());
         assert_eq!(end["ids"]["subscription-adam-id"], "123");
@@ -637,7 +595,7 @@ mod tests {
         let (mut stream, body) = request(&listener, "fake-listener");
         assert_eq!(body["data"][0]["ids"]["subscription-adam-id"], "123");
         history.finish(tracker.finish(lyra_core::play::EndReason::SkipForward));
-        wait_for(|| Queue::load(&path).items.len() == 2);
+        wait_for(|| stored(&path).items.len() == 2);
         history.configure(true, &Credentials::default());
         wait_for(|| !path.exists());
         apple.set_credentials(Credentials {
@@ -663,7 +621,7 @@ mod tests {
         let spool_dir = root.path().join("lyra-state");
         let path = spool_dir.join("apple-activity.json");
 
-        queue().save(&path).unwrap();
+        store(&queue(), &path);
         assert_eq!(
             fs::metadata(&spool_dir).unwrap().permissions().mode() & 0o777,
             0o700
@@ -676,14 +634,14 @@ mod tests {
         // Loosen permissions and verify load tightens the file and save tightens both.
         fs::set_permissions(&spool_dir, fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        let loaded = Queue::load(&path);
+        let loaded = stored(&path);
         assert_eq!(loaded.items.len(), 1);
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
 
-        loaded.save(&path).unwrap();
+        store(&loaded, &path);
         assert_eq!(
             fs::metadata(&spool_dir).unwrap().permissions().mode() & 0o777,
             0o700
