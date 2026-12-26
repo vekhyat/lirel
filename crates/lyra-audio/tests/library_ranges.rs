@@ -245,3 +245,27 @@ fn alac_upload_reports_the_cookie_bit_depth() {
     assert_eq!(decoder.format().rate, 192_000);
     assert_eq!(decoder.alac_bit_depth(), Some(24));
 }
+
+#[test]
+fn an_uploaded_aac_file_plays_without_its_padding() {
+    let pcm = |mut decoder: Decoder| {
+        let mut out = Vec::new();
+        while let Some(block) = decoder.next_block().unwrap() {
+            out.extend_from_slice(block);
+        }
+        out
+    };
+    for (name, frames) in [("aac-44100", 13_230), ("aac-loud", 4_410)] {
+        let path = format!("{}/tests/fixtures/{name}.m4a", env!("CARGO_MANIFEST_DIR"));
+        let server = Server::start(std::fs::read(&path).unwrap());
+        for start in [Duration::ZERO, Duration::from_millis(50)] {
+            let disk = pcm(Decoder::open_at(&path, start).unwrap());
+            let got = pcm(server.decoder(start));
+            assert_eq!(
+                got.len() / 2,
+                frames - start.as_millis() as usize * 441 / 10
+            );
+            assert!(got == disk, "{name} from {start:?}");
+        }
+    }
+}

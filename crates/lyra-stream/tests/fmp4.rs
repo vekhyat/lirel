@@ -182,7 +182,7 @@ fn init_with_edits(
     let moov = bx(
         b"moov",
         &cat(&[
-            &full(b"mvhd", 0, 0, &[0; 96]),
+            &full(b"mvhd", 0, 0, &cat(&[&[0; 8], &be32(1000), &[0; 84]])),
             &vtrak,
             &trak,
             &bx(b"mvex", &trex),
@@ -614,6 +614,7 @@ fn a_song_file_reads_as_fragments() {
     let (init, fragments, end) = read_all(file.as_slice()).unwrap();
     assert_eq!((&init.codec, init.sample_rate), (b"mp4a", 44100));
     assert_eq!(init.priming, 2112);
+    assert_eq!(init.song_frames(), 2112..2112 + 0xDF_1F48);
     assert!(init.tenc.is_some());
     assert_eq!(end, file.len() as u64);
 
@@ -798,6 +799,18 @@ fn edit_list_priming() {
     assert_eq!(priming(&edts(1, &[(500, -1), (0, 1024)])).unwrap(), 1024);
     assert_eq!(priming(&edts(0, &[(500, -1)])).unwrap(), 0);
     assert_eq!(priming(&edts(0, &[])).unwrap(), 0);
+    // Where the song ends follows from the only real edit, in the movie's timescale.
+    let end = |edts: &[u8]| {
+        let file = init_with_edits(std::slice::from_ref(&entry), 1, 0, Some(edts));
+        Reader::new(&file[..]).unwrap().1.end
+    };
+    let movie_timescale = 1000;
+    assert_eq!(
+        end(&edts(0, &[(2 * movie_timescale, 2112)])),
+        Some(2112 + 88_200)
+    );
+    assert_eq!(end(&edts(0, &[(0, 2112)])), None);
+    assert_eq!(end(&edts(0, &[(500, 0), (500, 9000)])), None);
     // An 'edts' without 'elst' is ignored; a short elst is an error.
     assert_eq!(priming(&bx(b"edts", &[])).unwrap(), 0);
     let short = bx(b"edts", &full(b"elst", 0, 0, &be32(2)));

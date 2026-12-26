@@ -5,7 +5,7 @@
 //! the `moov` instead ([`FrameIndex`]); the reader cuts it into fragments of its own. Every size read from the file is bounded:
 //! malformed input yields [`crate::Error::Mp4`], never a panic or a huge allocation.
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 
 use crate::{Error, Result};
@@ -20,6 +20,8 @@ const MAX_SAMPLES: usize = 1 << 18;
 const MAX_FRAMES: usize = 1 << 22;
 /// Frames per fragment of an unfragmented file, 10 seconds of 44.1 kHz AAC like Apple's HLS.
 const FRAMES_PER_SEGMENT: usize = 430;
+/// Shorter boxes are read over: over the network a seek is another request.
+const MIN_SEEK: u64 = 64 << 10;
 /// Top-level boxes read while looking for `moov`.
 const MAX_INIT_BOXES: usize = 64;
 /// PIFF 1.1 SampleEncryptionBox user type.
@@ -116,11 +118,30 @@ pub struct Init {
     /// non-empty edit), in timescale units: AAC encoder delay ("priming"),
     /// 2112 samples on Apple Music. 0 without an edit list.
     pub priming: u64,
+    /// Media time the song ends at, in timescale units, when the edit list or `iTunSMPB` says so.
+    /// What an AAC file has after it only fills up the last frame.
+    pub end: Option<u64>,
     /// Apple Sound Check (`iTunNORM`) loudness metadata from `moov -> udta -> meta -> ilst -> ----`,
     /// when present in the init segment.
     pub sound_check: Option<SoundCheck>,
     /// The frames of an unfragmented file. None for a stream of fragments.
     pub index: Option<FrameIndex>,
+}
+
+impl Init {
+    /// The part of the decoded track that is the song, in PCM frames.
+    pub fn song_frames(&self) -> Range<u64> {
+        let frames = |units| scale(units, self.sample_rate, self.timescale);
+        let start = frames(self.priming);
+        let end = self.end.map_or(u64::MAX, frames);
+        if start < end { start..end } else { 0..u64::MAX }
+    }
+}
+
+/// `units` counted `from` times a second, counted `to` times a second.
+fn scale(units: u64, to: u32, from: u32) -> u64 {
+    let scaled = u128::from(units) * u128::from(to) / u128::from(from.max(1));
+    u64::try_from(scaled).unwrap_or(u64::MAX)
 }
 
 /// Where the frames of an unfragmented file are, from its sample tables.
@@ -226,6 +247,30 @@ struct TopHeader {
     body: Option<u64>,
 }
 
+/// Reads what an MP4 file says about its audio track, wherever in the file that is. For a file
+/// that something else demuxes, so [`Init::index`] stays empty.
+pub fn read_info(input: impl Read + Seek) -> Result<Init> {
+    let mut reader = Reader::resume(input, Init::default(), 0);
+    for _ in 0..MAX_INIT_BOXES {
+        let Some(h) = reader.read_header()? else {
+            break;
+        };
+        if &h.typ == b"moov" {
+            let mut body = Vec::new();
+            reader.read_box_into(h.typ, h.body, &mut body)?;
+            return parse_moov(&body, false);
+        }
+        match h.body {
+            Some(len) if len > MIN_SEEK => {
+                reader.pos += len;
+                reader.input.seek(SeekFrom::Start(reader.pos))?;
+            }
+            _ => reader.skip_body(&h)?,
+        }
+    }
+    Err(bad("no moov box"))
+}
+
 impl<R: Read> Reader<R> {
     /// Reads ftyp/moov (skipping unknown boxes) and returns the parsed init.
     pub fn new(input: R) -> Result<(Self, Init)> {
@@ -243,7 +288,7 @@ impl<R: Read> Reader<R> {
             if &h.typ == b"moov" {
                 let mut body = Vec::new();
                 reader.read_box_into(h.typ, h.body, &mut body)?;
-                reader.init = parse_moov(&body)?;
+                reader.init = parse_moov(&body, true)?;
                 if let Some(index) = &reader.init.index
                     && index.start < reader.pos
                 {
@@ -898,9 +943,15 @@ struct Track {
     track_id: u32,
     timescale: u32,
     duration: u64,
-    priming: u64,
+    edit: Option<Edit>,
     entry: SampleEntry,
     index: Option<FrameIndex>,
+}
+
+struct Edit {
+    media_time: u64,
+    /// In units of the whole movie's timescale. None when it does not say, or when more follows.
+    duration: Option<u64>,
 }
 
 struct SampleEntry {
@@ -911,11 +962,19 @@ struct SampleEntry {
     tenc: Option<Tenc>,
 }
 
-fn parse_moov(body: &[u8]) -> Result<Init> {
-    let (mut track, mut mvex, mut sound_check, mut encoder_delay) = (None, None, None, None);
+/// `indexed`: also find the frames of an unfragmented file.
+fn parse_moov(body: &[u8], indexed: bool) -> Result<Init> {
+    let (mut track, mut mvex, mut sound_check, mut gapless) = (None, None, None, None);
+    let mut movie_timescale = 0;
     for_each_child(body, |typ, body| {
         match &typ {
-            b"trak" if track.is_none() => track = parse_trak(body)?,
+            b"mvhd" => {
+                let mut c = Cur::new(body);
+                let (v, _) = c.full_header()?;
+                c.skip(if v == 1 { 16 } else { 8 })?;
+                movie_timescale = c.u32()?;
+            }
+            b"trak" if track.is_none() => track = parse_trak(body, indexed)?,
             b"mvex" if mvex.is_none() => mvex = Some(body),
             b"udta" | b"meta" => {
                 let tag = |name| match &typ {
@@ -923,7 +982,7 @@ fn parse_moov(body: &[u8]) -> Result<Init> {
                     _ => meta_tag(body, name),
                 };
                 sound_check = sound_check.or_else(|| parse_itunnorm(tag("iTunNORM")?));
-                encoder_delay = encoder_delay.or_else(|| parse_itunsmpb(tag("iTunSMPB")?));
+                gapless = gapless.or_else(|| parse_itunsmpb(tag("iTunSMPB")?));
             }
             _ => {}
         }
@@ -961,11 +1020,20 @@ fn parse_moov(body: &[u8]) -> Result<Init> {
     } else {
         aac_format(&entry.config, entry.channels)?
     };
-    let priming = match encoder_delay {
-        Some(delay) if track.index.is_some() && track.priming == 0 => {
-            delay * u64::from(track.timescale) / u64::from(sample_rate)
+    let media_time = track.edit.as_ref().map_or(0, |edit| edit.media_time);
+    let (priming, end) = match gapless {
+        Some((delay, frames)) if (track.index.is_some() || !indexed) && media_time == 0 => {
+            let units = |frames| scale(frames, track.timescale, sample_rate);
+            (units(delay), frames.map(|frames| units(delay + frames)))
         }
-        _ => track.priming,
+        _ => {
+            let duration = track.edit.and_then(|edit| edit.duration);
+            let units = |duration| scale(duration, track.timescale, movie_timescale);
+            let end = duration
+                .filter(|_| movie_timescale != 0)
+                .map(|duration| media_time.saturating_add(units(duration)));
+            (media_time, end)
+        }
     };
     Ok(Init {
         track_id: track.track_id,
@@ -981,6 +1049,7 @@ fn parse_moov(body: &[u8]) -> Result<Init> {
         default_sample_size,
         duration: track.duration,
         priming,
+        end,
         sound_check,
         index: track.index,
     })
@@ -1051,11 +1120,15 @@ fn freeform_tag<'a>(body: &'a [u8], wanted: &str) -> Option<&'a str> {
     data.filter(|_| mean == Some("com.apple.iTunes") && name == Some(wanted))
 }
 
-/// The encoder delay in PCM frames, the second field of an `iTunSMPB` tag. Files without an
-/// edit list say it there.
-fn parse_itunsmpb(raw: &str) -> Option<u64> {
-    let delay = raw.split_ascii_whitespace().nth(1)?;
-    u64::from_str_radix(delay, 16).ok().filter(|&n| n < 1 << 16)
+/// The encoder delay and the length of the song behind it in PCM frames, the second and fourth
+/// field of an `iTunSMPB` tag. Files without an edit list say it there.
+fn parse_itunsmpb(raw: &str) -> Option<(u64, Option<u64>)> {
+    let mut fields = raw
+        .split_ascii_whitespace()
+        .map(|field| u64::from_str_radix(field, 16).ok());
+    let delay = fields.nth(1)?.filter(|&n| n < 1 << 16)?;
+    let frames = fields.nth(1).flatten();
+    Some((delay, frames.filter(|n| (1..1 << 40).contains(n))))
 }
 
 /// (rate, channels, bits) from an ALACSpecificConfig: frameLength u32,
@@ -1179,7 +1252,7 @@ impl<'a> Bits<'a> {
 }
 
 /// None for non-audio tracks.
-fn parse_trak(body: &[u8]) -> Result<Option<Track>> {
+fn parse_trak(body: &[u8], indexed: bool) -> Result<Option<Track>> {
     let [tkhd, edts, mdia] = find_children(body, [*b"tkhd", *b"edts", *b"mdia"])?;
     let [hdlr, mdhd, minf] = find_children(
         require_box(mdia, b"mdia", "trak")?,
@@ -1213,9 +1286,9 @@ fn parse_trak(body: &[u8]) -> Result<Option<Track>> {
     if timescale == 0 {
         return Err(bad("mdhd timescale is 0"));
     }
-    let priming = match edts.map(|e| find_children(e, [*b"elst"])).transpose()? {
+    let edit = match edts.map(|e| find_children(e, [*b"elst"])).transpose()? {
         Some([Some(elst)]) => parse_elst(elst)?,
-        _ => 0,
+        _ => None,
     };
 
     let stbl = require_child(require_box(minf, b"minf", "mdia")?, b"stbl", "minf")?;
@@ -1224,9 +1297,13 @@ fn parse_trak(body: &[u8]) -> Result<Option<Track>> {
         track_id,
         timescale,
         duration,
-        priming,
+        edit,
         entry,
-        index: parse_frame_index(stbl)?,
+        index: if indexed {
+            parse_frame_index(stbl)?
+        } else {
+            None
+        },
     }))
 }
 
@@ -1320,26 +1397,26 @@ fn parse_frame_index(stbl: &[u8]) -> Result<Option<FrameIndex>> {
     }
 }
 
-/// media_time of the first non-empty edit (empty edits, media_time -1, only
-/// delay presentation). 0 when every edit is empty.
-fn parse_elst(body: &[u8]) -> Result<u64> {
+/// The first non-empty edit (empty edits, media_time -1, only delay presentation).
+fn parse_elst(body: &[u8]) -> Result<Option<Edit>> {
     let mut c = Cur::new(body);
     let (version, _) = c.full_header()?;
     let count = c.u32()?;
-    for _ in 0..count {
-        let media_time = if version == 1 {
-            c.skip(8)?;
-            c.u64()? as i64
+    for left in (0..count).rev() {
+        let (duration, media_time) = if version == 1 {
+            (c.u64()?, c.u64()? as i64)
         } else {
-            c.skip(4)?;
-            i64::from(c.u32()? as i32)
+            (u64::from(c.u32()?), i64::from(c.u32()? as i32))
         };
         c.skip(4)?; // media_rate
         if media_time >= 0 {
-            return Ok(media_time as u64);
+            return Ok(Some(Edit {
+                media_time: media_time as u64,
+                duration: (duration != 0 && left == 0).then_some(duration),
+            }));
         }
     }
-    Ok(0)
+    Ok(None)
 }
 
 fn parse_stsd(body: &[u8]) -> Result<SampleEntry> {

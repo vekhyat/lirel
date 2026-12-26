@@ -69,24 +69,56 @@ impl Decoder {
         reader: lyra_stream::library::LibraryReader,
         start: std::time::Duration,
     ) -> Result<Self> {
-        Decoder::media(Box::new(LibrarySource(reader)), start, true).map_err(|e| match e {
+        let source = LibrarySource {
+            reader,
+            start: Vec::new(),
+            at: 0,
+        };
+        Decoder::media(Box::new(source), start, true).map_err(|e| match e {
             Error::Decode(symphonia::core::errors::Error::IoError(e)) => Error::Io(e),
             other => other,
         })
     }
 }
 
-struct LibrarySource(lyra_stream::library::LibraryReader);
+/// A library file as the demuxer reads it. Finding out what the file is takes several passes over
+/// its start, and a seek of the reader is another request, so the start is kept.
+struct LibrarySource {
+    reader: lyra_stream::library::LibraryReader,
+    start: Vec<u8>,
+    at: u64,
+}
+
+const KEPT_START: usize = 64 << 10;
 
 impl std::io::Read for LibrarySource {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(out)
+        let kept = self.start.len() as u64;
+        let n = if self.at < kept {
+            (&self.start[self.at as usize..]).read(out)?
+        } else {
+            std::io::Seek::seek(&mut self.reader, std::io::SeekFrom::Start(self.at))?;
+            let n = self.reader.read(out)?;
+            if self.at == kept {
+                let room = KEPT_START - self.start.len();
+                self.start.extend_from_slice(&out[..n.min(room)]);
+            }
+            n
+        };
+        self.at += n as u64;
+        Ok(n)
     }
 }
 
 impl std::io::Seek for LibrarySource {
     fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
-        self.0.seek(to)
+        self.at = match to {
+            std::io::SeekFrom::Start(at) => Some(at),
+            std::io::SeekFrom::End(by) => self.reader.file_len().checked_add_signed(by),
+            std::io::SeekFrom::Current(by) => self.at.checked_add_signed(by),
+        }
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(self.at)
     }
 }
 
@@ -96,7 +128,7 @@ impl symphonia::core::io::MediaSource for LibrarySource {
     }
 
     fn byte_len(&self) -> Option<u64> {
-        Some(self.0.file_len())
+        Some(self.reader.file_len())
     }
 }
 
