@@ -165,6 +165,15 @@ impl Backend {
         ))
     }
 
+    /// The web token the library uses now.
+    pub fn token_in_use(&self) -> Option<String> {
+        #[cfg(feature = "real")]
+        if let Some(apple) = &self.apple {
+            return Some(apple.credentials().developer_token).filter(|token| !token.is_empty());
+        }
+        None
+    }
+
     /// The account's storefront once signed in. Blocking.
     pub fn account_storefront(&self) -> lyra_core::Result<String> {
         #[cfg(feature = "real")]
@@ -172,20 +181,5 @@ impl Backend {
             return apple.account_storefront();
         }
         Ok("us".into())
-    }
-}
-
-impl crate::account::AccountServices for Backend {
-    fn drm_account(&self) -> lyra_core::Result<lyra_core::DrmAccount> {
-        self.playback.drm_account()
-    }
-    fn developer_token(&self) -> lyra_core::Result<String> {
-        Backend::developer_token(self)
-    }
-    fn apply_credentials(&self, creds: &Credentials) -> lyra_core::Result<()> {
-        Backend::apply_credentials(self, creds)
-    }
-    fn account_storefront(&self) -> lyra_core::Result<String> {
-        Backend::account_storefront(self)
     }
 }

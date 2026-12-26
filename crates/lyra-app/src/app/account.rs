@@ -180,6 +180,35 @@ impl Default for SettingsState {
     }
 }
 
+/// Links an account through `be` for as long as no other sign-in or sign-out has replaced it.
+struct Linking<'a> {
+    be: &'a crate::backend::Backend,
+    is_current: &'a dyn Fn() -> bool,
+}
+
+impl crate::account::AccountServices for Linking<'_> {
+    fn drm_account(&self) -> lyra_core::Result<lyra_core::DrmAccount> {
+        self.be.playback.drm_account()
+    }
+    fn developer_token(&self) -> lyra_core::Result<String> {
+        self.be.developer_token()
+    }
+    fn apply_credentials(&self, creds: &Credentials) -> lyra_core::Result<()> {
+        if !(self.is_current)() {
+            return Err(lyra_core::Error::Other(
+                "another sign-in replaced it".into(),
+            ));
+        }
+        self.be.apply_credentials(creds)
+    }
+    fn account_storefront(&self) -> lyra_core::Result<String> {
+        self.be.account_storefront()
+    }
+    fn token_in_use(&self) -> Option<String> {
+        self.be.token_in_use()
+    }
+}
+
 impl SettingsState {
     /// What to tell the user once Apple no longer accepts the saved session.
     pub fn expired_notice(&self) -> Option<&str> {
@@ -251,15 +280,16 @@ impl Lyra {
         self.spawn(
             "drop expired session",
             move |be| {
-                if !mock {
+                // The user may have signed in again meanwhile.
+                let is_current = || guard.load(Ordering::Acquire) == epoch;
+                if !mock && is_current() {
                     crate::account::forget();
                 }
                 let signed_out = Credentials {
                     developer_token: be.developer_token().unwrap_or_default(),
                     ..Default::default()
                 };
-                // The user may have signed in again meanwhile.
-                if guard.load(Ordering::Acquire) == epoch {
+                if is_current() {
                     let _ = be.apply_credentials(&signed_out);
                 }
             },
@@ -666,7 +696,10 @@ impl Lyra {
         self.spawn(
             "link apple account",
             move |be| {
-                let linked = crate::account::link_drm_account(be);
+                let linked = crate::account::link_drm_account(&Linking {
+                    be,
+                    is_current: &|| epoch_guard.load(Ordering::Acquire) == epoch,
+                });
                 // Check epoch BEFORE persisting credentials so sign-out cannot be undone
                 // by an in-flight link completion.
                 if let Ok(creds) = &linked
