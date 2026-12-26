@@ -226,7 +226,10 @@ fn instance_id() -> String {
 fn setup(s: &mut Lyra, waker: rune::Waker) {
     s.suggest.set_waker(waker.clone());
     s.searcher.set_waker(waker);
-    s.boot();
+    // A headless scene has booted already. Booting again would load its pages anew.
+    if !s.settings.restored {
+        s.boot();
+    }
 }
 
 fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {

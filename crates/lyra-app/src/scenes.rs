@@ -224,14 +224,13 @@ pub static SCENES: &[Scene] = &[
         }
     }),
     ("album-two-discs", |s| {
-        s.boot();
-        let mut album = lyra_core::mock::album(0);
-        for (i, track) in (0..).zip(&mut album.tracks) {
-            track.disc_number = Some(if i < 4 { 1 } else { 2 });
-            track.track_number = Some(if i < 4 { i + 1 } else { i - 3 });
+        on_page(s, album0());
+        if let Some(Load::Ready(album)) = s.albums.get_mut("album-0") {
+            for (i, track) in (0..).zip(&mut album.tracks) {
+                track.disc_number = Some(if i < 4 { 1 } else { 2 });
+                track.track_number = Some(if i < 4 { i + 1 } else { i - 3 });
+            }
         }
-        s.albums.insert("album-0".into(), Load::Ready(album));
-        s.go(album0());
     }),
     ("album-share-menu", |s| {
         on_page(s, Page::Album("album-1".into()));
