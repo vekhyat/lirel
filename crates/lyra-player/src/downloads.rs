@@ -183,6 +183,7 @@ impl NativePlayback {
             .pin_with_lease(
                 &self.agent,
                 collection,
+                &wants,
                 |id| {
                     let (dev, user, storefront) = credentials
                         .as_ref()

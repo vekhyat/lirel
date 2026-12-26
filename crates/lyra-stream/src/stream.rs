@@ -26,7 +26,7 @@ use std::{
 };
 
 /// Which rendition of a song to stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Want {
     /// Dolby Atmos (E-AC-3 JOC, typically 768 kbps / 48 kHz).
     Atmos,
