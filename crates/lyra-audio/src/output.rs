@@ -691,13 +691,17 @@ fn feed(
                 meter.measured_secs(),
             );
         }
-        if !last {
+        // A song left early is only over once the blend with the next one is ready.
+        let record = |meter: &LoudnessMeter| {
             controls.record_completed_measurement(
                 current_track_id.as_deref(),
-                &meter,
+                meter,
                 current_start_offset,
                 current_duration,
             );
+        };
+        if planned.is_none() {
+            record(&meter);
         }
 
         // Check for a prepared next track.
@@ -753,6 +757,7 @@ fn feed(
                         continue;
                     }
                 }
+                record(&meter);
                 let tail = tail_a.make_contiguous();
                 let from = tail.len() - mixer::planned_tail_frames(plan, rate) * ch;
                 automix::render::fade_away(&mut tail[from..], ch);
@@ -864,6 +869,9 @@ fn feed(
                 return Ok(Fed::End);
             }
         };
+        if plan.is_some() {
+            record(&meter);
+        }
         tail_a.clear();
 
         if !prepared.a_prefix.is_empty()
@@ -2438,6 +2446,10 @@ mod tests {
             assert_eq!(played.len(), a.len());
             assert!(played == a);
             assert_eq!(controls.active_track_id().as_deref(), Some("a"));
+            // Its loudness is that of the whole song.
+            let measured = controls.take_completed_measurements();
+            assert_eq!(measured.len(), 1);
+            assert!(measured[0].measured_secs > BLEND_SECS as f64 - 1.0);
         }
     }
 
