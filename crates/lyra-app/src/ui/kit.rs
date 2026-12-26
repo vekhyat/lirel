@@ -20,6 +20,7 @@ use crate::icons;
 use crate::queue::Start;
 pub use crate::theme::color_bits;
 use crate::theme::{self, Theme};
+use crate::ui::menu::{self, MenuTarget};
 
 pub trait ChildOpt {
     fn child_opt(self, c: Option<El>) -> El;
@@ -191,18 +192,14 @@ pub fn menu_popover(
     } else {
         Side::Bottom
     };
+    // A cover's button is at its left, and the menu opens over the page, not the sidebar.
+    let align = if anchor.starts_with("more-card-") || anchor.starts_with("card-") {
+        Align::Start
+    } else {
+        Align::End
+    };
     anchored_popover(
-        inner,
-        key,
-        title,
-        10.0,
-        anchor,
-        side,
-        Align::End,
-        4.0,
-        None,
-        t,
-        on_dismiss,
+        inner, key, title, 10.0, anchor, side, align, 4.0, None, t, on_dismiss,
     )
 }
 
@@ -1147,6 +1144,20 @@ impl CardAction {
         }
     }
 
+    /// What the card's menu is for. Stations have none.
+    fn menu(&self) -> Option<MenuTarget> {
+        Some(match self {
+            Self::Album(id) => MenuTarget::Album(id.clone()),
+            Self::Playlist(id) => MenuTarget::Playlist(id.clone()),
+            Self::Artist(id) => MenuTarget::Artist(id.clone()),
+            Self::Track(track) => MenuTarget::Track {
+                track: track.clone(),
+                playlist: None,
+            },
+            Self::Station(_) => return None,
+        })
+    }
+
     fn play(&self, s: &mut Lyra) {
         match self {
             Self::Album(id) => s.play_album(id, Start::Play),
@@ -1159,23 +1170,29 @@ impl CardAction {
 }
 
 pub fn card_hover_play(blurred: bool) -> El {
-    let play = el()
-        .key("play")
+    card_hover_btn("play", blurred)
         .pin(None, None, Some(8.0), Some(8.0))
+        .child(ic(&icons::PLAY, 13.0, Color::WHITE).offset(1.0, 0.0))
+}
+
+/// A round button over a cover, shown while the pointer is on the card.
+fn card_hover_btn(key: &str, blurred: bool) -> El {
+    let button = el()
+        .key(key)
         .size(32.0, 32.0)
         .radius(16.0)
         .center()
         .fill(Color::BLACK.alpha(0.62))
-        .group_opacity(0.0, 1.0)
-        .child(ic(&icons::PLAY, 13.0, Color::WHITE).offset(1.0, 0.0));
+        .group_opacity(0.0, 1.0);
     if blurred {
-        play.backdrop_blur(8.0)
+        button
+            .backdrop_blur(8.0)
             .hover(Color::BLACK.alpha(0.78))
             .hover_scale(1.08)
             .press_scale(0.94)
             .motion(theme::SNAP)
     } else {
-        play
+        button
     }
 }
 
@@ -1215,6 +1232,22 @@ pub fn item_card_ref(
             .label(format!("Play {}", item.title()))
             .on_press(move |s: &mut Lyra| play_action.play(s))
     });
+    let key = key_override
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("card-{scope}-{id}"));
+    let menu = action.menu().map(Rc::new);
+    // A round cover has no corner for the button. Its menu opens with a right-click alone.
+    let more = menu.clone().filter(|_| !round).map(|target| {
+        let look = card_hover_btn("more", !t.glass.solid).pin(Some(8.0), None, None, Some(8.0));
+        let anchor = format!("more-{key}");
+        look.key(anchor.clone())
+            .role("button")
+            .label(format!("Options for {}", item.title()))
+            .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| {
+                menu::open(s, tx, (*target).clone(), anchor.clone());
+            })
+            .child(ic(&icons::MORE, 16.0, Color::WHITE))
+    });
     let art_box = el()
         .key("art-box")
         .size(w, w)
@@ -1223,10 +1256,13 @@ pub fn item_card_ref(
         .hover_scale(1.02)
         .motion(theme::SNAP)
         .child(art)
-        .child_opt(play);
-    let key = key_override
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("card-{scope}-{id}"));
+        .child_opt(play)
+        .child_opt(more);
+    let anchor = if round {
+        key.clone()
+    } else {
+        format!("more-{key}")
+    };
     let mut c = col()
         .key(key)
         .w(w)
@@ -1236,6 +1272,11 @@ pub fn item_card_ref(
         .child(card_meta(item.title(), item.subtitle(), w, t.text2, t));
     if round {
         c = c.items_center();
+    }
+    if let Some(target) = menu {
+        c = c.on_secondary_press(move |s: &mut Lyra, _, tx: &mut rune::Tx| {
+            menu::open(s, tx, (*target).clone(), anchor.clone());
+        });
     }
     item.action(c, move |s| action.run(s, mid.clone()))
 }
@@ -1340,10 +1381,10 @@ pub fn failed_state(
     t: Theme,
 ) -> El {
     let clean = msg.trim().trim_end_matches('.');
-    let detail = if clean.starts_with("Offline Mode is on") {
-        format!("{clean}.")
+    let detail = if clean.starts_with("network: ") {
+        "Apple Music can't be reached. Check your connection and try again.".to_owned()
     } else {
-        format!("{clean}. Check your connection and try again.")
+        format!("{clean}.")
     };
     empty_state(key, icon_, title, &detail, t).child_opt(with_retry.then(|| {
         secondary_btn(&format!("{key}-retry"), None, "Try Again", t)

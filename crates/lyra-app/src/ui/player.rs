@@ -101,7 +101,9 @@ pub(super) fn scrub_drag(s: &mut Lyra, d: &mut rune::Drag, tx: &mut rune::Tx, du
         }
         Phase::Up => {
             s.progress.scrub = None;
-            s.seek_ms(f as f64 * dur);
+            if !d.cancelled() {
+                s.seek_ms(f as f64 * dur);
+            }
         }
     }
 }
@@ -549,6 +551,7 @@ fn macos_transport(s: &Lyra, show_secondary: bool, compact: bool, t: Theme) -> E
     let has_media = s.now.is_some();
     let playing = s.is_playing();
     let ink = if has_media { t.text } else { t.text3 };
+    let in_station = s.queue.station().is_some();
     let repeat = s.repeat();
     let (rep_icon, rep_label) = repeat_meta(repeat);
     let play_btn = play_pause_btn(
@@ -569,6 +572,8 @@ fn macos_transport(s: &Lyra, show_secondary: bool, compact: bool, t: Theme) -> E
         .center_y()
         .child_opt(show_secondary.then(|| {
             transport_toggle("shuffle", &icons::SHUFFLE, s.queue.shuffle(), "Shuffle", t)
+                .disabled(in_station)
+                .opacity(if in_station { 0.4 } else { 1.0 })
                 .on_press(|s: &mut Lyra| s.toggle_shuffle())
         }))
         .child(
@@ -588,8 +593,22 @@ fn macos_transport(s: &Lyra, show_secondary: bool, compact: bool, t: Theme) -> E
         )
         .child_opt(show_secondary.then(|| {
             transport_toggle("repeat", rep_icon, repeat != Repeat::Off, rep_label, t)
+                .disabled(in_station)
+                .opacity(if in_station { 0.4 } else { 1.0 })
                 .on_press(|s: &mut Lyra| s.cycle_repeat())
         }))
+}
+
+fn player_options(t: Theme) -> El {
+    menu::more_button(
+        "bar-more".into(),
+        "Player options",
+        22.0,
+        MenuTarget::Player,
+        t.text2,
+        t,
+    )
+    .radius(11.0)
 }
 
 fn tahoe_now_playing(
@@ -658,7 +677,8 @@ fn tahoe_now_playing(
                         .border(t.hair, t.art_border)
                         .child(ic(&icons::NOTE, 14.0, t.text3)),
                 )
-                .child(kit::label("Not Playing", theme::SMALL, t.text3)),
+                .child(kit::label("Not Playing", theme::SMALL, t.text3))
+                .child_opt(show_more.then(|| player_options(t))),
         );
     };
 
@@ -704,17 +724,7 @@ fn tahoe_now_playing(
             .center_y()
             .child_opt(quality_opt)
             .child_opt(can_fav.then(|| bar_favorite_btn_sized(s, tr, 22.0, 13.0, t)))
-            .child_opt(show_more.then(|| {
-                menu::more_button(
-                    "bar-more".into(),
-                    "Player options",
-                    22.0,
-                    MenuTarget::Player,
-                    t.text2,
-                    t,
-                )
-                .radius(11.0)
-            }))
+            .child_opt(show_more.then(|| player_options(t)))
     });
 
     let track_meta = col()
@@ -1224,6 +1234,7 @@ fn bar_transport(s: &Lyra, show_secondary: bool, compact: bool, t: Theme) -> El 
     let has_media = s.now.is_some();
     let playing = s.is_playing();
     let ink = if has_media { t.text } else { t.text3 };
+    let in_station = s.queue.station().is_some();
     let repeat = s.repeat();
     let (rep_icon, rep_label) = repeat_meta(repeat);
     let play_btn = play_pause_btn(
@@ -1244,6 +1255,8 @@ fn bar_transport(s: &Lyra, show_secondary: bool, compact: bool, t: Theme) -> El 
         .center_y()
         .child_opt(show_secondary.then(|| {
             transport_toggle("shuffle", &icons::SHUFFLE, s.queue.shuffle(), "Shuffle", t)
+                .disabled(in_station)
+                .opacity(if in_station { 0.4 } else { 1.0 })
                 .on_press(|s: &mut Lyra| s.toggle_shuffle())
         }))
         .child(
@@ -1263,6 +1276,8 @@ fn bar_transport(s: &Lyra, show_secondary: bool, compact: bool, t: Theme) -> El 
         )
         .child_opt(show_secondary.then(|| {
             transport_toggle("repeat", rep_icon, repeat != Repeat::Off, rep_label, t)
+                .disabled(in_station)
+                .opacity(if in_station { 0.4 } else { 1.0 })
                 .on_press(|s: &mut Lyra| s.cycle_repeat())
         }))
 }
@@ -1492,7 +1507,7 @@ pub fn inspector(s: &Lyra, w: f32, trail: f32, t: Theme) -> El {
 const QUEUE_ROW_HEIGHT: f32 = 50.0;
 const QUEUE_GAP: f32 = 2.0;
 const QUEUE_STRIDE: f32 = QUEUE_ROW_HEIGHT + QUEUE_GAP;
-const QUEUE_LIMIT: usize = 30;
+const QUEUE_LIMIT: usize = 50;
 
 pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El {
     let hdr_color = if on_dark {
@@ -1710,7 +1725,20 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
         }
         c = c.child(queue_row(s, tr, Some(k), w, false, t, on_dark));
     }
-    c
+    let hidden = if is_station {
+        0
+    } else {
+        explicit.saturating_sub(up.len())
+    };
+    c.child_opt((hidden > 0).then(|| {
+        let songs = if hidden == 1 { "song" } else { "songs" };
+        text(format!("and {hidden} more {songs}"))
+            .key("queue-hidden")
+            .font(theme::SMALL)
+            .color(hdr_color)
+            .px(8.0)
+            .pt(8.0)
+    }))
 }
 
 fn draggable_song(mut row: El, s: &Lyra, k: usize, id: String, start: usize, end: usize) -> El {
@@ -2431,6 +2459,7 @@ fn fs_actions(s: &Lyra, g: &Theme) -> Option<El> {
 }
 
 fn fs_transport(s: &Lyra) -> El {
+    let in_station = s.queue.station().is_some();
     let playing = s.is_playing();
     let repeat = s.repeat();
     let (rep_icon, rep_label) = repeat_meta(repeat);
@@ -2469,6 +2498,8 @@ fn fs_transport(s: &Lyra) -> El {
                 Some(s.queue.shuffle()),
                 "Shuffle",
             )
+            .disabled(in_station)
+            .opacity(if in_station { 0.4 } else { 1.0 })
             .on_press(|s: &mut Lyra| s.toggle_shuffle()),
         )
         .child(btn("prev", &icons::PREV, 22.0, None, "Previous").on_press(|s: &mut Lyra| s.prev()))
@@ -2492,6 +2523,8 @@ fn fs_transport(s: &Lyra) -> El {
                 Some(repeat != Repeat::Off),
                 rep_label,
             )
+            .disabled(in_station)
+            .opacity(if in_station { 0.4 } else { 1.0 })
             .on_press(|s: &mut Lyra| s.cycle_repeat()),
         )
 }
