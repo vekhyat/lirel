@@ -13,6 +13,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Stop a running download with the Stop button on the Downloaded page or from the menu of what you are downloading. The songs it has finished stay.
 
 ### Changed
+- The crossfade setting says that songs with different sample rates follow each other without a blend.
 - Plays wait for Last.fm for two weeks, which is how long Last.fm accepts them, however many there are.
 
 ### Fixed

@@ -1,5 +1,5 @@
-//! Track transition mixing: equal-power crossfades, linear overlap resampling,
-//! bass-swap low-shelf crossover for AutoMix, and testable PCM stitching.
+//! Track transition mixing: equal-power crossfades, bass-swap low-shelf crossover for AutoMix,
+//! and testable PCM stitching.
 
 #[cfg(test)]
 use crate::Format;
@@ -75,57 +75,35 @@ impl BassSwapFilter {
 /// Result of mixing an overlap region between Track A and Track B.
 #[derive(Clone, Debug)]
 pub struct MixedOverlap {
-    /// Interleaved mixed PCM at Track A's sample rate and channel count.
+    /// Interleaved mixed PCM.
     pub samples: Vec<i32>,
-    /// Exact number of frames consumed from Track B starting at `b_start_frame` (in `rate_b`).
+    /// Exact number of frames consumed from Track B starting at `b_start_frame`.
     pub consumed_b_frames: usize,
 }
 
-/// Reads an interpolated frame from Track B at fractional frame index `src_pos` for `channel`.
-#[inline]
-fn sample_b_linear(
-    head_b: &[i32],
-    channels: usize,
-    total_b_frames: usize,
-    src_pos: f64,
-    channel: usize,
-) -> f64 {
-    if total_b_frames == 0 {
-        return 0.0;
-    }
-    let idx0 = (src_pos.floor() as usize).min(total_b_frames - 1);
-    let idx1 = (idx0 + 1).min(total_b_frames - 1);
-    let frac = (src_pos - src_pos.floor()).clamp(0.0, 1.0);
-    let s0 = f64::from(head_b[idx0 * channels + channel]) / FULL_SCALE;
-    let s1 = f64::from(head_b[idx1 * channels + channel]) / FULL_SCALE;
-    s0 + (s1 - s0) * frac
-}
-
-/// Mixes `tail_a_overlap` (at `rate_a`) with Track B (`head_b`, starting at `b_start_frame`,
-/// at `rate_b`) over `overlap_frames_a` output frames.
+/// Mixes `tail_a_overlap` with Track B (`head_b`, starting at `b_start_frame`) over
+/// `overlap_frames` output frames. Both are at `rate`: songs at different rates do not overlap,
+/// as the output would have to reopen in the middle of the second one.
 ///
-/// - When `rate_a != rate_b`, Track B is linearly resampled to `rate_a` for the overlap.
-/// - When `bass_swap` is `true`, high frequencies crossfade smoothly over `[0, 1]` while
-///   low frequencies (<150 Hz) swap cleanly over the central `[0.25, 0.75]` window.
+/// When `bass_swap` is `true`, high frequencies crossfade smoothly over `[0, 1]` while low
+/// frequencies (<150 Hz) swap cleanly over the central `[0.25, 0.75]` window.
 #[allow(clippy::too_many_arguments)]
 pub fn mix_overlap(
     tail_a_overlap: &[i32],
-    rate_a: u32,
     head_b: &[i32],
-    rate_b: u32,
+    rate: u32,
     b_start_frame: usize,
     channels: usize,
-    overlap_frames_a: usize,
+    overlap_frames: usize,
     bass_swap: bool,
 ) -> MixedOverlap {
     mix_overlap_with_gains(
         tail_a_overlap,
-        rate_a,
         head_b,
-        rate_b,
+        rate,
         b_start_frame,
         channels,
-        overlap_frames_a,
+        overlap_frames,
         bass_swap,
         0.0,
         0.0,
@@ -170,17 +148,16 @@ pub(crate) fn overlap_compensation_gains(gain_a_db: f32, gain_b_db: f32) -> (f64
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mix_overlap_with_gains(
     tail_a_overlap: &[i32],
-    rate_a: u32,
     head_b: &[i32],
-    rate_b: u32,
+    rate: u32,
     b_start_frame: usize,
     channels: usize,
-    overlap_frames_a: usize,
+    overlap_frames: usize,
     bass_swap: bool,
     gain_a_db: f32,
     gain_b_db: f32,
 ) -> MixedOverlap {
-    if overlap_frames_a == 0 || channels == 0 || channels > MAX_CHANNELS {
+    if overlap_frames == 0 || channels == 0 || channels > MAX_CHANNELS {
         return MixedOverlap {
             samples: Vec::new(),
             consumed_b_frames: 0,
@@ -189,19 +166,7 @@ pub(crate) fn mix_overlap_with_gains(
     let a_frames = tail_a_overlap.len() / channels;
     let b_total_frames = head_b.len() / channels;
     let b_avail = b_total_frames.saturating_sub(b_start_frame);
-    let same_rate = rate_a == rate_b;
-    let ratio = f64::from(rate_b) / f64::from(rate_a.max(1));
-
-    let frames = if same_rate {
-        overlap_frames_a.min(a_frames).min(b_avail)
-    } else {
-        let max_from_b = if ratio > 0.0 {
-            ((b_avail as f64) / ratio).floor() as usize
-        } else {
-            0
-        };
-        overlap_frames_a.min(a_frames).min(max_from_b)
-    };
+    let frames = overlap_frames.min(a_frames).min(b_avail);
     if frames == 0 {
         return MixedOverlap {
             samples: Vec::new(),
@@ -211,8 +176,8 @@ pub(crate) fn mix_overlap_with_gains(
 
     let mut out = Vec::with_capacity(frames * channels);
     let denom = frames.max(1) as f64;
-    let mut filter_a = bass_swap.then(|| BassSwapFilter::new(rate_a, BASS_SWAP_HZ));
-    let mut filter_b = bass_swap.then(|| BassSwapFilter::new(rate_a, BASS_SWAP_HZ));
+    let mut filter_a = bass_swap.then(|| BassSwapFilter::new(rate, BASS_SWAP_HZ));
+    let mut filter_b = bass_swap.then(|| BassSwapFilter::new(rate, BASS_SWAP_HZ));
     let (norm_a, norm_b, _ref_db) = overlap_compensation_gains(gain_a_db, gain_b_db);
 
     for i in 0..frames {
@@ -228,15 +193,11 @@ pub(crate) fn mix_overlap_with_gains(
         };
 
         let a_base = i * channels;
-        let b_pos = b_start_frame as f64 + (i as f64) * ratio;
+        let b_base = (b_start_frame + i) * channels;
 
         for c in 0..channels {
             let sa = (f64::from(tail_a_overlap[a_base + c]) / FULL_SCALE) * norm_a;
-            let sb = if same_rate {
-                (f64::from(head_b[(b_start_frame + i) * channels + c]) / FULL_SCALE) * norm_b
-            } else {
-                sample_b_linear(head_b, channels, b_total_frames, b_pos, c) * norm_b
-            };
+            let sb = (f64::from(head_b[b_base + c]) / FULL_SCALE) * norm_b;
             let mixed = if let (Some(fa), Some(fb)) = (filter_a.as_mut(), filter_b.as_mut()) {
                 let (la, ha) = fa.split(c, sa);
                 let (lb, hb) = fb.split(c, sb);
@@ -248,16 +209,9 @@ pub(crate) fn mix_overlap_with_gains(
         }
     }
 
-    let consumed_b_frames = if same_rate {
-        frames
-    } else {
-        ((frames as f64) * ratio).round() as usize
-    }
-    .min(b_avail);
-
     MixedOverlap {
         samples: out,
-        consumed_b_frames,
+        consumed_b_frames: frames,
     }
 }
 
@@ -304,17 +258,17 @@ pub(crate) fn lookahead_secs(
 
 /// Resolved PCM transition ready to push to PipeWire's ring buffer.
 pub(crate) struct PreparedTransition {
-    /// Dry trailing frames from Track A before the overlap starts (at `rate_a`).
+    /// Dry trailing frames from Track A before the overlap starts.
     pub a_prefix: Vec<i32>,
-    /// Mixed overlap frames (at `rate_a`). Empty for pure gapless.
+    /// Mixed overlap frames. Empty for pure gapless.
     pub overlap: Vec<i32>,
     /// Number of frames into `overlap` where Track B becomes the active track (midpoint).
     pub flip_offset_in_overlap: usize,
     /// Elapsed duration inside Track B at the exact flip point.
     pub b_offset_at_flip: Duration,
-    /// Remaining unconsumed frames of Track B already decoded into memory (at `rate_b`).
+    /// Remaining unconsumed frames of Track B already decoded into memory.
     pub b_remainder: Vec<i32>,
-    /// How many frames of Track B come before whatever its decoder returns next (at `rate_b`).
+    /// How many frames of Track B come before whatever its decoder returns next.
     pub b_frames: u64,
     /// Reference loudness gain (`max(gain_a_db, gain_b_db)`) used during `overlap` when
     /// Track A and Track B have distinct Sound Check gains.
@@ -388,7 +342,6 @@ pub(crate) fn prepare_planned(
         None => {
             let mixed = mix_overlap_with_gains(
                 &tail_a[split * ch..],
-                rate,
                 &head_b,
                 rate,
                 0,
@@ -439,7 +392,7 @@ pub(crate) fn planned_tail_frames(plan: &MixPlan, rate: u32) -> usize {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_transition(
     tail_a: &[i32],
-    rate_a: u32,
+    rate: u32,
     channels_a: u8,
     total_a_frames: usize,
     decoder_b: &mut Decoder,
@@ -456,16 +409,14 @@ pub(crate) fn prepare_transition(
 
     // Sample-rate mismatch, channel mismatch, or pure gapless: flush Track A unmodified and
     // start Track B at frame 0 so any PipeWire format switch happens cleanly between songs.
-    if fmt_b.rate != rate_a
-        || fmt_b.channels != channels_a
-        || lookahead_secs(
-            mode,
-            same_album,
-            rate_a,
-            fmt_b.rate,
-            channels_a,
-            fmt_b.channels,
-        ) == 0.0
+    if lookahead_secs(
+        mode,
+        same_album,
+        rate,
+        fmt_b.rate,
+        channels_a,
+        fmt_b.channels,
+    ) == 0.0
     {
         return Ok(PreparedTransition {
             a_prefix: tail_a.to_vec(),
@@ -478,11 +429,10 @@ pub(crate) fn prepare_transition(
         });
     }
 
-    let rate_b = fmt_b.rate;
     let tail_frames = tail_a.len() / ch;
     let b_known_frames = b_duration
         .filter(|d| !d.is_zero())
-        .map(|d| (d.as_secs_f64() * f64::from(rate_b)).round() as usize);
+        .map(|d| (d.as_secs_f64() * f64::from(rate)).round() as usize);
     let (_, _, ref_db) = overlap_compensation_gains(gain_a_db, gain_b_db);
     let has_gain_comp = (gain_a_db - gain_b_db).abs() > 0.05;
 
@@ -497,16 +447,12 @@ pub(crate) fn prepare_transition(
             overlap_ref_db: None,
         }),
         TransitionMode::Crossfade { secs, .. } => {
-            let req_frames_a = (f64::from(secs) * f64::from(rate_a)).round() as usize;
-            let max_a = (total_a_frames / 2).min(tail_frames);
-            let mut target_a = req_frames_a.min(max_a);
+            let wanted = (f64::from(secs) * f64::from(rate)).round() as usize;
+            let mut target = wanted.min(total_a_frames / 2).min(tail_frames);
             if let Some(total_b) = b_known_frames {
-                let half_b_at_a = ((total_b as f64 * 0.5) * f64::from(rate_a)
-                    / f64::from(rate_b.max(1)))
-                .floor() as usize;
-                target_a = target_a.min(half_b_at_a);
+                target = target.min(total_b / 2);
             }
-            if target_a == 0 {
+            if target == 0 {
                 return Ok(PreparedTransition {
                     a_prefix: tail_a.to_vec(),
                     overlap: Vec::new(),
@@ -518,11 +464,7 @@ pub(crate) fn prepare_transition(
                 });
             }
 
-            // Pre-decode enough of Track B to cover `target_a` (with tiny interpolation margin).
-            let need_b = ((target_a as f64) * f64::from(rate_b) / f64::from(rate_a.max(1))).ceil()
-                as usize
-                + 4;
-            let (head_b, b_eof) = predecode_head(decoder_b, need_b)?;
+            let (head_b, b_eof) = predecode_head(decoder_b, target)?;
             if let Some(m) = meter_b {
                 m.add_frames(&head_b);
             }
@@ -532,29 +474,18 @@ pub(crate) fn prepare_transition(
             } else {
                 b_known_frames
             };
-            let overlap_frames_a = {
-                let mut f = target_a;
-                if let Some(total_b) = effective_b_total {
-                    let half_b_at_a = ((total_b as f64 * 0.5) * f64::from(rate_a)
-                        / f64::from(rate_b.max(1)))
-                    .floor() as usize;
-                    f = f.min(half_b_at_a);
-                }
-                let avail_b_at_a = ((head_b_frames as f64) * f64::from(rate_a)
-                    / f64::from(rate_b.max(1)))
-                .floor() as usize;
-                f.min(avail_b_at_a)
-            };
+            let overlap_frames = effective_b_total
+                .map_or(target, |total_b| target.min(total_b / 2))
+                .min(head_b_frames);
 
-            let split = tail_frames.saturating_sub(overlap_frames_a);
+            let split = tail_frames.saturating_sub(overlap_frames);
             let mixed = mix_overlap_with_gains(
                 &tail_a[split * ch..],
-                rate_a,
                 &head_b,
-                rate_b,
+                rate,
                 0,
                 ch,
-                overlap_frames_a,
+                overlap_frames,
                 false,
                 gain_a_db,
                 gain_b_db,
@@ -567,14 +498,14 @@ pub(crate) fn prepare_transition(
                 a_prefix: tail_a[..split * ch].to_vec(),
                 overlap: mixed.samples,
                 flip_offset_in_overlap: flip_offset,
-                b_offset_at_flip: frames_time(flip_offset as u64, rate_a),
+                b_offset_at_flip: frames_time(flip_offset as u64, rate),
                 b_remainder,
                 b_frames: head_b_frames as u64,
                 overlap_ref_db: (actual_overlap_frames > 0 && has_gain_comp).then_some(ref_db),
             })
         }
         TransitionMode::AutoMix => {
-            let need_b = (automix::AUTOMIX_ANALYSIS_SECS * f64::from(rate_b)).ceil() as usize + 4;
+            let need_b = (automix::AUTOMIX_ANALYSIS_SECS * f64::from(rate)).ceil() as usize;
             let (head_b, b_eof) = predecode_head(decoder_b, need_b)?;
             if let Some(m) = meter_b {
                 m.add_frames(&head_b);
@@ -587,10 +518,9 @@ pub(crate) fn prepare_transition(
             };
             let plan = automix::plan_transition(
                 tail_a,
-                rate_a,
                 total_a_frames,
                 &head_b,
-                rate_b,
+                rate,
                 effective_b_total,
                 ch,
                 same_album,
@@ -602,9 +532,8 @@ pub(crate) fn prepare_transition(
             let actual_a_len = fade_end.saturating_sub(prefix_end);
             let mixed = mix_overlap_with_gains(
                 &tail_a[prefix_end * ch..fade_end * ch],
-                rate_a,
                 &head_b,
-                rate_b,
+                rate,
                 plan.b_intro_skip_frames,
                 ch,
                 actual_a_len,
@@ -616,8 +545,8 @@ pub(crate) fn prepare_transition(
             let flip_offset = actual_overlap_frames / 2;
             let b_consumed_total =
                 (plan.b_intro_skip_frames + mixed.consumed_b_frames).min(head_b_frames);
-            let b_offset_at_flip = frames_time(plan.b_intro_skip_frames as u64, rate_b)
-                + frames_time(flip_offset as u64, rate_a);
+            let b_offset_at_flip =
+                frames_time((plan.b_intro_skip_frames + flip_offset) as u64, rate);
             let b_remainder = head_b[b_consumed_total * ch..].to_vec();
 
             Ok(PreparedTransition {
@@ -853,7 +782,7 @@ pub(crate) mod tests {
         let a = sine_stereo(rate, 440.0, 0.4, frames);
         let b = sine_stereo(rate, 731.0, 0.4, frames);
 
-        let mixed = mix_overlap(&a, rate, &b, rate, 0, 2, frames, false);
+        let mixed = mix_overlap(&a, &b, rate, 0, 2, frames, false);
         assert_eq!(mixed.consumed_b_frames, frames);
         assert_eq!(mixed.samples.len(), frames * 2);
 
@@ -953,7 +882,7 @@ pub(crate) mod tests {
         let frames = rate as usize;
         let a = sine_stereo(rate, 440.0, 0.85, frames);
         let b = sine_stereo(rate, 880.0, 0.85, frames);
-        let mixed = mix_overlap_with_gains(&a, rate, &b, rate, 0, 2, frames, false, -10.0, 2.0);
+        let mixed = mix_overlap_with_gains(&a, &b, rate, 0, 2, frames, false, -10.0, 2.0);
         let max_sample = mixed
             .samples
             .iter()
@@ -997,7 +926,7 @@ pub(crate) mod tests {
         let frames = rate as usize * 4;
         let a = sine_stereo(rate, 60.0, 0.5, frames);
         let b = sine_stereo(rate, 1000.0, 0.5, frames);
-        let mixed = mix_overlap(&a, rate, &b, rate, 0, 2, frames, true);
+        let mixed = mix_overlap(&a, &b, rate, 0, 2, frames, true);
         assert_eq!(mixed.samples.len(), frames * 2);
         assert!(mixed.samples.iter().any(|&s| s != 0));
     }

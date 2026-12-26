@@ -592,7 +592,9 @@ fn transitions_section(s: &Lyra, t: Theme) -> El {
     let is_automix = matches!(s.transition_mode, TransitionMode::AutoMix);
     let subtitle = match s.transition_mode {
         TransitionMode::Gapless => "No gap between tracks.",
-        TransitionMode::Crossfade { .. } => "Smooth equal-power blend between consecutive songs.",
+        TransitionMode::Crossfade { .. } => {
+            "Blends each song into the next, unless their sample rates differ."
+        }
         TransitionMode::AutoMix => "Blends songs on the beat, as Apple Music does.",
     };
     let title_el = if is_automix {

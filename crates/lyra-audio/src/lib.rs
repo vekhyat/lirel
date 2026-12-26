@@ -572,8 +572,7 @@ impl Controls {
     }
 
     /// Folds the frames played so far into the earlier audio before the output reopens
-    /// at `(rate, channels)` for the same active track (quality handoff or post-crossfade
-    /// rate switch to Track B's native rate).
+    /// at `(rate, channels)` for the same active track (quality handoff).
     pub(crate) fn next_segment(&self, rate: u32, channels: u8) {
         let mut flipped = self.advance_boundaries(self.submitted.load(Ordering::Acquire));
         let mut last_boundary: Option<(u64, Option<Loudness>)> = None;

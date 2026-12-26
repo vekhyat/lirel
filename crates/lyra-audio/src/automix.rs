@@ -459,17 +459,16 @@ pub fn compatible_tempo(bpm_a: f64, bpm_b: f64) -> Option<f64> {
 #[allow(clippy::too_many_arguments)]
 pub fn plan_transition(
     tail_a: &[i32],
-    rate_a: u32,
     total_a_frames: usize,
     head_b: &[i32],
-    rate_b: u32,
+    rate: u32,
     total_b_frames: Option<usize>,
     channels: usize,
     same_album: bool,
 ) -> AutoMixPlan {
     let tail_frames = tail_a.len().checked_div(channels).unwrap_or(0);
     let head_frames_b = head_b.len().checked_div(channels).unwrap_or(0);
-    if tail_frames == 0 || head_frames_b == 0 || rate_a == 0 || rate_b == 0 || channels == 0 {
+    if tail_frames == 0 || head_frames_b == 0 || rate == 0 || channels == 0 {
         return AutoMixPlan {
             a_fade_start_in_tail: tail_frames,
             overlap_frames_a: 0,
@@ -497,31 +496,25 @@ pub fn plan_transition(
         };
     }
 
-    let outro = analyze_outro(tail_a, rate_a, channels);
-    let intro = analyze_intro(head_b, rate_b, channels);
+    let outro = analyze_outro(tail_a, rate, channels);
+    let intro = analyze_intro(head_b, rate, channels);
 
     let a_active_end = tail_frames.saturating_sub(outro.trailing_silence_frames);
     let b_available_after_skip = head_frames_b.saturating_sub(intro.skip_frames);
-    let b_available_at_a =
-        ((b_available_after_skip as f64) * f64::from(rate_a) / f64::from(rate_b)).floor() as usize;
 
     // Never exceed half of Track A or half of Track B.
     let max_a = (total_a_frames / 2).min(a_active_end);
     let max_b = match total_b_frames {
         Some(total_b) => {
-            let half_b_at_a = ((total_b.saturating_sub(intro.skip_frames) as f64 * 0.5)
-                * f64::from(rate_a)
-                / f64::from(rate_b))
-            .floor() as usize;
-            half_b_at_a.min(b_available_at_a)
+            (total_b.saturating_sub(intro.skip_frames) / 2).min(b_available_after_skip)
         }
-        None => b_available_at_a,
+        None => b_available_after_skip,
     };
     let hard_max_overlap = max_a
         .min(max_b)
-        .min((AUTOMIX_MAX_SECS * f64::from(rate_a)).round() as usize);
+        .min((AUTOMIX_MAX_SECS * f64::from(rate)).round() as usize);
 
-    if hard_max_overlap < (rate_a as usize / 4).max(1) {
+    if hard_max_overlap < (rate as usize / 4).max(1) {
         // Tracks are too short for an AutoMix overlap; stitch cleanly after trimming silence.
         return AutoMixPlan {
             a_fade_start_in_tail: a_active_end,
@@ -537,8 +530,8 @@ pub fn plan_transition(
 
     let active_a_slice = &tail_a[..a_active_end * channels];
     let active_b_slice = &head_b[intro.skip_frames * channels..];
-    let tempo_a = estimate_tempo(active_a_slice, rate_a, channels);
-    let tempo_b = estimate_tempo(active_b_slice, rate_b, channels);
+    let tempo_a = estimate_tempo(active_a_slice, rate, channels);
+    let tempo_b = estimate_tempo(active_b_slice, rate, channels);
 
     let energetic = outro.body_rms_db > QUIET_PASSAGE_DB && intro.body_rms_db > QUIET_PASSAGE_DB;
     let matched_bpm = match (tempo_a, tempo_b) {
@@ -553,12 +546,12 @@ pub fn plan_transition(
     };
 
     let min_overlap_a =
-        ((AUTOMIX_MIN_SECS * f64::from(rate_a)).round() as usize).min(hard_max_overlap);
+        ((AUTOMIX_MIN_SECS * f64::from(rate)).round() as usize).min(hard_max_overlap);
 
     if let (Some(ref_bpm), Some(ta), Some(tb)) = (matched_bpm, tempo_a, tempo_b) {
         // Beat-matched AutoMix: pick an overlap spanning 8 or 16 beats inside 3–10 s,
         // align Track B's downbeat phase with Track A's beat grid, and enable bass-swap.
-        let beat_frames_a = (60.0 / ref_bpm * f64::from(rate_a)).max(1.0);
+        let beat_frames_a = (60.0 / ref_bpm * f64::from(rate)).max(1.0);
         let preferred_secs = {
             let sixteen = 16.0 * 60.0 / ref_bpm;
             let eight = 8.0 * 60.0 / ref_bpm;
@@ -570,15 +563,15 @@ pub fn plan_transition(
                 sixteen.clamp(AUTOMIX_MIN_SECS, AUTOMIX_MAX_SECS)
             }
         };
-        let overlap_frames_a = ((preferred_secs * f64::from(rate_a)).round() as usize)
+        let overlap_frames_a = ((preferred_secs * f64::from(rate)).round() as usize)
             .clamp(min_overlap_a, hard_max_overlap);
 
         let nominal_start = a_active_end.saturating_sub(overlap_frames_a);
         // Align Track A's beat phase at `fade_start + b_phase` with Track B's beat phase.
-        let b_phase_at_a = tb.phase_frames as f64 * f64::from(rate_a) / f64::from(rate_b);
         let period = beat_frames_a;
-        let current_phase =
-            ((nominal_start as f64 + b_phase_at_a) - ta.phase_frames as f64).rem_euclid(period);
+        let current_phase = ((nominal_start as f64 + tb.phase_frames as f64)
+            - ta.phase_frames as f64)
+            .rem_euclid(period);
         let max_start = a_active_end.saturating_sub(overlap_frames_a);
         // Prefer the nearest beat-grid point within [0..=max_start]; since nominal_start == max_start,
         // stepping back by `current_phase` always lands squarely on Track A's beat grid when margin exists.
@@ -609,11 +602,11 @@ pub fn plan_transition(
     // Fallback: energy-matched smooth equal-power crossfade without bass-swap.
     let decay_len = a_active_end.saturating_sub(outro.decay_start_frame);
     let fallback_min = min_overlap_a;
-    let fallback_max = ((6.0 * f64::from(rate_a)).round() as usize).min(hard_max_overlap);
-    let target_overlap = if decay_len >= (rate_a as usize * 2) {
+    let fallback_max = ((6.0 * f64::from(rate)).round() as usize).min(hard_max_overlap);
+    let target_overlap = if decay_len >= (rate as usize * 2) {
         decay_len.clamp(fallback_min, fallback_max.max(fallback_min))
     } else {
-        ((4.0 * f64::from(rate_a)).round() as usize)
+        ((4.0 * f64::from(rate)).round() as usize)
             .clamp(fallback_min, fallback_max.max(fallback_min))
     };
     let overlap_frames_a = target_overlap.min(hard_max_overlap);
@@ -739,7 +732,6 @@ mod tests {
 
         let plan = plan_transition(
             &tail_a,
-            rate,
             rate as usize * 180,
             &head_b,
             rate,
@@ -778,7 +770,6 @@ mod tests {
         let head_b = beat_track(rate, 130.0, 10.0, 0.0, 0.6);
         let plan = plan_transition(
             &tail_a,
-            rate,
             rate as usize * 180,
             &head_b,
             rate,
@@ -795,7 +786,6 @@ mod tests {
         let quiet_b = stereo_tone(rate, 329.6, 0.01, 10.0);
         let quiet_plan = plan_transition(
             &quiet_a,
-            rate,
             rate as usize * 180,
             &quiet_b,
             rate,
@@ -821,7 +811,6 @@ mod tests {
         let head_b = beat_track(rate, 130.0, 10.0, 0.0, 0.6);
         let plan = plan_transition(
             &tail_a,
-            rate,
             rate as usize * 180,
             &head_b,
             rate,
@@ -847,7 +836,6 @@ mod tests {
         let head_b = stereo_tone(rate, 440.0, 0.4, 8.0);
         let plan = plan_transition(
             &tail_a,
-            rate,
             rate as usize * 180,
             &head_b,
             rate,
@@ -867,7 +855,6 @@ mod tests {
         quiet_head_b.extend(stereo_tone(rate, 520.0, 0.012, 6.0));
         let quiet_plan = plan_transition(
             &quiet_tail_a,
-            rate,
             rate as usize * 180,
             &quiet_head_b,
             rate,

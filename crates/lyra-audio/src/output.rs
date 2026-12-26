@@ -265,7 +265,7 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
         target = still_connected(output.clone());
         match fed {
             Fed::End => return result,
-            // A handoff or post-crossfade switch brought another rate or channel count:
+            // A handoff brought another rate or channel count:
             // drain this stream, then open one at the new format.
             Fed::Format {
                 decoder: next,
@@ -346,8 +346,7 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
 enum Fed {
     /// The track ended, or playback stopped.
     End,
-    /// The active track moved to another rate or channel count (quality handoff or
-    /// post-crossfade continuation into Track B's native rate).
+    /// The active track moved to another rate or channel count (quality handoff).
     Format {
         decoder: Decoder,
         carry: Vec<i32>,
