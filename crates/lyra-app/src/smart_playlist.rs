@@ -640,28 +640,20 @@ pub fn default_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("lyra").join(FILE_NAME))
 }
 
-/// Loads smart playlists from the default config path, returning starter presets on first run.
-pub fn load_default() -> Vec<SmartPlaylist> {
-    match default_path() {
-        Some(path) => load_smart_playlists(&path),
-        None => default_smart_playlists(),
-    }
-}
-
-/// Loads smart playlists from `path`. Missing files return [`default_smart_playlists`].
+/// Loads smart playlists from `path`. Missing files return [`default_smart_playlists`]. A file
+/// that exists but can't be read is an error, and must not be saved over.
 ///
 /// Parses entry-by-entry (`Vec<serde_json::Value>`) so a single unknown future rule skips
 /// only that entry instead of erasing all playlists. Corrupt or partially unreadable files
 /// are backed up to `smart-playlists.json.bak` without silently overwriting user data.
-pub fn load_smart_playlists(path: &Path) -> Vec<SmartPlaylist> {
+pub fn load_smart_playlists(path: &Path) -> Result<Vec<SmartPlaylist>, String> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return default_smart_playlists();
+            return Ok(default_smart_playlists());
         }
         Err(err) => {
-            log::warn!("smart playlists: could not read {}: {err}", path.display());
-            return default_smart_playlists();
+            return Err(format!("couldn't read {}: {err}", path.display()));
         }
     };
     let values = match serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) {
@@ -673,7 +665,7 @@ pub fn load_smart_playlists(path: &Path) -> Vec<SmartPlaylist> {
                 path.display(),
                 bak
             );
-            return default_smart_playlists();
+            return Ok(default_smart_playlists());
         }
     };
     let mut recovered = Vec::with_capacity(values.len());
@@ -699,9 +691,9 @@ pub fn load_smart_playlists(path: &Path) -> Vec<SmartPlaylist> {
         );
     }
     if recovered.is_empty() && !values.is_empty() {
-        return default_smart_playlists();
+        return Ok(default_smart_playlists());
     }
-    recovered
+    Ok(recovered)
 }
 
 /// Persists `playlists` atomically to `path` with `0700` parent directory and `O_EXCL` `0600` file.
@@ -1626,7 +1618,7 @@ mod tests {
         let file = dir.join(FILE_NAME);
 
         // Missing file populates starter presets.
-        let defaults = load_smart_playlists(&file);
+        let defaults = load_smart_playlists(&file).unwrap();
         assert_eq!(defaults.len(), 4);
         assert_eq!(defaults[0].id, "smart-recent-30");
         assert_eq!(defaults[1].id, "smart-lossless");
@@ -1652,7 +1644,7 @@ mod tests {
         });
         save_smart_playlists(&file, &custom).unwrap();
 
-        let reloaded = load_smart_playlists(&file);
+        let reloaded = load_smart_playlists(&file).unwrap();
         assert_eq!(reloaded, custom);
 
         let entries: Vec<_> = std::fs::read_dir(&dir)
@@ -1680,7 +1672,7 @@ mod tests {
         // 1. Malformed JSON is backed up to smart-playlists.json.bak and falls back to presets.
         let corrupt = b"{not an array!!!";
         std::fs::write(&file, corrupt).unwrap();
-        let loaded = load_smart_playlists(&file);
+        let loaded = load_smart_playlists(&file).unwrap();
         assert_eq!(loaded.len(), default_smart_playlists().len());
         assert!(
             bak.exists(),
@@ -1712,7 +1704,7 @@ mod tests {
         let raw_partial = serde_json::to_vec_pretty(&partial).unwrap();
         std::fs::write(&file, &raw_partial).unwrap();
 
-        let recovered = load_smart_playlists(&file);
+        let recovered = load_smart_playlists(&file).unwrap();
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].id, "smart-good");
         assert_eq!(recovered[0].name, "Keep Me");

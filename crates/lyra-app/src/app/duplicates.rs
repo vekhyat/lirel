@@ -51,12 +51,15 @@ pub struct DuplicateState {
 /// Creates an Apple Music library playlist with `tracks`, chunking track additions
 /// into batches of at most [`PLAYLIST_TRACK_BATCH`] (`100`) tracks so large playlists
 /// don't fail in a single request. Validates that the returned playlist ID is non-empty.
+///
+/// Apple has no call to delete a playlist, so when a later batch fails the playlist stays, with
+/// the songs saved so far. It is returned with that error.
 pub(super) fn create_library_playlist_chunked(
     be: &crate::backend::Backend,
     name: &str,
     description: Option<&str>,
     tracks: &[Track],
-) -> Result<Playlist, String> {
+) -> Result<(Playlist, Option<String>), String> {
     let first_end = tracks.len().min(PLAYLIST_TRACK_BATCH);
     let mut created = be
         .catalog
@@ -65,15 +68,23 @@ pub(super) fn create_library_playlist_chunked(
     if created.id.trim().is_empty() {
         return Err("missing playlist id".into());
     }
-    if tracks.len() > first_end {
-        for chunk in tracks[first_end..].chunks(PLAYLIST_TRACK_BATCH) {
-            be.catalog
-                .add_playlist_tracks(&created.id, chunk)
-                .map_err(|err| err.to_string())?;
+    let mut saved = first_end;
+    let mut failed = None;
+    for chunk in tracks[first_end..].chunks(PLAYLIST_TRACK_BATCH) {
+        if let Err(err) = be.catalog.add_playlist_tracks(&created.id, chunk) {
+            log::warn!(
+                "saved {saved} of {} songs to a playlist: {err}",
+                tracks.len()
+            );
+            failed = Some(err.to_string());
+            break;
         }
-        created.tracks = tracks.to_vec();
+        saved += chunk.len();
     }
-    Ok(created)
+    if tracks.len() > first_end {
+        created.tracks = tracks[..saved].to_vec();
+    }
+    Ok((created, failed))
 }
 
 impl Lyra {
@@ -419,8 +430,13 @@ impl Lyra {
             },
             move |s, result| {
                 match result {
-                    Ok(created) => {
+                    Ok((created, failed)) => {
+                        let (saved, total) = (created.tracks.len(), kept_tracks.len());
+                        let title = name.clone();
                         s.finish_clean_playlist_created(created, name, description, kept_tracks);
+                        if let Some(err) = failed {
+                            s.show_partly_saved(&title, saved, total, &err);
+                        }
                     }
                     Err(err) => {
                         s.note_session_text(&err);
@@ -546,6 +562,14 @@ impl Lyra {
         self.duplicates = None;
         self.go(Page::Playlist(id));
         self.show_toast(format!("Created \"{title}\""));
+    }
+
+    /// The playlist exists with only its first songs: saving it again would make a second one.
+    pub(super) fn show_partly_saved(&mut self, title: &str, saved: usize, total: usize, err: &str) {
+        self.note_session_text(err);
+        self.show_error_toast(format!(
+            "Saved only {saved} of {total} songs to \u{201c}{title}\u{201d}: {err}"
+        ));
     }
 
     fn reveal_clean_playlist(&mut self, id: &str) {
@@ -708,6 +732,35 @@ mod tests {
                 .as_ref()
                 .is_some_and(|toast| toast.text.contains("Road Trip (Deduplicated)"))
         );
+    }
+
+    #[test]
+    fn a_playlist_saved_in_part_opens_and_says_how_many_songs_it_has() {
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        let mut songs: Vec<Track> = (0..100)
+            .map(|i| {
+                sample_track(
+                    &format!("t{i}"),
+                    &format!("Song {i}"),
+                    "Band",
+                    180_000,
+                    false,
+                )
+            })
+            .collect();
+        songs.push(sample_track("fail-track", "Last", "Band", 180_000, false));
+        s.lib_songs = Load::Ready(songs);
+        s.open_library_duplicates();
+        s.save_deduplicated_playlist();
+
+        let Page::Playlist(id) = &s.page else {
+            panic!("expected the saved playlist, got {:?}", s.page);
+        };
+        assert_eq!(s.playlists[id].ready().unwrap().tracks.len(), 100);
+        let toast = s.toast.as_ref().unwrap();
+        assert_eq!(toast.kind, crate::app::ToastKind::Error);
+        assert!(toast.text.contains("100 of 101 songs"), "{}", toast.text);
     }
 
     #[test]

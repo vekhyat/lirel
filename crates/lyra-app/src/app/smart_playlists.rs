@@ -2,6 +2,7 @@
 //! for Smart Playlists.
 
 use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 
 use lyra_core::Track;
 use rune::TextEdit;
@@ -10,7 +11,7 @@ use super::{Load, Lyra, Page};
 use crate::queue::Start;
 use crate::smart_playlist::{
     EvalContext, MatchMode, RuleField, RuleOp, SmartLimit, SmartPlaylist, SmartRule, SmartSort,
-    save_smart_playlists,
+    default_smart_playlists, load_smart_playlists, save_smart_playlists,
 };
 
 const EVAL_CACHE_CAP: usize = 8;
@@ -241,6 +242,20 @@ fn smart_playlist_uses_favorites(sp: &SmartPlaylist) -> bool {
 
 fn smart_playlist_uses_date_added(sp: &SmartPlaylist) -> bool {
     sp.rules.iter().any(|r| r.field == RuleField::DateAddedDays)
+}
+
+type SavePath = Result<Option<PathBuf>, String>;
+
+/// The smart playlists saved at `path`, and where changes to them go.
+pub(super) fn load(path: Option<PathBuf>) -> (Vec<SmartPlaylist>, SavePath) {
+    match path.as_deref().map(load_smart_playlists) {
+        Some(Ok(playlists)) => (playlists, Ok(path)),
+        Some(Err(err)) => {
+            log::warn!("smart playlists: {err}");
+            (default_smart_playlists(), Err(err))
+        }
+        None => (default_smart_playlists(), Ok(None)),
+    }
 }
 
 impl Lyra {
@@ -746,11 +761,12 @@ impl Lyra {
             move |s, res| {
                 s.export_busy = false;
                 match res {
-                    Ok(created) => {
+                    Ok((created, failed)) => {
                         if created.id.trim().is_empty() {
                             s.show_error_toast("Could not export playlist: missing playlist id.");
                             return true;
                         }
+                        let saved = created.tracks.len();
                         s.playlists
                             .insert(created.id.clone(), Load::Ready(created.clone()));
                         s.session_playlists.retain(|p| p.id != created.id);
@@ -764,6 +780,10 @@ impl Lyra {
                         s.startup.force_refresh = true;
                         s.load_library_playlists();
                         s.startup.force_refresh = false;
+                        if let Some(err) = failed {
+                            s.show_partly_saved(&title, saved, count, &err);
+                            return true;
+                        }
                         let noun = if count == 1 { "song" } else { "songs" };
                         s.show_toast(format!(
                             "Saved \u{201c}{title}\u{201d} ({count} {noun}) to Apple Music"
@@ -815,10 +835,10 @@ impl Lyra {
     }
 
     fn persist_smart_playlists(&self) -> Result<(), String> {
-        if let Some(path) = &self.smart_playlist_path {
-            save_smart_playlists(path, &self.smart_playlists)
-        } else {
-            Ok(())
+        match &self.smart_playlist_path {
+            Ok(Some(path)) => save_smart_playlists(path, &self.smart_playlists),
+            Ok(None) => Ok(()),
+            Err(err) => Err(err.clone()),
         }
     }
 }
@@ -828,6 +848,19 @@ mod tests {
     use super::*;
     use crate::app::Saved;
     use crate::backend::Backend;
+
+    /// A link to itself can't be read by anyone, root included, but a rename still replaces it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("smart-playlists.json");
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        (app.smart_playlists, app.smart_playlist_path) = load(Some(path.clone()));
+        assert!(app.persist_smart_playlists().is_err());
+        assert!(path.is_symlink());
+    }
 
     #[test]
     fn crud_playback_and_export_work_end_to_end() {
@@ -984,7 +1017,7 @@ mod tests {
         app.defer_spawns = false;
         let dir = tempfile::tempdir().unwrap();
         // Point smart_playlist_path to a directory path so rename/save fails.
-        app.smart_playlist_path = Some(dir.path().to_path_buf());
+        app.smart_playlist_path = Ok(Some(dir.path().to_path_buf()));
         app.open_new_smart_playlist_editor();
         {
             let ed = app.smart_playlist_editor.as_mut().unwrap();

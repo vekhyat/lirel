@@ -131,6 +131,22 @@ assert_drm_payload "$prefix_src/lib/lyra"
 assert_desktop "$prefix_src/share" "\"$prefix_src/bin/lyra-desktop\""
 run_helper "$prefix_src/lib/lyra/fetch-fairplay-libs.sh" "install"
 
+echo "==> a failed update leaves the installed version alone"
+broken="$WORK/broken"
+cp -a "$payload" "$broken"
+printf 'broken update\n' > "$broken/lyra"
+rm "$broken/android-stubs/libdl.so"
+cp -a "$prefix_src" "$WORK/prefix-before"
+if bash "$REPO/scripts/install-lyra.sh" --prefix "$prefix_src" --src "$broken" 2>/dev/null; then
+    fail "an update without its stubs was accepted"
+fi
+diff -r "$WORK/prefix-before" "$prefix_src" || fail "a failed update changed the install"
+
+echo "==> an update drops files of the old version"
+touch "$prefix_src/lib/lyra/old-file"
+bash "$REPO/scripts/install-lyra.sh" --prefix "$prefix_src" --src "$payload" >/dev/null
+diff -r "$WORK/prefix-before" "$prefix_src" || fail "an update left old files behind"
+
 echo "==> package tarball and AppImage from fake payload"
 out="$WORK/dist"
 # Reuse already-verified AppImage tools when present. Copy only; do not write the user cache.

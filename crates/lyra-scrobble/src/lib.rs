@@ -87,7 +87,8 @@ struct Inner {
     /// Always acquire `session` before `runtime` whenever both locks are needed.
     session: Mutex<SessionState>,
     client: Client,
-    queue_path: PathBuf,
+    /// `None` leaves a queue file that couldn't be read alone.
+    queue_path: Option<PathBuf>,
     clock: Arc<dyn Clock>,
     runtime: Mutex<Runtime>,
     /// Serialises [`Scrobbler::flush`] so two workers cannot submit the same batch.
@@ -174,11 +175,11 @@ impl Scrobbler {
                 config: cfg,
                 session: Mutex::new(SessionState { key, generation }),
                 client,
-                queue_path: opts.queue_path,
+                queue_path: queue.is_some().then_some(opts.queue_path),
                 clock: opts.clock,
                 runtime: Mutex::new(Runtime {
                     play: Default::default(),
-                    queue,
+                    queue: queue.unwrap_or_default(),
                     session_invalid: false,
                     permanent_error: None,
                     now_playing_key: None,
@@ -358,7 +359,9 @@ impl Scrobbler {
     }
 
     fn save_queue(&self, queue: &QueueFile) {
-        if let Err(err) = queue::save(&self.inner.queue_path, queue) {
+        if let Some(path) = &self.inner.queue_path
+            && let Err(err) = queue::save(path, queue)
+        {
             log::warn!("scrobble queue save failed: {err}");
         }
     }

@@ -90,6 +90,7 @@ if [[ "$PREFIX" == "$HOME/.local" && ${XDG_DATA_HOME:-} == /* ]]; then
 fi
 
 LIB_DIR="$PREFIX/lib/lyra"
+STAGE_DIR="$PREFIX/lib/.lyra-install"
 BIN_DIR="$PREFIX/bin"
 APPS_DIR="$DATA_DIR/applications"
 ICON_THEME_DIR="$DATA_DIR/icons/hicolor"
@@ -189,7 +190,7 @@ render_png() {
 # Copy the three project-built stubs next to fetch-fairplay-libs.sh. Prefer the
 # payload (build output or tarball), then a tarball staged beside install.sh,
 # then the source tree's android/stubs/out.
-install_android_stubs() {
+stage_android_stubs() {
     local src="" stub
     if [ -d "$PAYLOAD_DIR/android-stubs" ]; then
         src="$PAYLOAD_DIR/android-stubs"
@@ -202,10 +203,10 @@ install_android_stubs() {
         echo "note: Android stubs not found; lossless setup will need a C compiler." >&2
         return 0
     fi
-    mkdir -p "$LIB_DIR/android-stubs"
+    mkdir -p "$STAGE_DIR/android-stubs"
     for stub in libandroid.so libOpenSLES.so libdl.so; do
         [ -f "$src/$stub" ] || die "missing project-built stub: $src/$stub"
-        install -m 644 "$src/$stub" "$LIB_DIR/android-stubs/$stub"
+        install -m 644 "$src/$stub" "$STAGE_DIR/android-stubs/$stub"
     done
 }
 
@@ -253,36 +254,55 @@ echo "Installing Lyra into $PREFIX ..."
 
 mkdir -p "$LIB_DIR" "$BIN_DIR" "$APPS_DIR" "$ICON_THEME_DIR/scalable/apps"
 
-# Refresh $LIB_DIR cleanly so stale files from an older version do not linger.
-rm -rf -- "$LIB_DIR"
-mkdir -p -- "$LIB_DIR"
+# Copy everything beside the installed version first. A missing file or a full
+# disk then stops here and leaves that version as it was.
+rm -rf -- "$STAGE_DIR"
+trap 'rm -rf -- "$STAGE_DIR"' EXIT
+mkdir -p -- "$STAGE_DIR"
 
 for item in lyra libhybris-core.so NOTICE.libhybris; do
-    cp -a "$PAYLOAD_DIR/$item" "$LIB_DIR/"
+    cp -a "$PAYLOAD_DIR/$item" "$STAGE_DIR/"
 done
 if [ -f "$PAYLOAD_DIR/lyra-cli" ]; then
-    cp -a "$PAYLOAD_DIR/lyra-cli" "$LIB_DIR/"
-    chmod +x "$LIB_DIR/lyra-cli"
+    cp -a "$PAYLOAD_DIR/lyra-cli" "$STAGE_DIR/"
+    chmod +x "$STAGE_DIR/lyra-cli"
 fi
 if [ -d "$PAYLOAD_DIR/hybris-linker" ]; then
-    cp -a "$PAYLOAD_DIR/hybris-linker" "$LIB_DIR/"
+    cp -a "$PAYLOAD_DIR/hybris-linker" "$STAGE_DIR/"
 fi
 if [ -f "$FETCH_SCRIPT" ]; then
-    install -m 755 "$FETCH_SCRIPT" "$LIB_DIR/fetch-fairplay-libs.sh"
+    install -m 755 "$FETCH_SCRIPT" "$STAGE_DIR/fetch-fairplay-libs.sh"
 fi
 # Beside the helper. fetch-fairplay-libs.sh uses ./android-stubs when it is not
 # running from a source tree, so lossless setup does not need a compiler.
-install_android_stubs
+stage_android_stubs
 if [ -f "$FAIRPLAY_LOCK" ]; then
-    install -m 644 "$FAIRPLAY_LOCK" "$LIB_DIR/fairplay-libs.lock"
+    install -m 644 "$FAIRPLAY_LOCK" "$STAGE_DIR/fairplay-libs.lock"
 fi
 if [ -f "$LICENSE_FILE" ]; then
-    install -m 644 "$LICENSE_FILE" "$LIB_DIR/LICENSE"
+    install -m 644 "$LICENSE_FILE" "$STAGE_DIR/LICENSE"
 fi
 if [ -f "$NOTICES_FILE" ]; then
-    install -m 644 "$NOTICES_FILE" "$LIB_DIR/THIRD_PARTY_NOTICES.md"
+    install -m 644 "$NOTICES_FILE" "$STAGE_DIR/THIRD_PARTY_NOTICES.md"
 fi
-chmod +x "$LIB_DIR/lyra"
+chmod +x "$STAGE_DIR/lyra"
+
+# Rename the files into $LIB_DIR one by one instead of swapping the folder: a
+# running Lyra finds its helpers through this folder's path. Then drop what an
+# older version left behind.
+keep=()
+for staged in "$STAGE_DIR"/*; do
+    installed="$LIB_DIR/${staged##*/}"
+    [ ! -d "$installed" ] || rm -rf -- "$installed"
+    mv -f -- "$staged" "$installed"
+    keep+=("${staged##*/}")
+done
+for installed in "$LIB_DIR"/*; do
+    case " ${keep[*]} " in
+        *" ${installed##*/} "*) ;;
+        *) rm -rf -- "$installed" ;;
+    esac
+done
 
 # Launcher symlinks: Linux resolves /proc/self/exe into $LIB_DIR so sibling
 # dependencies such as libhybris-core.so resolve automatically. `lyra` typed in a

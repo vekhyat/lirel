@@ -316,7 +316,8 @@ pub struct Lyra {
     /// Most recently deleted Smart Playlist `(original_index, playlist)` for Undo support.
     pub last_deleted_smart_playlist: Option<(usize, crate::smart_playlist::SmartPlaylist)>,
     pub(crate) smart_playlist_cache: RefCell<smart_playlists::SmartPlaylistEvalCache>,
-    smart_playlist_path: Option<std::path::PathBuf>,
+    /// Where smart playlists are saved, or why the file there must not be saved over.
+    smart_playlist_path: Result<Option<std::path::PathBuf>, String>,
     smart_playlist_seq: u64,
     pub recent: Load<Vec<Item>>,
     pub radio: Load<RadioHome>,
@@ -570,12 +571,9 @@ impl Lyra {
             crate::play_stats::PlayStats::load_default()
         };
         let (smart_playlists, smart_playlist_path) = if be.mock || rune::is_headless() {
-            (crate::smart_playlist::default_smart_playlists(), None)
+            (crate::smart_playlist::default_smart_playlists(), Ok(None))
         } else {
-            (
-                crate::smart_playlist::load_default(),
-                crate::smart_playlist::default_path(),
-            )
+            smart_playlists::load(crate::smart_playlist::default_path())
         };
         let transition_mode = saved.transition_mode.normalized();
         let loudness_norm = saved.loudness_norm.normalized();

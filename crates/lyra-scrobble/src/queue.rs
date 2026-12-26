@@ -19,7 +19,8 @@ pub(crate) const BATCH: usize = 50;
 /// Last.fm ignores scrobbles older than two weeks.
 pub(crate) const MAX_AGE_SECS: u64 = 14 * 24 * 60 * 60;
 
-const QUEUE_CAP: usize = 500;
+/// Two weeks of listening around the clock is about this many songs.
+const QUEUE_CAP: usize = 5_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct QueuedScrobble {
@@ -102,6 +103,7 @@ pub(crate) fn push(queue: &mut QueueFile, item: QueuedScrobble) -> bool {
     if queue.scrobbles.len() > QUEUE_CAP {
         let overflow = queue.scrobbles.len() - QUEUE_CAP;
         queue.scrobbles.drain(..overflow);
+        log::warn!("scrobble queue is full, dropped the oldest of {QUEUE_CAP} plays");
     }
     true
 }
@@ -174,17 +176,20 @@ fn create_private_temp(dir: &Path) -> std::io::Result<(PathBuf, File)> {
     ))
 }
 
-pub(crate) fn load(path: &Path) -> QueueFile {
+/// `None` when the file exists but can't be read. It must not be saved over then.
+pub(crate) fn load(path: &Path) -> Option<QueueFile> {
     tighten_private_file(path);
     let data = match std::fs::read(path) {
         Ok(data) => data,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return QueueFile::default(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Some(QueueFile::default());
+        }
         Err(err) => {
-            log::warn!("scrobble queue unreadable, starting empty: {err}");
-            return QueueFile::default();
+            log::warn!("scrobble queue unreadable, so plays aren't saved: {err}");
+            return None;
         }
     };
-    match serde_json::from_slice::<QueueFile>(&data) {
+    let queue = match serde_json::from_slice::<QueueFile>(&data) {
         Ok(mut queue) => {
             for item in &mut queue.scrobbles {
                 item.ensure_key();
@@ -205,7 +210,8 @@ pub(crate) fn load(path: &Path) -> QueueFile {
             }
             QueueFile::default()
         }
-    }
+    };
+    Some(queue)
 }
 
 fn dedupe_in_place(queue: &mut QueueFile) {
@@ -316,7 +322,7 @@ mod tests {
         // Simulate looser existing permissions and verify load + save tighten them.
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let reloaded = load(&path);
+        let reloaded = load(&path).unwrap();
         assert_eq!(reloaded.scrobbles.len(), 1);
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,

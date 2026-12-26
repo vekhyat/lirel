@@ -1,25 +1,28 @@
 # Lyra Security Audit & Hardening Report
 
-**Scope:** Full workspace security review and hardening pass (all 10 Rust workspace crates, C/assembly FFI shims, `libhybris` 16 KiB-page patch, packaging/install/fetch shell scripts, and desktop/CLI/IPC integrations).
+**Scope:** Full workspace security review and hardening pass (the 10 Rust workspace crates Lyra had on Linux, C/assembly FFI shims, `libhybris` 16 KiB-page patch, packaging/install/fetch shell scripts, and desktop/CLI/IPC integrations).
+
+The Windows port came after this audit. Its `unsafe` code is listed in section 4.3 but was not reviewed here.
 
 ---
 
 ## 1. Executive Summary
 
-Lyra is a native Linux desktop client for Apple Music written in Rust (`edition = 2024`, MSRV `1.99`). Its architecture isolates unsafe FFI into `lyra-fairplay` and minimal Unix terminal/signal syscalls into `crates/lyra-cli/src/term.rs`, while all other library crates enforce `#![forbid(unsafe_code)]` and the desktop binary crate (`lyra-app`) contains zero `unsafe` code:
+Lyra is a native desktop client for Apple Music written in Rust (`edition = 2024`, MSRV `1.99`). Its architecture isolates unsafe FFI into `lyra-fairplay` and minimal Unix terminal/signal syscalls into `crates/lyra-cli/src/term.rs`, while on Linux all other library crates enforce `#![forbid(unsafe_code)]` and the desktop binary crate (`lyra-app`) contains zero `unsafe` code. Windows needs more of it (section 4.3):
 
 | Crate | `unsafe` Posture | Security-Relevant Surfaces |
 | --- | --- | --- |
 | `lyra-core` | `#![forbid(unsafe_code)]` | `Credentials` / `DrmAccount` types (redacted `Debug`) |
-| `lyra-audio` | `#![forbid(unsafe_code)]` (test-only `GlobalAlloc` in `tests/hot_paths.rs`) | PipeWire output, ALAC/AAC/EC-3 decode, EQ, HRTF |
+| `lyra-audio` | `#![forbid(unsafe_code)]` on Unix; on Windows, `unsafe` in `devices_windows.rs` and `output/windows.rs` (test-only `GlobalAlloc` in `tests/hot_paths.rs`) | PipeWire output, ALAC/AAC/EC-3 decode, EQ, HRTF |
 | `lyra-stream` | `#![forbid(unsafe_code)]` | HTTPS-only HLS/fMP4/CBCS streaming, encrypted media cache, pinned downloads |
 | `lyra-player` | `#![forbid(unsafe_code)]` | Playback orchestration, FairPlay decryptor wiring |
 | `lyra-apple` | `#![forbid(unsafe_code)]` | `amp-api` HTTPS client, developer JWT scraping/cache, listening history spool |
 | `lyra-mpris` | `#![forbid(unsafe_code)]` | Session D-Bus `org.mpris.MediaPlayer2.lyra` + `org.lyra.Control` interfaces |
 | `lyra-scrobble` | `#![forbid(unsafe_code)]` | HTTPS-only Last.fm API 2.0 client (`max_redirects(0)`) & offline scrobble queue |
-| `lyra-app` | Zero `unsafe` blocks | Credential fallback store, prefs, Discord IPC, self-updater, external URL opener, FairPlay setup, notifications, tray, keep-awake |
+| `lyra-app` | Zero `unsafe` blocks on Linux; one on Windows, in `discord.rs` | Credential fallback store, prefs, Discord IPC, self-updater, external URL opener, FairPlay setup, notifications, tray, keep-awake |
 | `lyra-cli` | Isolated to `src/term.rs` (Unix `termios`/`ioctl`/`poll`/`read`/`sigaction`); all other modules safe Rust | Session D-Bus client (`org.mpris.MediaPlayer2.lyra` / `org.lyra.Control`), terminal raw-mode & `SIGTERM` cleanup, ANSI/control-char output sanitization, saved credential reader |
 | `lyra-fairplay` | `#![warn(clippy::undocumented_unsafe_blocks)]` + C (`guard.c`) + AArch64 asm (`sret_aarch64.S`) | `libhybris` Android `.so` loader (incl. experimental 16 KiB-page ARM64 patch), C++ ABI bridge, Apple ID/2FA sign-in, `getaddrinfo` hook, session storage |
+| `lyra-bionic` | Windows only; `unsafe` in every module except `lib.rs` | Loads and runs Apple's Android x86-64 libraries on Windows |
 
 This audit identified and remediated **13 concrete security findings** across archive extraction, download redirect validation, Discord IPC peer verification, shell installer/fetcher scripts, filesystem permissions, DNS response validation, C/FFI defensive bounds & null checks, credential memory hygiene, and Last.fm HTTPS/redirect hardening, while documenting **5 architectural trust boundaries** and **4 verified-safe subsystems**.
 
@@ -71,7 +74,7 @@ This audit identified and remediated **13 concrete security findings** across ar
 
 ## 4. `unsafe` & C/Assembly FFI Surface Inventory
 
-All production `unsafe` code in the workspace is confined to `crates/lyra-fairplay/` (compiled with `#![warn(clippy::undocumented_unsafe_blocks)]`), `crates/lyra-cli/src/term.rs` (Unix terminal raw-mode and signal restoration), two small C files (`guard.c`, `stub.c`), and one AArch64 assembly trampoline (`sret_aarch64.S`). One test-only `unsafe impl GlobalAlloc` exists in `crates/lyra-audio/tests/hot_paths.rs` for allocation counting during tests.
+All production `unsafe` code in the Linux build is confined to `crates/lyra-fairplay/` (compiled with `#![warn(clippy::undocumented_unsafe_blocks)]`), `crates/lyra-cli/src/term.rs` (Unix terminal raw-mode and signal restoration), two small C files (`guard.c`, `stub.c`), and one AArch64 assembly trampoline (`sret_aarch64.S`). One test-only `unsafe impl GlobalAlloc` exists in `crates/lyra-audio/tests/hot_paths.rs` for allocation counting during tests.
 
 ### 4.1 Rust `unsafe` Inventory (`crates/lyra-fairplay/src/` & `crates/lyra-cli/src/term.rs`)
 
@@ -96,6 +99,17 @@ All production `unsafe` code in the workspace is confined to `crates/lyra-fairpl
 | `crates/lyra-fairplay/src/android/sret_aarch64.S` | 48 | Minimal AAPCS64 indirect-result (`sret`) trampolines (`lyra_sret_call5`, `lyra_sret_call9`) that place the hidden return-slot pointer in `x8` before branching to Android arm64 C++ methods returning non-trivial types by value (`std::shared_ptr`, `std::string`). Declares `.section .note.GNU-stack,"",%progbits` so the binary keeps a non-executable stack. |
 | `android/aarch64/libhybris-16k-pages.patch` | 319 | Experimental patch against `libhybris` `hybris/common/q/` enabling 4 KiB-aligned Android arm64 `.so`s to load on 16 KiB-page Linux kernels (`getauxval(AT_PAGESZ)` + anonymous `pread64` compat loader). Carries the W+X boundary-page and partial-`RELRO` caveat documented in **SEC-021**. |
 | `android/stubs/stub.c` | 6 | Single dummy symbol (`char lyra_android_stub;`) linked into empty `libandroid.so`, `libOpenSLES.so`, and `libdl.so` (with `libdl.map` version script). Zero logic, zero attack surface. |
+
+### 4.3 Windows `unsafe` Code (not part of this audit)
+
+| Files | Purpose |
+| --- | --- |
+| `crates/lyra-bionic/src/{elf,event,fs,hooks,mem,net,sys,thread}.rs` | ELF loader and Linux system calls for Apple's Android libraries |
+| `crates/lyra-fairplay/src/android/loader_windows.rs` | Loads those libraries through `lyra-bionic` |
+| `crates/lyra-audio/src/devices_windows.rs`, `crates/lyra-audio/src/output/windows.rs` | Windows audio devices and output |
+| `crates/lyra-app/src/discord.rs` | Checks who owns the Discord pipe |
+
+To list every file with `unsafe` code, run `grep -rlE '\bunsafe\b *(\{|fn|impl|extern)' crates --include='*.rs'`.
 
 ---
 

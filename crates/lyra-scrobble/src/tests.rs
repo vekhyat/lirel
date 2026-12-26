@@ -937,7 +937,7 @@ fn seed(scrobbler: &Scrobbler, n: usize) {
             ),
         );
     }
-    queue::save(&scrobbler.inner.queue_path, &runtime.queue).unwrap();
+    queue::save(scrobbler.inner.queue_path.as_ref().unwrap(), &runtime.queue).unwrap();
 }
 
 #[test]
@@ -1099,6 +1099,27 @@ fn with_queue_path_uses_custom_queue_file() {
     let scrobbler = Scrobbler::with_queue_path(config(), Some(SESSION.into()), path.clone());
     assert!(scrobbler.is_signed_in());
     assert_eq!(scrobbler.queued_count(), 0);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A link to itself can't be read by anyone, root included, but a rename still replaces it.
+#[cfg(unix)]
+#[test]
+fn a_queue_file_that_cannot_be_read_is_not_replaced() {
+    let path = temp_queue("unreadable");
+    std::os::unix::fs::symlink(&path, &path).unwrap();
+    let scrobbler = Scrobbler::with_queue_path(config(), None, path.clone());
+    let play = QueuedScrobble::new(
+        "A".into(),
+        "T".into(),
+        String::new(),
+        1_700_000_000,
+        180,
+        None,
+    );
+    scrobbler.enqueue(&mut lock(&scrobbler.inner.runtime), play);
+    assert_eq!(scrobbler.queued_count(), 1);
+    assert!(path.is_symlink());
     let _ = std::fs::remove_file(&path);
 }
 

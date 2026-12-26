@@ -967,6 +967,8 @@ impl HiddenDuplicates {
         if let Some(dir) = path.parent() {
             tighten_existing_private(dir, &path);
         }
+        // A file that exists but can't be read is left alone.
+        let mut readable = true;
         let mut store = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<HiddenDuplicatesStore>(&bytes) {
                 Ok(loaded) => loaded,
@@ -982,13 +984,17 @@ impl HiddenDuplicates {
             },
             Err(err) if err.kind() == io::ErrorKind::NotFound => HiddenDuplicatesStore::default(),
             Err(err) => {
-                log::warn!("duplicates: could not read {}: {err}", path.display());
+                log::warn!(
+                    "duplicates: could not read {}, so changes aren't saved: {err}",
+                    path.display()
+                );
+                readable = false;
                 HiddenDuplicatesStore::default()
             }
         };
         store.version = HIDDEN_STORE_VERSION;
         Self {
-            path: Some(path),
+            path: readable.then_some(path),
             store,
             stashed: Vec::new(),
         }
@@ -1462,6 +1468,17 @@ mod tests {
 
         let reloaded_again = HiddenDuplicates::load_from(dir.join(HIDDEN_FILE_NAME));
         assert!(reloaded_again.is_empty());
+    }
+
+    /// A link to itself can't be read by anyone, root included, but a rename still replaces it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HIDDEN_FILE_NAME);
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        HiddenDuplicates::load_from(path.clone()).save().unwrap();
+        assert!(path.is_symlink());
     }
 
     #[test]

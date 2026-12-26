@@ -340,6 +340,8 @@ impl PlayStats {
         }
         let mut dirty = false;
         let mut corrupt = false;
+        // A file that exists but can't be read is left alone.
+        let mut readable = true;
         let mut store = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<PlayStatsStore>(&bytes) {
                 Ok(loaded) => loaded,
@@ -359,7 +361,11 @@ impl PlayStats {
                 PlayStatsStore::default()
             }
             Err(err) => {
-                log::warn!("play_stats: could not read {}: {err}", path.display());
+                log::warn!(
+                    "play_stats: could not read {}, so changes aren't saved: {err}",
+                    path.display()
+                );
+                readable = false;
                 PlayStatsStore::default()
             }
         };
@@ -371,7 +377,7 @@ impl PlayStats {
             }
         }
         Self {
-            path: Some(path),
+            path: readable.then_some(path),
             store,
             dirty,
             revision: 0,
@@ -654,6 +660,19 @@ mod tests {
     use lyra_core::play::PlayTracker;
 
     use super::*;
+
+    /// A link to itself can't be read by anyone, root included, but a rename still replaces it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("play-stats.json");
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        let mut stats = PlayStats::load_from_at(path.clone(), 2_000_000_000);
+        stats.record_play(&sample_track("1", "Song", "Band"), 2_000_000_000);
+        stats.flush();
+        assert!(path.is_symlink());
+    }
 
     fn sample_track(id: &str, title: &str, artist: &str) -> Track {
         Track {

@@ -66,6 +66,9 @@ fn main() {
     let extra = rune::extra_args();
     let mock =
         extra.iter().any(|a| a == "--mock") || (headless && !extra.iter().any(|a| a == "--real"));
+    if !headless && !mock && !rune::single_instance(&instance_id()) {
+        return;
+    }
     let saved = if headless {
         app::Saved::default()
     } else {
@@ -201,6 +204,16 @@ fn main() {
     if code != 0 {
         std::process::exit(code);
     }
+}
+
+/// Lyra writes its settings and history as whole files, so only one process may own a settings
+/// folder. A second launch brings the first one's window forward. A copy with its own
+/// `XDG_CONFIG_HOME` is separate.
+fn instance_id() -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    dirs::config_dir().hash(&mut hasher);
+    format!("{}-{:016x}", lyra_core::DESKTOP_ID, hasher.finish())
 }
 
 fn setup(s: &mut Lyra, waker: rune::Waker) {

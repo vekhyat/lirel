@@ -156,6 +156,8 @@ impl Lyra {
                 if let Err(err) = result {
                     log::warn!("could not add to playlist: {err}");
                     s.revert_added(&id, &added, before);
+                    s.note_session_text(&err);
+                    s.show_error_toast(format!("Could not add to playlist: {err}"));
                 }
                 true
             },
@@ -236,6 +238,8 @@ impl Lyra {
                 tracks: playlist.tracks,
             });
         }
+        self.note_session_text(err);
+        self.show_error_toast(format!("Could not create playlist: {err}"));
     }
 
     fn forget_playlist(&mut self, id: &str) {
@@ -449,6 +453,8 @@ mod tests {
         let editor = lyra.new_playlist.as_ref().expect("the sheet comes back");
         assert_eq!(editor.name.text, "fail-create");
         assert_eq!(editor.tracks.len(), 1);
+        let toast = lyra.toast.as_ref().expect("a failed create says so");
+        assert!(toast.text.starts_with("Could not create playlist"));
     }
 
     #[test]
@@ -484,10 +490,13 @@ mod tests {
         );
         lyra.add_tracks_to_playlist("pl-fav", vec![song("99")]);
 
+        lyra.toast = None;
         lyra.add_tracks_to_playlist("pl-0", vec![song("fail-track")]);
         let tracks = &lyra.playlists["pl-0"].ready().unwrap().tracks;
         assert_eq!(tracks.len(), before + 1);
         assert!(tracks.iter().all(|track| track.id != "fail-track"));
+        let toast = lyra.toast.as_ref().expect("a failed add says so");
+        assert!(toast.text.starts_with("Could not add to playlist"));
     }
 
     #[test]
