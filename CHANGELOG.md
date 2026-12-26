@@ -35,6 +35,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Turning Offline Mode on stops a running download. It used to go on using the network.
 - Trying an interrupted playlist download again no longer downloads finished songs a second time after the playlist was changed.
 - Messages about playback and downloads no longer begin with "engine:".
+- After you change the quality, Dolby Atmos or Spatial Audio while paused, the next song follows without a gap again, and crossfade and AutoMix work.
 
 ## [0.7.2] - 2026-12-27
 

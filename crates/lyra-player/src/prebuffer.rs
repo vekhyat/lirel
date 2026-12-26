@@ -195,9 +195,8 @@ impl Prebuffer {
             return false;
         }
         // Check first if there is even a next track pending for this generation.
-        let desired = lock(&self.live).renditions.desired;
-        let next = next_to_buffer(&lock(&self.resolver.resolved), desired, *attempted);
-        let Some((generation, id, track)) = next else {
+        let next = next_to_buffer(&lock(&self.resolver.resolved), *attempted);
+        let Some((generation, id, desired, track)) = next else {
             return false;
         };
         // Warm Apple's AutoMix analysis as soon as we know both track IDs (minutes before the
@@ -267,9 +266,9 @@ impl Prebuffer {
                 return None;
             }
         }
-        let desired = lock(&self.live).renditions.desired;
-        let (generation, id, track, next_meta, next_dur_ms, head_ready) = {
+        let (generation, id, desired, track, next_meta, next_dur_ms, head_ready) = {
             let cache = lock(&self.resolver.resolved);
+            let desired = cache.desired;
             let generation = cache.generation;
             if *failed_promote == Some(generation) {
                 return None;
@@ -294,7 +293,7 @@ impl Prebuffer {
                 .head
                 .as_ref()
                 .is_some_and(|h| h.id == id && h.desired == desired && h.init_ready());
-            (generation, id, track, meta, dur_ms, head_ready)
+            (generation, id, desired, track, meta, dur_ms, head_ready)
         };
 
         let settle = if self.remaining.is_zero() {
@@ -726,13 +725,12 @@ pub(crate) struct PromotedOpened {
 /// A late resolution remains eligible. Mark only a resolved queue entry as attempted.
 pub(super) fn next_to_buffer(
     cache: &Prefetched,
-    desired: PlaybackPref,
     attempted: Option<u64>,
-) -> Option<(u64, String, Track)> {
+) -> Option<(u64, String, PlaybackPref, Track)> {
     if attempted == Some(cache.generation) || cache.head.is_some() {
         return None;
     }
     let id = cache.next.as_ref()?;
-    let track = cache.tracks.get(&(id.clone(), desired))?;
-    Some((cache.generation, id.clone(), track.clone()))
+    let track = cache.tracks.get(&(id.clone(), cache.desired))?;
+    Some((cache.generation, id.clone(), cache.desired, track.clone()))
 }

@@ -758,6 +758,9 @@ struct Prefetched {
     generation: u64,
     /// The settings the newest prefetch was made with.
     request: PlaybackPref,
+    /// What `request` came down to for the output. The song playing may still have been opened
+    /// with other settings.
+    desired: PlaybackPref,
     tracks: HashMap<(String, PlaybackPref), StreamTrack>,
     /// The track the newest prefetch said plays next.
     next: Option<String>,
@@ -2400,6 +2403,7 @@ impl NativePlayback {
             if cache.generation != claim {
                 return Ok(());
             }
+            cache.desired = pref;
             cache.next = ids.first().cloned();
             cache.next_meta = next_meta;
             cache
@@ -2425,7 +2429,11 @@ impl NativePlayback {
                 let stale = {
                     let st = lock(&c.bridge.state);
                     st.queued_id.as_ref().is_some_and(|qid| {
-                        next_id.as_ref() != Some(qid) || lock(&c.live).renditions.desired != pref
+                        next_id.as_ref() != Some(qid)
+                            || st
+                                .pending_live
+                                .back()
+                                .is_some_and(|queued| queued.renditions.desired != pref)
                     })
                 };
                 if stale {
@@ -3553,15 +3561,16 @@ mod tests {
     #[test]
     fn prebuffer_waits_for_resolution_and_rearms_on_queue_change() {
         let mut cache = Prefetched {
+            desired: HIGH_PREF,
             next: Some("a".into()),
             ..Default::default()
         };
-        let next = |c: &Prefetched, g| prebuffer::next_to_buffer(c, HIGH_PREF, g);
+        let next = prebuffer::next_to_buffer;
         assert!(next(&cache, None).is_none());
         cache
             .tracks
             .insert(("a".into(), HIGH_PREF), resolved_track());
-        let (generation, id, _) = next(&cache, None).unwrap();
+        let (generation, id, ..) = next(&cache, None).unwrap();
         assert_eq!(id, "a");
         assert!(next(&cache, Some(generation)).is_none());
         cache.generation += 1;
@@ -3588,6 +3597,7 @@ mod tests {
         let mut decoder = Decoder::open(fixture_m4a()).unwrap();
         let resolver = playback().resolver();
         *lock(&resolver.resolved) = Prefetched {
+            desired: HIGH_PREF,
             next: Some(next.song.id.clone()),
             tracks: [((next.song.id.clone(), HIGH_PREF), next)].into(),
             ..Default::default()
@@ -3623,6 +3633,39 @@ mod tests {
         assert_eq!(&bytes[4..], b"ftyp");
         task.prepare_next(&mut attempted);
         assert!(lock(&task.resolver.resolved).head.is_none());
+    }
+
+    #[test]
+    fn a_quality_change_while_paused_still_prepares_the_next_song() {
+        let pb = playback();
+        let mut decoder = Decoder::open(fixture_m4a()).unwrap();
+        // The song playing was opened in AAC and stays so while it is paused.
+        let task = Prebuffer {
+            resolver: pb.resolver(),
+            fairplay: None,
+            live: Arc::new(Mutex::new(Live {
+                want: Want::Aac,
+                quality: StreamQuality::default(),
+                renditions: Renditions::new(HIGH_PREF, Want::Aac, resolved_track()),
+                download: None,
+            })),
+            decoded: decoder.handoff(),
+            cancels: Arc::default(),
+            remaining: Duration::from_millis(1),
+            offset: Duration::ZERO,
+            duration: Duration::from_millis(1),
+            current_meta: TrackMeta::default(),
+            settings: Arc::default(),
+            loudness_cache: Arc::default(),
+            loudness_saver: Arc::default(),
+            bridge: None,
+        };
+        decoder.next_block().unwrap().unwrap();
+        pb.prefetch_with(&queue(&["1"]), HIRES_PREF, |_, _| Ok(file_track()))
+            .unwrap();
+        wait_until("the next song", || !cached(&pb).is_empty());
+        task.prepare_next(&mut None);
+        assert!(prebuffer::take_head(&pb.resolved, "1", HIRES_PREF).is_some());
     }
 
     #[test]
