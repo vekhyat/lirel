@@ -8,7 +8,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
-- When only part of a long playlist reaches Apple Music, "Add the Rest" adds the missing songs. Lyra looks at what Apple has first, so no song is added twice.
+- When only part of a long playlist reaches Apple Music, "Add the Rest" adds the songs that aren't in it. It can take half a minute, because Apple Music shows new songs with a delay and Lyra checks what arrived first.
 
 ### Changed
 - Plays wait for Last.fm for two weeks, which is how long Last.fm accepts them, however many there are.
@@ -16,6 +16,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - Lyra says so when a song, album or playlist can't be added to your library. Before, the mark disappeared again without a word.
 - Lyra no longer drops the listening history waiting for Apple Music when it can't read its file.
+- Signing out of Last.fm and turning off listening history delete the waiting plays even if Lyra couldn't read their file.
 - Lyra says so when it can't save which duplicates you hid.
 
 ## [0.7.2] - 2026-12-27

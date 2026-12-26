@@ -83,7 +83,7 @@ struct Shared {
     /// `None` keeps nothing.
     path: Option<PathBuf>,
     /// Why the file must not be written.
-    refused: Option<String>,
+    refused: Mutex<Option<String>>,
     queued: Mutex<Option<Encode>>,
     writing: Mutex<()>,
 }
@@ -92,7 +92,7 @@ impl fmt::Debug for StateFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StateFile")
             .field("path", &self.0.path)
-            .field("refused", &self.0.refused)
+            .field("refused", &*lock(&self.0.refused))
             .finish_non_exhaustive()
     }
 }
@@ -133,7 +133,7 @@ impl StateFile {
         }
         let shared = Shared {
             path: Some(path),
-            refused,
+            refused: Mutex::new(refused),
             ..Shared::default()
         };
         (value, Self(Arc::new(shared)))
@@ -158,6 +158,7 @@ impl StateFile {
         self.write(&serde_json::to_vec(value)?)
     }
 
+    /// Deletes the file because nothing in it is needed any more. One that couldn't be read stays.
     pub fn remove(&self) -> io::Result<()> {
         let _writing = lock(&self.0.writing);
         lock(&self.0.queued).take();
@@ -165,6 +166,13 @@ impl StateFile {
             Some(Err(err)) if err.kind() != io::ErrorKind::NotFound => Err(err),
             _ => Ok(()),
         }
+    }
+
+    /// Deletes the file because the user wants what is in it gone, whether or not it could be
+    /// read. Later values are saved again.
+    pub fn forget(&self) -> io::Result<()> {
+        lock(&self.0.refused).take();
+        self.remove()
     }
 
     /// Leaves `value` for the next [`Self::write_queued`], in place of one still waiting.
@@ -186,7 +194,7 @@ impl StateFile {
     }
 
     fn target(&self) -> io::Result<Option<&Path>> {
-        match &self.0.refused {
+        match &*lock(&self.0.refused) {
             Some(why) => Err(io::Error::other(why.clone())),
             None => Ok(self.0.path.as_deref()),
         }
@@ -241,7 +249,7 @@ mod tests {
     /// A link to itself can't be read by anyone, root included, but a rename still replaces it.
     #[cfg(unix)]
     #[test]
-    fn a_file_that_cannot_be_read_is_never_touched() {
+    fn a_file_that_cannot_be_read_is_left_alone() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("list.json");
         std::os::unix::fs::symlink(&path, &path).unwrap();
@@ -252,6 +260,12 @@ mod tests {
         assert!(file.save(&vec![1]).is_err());
         assert!(file.remove().is_err());
         assert!(path.is_symlink());
+
+        // Unless the user wants it gone.
+        file.forget().unwrap();
+        assert!(!path.is_symlink());
+        file.save(&vec![2]).unwrap();
+        assert_eq!(StateFile::open(path).0, Some(vec![2]));
     }
 
     #[test]

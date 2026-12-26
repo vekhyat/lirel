@@ -648,7 +648,7 @@ pub fn toast_capsule(
                 .shrink()
                 .min_w(0.0)
                 .wrap()
-                .max_lines(2),
+                .max_lines(3),
         )
         .child_opt(action_btn);
     if g.solid {

@@ -225,7 +225,7 @@ pub static SCENES: &[Scene] = &[
     ("playlist-incomplete", |s| {
         on_page(s, Page::Playlist("pl-0".into()));
         s.show_error_toast(
-            "Apple Music confirmed only 200 of 250 songs in \u{201c}Night Drive (Deduplicated)\u{201d}.",
+            "Apple Music confirmed only 200 of 250 songs in \u{201c}Night Drive (Deduplicated)\u{201d}: network: the connection timed out",
         );
         if let Some(toast) = &mut s.toast {
             toast.action = Some(crate::app::ToastAction::AddRest);

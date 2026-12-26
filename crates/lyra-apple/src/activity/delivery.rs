@@ -250,6 +250,11 @@ fn run(
         match rx.recv_timeout(wait) {
             Ok(Command::Configure(current, owner)) => {
                 generation = current;
+                if owner.is_none()
+                    && let Err(err) = file.forget()
+                {
+                    log::warn!("Could not delete the Apple Music play activity queue: {err}");
+                }
                 dirty = queue.configure(owner);
             }
             Ok(Command::Append(events)) => {

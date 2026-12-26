@@ -261,7 +261,9 @@ impl Scrobbler {
         runtime.now_playing_unix = 0;
         runtime.play = Default::default();
         runtime.queue = QueueFile::default();
-        self.save_queue(&runtime.queue);
+        if let Err(err) = self.inner.queue_file.forget() {
+            log::warn!("couldn't delete the waiting scrobbles: {err}");
+        }
     }
 
     /// Returns the configured Last.fm API credentials (`Debug` redacts both fields).

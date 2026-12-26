@@ -4,23 +4,27 @@
 //! middle fails, the playlist stays with the first songs, and Lyra offers to add the rest.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use lyra_core::{Error, Playlist, Track};
 
-use super::{Lyra, Toast, ToastAction, ToastKind};
+use super::{Load, Lyra, Toast, ToastAction, ToastKind};
 use crate::backend::Backend;
 
 const BATCH: usize = 100;
+/// Apple shows added songs with a delay, and takes some from requests that seemed to fail. After
+/// this long, what a playlist shows is taken as what it has.
+const SETTLE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 30 });
 
 /// A playlist that Apple Music may have only in part.
 #[derive(Clone, Debug)]
 pub struct Unfinished {
     id: String,
     title: String,
-    tracks: Vec<Track>,
-    /// How many of `tracks` Apple said it took. The request for the next batch failed, which
-    /// can also happen after Apple took it.
-    confirmed: usize,
+    total: usize,
+    /// The songs Apple hasn't confirmed, in order.
+    left: Vec<Track>,
+    failed_at: Instant,
 }
 
 type Missing = Option<(Unfinished, Error)>;
@@ -32,81 +36,66 @@ pub(super) fn create(
     description: Option<&str>,
     tracks: &[Track],
 ) -> lyra_core::Result<(Playlist, Missing)> {
-    let confirmed = tracks.len().min(BATCH);
-    let mut created =
-        be.catalog
-            .create_library_playlist(name, description, &tracks[..confirmed])?;
+    let (first, left) = tracks.split_at(tracks.len().min(BATCH));
+    let mut created = be
+        .catalog
+        .create_library_playlist(name, description, first)?;
     if created.id.trim().is_empty() {
         return Err(Error::Other("missing playlist id".into()));
     }
-    if tracks.len() == confirmed {
+    if left.is_empty() {
         return Ok((created, None));
     }
-    let missing = add_rest(
+    let missing = add(
         be,
         Unfinished {
             id: created.id.clone(),
             title: name.into(),
-            tracks: tracks.to_vec(),
-            confirmed,
+            total: tracks.len(),
+            left: left.to_vec(),
+            failed_at: Instant::now(),
         },
     );
-    let have = missing.as_ref().map_or(tracks.len(), |(u, _)| u.confirmed);
-    created.tracks = tracks[..have].to_vec();
+    let left = missing.as_ref().map_or(0, |(list, _)| list.left.len());
+    created.tracks = tracks[..tracks.len() - left].to_vec();
     Ok((created, missing))
 }
 
-fn add_rest(be: &Backend, mut list: Unfinished) -> Missing {
-    while list.confirmed < list.tracks.len() {
-        let batch = list.next_batch();
-        let len = batch.len();
-        if let Err(err) = be.catalog.add_playlist_tracks(&list.id, batch) {
+fn add(be: &Backend, mut list: Unfinished) -> Missing {
+    while !list.left.is_empty() {
+        let next = list.left.len().min(BATCH);
+        if let Err(err) = be.catalog.add_playlist_tracks(&list.id, &list.left[..next]) {
             log::warn!(
-                "Apple Music confirmed {} of {} songs in a playlist: {err}",
-                list.confirmed,
-                list.tracks.len()
+                "{} of {} songs in a playlist not confirmed: {err}",
+                list.left.len(),
+                list.total
             );
+            list.failed_at = Instant::now();
             return Some((list, err));
         }
-        list.confirmed += len;
+        list.left.drain(..next);
     }
     None
 }
 
-/// Looks at what Apple has first, so songs from a request that did arrive aren't added twice.
+/// Adds the songs that the playlist doesn't show.
 fn finish(be: &Backend, mut list: Unfinished) -> Missing {
-    let have = match be.catalog.playlist(&list.id) {
+    std::thread::sleep(SETTLE.saturating_sub(list.failed_at.elapsed()));
+    let shown = match be.catalog.playlist(&list.id) {
         Ok(playlist) => playlist.tracks,
         Err(err) => return Some((list, err)),
     };
-    let have_ids: HashSet<&str> = have.iter().flat_map(ids).collect();
-    let taken = &list.tracks[..list.confirmed];
-    let last = &taken[taken.len().saturating_sub(BATCH)..];
-    if !last.iter().flat_map(ids).any(|id| have_ids.contains(id)) {
-        let err = Error::Other("it is still saving the first songs, try again in a moment".into());
+    if shown.is_empty() {
+        let err = Error::Other("It is still being saved. Try again in a moment.".into());
         return Some((list, err));
     }
-    let taken_ids: HashSet<&str> = taken.iter().flat_map(ids).collect();
-    let mut new_ids = (list.next_batch().iter().flat_map(ids))
-        .filter(|id| !taken_ids.contains(id))
-        .peekable();
-    let arrived = match new_ids.peek() {
-        Some(_) => new_ids.any(|id| have_ids.contains(id)),
-        // Only songs that are in there already: another copy of them makes it longer.
-        None => have.len() > list.confirmed,
-    };
-    drop(new_ids);
-    if arrived {
-        list.confirmed += list.next_batch().len();
-    }
-    add_rest(be, list)
+    remove_shown(&mut list.left, &shown);
+    add(be, list)
 }
 
-impl Unfinished {
-    fn next_batch(&self) -> &[Track] {
-        let end = self.tracks.len().min(self.confirmed + BATCH);
-        &self.tracks[self.confirmed..end]
-    }
+fn remove_shown(tracks: &mut Vec<Track>, shown: &[Track]) {
+    let shown: HashSet<&str> = shown.iter().flat_map(ids).collect();
+    tracks.retain(|track| !ids(track).any(|id| shown.contains(id)));
 }
 
 /// A song from the catalog has one ID there and another in the library.
@@ -119,14 +108,14 @@ fn ids(track: &Track) -> impl Iterator<Item = &str> {
 }
 
 impl Lyra {
-    /// Says that a playlist is incomplete, with a button that adds the rest.
+    /// Says that a playlist is incomplete and why, with a button that adds the rest.
     pub(super) fn offer_rest(&mut self, list: Unfinished, err: &Error) {
         self.note_session_error(err);
         self.toast = Some(Toast {
             text: format!(
-                "Apple Music confirmed only {} of {} songs in \u{201c}{}\u{201d}.",
-                list.confirmed,
-                list.tracks.len(),
+                "Apple Music confirmed only {} of {} songs in \u{201c}{}\u{201d}: {err}",
+                list.total - list.left.len(),
+                list.total,
                 list.title
             ),
             kind: ToastKind::Error,
@@ -148,18 +137,26 @@ impl Lyra {
             "Adding the rest to \u{201c}{}\u{201d}\u{2026}",
             list.title
         ));
+        if let Some(toast) = &mut self.toast {
+            toast.until += SETTLE.as_secs_f64();
+        }
         let before = list.clone();
         self.spawn(
             "add the rest of a playlist",
             move |be| finish(be, list),
             move |s, missing| {
-                let total = before.tracks.len();
-                let now = missing.as_ref().map_or(total, |(list, _)| list.confirmed);
-                s.append_tracks(&before.id, &before.tracks[before.confirmed..now]);
+                let mut added = before.left;
+                if let Some((list, _)) = &missing {
+                    remove_shown(&mut added, &list.left);
+                }
+                if let Some(playlist) = s.playlists.get(&before.id).and_then(Load::ready) {
+                    remove_shown(&mut added, &playlist.tracks);
+                }
+                s.append_tracks(&before.id, &added);
                 match missing {
                     Some((list, err)) => s.offer_rest(list, &err),
                     None => s.show_toast(format!(
-                        "All {total} songs are in \u{201c}{}\u{201d}",
+                        "Added the rest to \u{201c}{}\u{201d}",
                         before.title
                     )),
                 }
@@ -182,7 +179,7 @@ mod tests {
             .collect()
     }
 
-    /// A playlist whose second request failed, and that Apple has `arrived` songs of.
+    /// A playlist whose second request failed, though Apple took the first `arrived` songs.
     fn cut_off(be: &Backend, tracks: Vec<Track>, arrived: usize) -> Unfinished {
         let made = be
             .catalog
@@ -191,14 +188,16 @@ mod tests {
         Unfinished {
             id: made.id,
             title: made.title,
-            tracks,
-            confirmed: BATCH,
+            total: tracks.len(),
+            left: tracks[BATCH..].to_vec(),
+            failed_at: Instant::now(),
         }
     }
 
     #[test]
-    fn the_rest_is_added_once_whether_or_not_the_failed_request_arrived() {
-        for arrived in [100, 200] {
+    fn exactly_the_missing_songs_are_added() {
+        // The failed request didn't arrive, did arrive, or one of its songs was added by hand.
+        for arrived in [100, 200, 101] {
             let be = Backend::mock();
             let list = cut_off(&be, songs(0..250), arrived);
             let id = list.id.clone();
@@ -208,17 +207,17 @@ mod tests {
     }
 
     #[test]
-    fn a_rest_that_fails_again_keeps_its_place() {
+    fn a_rest_that_fails_again_keeps_what_is_left() {
         let be = Backend::mock();
         let mut tracks = songs(0..250);
         tracks[220].id = "fail-track".into();
         let (list, _) = finish(&be, cut_off(&be, tracks, 100)).unwrap();
-        assert_eq!(list.confirmed, 200);
+        assert_eq!(list.left.len(), 50);
 
         // Apple doesn't show the new playlist yet, so nothing can be told about it.
         let mut unseen = cut_off(&be, songs(0..250), 100);
         unseen.id = "p.not-yet".into();
         let (list, _) = finish(&be, unseen).unwrap();
-        assert_eq!(list.confirmed, 100);
+        assert_eq!(list.left.len(), 150);
     }
 }
