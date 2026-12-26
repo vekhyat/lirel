@@ -2673,7 +2673,7 @@ mod tests {
             assert!(!app.output_lost && app.now.is_some());
             assert_eq!(app.play_seq != play, !paused);
             if paused {
-                assert_eq!(app.status.state, PlayerState::Error, "Play opens it again");
+                assert_eq!(app.status.state, lyra_core::PlayerState::Error);
             }
         }
     }
