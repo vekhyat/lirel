@@ -166,7 +166,7 @@ impl NativePlayback {
         pref: PlaybackPref,
         image: impl FnMut(&Artwork) -> Option<Vec<u8>>,
         progress: impl FnMut(Progress) -> bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         if self.offline_mode() {
             return Err(Error::Engine(
                 "Turn off Offline Mode to download new music.".into(),

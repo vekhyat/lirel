@@ -22,6 +22,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Lyra says so when it can't save which duplicates you hid.
 - Turning Offline Mode off while Lyra is still starting works. Apple Music songs used to fail until you turned it on and off again.
 - Turning Offline Mode on stops a running download. It used to go on using the network.
+- A playlist download goes on when one song can't be downloaded, and the Downloaded page names the songs that are missing. Before, it stopped at that song every time.
 - Trying an interrupted playlist download again no longer downloads finished songs a second time after the playlist was changed.
 - Messages about playback and downloads no longer begin with "engine:".
 

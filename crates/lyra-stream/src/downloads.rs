@@ -42,6 +42,9 @@ pub const OFFLINE_LEASE_TTL_SECS: u64 = 4 * 60 * 60;
 /// Maximum tolerated backward wall-clock skew when evaluating cached lease timestamps.
 const MAX_CLOCK_SKEW_SECS: u64 = 300;
 
+/// How many songs in a row may fail on the connection before a download gives up on the rest.
+const UNREACHABLE: u32 = 3;
+
 /// Offline playback readiness of a pinned track at a given timestamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OfflineStatus {
@@ -448,7 +451,8 @@ impl Store {
 
     /// Publish each completed song into the collection. Retrying a collection reuses
     /// its completed packs and fetches only tracks that are still missing. `progress` returns
-    /// false to stop the download, which keeps the songs completed so far.
+    /// false to stop the download, which keeps the songs completed so far. Songs that fail are
+    /// left out; returns their titles.
     pub fn pin(
         &self,
         agent: &ureq::Agent,
@@ -456,7 +460,7 @@ impl Store {
         resolve: impl FnMut(&str) -> Result<(Track, Option<Master>)>,
         fetch_art: impl FnMut(&Artwork) -> Option<Vec<u8>>,
         progress: impl FnMut(Progress) -> bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         self.pin_with_lease(agent, collection, resolve, fetch_art, progress, |_| None)
     }
 
@@ -471,7 +475,7 @@ impl Store {
         mut fetch_art: impl FnMut(&Artwork) -> Option<Vec<u8>>,
         mut progress: impl FnMut(Progress) -> bool,
         mut warm_lease: impl FnMut(&Track) -> Option<u64>,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let _lock = self.lock_changes()?;
         let mut index = self.list()?;
         // An interrupted attempt leaves songs that no collection lists yet. Those wanted now stay.
@@ -511,7 +515,9 @@ impl Store {
         // Build the visible order from the original album or playlist, including repeats.
         pinned.tracks.clear();
         let mut skipped = 0usize;
-        let mut first_unavailable: Option<Error> = None;
+        let mut failed = Vec::new();
+        let mut first_error = None;
+        let mut unreachable = 0;
         for (done, song) in tracks.into_iter().enumerate() {
             if !progress(Progress {
                 done,
@@ -535,25 +541,9 @@ impl Store {
                 self.save_art(art, &mut fetch_art);
             }
             let target = self.pack(&song.id);
-            let pinned_track = match load_pack(&target) {
-                Ok(existing) => existing,
-                Err(_) => {
-                    let (mut track, master) = match resolve(&song.id) {
-                        Ok(resolved) => resolved,
-                        Err(e @ Error::SongUnavailable(_)) if is_collection => {
-                            log::warn!(
-                                "skipping unavailable song {} while downloading {:?} {}: {e}",
-                                song.id,
-                                pin.kind,
-                                pin.id
-                            );
-                            first_unavailable.get_or_insert(e);
-                            skipped += 1;
-                            pinned.expected = expected.saturating_sub(skipped);
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    };
+            let fetched = match load_pack(&target) {
+                Ok(existing) => Ok(existing),
+                Err(_) => resolve(&song.id).and_then(|(mut track, master)| {
                     fill_song_metadata(&mut track.song, &song);
                     save_pack(agent, &target, track, master, |bytes, total| {
                         progress(Progress {
@@ -563,7 +553,29 @@ impl Store {
                             total,
                         })
                     })?;
-                    load_pack(&target)?
+                    load_pack(&target)
+                }),
+            };
+            let pinned_track = match fetched {
+                Ok(track) => {
+                    unreachable = 0;
+                    track
+                }
+                Err(e) if !is_collection || e.concerns_every_song() => return Err(e),
+                Err(e) => {
+                    log::warn!("no {} for {:?} {}: {e}", song.id, pin.kind, pin.id);
+                    unreachable = if e.is_transient() { unreachable + 1 } else { 0 };
+                    if unreachable == UNREACHABLE {
+                        return Err(e);
+                    }
+                    if matches!(e, Error::SongUnavailable(_)) {
+                        // Trying again cannot help: the collection is complete without it.
+                        skipped += 1;
+                        pinned.expected = expected.saturating_sub(skipped);
+                    }
+                    failed.push(song.title);
+                    first_error.get_or_insert(e);
+                    continue;
                 }
             };
             let requires_drm = !pinned_track.is_library_file();
@@ -625,12 +637,11 @@ impl Store {
             self.write_index(&index)?;
         }
         if pinned.tracks.is_empty() {
-            return Err(first_unavailable.unwrap_or_else(|| {
+            return Err(first_error.unwrap_or_else(|| {
                 Error::Unavailable("There are no downloadable songs here.".into())
             }));
         }
-        if skipped > 0 {
-            pinned.expected = pinned.tracks.len();
+        if skipped > 0 || !failed.is_empty() {
             if let Some(existing) = index.iter_mut().find(|c| c.pin == pin) {
                 existing.clone_from(&pinned);
             } else {
@@ -644,7 +655,7 @@ impl Store {
             ..Progress::default()
         });
         self.prune_store(&index);
-        Ok(())
+        Ok(failed)
     }
 
     pub fn remove(&self, pin: &Pin) -> Result<()> {
@@ -1208,7 +1219,7 @@ mod tests {
         let result = store.pin(
             &crate::agent(),
             album,
-            |_| Err(Error::Unavailable("fixture stopped".into())),
+            |_| Err(Error::Status(401)),
             |_| None,
             |_| true,
         );
@@ -1247,7 +1258,52 @@ mod tests {
             |_| true,
         );
         assert!(result.is_err());
-        assert_eq!(asked, ["43"]);
+        assert_eq!(asked, ["43", "7", "8"]);
+    }
+
+    #[test]
+    fn a_song_that_fails_is_left_out_and_named() {
+        let (_dir, store, song) = fixture();
+        let track = |id: &str| lyra_core::Track {
+            id: id.into(),
+            title: format!("Song {id}"),
+            ..song.clone()
+        };
+        let pin = |ids: &[&str], error: fn() -> Error| {
+            let mut asked = 0;
+            let songs = ids.iter().map(|id| track(id)).collect();
+            let result = store.pin(
+                &crate::agent(),
+                collection(Kind::Playlist, "p.1", songs),
+                |_| {
+                    asked += 1;
+                    Err(error())
+                },
+                |_| None,
+                |_| true,
+            );
+            (result, asked)
+        };
+        let no_stream = || Error::Unavailable("no stream for this song".into());
+        let offline = || Error::Http("offline".into());
+
+        let (result, _) = pin(&["1", "42", "2"], no_stream);
+        assert_eq!(result.unwrap(), ["Song 1", "Song 2"]);
+        let saved = store.list().unwrap();
+        assert_eq!(saved[0].tracks[0].id, "42");
+        assert!(!saved[0].complete(), "trying again may help");
+        // A short outage costs a song, not the rest of the playlist.
+        let (result, _) = pin(&["1", "2", "42"], offline);
+        assert_eq!(result.unwrap().len(), 2);
+
+        // What stops every song stops the download.
+        let (result, asked) = pin(&["42", "1", "2", "3", "4", "5"], offline);
+        assert!(matches!(result, Err(Error::Http(_))) && asked == 3);
+        let (result, asked) = pin(&["42", "1", "2"], || Error::Status(401));
+        assert!(matches!(result, Err(Error::Status(401))) && asked == 1);
+        let full = || io::Error::from(io::ErrorKind::StorageFull).into();
+        let (result, asked) = pin(&["42", "1", "2"], full);
+        assert!(result.is_err() && asked == 1);
     }
 
     #[test]
