@@ -125,6 +125,7 @@ impl Standalone {
         #[cfg(feature = "real")]
         {
             let native = Arc::new(lyra_player::NativePlayback::new());
+            self.native_started = true;
             let mut creds = Credentials::default();
             if let Some(apple) = &self.apple {
                 let player = native.clone();

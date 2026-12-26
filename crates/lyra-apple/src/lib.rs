@@ -562,6 +562,11 @@ impl AppleMusic {
         }
     }
 
+    /// Gets the next web token if the one in use has run out.
+    pub fn renew_web_token(&self) -> lyra_core::Result<()> {
+        self.auth_headers(false).map(drop)
+    }
+
     /// The web token belongs to Apple's web player, not to the account: it runs out every few
     /// weeks and anyone can get the next one, so its end never ends the user's session.
     fn auth_headers(&self, require_user: bool) -> lyra_core::Result<AuthHeaders> {

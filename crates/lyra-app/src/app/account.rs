@@ -210,11 +210,16 @@ impl Lyra {
         }
     }
 
-    fn clear_library_session(&mut self, notice: Option<&str>) {
+    /// Makes results of work for the account so far stale.
+    fn next_account_epoch(&mut self) {
         self.settings.account_epoch = self.settings.account_epoch.wrapping_add(1);
         self.settings
             .account_epoch_guard
             .store(self.settings.account_epoch, Ordering::Release);
+    }
+
+    fn clear_library_session(&mut self, notice: Option<&str>) {
+        self.next_account_epoch();
         self.settings.creds = Credentials::default();
         self.configure_history();
         self.settings.account = AccountUi::SignedOut;
@@ -238,6 +243,8 @@ impl Lyra {
         self.clear_library_session(Some(SESSION_EXPIRED));
         self.settings.code = TextEdit::new("");
         let mock = self.be.mock;
+        let epoch = self.settings.account_epoch;
+        let guard = Arc::clone(&self.settings.account_epoch_guard);
         // Clear stored credentials off the UI thread. Do not reload here: the caller
         // is about to store this failure, and a reload in the same turn would be overwritten.
         // The DRM session is not signed out.
@@ -247,10 +254,14 @@ impl Lyra {
                 if !mock {
                     crate::account::forget();
                 }
-                let _ = be.apply_credentials(&Credentials {
+                let signed_out = Credentials {
                     developer_token: be.developer_token().unwrap_or_default(),
                     ..Default::default()
-                });
+                };
+                // The user may have signed in again meanwhile.
+                if guard.load(Ordering::Acquire) == epoch {
+                    let _ = be.apply_credentials(&signed_out);
+                }
             },
             |_, _| false,
         );
@@ -647,6 +658,9 @@ impl Lyra {
         }
         self.settings.auto_link_tried = true;
         self.settings.account = AccountUi::Linking;
+        // The session before this one is over, and late answers about it must not end the new one.
+        self.settings.creds = Credentials::default();
+        self.next_account_epoch();
         let epoch = self.settings.account_epoch;
         let epoch_guard = Arc::clone(&self.settings.account_epoch_guard);
         self.spawn(
@@ -731,13 +745,15 @@ impl Lyra {
         self.settings.lossless_seen = false;
         self.lossless_upgrade_pending = false;
         self.leave_code_step();
-        let _ = self.bump_drm();
+        let drm_epoch = self.bump_drm();
         // Do not skip FairPlay sign-out when lossless status is Idle, Loading, or Failed;
         // only skip when we positively know the build has no DRM backend.
         let drm = self.be.mock
             || self.settings.drm == DrmUi::Done
             || !matches!(&self.settings.lossless, Load::Ready(l) if !l.available);
         self.settings.drm = DrmUi::Idle;
+        let epoch = self.settings.account_epoch;
+        let guard = Arc::clone(&self.settings.account_epoch_guard);
         self.spawn(
             "apple sign-out",
             move |be| {
@@ -749,14 +765,19 @@ impl Lyra {
                 } else {
                     Ok(())
                 };
-                let token = be.developer_token().unwrap_or_default();
-                let _ = be.apply_credentials(&Credentials {
-                    developer_token: token,
+                let signed_out = Credentials {
+                    developer_token: be.developer_token().unwrap_or_default(),
                     ..Default::default()
-                });
+                };
+                if guard.load(Ordering::Acquire) == epoch {
+                    let _ = be.apply_credentials(&signed_out);
+                }
                 drm_out
             },
-            |s, drm_out| {
+            move |s, drm_out| {
+                if s.settings.drm_epoch != drm_epoch {
+                    return false; // the user is signing in again
+                }
                 s.settings.drm = match drm_out {
                     Ok(()) => DrmUi::Idle,
                     Err(e) => DrmUi::Failed(format!("Couldn't sign out of your Apple ID: {e}")),
@@ -788,6 +809,10 @@ impl Lyra {
                     },
                 };
                 let _ = be.apply_credentials(&creds);
+                if creds.signed_in() && !offline {
+                    // The player needs a web token that is still good for its first song.
+                    be.renew_web_token();
+                }
                 creds
             },
             move |s, creds| {

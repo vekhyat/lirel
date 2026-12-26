@@ -111,6 +111,16 @@ impl Backend {
         self.playback.set_credentials(creds)
     }
 
+    /// Replaces a web token that ran out, here and in the player. Blocking.
+    pub fn renew_web_token(&self) {
+        #[cfg(feature = "real")]
+        if let Some(apple) = &self.apple
+            && let Err(e) = apple.renew_web_token()
+        {
+            log::warn!("web token: {e}");
+        }
+    }
+
     /// Whether Apple refused the signed-in library session since it was applied.
     pub fn session_ended(&self) -> bool {
         #[cfg(feature = "real")]

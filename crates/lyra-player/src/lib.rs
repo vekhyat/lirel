@@ -844,6 +844,9 @@ pub struct NativePlayback {
     account: Arc<Mutex<Option<Arc<Account>>>>,
     agent: lyra_stream::Agent,
     creds: Mutex<Credentials>,
+    /// The last web token that [`Self::renew_developer_token`] brought, for a [`Resolver`] that
+    /// lives as long as the music goes on.
+    renewed_token: Arc<Mutex<Option<String>>>,
     store: Option<lyra_stream::downloads::Store>,
     offline_mode: Arc<AtomicBool>,
     state: Mutex<PlaybackState>,
@@ -882,6 +885,7 @@ impl NativePlayback {
     /// Takes Apple's next web token. It belongs to no account, so songs already looked up stay.
     pub fn renew_developer_token(&self, token: &str) {
         lock(&self.creds).developer_token = token.to_owned();
+        *lock(&self.renewed_token) = Some(token.to_owned());
     }
 
     fn is_superseded(&self, stamp: OpenStamp) -> bool {
@@ -952,6 +956,7 @@ impl NativePlayback {
             account: Arc::new(Mutex::new(account)),
             agent: lyra_stream::agent(),
             creds: Mutex::default(),
+            renewed_token: Arc::default(),
             store,
             offline_mode: Arc::new(AtomicBool::new(offline_mode)),
             state: Mutex::new(PlaybackState::Idle),
@@ -987,6 +992,7 @@ impl NativePlayback {
         Resolver {
             agent: self.agent.clone(),
             creds: lock(&self.creds).clone(),
+            renewed_token: self.renewed_token.clone(),
             generation: lock(&self.recent).generation,
             recent: self.recent.clone(),
             account: self.account.clone(),
@@ -1535,6 +1541,7 @@ impl NativePlayback {
 pub(crate) struct Resolver {
     pub(crate) agent: lyra_stream::Agent,
     creds: Credentials,
+    renewed_token: Arc<Mutex<Option<String>>>,
     pub(crate) account: Arc<Mutex<Option<Arc<Account>>>>,
     pub(crate) resolved: Arc<Mutex<Prefetched>>,
     recent: Arc<Mutex<Recent>>,
@@ -1546,13 +1553,21 @@ pub(crate) struct Resolver {
 }
 
 impl Resolver {
+    fn creds(&self) -> Credentials {
+        let mut creds = self.creds.clone();
+        if let Some(token) = lock(&self.renewed_token).clone() {
+            creds.developer_token = token;
+        }
+        creds
+    }
+
     /// Apple's analysis of a catalog song. Loads in the background, so ask again while it does.
     pub(crate) fn analysis(&self, id: &str) -> Lookup {
         let in_catalog = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
         if !in_catalog || self.offline_mode.load(Ordering::Acquire) {
             return Lookup::Missing;
         }
-        let (agent, creds) = (self.agent.clone(), self.creds.clone());
+        let (agent, creds) = (self.agent.clone(), self.creds());
         let (account, id_) = (self.account.clone(), id.to_owned());
         self.analyses
             .get_with_wake(id, Some(self.monitor_wake.clone()), move || {
@@ -1626,7 +1641,7 @@ impl Resolver {
             self.recent()
                 .map_err(unauthorized)?
                 .remove(&(id.to_owned(), pref));
-            let (dev, user, _) = tokens(self.creds.clone(), &self.account).map_err(unauthorized)?;
+            let (dev, user, _) = tokens(self.creds(), &self.account).map_err(unauthorized)?;
             let url = lyra_stream::library::lookup_url(agent, &dev, &user, id)?;
             drop(self.recent().map_err(unauthorized)?);
             Ok(url)
@@ -1640,7 +1655,7 @@ impl Resolver {
         pref: PlaybackPref,
         abandoned: &AtomicBool,
     ) -> Result<StreamTrack> {
-        let (dev, mut_, storefront) = tokens(self.creds.clone(), &self.account)?;
+        let (dev, mut_, storefront) = tokens(self.creds(), &self.account)?;
         let wants = wants_for(pref);
         resolve_track_fallbacks(
             &self.agent,
