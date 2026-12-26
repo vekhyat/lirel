@@ -189,7 +189,7 @@ fn songs(s: &Lyra, w: f32, t: Theme) -> El {
         .child(filter)
         .child(sort_menu(
             LibTab::Songs,
-            c.label(),
+            s.library_sort.songs.label(),
             s.library_sort.songs_desc,
             t,
         ))

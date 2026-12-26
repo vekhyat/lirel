@@ -2879,7 +2879,7 @@ mod tests {
         };
         app.open_item(&lyra_core::Item::Track(video), String::new());
         assert_eq!(app.queue.current().unwrap().id, playing);
-        assert!(app.open_link.unwrap().contains("77"));
+        assert!(app.open_link.as_deref().unwrap().contains("77"));
     }
 
     #[test]

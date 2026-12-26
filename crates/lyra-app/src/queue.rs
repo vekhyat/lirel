@@ -168,6 +168,10 @@ impl Queue {
                 }
                 let entry = self.order.remove(at);
                 self.order.insert(first + to, entry);
+                let was_requested = at < self.manual_end;
+                let is_requested = first + to < self.manual_end;
+                self.manual_end += usize::from(is_requested && !was_requested);
+                self.manual_end -= usize::from(was_requested && !is_requested);
                 return true;
             }
             if at < self.manual_end {
@@ -195,7 +199,7 @@ impl Queue {
                 self.manual_end = self.manual_end.max(first) + 1;
                 self.insert_at(first, vec![song], false);
             } else {
-                self.insert_at(self.order.len(), vec![song], false);
+                self.append(vec![song]);
             }
             return true;
         };
@@ -487,7 +491,7 @@ impl Queue {
             }
         } else {
             let track = self.suggested.pop_front()?;
-            self.insert_at(self.order.len(), vec![track], false);
+            self.append(vec![track]);
             self.pos = Some(next);
         }
         self.current()
@@ -575,7 +579,11 @@ impl Queue {
             && let Some(idx) = self.suggested.iter().position(|t| t.id == id)
         {
             let track = self.suggested.remove(idx)?;
-            self.insert_at(first, vec![track], false);
+            if first == self.order.len() {
+                self.append(vec![track]);
+            } else {
+                self.insert_at(first, vec![track], false);
+            }
             if self.manual_end > first {
                 self.manual_end += 1;
             }
@@ -683,7 +691,7 @@ impl Queue {
                     return None;
                 }
                 let reached = self.suggested.drain(..=into).collect();
-                self.insert_at(self.order.len(), reached, false);
+                self.append(reached);
                 self.pos = Some(p + 1 + k);
                 self.current()
             }
@@ -712,6 +720,7 @@ impl Queue {
             Repeat::All => {
                 if into < len {
                     self.pos = Some(into);
+                    self.manual_end = 0;
                     self.current()
                 } else {
                     None
@@ -753,17 +762,15 @@ impl Queue {
         if tracks.is_empty() || self.is_live_station() {
             return;
         }
-        let is_track_station = self.is_track_station();
-        let at = if is_track_station {
-            self.station_user_queued_insert_at()
+        if self.is_track_station() {
+            self.insert_at(self.station_user_queued_insert_at(), tracks, true);
         } else if self.shuffle() {
             let end = self.manual_end.max(self.pos.map_or(0, |p| p + 1));
             self.manual_end = end + tracks.len();
-            end
+            self.insert_at(end, tracks, false);
         } else {
-            self.order.len()
-        };
-        self.insert_at(at, tracks, is_track_station);
+            self.append(tracks);
+        }
     }
 
     /// Appends refilled station tracks to the tail of a track station queue, skipping IDs already
@@ -775,19 +782,25 @@ impl Queue {
         let fresh = crate::station::unseen(&self.track_ids(), tracks);
         let added = fresh.len();
         if added > 0 {
-            self.insert_at(self.order.len(), fresh, false);
+            self.append(fresh);
         }
         added
+    }
+
+    /// Adds `tracks` at the end of the play order and of the list.
+    fn append(&mut self, tracks: Vec<Track>) {
+        self.remove_promoted(&tracks);
+        let start = self.tracks.len();
+        self.tracks.extend(tracks);
+        self.user_queued.resize(self.tracks.len(), false);
+        self.order.extend(start..self.tracks.len());
     }
 
     /// Puts `tracks` at `at` in the play order. In the list they follow the song that plays before
     /// them, so that turning shuffle off goes on from there.
     fn insert_at(&mut self, at: usize, tracks: Vec<Track>, user_queued: bool) {
         self.remove_promoted(&tracks);
-        let start = match at.checked_sub(1) {
-            Some(before) if at < self.order.len() => self.order[before] + 1,
-            _ => self.tracks.len(),
-        };
+        let start = at.checked_sub(1).map_or(0, |before| self.order[before] + 1);
         let added = tracks.len();
         for index in self.order.iter_mut().filter(|index| **index >= start) {
             *index += added;
@@ -806,11 +819,13 @@ impl Queue {
         }
         self.shuffle = on;
         let Some(p) = self.pos else { return };
-        let requested = self
+        // A reshuffled cycle can hold the current song again.
+        let mut requested = self
             .order
             .get(p + 1..self.manual_end)
             .unwrap_or_default()
             .to_vec();
+        requested.retain(|&index| index != self.order[p]);
         self.reset_order(Some(self.order[p]));
         if !requested.is_empty() {
             let current = self.pos.map(|p| self.order[p]);
@@ -1120,6 +1135,38 @@ mod tests {
         q.set_shuffle(false);
         assert_eq!(id(&q), "x");
         assert_eq!(up_ids(&q, 10), ["t3", "t4", "t5"]);
+    }
+
+    #[test]
+    fn a_song_requested_after_the_last_shuffled_one_leads_back_into_the_album() {
+        let mut q = seeded_queue(1);
+        q.set(tracks(6), Start::Shuffle);
+        while q.remaining() > 0 {
+            q.next();
+        }
+        let last: usize = id(&q)[1..].parse().unwrap();
+        q.play_next(vec![track("x")]);
+        q.next();
+        q.set_shuffle(false);
+        assert_eq!(id(&q), "x");
+        assert_eq!(q.remaining(), 5 - last);
+    }
+
+    #[test]
+    fn turning_shuffle_off_never_loses_the_current_song() {
+        let mut q = seeded_queue(1);
+        q.set(tracks(3), Start::Shuffle);
+        q.repeat = Repeat::All;
+        while q.remaining() > 0 {
+            q.next();
+        }
+        q.next(); // a new cycle, with the song that just ended before and at the end
+        q.prev();
+        let current = id(&q).to_owned();
+        let again = q.remaining() - 1;
+        assert!(q.edit_upcoming(again, &current, QueueEdit::Next));
+        q.set_shuffle(false);
+        assert_eq!(id(&q), current);
     }
 
     #[test]

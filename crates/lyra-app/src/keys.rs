@@ -35,11 +35,12 @@ pub fn on_key_capture(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
 
 pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
     // These open another page or window, and a dialog or the first setup would stay in front.
+    // Ctrl+N makes a playlist of the songs that "Add to Playlist" is open for.
+    let new_playlist = e.is_command('n');
     let opens_something =
-        is_miniplayer_shortcut(e) || ['f', 'l', 'n'].iter().any(|&c| e.is_command(c));
-    if opens_something
-        && (crate::ui::first_run::shows(s) || (s.has_open_modal() && s.add_playlist.is_none()))
-    {
+        new_playlist || is_miniplayer_shortcut(e) || ['f', 'l'].iter().any(|&c| e.is_command(c));
+    let dialog = s.has_open_modal() && !(new_playlist && s.add_playlist.is_some());
+    if opens_something && (dialog || crate::ui::first_run::shows(s)) {
         return true;
     }
     if is_miniplayer_shortcut(e) {

@@ -472,8 +472,7 @@ pub struct Lyra {
     session_expired: bool,
     /// A web page to open in the browser at the next frame.
     pub open_link: Option<String>,
-    /// When to ask Apple again for a station's next songs, after it failed.
-    station_retry: Option<f64>,
+    station_retry: station::Retry,
     /// Consecutive `status()` failures for the current `play_seq`.
     status_failures: u8,
     /// Only retry AAC that opened before the saved lossless session was ready.
@@ -790,7 +789,7 @@ impl Lyra {
             catalog_gen: 0,
             session_expired: false,
             open_link: None,
-            station_retry: None,
+            station_retry: Default::default(),
             status_failures: 0,
             lossless_upgrade_pending: false,
             favorites: HashSet::new(),
