@@ -1406,10 +1406,10 @@ impl Lyra {
             }
             if self.queue.on_ended().is_some() {
                 self.start_current(EndReason::Natural);
-                self.maybe_refill_station();
             } else {
                 self.wait_for_recommendations();
             }
+            self.maybe_refill_station();
             return true;
         }
         changed

@@ -219,8 +219,9 @@ impl Lyra {
         let waiting = self.status.state == lyra_core::PlayerState::Ended
             && (self.now.is_none() || self.ended_handled);
         if tracks.is_empty() {
-            // Apple may go on giving songs that this station has played or that can't play.
-            if waiting && self.retry_station_later(generation) == 1 {
+            // Apple may go on giving songs that this station has played or that can't play. Asks
+            // again also while a song plays, to have the next one in time.
+            if self.retry_station_later(generation) == 1 && waiting {
                 self.station_retry.at = None;
                 self.maybe_refill_station();
             }
@@ -629,6 +630,30 @@ mod tests {
         // Subsequent refill attempt succeeds cleanly.
         app.sync = true;
         app.maybe_refill_station();
+        assert!(app.queue.track_ids().len() > 8);
+    }
+
+    #[test]
+    fn a_station_asks_again_when_it_only_got_songs_it_has_played() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.play_station("ra.pop");
+        app.sync = false;
+        for _ in 0..6 {
+            app.next();
+        }
+        let session = app.queue.station().unwrap();
+        assert!(session.loading);
+        let generation = session.generation;
+        let mut played = app.be.catalog.station_tracks("ra.pop", 0).unwrap();
+        played.has_more = true;
+        assert!(app.apply_station_refill(generation, Ok(played)));
+
+        assert_eq!(app.status.state, lyra_core::PlayerState::Loading);
+        assert!(app.station_retry.at.is_some());
+        app.clock += 11.0;
+        app.sync = true;
+        app.tick_station(&mut Tx::default());
         assert!(app.queue.track_ids().len() > 8);
     }
 
