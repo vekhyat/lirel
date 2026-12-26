@@ -158,12 +158,14 @@ impl NativePlayback {
         self.offline_mode.load(Ordering::Acquire)
     }
 
+    /// Downloads a collection. `progress` returns false to stop it, and the songs completed so
+    /// far stay.
     pub fn download(
         &self,
         collection: Collection,
         pref: PlaybackPref,
         image: impl FnMut(&Artwork) -> Option<Vec<u8>>,
-        progress: impl FnMut(Progress),
+        progress: impl FnMut(Progress) -> bool,
     ) -> Result<()> {
         if self.offline_mode() {
             return Err(Error::Engine(
@@ -304,7 +306,7 @@ mod tests {
                     ))
                 },
                 |_| None,
-                |_| {},
+                |_| true,
             )
             .unwrap();
         core_track

@@ -288,11 +288,7 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             .ready()
             .and_then(|items| items.iter().find(|collection| collection.pin == pin));
         let busy = s.downloads.busy();
-        let downloading = s
-            .downloads
-            .active
-            .as_ref()
-            .is_some_and(|active| active.pin == pin);
+        let downloading = s.downloads.active.as_ref().filter(|job| job.pin == pin);
         // Whether one that is not loaded yet has any is found out on the click.
         let ready = match target {
             MenuTarget::Track { track, .. } => downloadable_song(track),
@@ -308,10 +304,10 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 .is_none_or(|playlist| playlist.tracks.iter().any(downloadable_song)),
             _ => true,
         };
-        if downloading || ready || stored.is_some() {
+        if downloading.is_some() || ready || stored.is_some() {
             lines.push(Line::Sep);
-            if downloading {
-                lines.push(item_if("download", "Downloading…", false));
+            if let Some(job) = downloading {
+                lines.push(item_if("stop-download", "Stop Download", !job.stopping()));
             } else if stored.is_some_and(|c| c.complete()) {
                 lines.push(item_if("remove-download", "Remove download", !busy));
             } else {
@@ -415,6 +411,7 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
             let loaded = target.clone();
             s.once_loaded(target, move |s| s.pin_target(&loaded));
         }
+        ("stop-download", _) => s.stop_download(),
         ("remove-download", target) => {
             if let Some(pin) = crate::app::downloads::pin_for(target) {
                 s.remove_download(pin);

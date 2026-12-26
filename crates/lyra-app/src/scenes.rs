@@ -69,6 +69,23 @@ pub static SCENES: &[Scene] = &[
     }),
     ("library-made-for-you", |s| lib(s, LibTab::MadeForYou)),
     ("library-playlists", |s| lib(s, LibTab::Playlists)),
+    ("downloading", |s| {
+        use lyra_core::downloads::{Kind, Pin, Progress};
+        s.downloads.active = Some(crate::app::downloads::Job::preview(
+            Pin {
+                kind: Kind::Album,
+                id: "album-0".into(),
+            },
+            "Midnight Arcade",
+            Progress {
+                done: 3,
+                songs: 10,
+                bytes: 4,
+                total: 10,
+            },
+        ));
+        lib(s, LibTab::Downloaded);
+    }),
     ("now-playing", np13),
     ("now-playing-break", |s| now_playing(s, 8_500.0, None)),
     ("now-playing-queue", |s| {
