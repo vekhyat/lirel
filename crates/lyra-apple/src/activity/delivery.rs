@@ -134,7 +134,8 @@ fn post(
     let body = json!({"client_id":"JSCLIENT","event_type":"JSPLAY","data":data});
     // The production agent is HTTPS-only, disables redirects and returns HTTP statuses.
     // Do not log the request, response body or ureq error.
-    if generation != state.generation.load(Ordering::Acquire) {
+    if generation != state.generation.load(Ordering::Acquire) || state.held.load(Ordering::Acquire)
+    {
         return None;
     }
     apple
@@ -152,8 +153,8 @@ fn post(
 
 enum Command {
     Configure(u64, Option<[u8; 32]>),
-    /// Whether to keep plays without sending them.
-    Hold(bool),
+    /// [`State::held`] changed.
+    Hold,
     /// Deletes the file, also one that couldn't be read.
     Forget,
     Append(Vec<Record>),
@@ -165,6 +166,8 @@ enum Command {
 struct State {
     generation: AtomicU64,
     refresh: AtomicBool,
+    /// Keep plays without sending them.
+    held: AtomicBool,
 }
 
 pub(super) struct Worker {
@@ -203,7 +206,8 @@ impl Worker {
     }
 
     pub(super) fn hold(&self, on: bool) {
-        let _ = self.tx.send(Command::Hold(on));
+        self.state.held.store(on, Ordering::Release);
+        let _ = self.tx.send(Command::Hold);
     }
 
     pub(super) fn forget(&self) {
@@ -251,10 +255,10 @@ fn run(
     let (mut queue, file) = Queue::load(path);
     let mut generation = 0;
     let mut sending = false;
-    let mut held = false;
     loop {
-        let active =
-            !held && generation != 0 && generation == state.generation.load(Ordering::Acquire);
+        let active = !state.held.load(Ordering::Acquire)
+            && generation != 0
+            && generation == state.generation.load(Ordering::Acquire);
         let wait = if sending || !active || queue.items.is_empty() {
             Duration::from_secs(3600)
         } else {
@@ -266,7 +270,7 @@ fn run(
                 generation = current;
                 dirty = queue.configure(owner);
             }
-            Ok(Command::Hold(on)) => held = on,
+            Ok(Command::Hold) => {}
             Ok(Command::Forget) => {
                 if let Err(err) = file.forget() {
                     log::warn!("Could not delete the Apple Music play activity queue: {err}");

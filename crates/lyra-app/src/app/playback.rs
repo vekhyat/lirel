@@ -42,6 +42,8 @@ impl Lyra {
     }
 
     pub(super) fn configure_history(&mut self) {
+        // First, so that Offline Mode sends nothing that waits from before.
+        self.hold_history();
         #[cfg(feature = "real")]
         if let Some(history) = &mut self.history {
             if !self.lastfm.is_active() {
@@ -49,7 +51,6 @@ impl Lyra {
             }
             history.configure(self.listening_history, &self.settings.creds);
         }
-        self.hold_history();
     }
 
     /// In Offline Mode, plays wait for Apple Music like they do without a connection.

@@ -411,6 +411,10 @@ impl AppleMusic {
         lock(&self.inner.cache).clear();
     }
 
+    pub fn clear_cache(&self) {
+        lock(&self.inner.cache).clear();
+    }
+
     pub fn credentials(&self) -> Credentials {
         lock(&self.inner.creds).creds.clone()
     }
