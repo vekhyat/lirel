@@ -8,6 +8,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- Lyrics in another script show how they are pronounced, with the original under each line, for songs where Apple Music has this. A switch in the lyrics options turns it off. Another one shows Apple's translation.
+- Three dots count down a long intro, as in Apple Music. They used to appear only between two lines.
 - When only part of a long playlist reaches Apple Music, "Add the Rest" adds the songs that aren't in it. The button is in the message and in the playlist's "…" menu until you close Lyra. It can take half a minute, because Apple Music shows new songs with a delay and Lyra checks what arrived first.
 - Covers of albums, playlists, songs and artists have a menu with Play Next, Add to Playlist, Download and more. Right-click the cover, or use its "…" button.
 - Albums with several discs show where each disc begins.
@@ -15,10 +17,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Stop a running download with the Stop button on the Downloaded page or from the menu of what you are downloading. The songs it has finished stay.
 
 ### Changed
+- Backing vocals are on a smaller line of their own and light up while the lead goes on.
 - Plays wait for Last.fm for two weeks, which is how long Last.fm accepts them, however many there are.
 - The crossfade setting says that songs with different sample rates follow each other without a blend.
 
 ### Fixed
+- A line stays lit until it is sung, also when the next singer has already begun. Before, the end of many lines went dark too early.
+- Lyrics no longer run up to 0.7 seconds ahead of or behind the song. The clock they follow used to ignore a difference that small.
+- Lyrics fit the Dolby Atmos version of songs whose Atmos mix starts later than the stereo one, by up to several seconds.
+- The word being sung no longer has a glow around it, which looked like a box on Hindi lyrics.
+- When lyrics can't be loaded, Lyra says so and lets you try again. It used to say that the song has none.
+- Lyrics scroll back to the top when you go back to before the first line.
 - Lyra says so when a song, album or playlist can't be added to your library. Before, the mark disappeared again without a word.
 - Lyra no longer drops the listening history waiting for Apple Music when it can't read its file.
 - Signing out of Last.fm and turning off listening history delete the waiting plays even if Lyra couldn't read their file. If Last.fm plays can't be deleted, Lyra says so.

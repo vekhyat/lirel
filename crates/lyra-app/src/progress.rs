@@ -31,6 +31,8 @@ pub struct Progress {
     pub remaining: LiveText,
     anchor_ms: f64,
     anchor_t: f64,
+    /// How far the player is ahead of the clock since `anchor_t`.
+    drift_ms: f64,
     dur_ms: f64,
     playing: bool,
     shown_sec: i64,
@@ -48,6 +50,7 @@ impl Default for Progress {
             remaining: LiveText::new("-0:00"),
             anchor_ms: 0.0,
             anchor_t: 0.0,
+            drift_ms: 0.0,
             dur_ms: 0.0,
             playing: false,
             shown_sec: -1,
@@ -59,6 +62,10 @@ impl Default for Progress {
 
 /// How far a status poll may be from a user seek and still count as caught up.
 const SEEK_CATCHUP_MS: f64 = 2_500.0;
+
+/// How long the clock takes to make up a small difference from a status poll. It runs a little
+/// faster or slower meanwhile, so that nothing lights up twice.
+const CATCH_UP_SECS: f64 = 1.0;
 
 impl Progress {
     /// What the bar's width and its accessible value bind to.
@@ -72,7 +79,8 @@ impl Progress {
 
     pub fn position_ms(&self, t: f64) -> f64 {
         let raw = if self.playing {
-            self.anchor_ms + (t - self.anchor_t).max(0.0) * 1000.0
+            let secs = (t - self.anchor_t).max(0.0);
+            self.anchor_ms + secs * 1000.0 + self.drift_ms * (secs / CATCH_UP_SECS).min(1.0)
         } else {
             self.anchor_ms
         };
@@ -81,6 +89,18 @@ impl Progress {
         } else {
             raw.max(0.0)
         }
+    }
+
+    /// How long until the song is `ms` further on, at the speed that the clock runs at.
+    pub fn wait(&self, ms: f64, t: f64) -> Duration {
+        let catching_up = (CATCH_UP_SECS - (t - self.anchor_t)).max(0.0);
+        let speed = 1000.0 + self.drift_ms / CATCH_UP_SECS;
+        let secs = if ms <= catching_up * speed {
+            ms / speed
+        } else {
+            catching_up + (ms - catching_up * speed) / 1000.0
+        };
+        Duration::from_millis((secs * 1000.0).ceil() as u64)
     }
 
     /// Remember a user seek until the player reports a position near it.
@@ -118,6 +138,7 @@ impl Progress {
             pos_ms.max(0.0)
         };
         self.anchor_t = t;
+        self.drift_ms = 0.0;
         self.playing = playing;
         let frac = self.fraction(t);
         self.bar.set(frac);
@@ -125,19 +146,25 @@ impl Progress {
         self.tick_text(t);
     }
 
-    /// A status poll's position: re-anchors only on drift, pause/resume or a new duration.
-    /// Returns whether it did (and so whether the view must commit).
+    /// A status poll's position. Returns whether the view must commit: on a large drift,
+    /// pause/resume or a new duration, or when the clock has to speed up. Word-by-word lyrics
+    /// follow this clock, so a small drift is corrected too.
     pub fn sync_soft(&mut self, pos_ms: f64, dur_ms: f64, playing: bool, t: f64) -> bool {
         // A drag owns the bar until mouse-up. A pause poll must not yank it back to the playhead.
         if self.scrub.is_some() {
             return false;
         }
-        let drift = (self.position_ms(t) - pos_ms).abs();
-        if playing != self.playing || (dur_ms - self.dur_ms).abs() > 1.0 || drift > 700.0 {
+        let shown = self.position_ms(t);
+        let drift = pos_ms - shown;
+        if playing != self.playing || (dur_ms - self.dur_ms).abs() > 1.0 || drift.abs() > 700.0 {
             self.sync(pos_ms, dur_ms, playing, t);
             return true;
         }
-        false
+        self.anchor_ms = shown;
+        self.anchor_t = t;
+        self.drift_ms = drift;
+        // The next lyric can now be due before the wake that was set for it.
+        drift > 100.0
     }
 
     /// Time until the bar takes its next step or a label changes, or `None` when still/scrubbing.
@@ -231,6 +258,33 @@ mod tests {
             (p.bar.get() - 0.5).abs() < 0.001,
             "the bar jumped back to the playhead while dragging"
         );
+    }
+
+    #[test]
+    fn the_clock_follows_the_player_when_they_are_a_little_apart() {
+        let mut p = Progress::default();
+        p.sync(0.0, 180_000.0, true, 0.0);
+        // The sound began half a second after the song was shown as playing.
+        let mut last = 0.0;
+        for tenths in 1..=30 {
+            let t = f64::from(tenths) / 10.0;
+            if tenths % 10 == 0 {
+                assert!(!p.sync_soft(t * 1000.0 - 500.0, 180_000.0, true, t));
+            }
+            assert!(p.position_ms(t) > last, "it went back at {t}");
+            last = p.position_ms(t);
+        }
+        assert!((last - 2_500.0).abs() < 1.0, "{last}");
+        for drift in [600.0, -600.0, 0.0] {
+            let mut p = Progress::default();
+            p.sync(1_000.0, 180_000.0, true, 1.0);
+            p.sync_soft(1_000.0 + drift, 180_000.0, true, 1.0);
+            for ms in [200.0, 500.0, 2_000.0] {
+                let there = 1.2 + p.wait(ms, 1.2).as_secs_f64();
+                let moved = p.position_ms(there) - p.position_ms(1.2);
+                assert!((moved - ms).abs() < 2.0, "{moved} of {ms} at {drift}");
+            }
+        }
     }
 
     #[test]

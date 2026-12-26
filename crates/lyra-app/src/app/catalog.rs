@@ -1708,11 +1708,24 @@ impl Lyra {
                 if epoch != s.catalog_gen {
                     return false;
                 }
-                let load = s.catalog_load(r);
+                let load = match r {
+                    // Asking again would not help, unlike after a failed request.
+                    Err(lyra_core::Error::NotFound) => Load::Ready(Lyrics::default()),
+                    r => s.catalog_load(r),
+                };
                 s.store_lyrics(id, load);
                 true
             },
         );
+    }
+
+    /// Asks again for the lyrics of the current song if the last request failed.
+    pub fn retry_lyrics(&mut self) {
+        if let Some(id) = self.now.as_ref().map(|t| t.id.clone())
+            && matches!(self.lyrics.get(&id), Some(Load::Failed(_)))
+        {
+            self.load_lyrics(&id);
+        }
     }
 
     fn store_lyrics(&mut self, id: String, load: Load<Lyrics>) {

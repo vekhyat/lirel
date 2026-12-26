@@ -985,6 +985,9 @@ pub struct LyricsType {
     pub font: LyricsFont,
     pub size: LyricsSize,
     pub weight: LyricsWeight,
+    /// Show how the line sounds, with the line itself under it.
+    pub pronunciation: bool,
+    pub translation: bool,
 }
 
 impl LyricsType {

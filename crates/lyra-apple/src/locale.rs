@@ -205,6 +205,34 @@ fn same_tag(left: &str, right: &str) -> bool {
         })
 }
 
+/// The language of `tag` and the script it is written in, such as `en-Latn`. Apple gives the
+/// pronunciation of lyrics that are in another script.
+pub(crate) fn language_script(tag: &str) -> String {
+    let mut parts = tag.split(['-', '_']);
+    let language = parts.next().unwrap_or_default().to_ascii_lowercase();
+    let script = parts.find(|p| p.len() == 4).unwrap_or(match &*language {
+        "ja" => "Kana",
+        "ko" => "Hang",
+        "zh" => "Hans",
+        "ar" | "fa" => "Arab",
+        "ur" => "Aran",
+        "be" | "bg" | "kk" | "mk" | "ru" | "sr" | "uk" => "Cyrl",
+        "hi" | "mr" | "ne" => "Deva",
+        "bn" => "Beng",
+        "pa" => "Guru",
+        "gu" => "Gujr",
+        "ta" => "Taml",
+        "te" => "Telu",
+        "kn" => "Knda",
+        "ml" => "Mlym",
+        "th" => "Thai",
+        "he" => "Hebr",
+        "el" => "Grek",
+        _ => "Latn",
+    });
+    format!("{language}-{script}")
+}
+
 pub(crate) fn catalog_pairs<'a>(
     tag: &'a str,
     query: &[(&'a str, &'a str)],
@@ -220,6 +248,18 @@ pub(crate) fn catalog_pairs<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_language_has_a_script() {
+        for (tag, expected) in [
+            ("en-IN", "en-Latn"),
+            ("hi-IN", "hi-Deva"),
+            ("zh-Hant-TW", "zh-Hant"),
+            ("ja", "ja-Kana"),
+        ] {
+            assert_eq!(language_script(tag), expected);
+        }
+    }
     use crate::wire::ApiPage;
 
     #[test]

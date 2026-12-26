@@ -55,6 +55,7 @@ pub fn popover(s: &Lyra, t: Theme) -> Option<El> {
         .gap(10.0)
         .child(sing_along(s, t))
         .child(kit::divider_subtle(t))
+        .child_opt(scripts(s, t))
         .child(
             row()
                 .w_full()
@@ -90,6 +91,44 @@ pub fn popover(s: &Lyra, t: Theme) -> Option<El> {
             s.font_menu = None;
         },
     ))
+}
+
+/// The switches for what Apple has for this song: its pronunciation, its translation or both.
+fn scripts(s: &Lyra, t: Theme) -> Option<El> {
+    let lines = &s.current_lyrics()?.lines;
+    let said = lines.iter().any(|l| l.pronunciation.is_some());
+    let translated = lines.iter().any(|l| l.translation.is_some());
+    let line = |key: &str, name: &str, on: bool, toggle: fn(&mut Lyra, &mut Tx)| {
+        row()
+            .w_full()
+            .h(28.0)
+            .center_y()
+            .child(kit::label(name, theme::BODY, t.text))
+            .child(el().grow(1.0))
+            .child(switch(key, name, on, t).on_press(toggle))
+    };
+    (said || translated).then(|| {
+        col()
+            .w_full()
+            .gap(10.0)
+            .child_opt(said.then(|| {
+                line(
+                    "lyrics-pronunciation",
+                    "Pronunciation",
+                    s.lyrics_pronunciation,
+                    Lyra::toggle_lyrics_pronunciation,
+                )
+            }))
+            .child_opt(translated.then(|| {
+                line(
+                    "lyrics-translation",
+                    "Translation",
+                    s.lyrics_translation,
+                    Lyra::toggle_lyrics_translation,
+                )
+            }))
+            .child(kit::divider_subtle(t))
+    })
 }
 
 fn sing_along(s: &Lyra, t: Theme) -> El {
@@ -308,14 +347,18 @@ mod tests {
             start_ms: 0,
             end_ms: 5_000,
             text: "A line".into(),
-            agent: None,
-            words: Vec::new(),
+            pronunciation: Some(lyra_core::LyricText {
+                text: "Said".into(),
+                words: Vec::new(),
+            }),
+            ..Default::default()
         };
         s.lyrics.insert(
             "t1".into(),
             Load::Ready(lyra_core::Lyrics {
                 synced: true,
                 lines: vec![line],
+                ..Default::default()
             }),
         );
         s.panel = Panel::Lyrics;
@@ -338,6 +381,12 @@ mod tests {
         rt.frame(0.1);
         assert!(pb.sing_along().enabled);
         assert!(rt.find("sing-along-slider").is_some());
+
+        assert!(rt.find("lyrics-translation").is_none(), "it has none");
+        assert!(rt.state.lyrics_pronunciation);
+        rt.click("lyrics-pronunciation");
+        rt.frame(0.1);
+        assert!(!rt.state.lyrics_pronunciation);
 
         rt.click("lyrics-options-font-menu");
         rt.frame(0.5);

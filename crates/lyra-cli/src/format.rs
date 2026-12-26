@@ -472,7 +472,10 @@ pub fn format_lyrics_human(lyrics: &Lyrics) -> String {
     }
     let mut out = String::new();
     for line in &lyrics.lines {
-        let clean = sanitize_terminal(&line.text);
+        let mut clean = sanitize_terminal(&line.text).to_string();
+        if line.background {
+            clean = format!("({clean})");
+        }
         if lyrics.synced && !clean.is_empty() {
             let ts = format_duration_ms(line.start_ms);
             let _ = writeln!(out, "[{ts}] {clean}");
