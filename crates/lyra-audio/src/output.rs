@@ -221,7 +221,7 @@ fn update_gains(
 
 /// Rescales a decoded frame count across a mid-track sample-rate switch so `position`
 /// (`start + track_frames / rate`) stays continuous when reopening the output.
-fn rescale_frames(frames: u64, from_rate: u32, to_rate: u32) -> u64 {
+pub(crate) fn rescale_frames(frames: u64, from_rate: u32, to_rate: u32) -> u64 {
     if from_rate == 0 || from_rate == to_rate {
         return frames;
     }
@@ -239,6 +239,7 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
     let mut decode_track_gen = 0u64;
     let mut current_start_offset = output.start_offset;
     let mut current_duration = controls.active_duration();
+    let mut meter = None;
     let mut target = output.clone();
     loop {
         let format = decoder.format();
@@ -251,6 +252,7 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
             decode_track_gen,
             current_start_offset,
             current_duration,
+            meter.take(),
             target,
             controls,
             format.rate,
@@ -273,6 +275,7 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
                 track_gen,
                 start_offset,
                 duration,
+                meter: measured,
             } => {
                 result?;
                 if controls.stopped.load(Ordering::Acquire) {
@@ -294,6 +297,7 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
                 decode_track_gen = track_gen;
                 current_start_offset = start_offset;
                 current_duration = duration;
+                meter = measured;
                 first = false;
             }
             // Track A drained cleanly and Track B begins at a different sample rate or channel layout.
@@ -352,6 +356,8 @@ enum Fed {
         track_gen: u64,
         start_offset: Duration,
         duration: Option<Duration>,
+        /// What was measured so far, for more of the same mix.
+        meter: Option<Box<LoudnessMeter>>,
     },
     /// Track A ended without overlap and Track B requires a different sample rate or channel layout.
     NextTrackFormat {
@@ -384,6 +390,7 @@ fn play_at_format(
     decode_track_gen: u64,
     current_start_offset: Duration,
     current_duration: Option<Duration>,
+    meter: Option<Box<LoudnessMeter>>,
     output: Output,
     controls: &Controls,
     rate: u32,
@@ -416,6 +423,7 @@ fn play_at_format(
                     decode_track_gen,
                     current_start_offset,
                     current_duration,
+                    meter,
                     rate,
                     channels,
                     &feed_sync,
@@ -534,6 +542,7 @@ fn feed(
     mut decode_track_gen: u64,
     mut current_start_offset: Duration,
     mut current_duration: Option<Duration>,
+    meter: Option<Box<LoudnessMeter>>,
     rate: u32,
     channels: u8,
     sync: &FeedSync,
@@ -543,10 +552,13 @@ fn feed(
     let min_ring_samples = rate as usize * ch;
     let mut any = !first;
     let mut segment_produced = 0u64;
-    let mut meter = LoudnessMeter::new(rate, channels);
+    let mut meter = meter.map_or_else(
+        || LoudnessMeter::new(rate, channels),
+        |meter| meter.at_rate(rate),
+    );
     let mut atmos = decoder.format().is_atmos();
     let meter_publish_step = (u64::from(rate) * 4 / 10).max(1);
-    let mut next_meter_publish = meter_publish_step;
+    let mut next_meter_publish = meter.measured_frames() + meter_publish_step;
     let eq_lookahead = match controls.equalizer() {
         Some(eq) if !eq.is_flat() => EqFilter::lookahead_frames(rate),
         _ => 0,
@@ -604,6 +616,7 @@ fn feed(
                     return Ok(Fed::End);
                 }
                 let samples = block.samples.to_vec();
+                let meter = (block.atmos == atmos).then(|| Box::new(meter));
                 return Ok(Fed::Format {
                     decoder,
                     carry: samples,
@@ -612,6 +625,7 @@ fn feed(
                     track_gen: decode_track_gen,
                     start_offset: current_start_offset,
                     duration: current_duration,
+                    meter,
                 });
             }
 
@@ -2395,6 +2409,7 @@ mod tests {
                     0,
                     Duration::ZERO,
                     duration,
+                    None,
                     rate,
                     2,
                     &sync,
@@ -2509,11 +2524,63 @@ mod tests {
             0,
             Duration::ZERO,
             None,
+            None,
             rate,
             2,
             &FeedSync::new(false),
         );
         (fed.unwrap(), reader, gain_rx)
+    }
+
+    #[test]
+    fn a_switch_to_another_quality_goes_on_with_the_measurement() {
+        let mut low = tone(44_100, 6);
+        low.handoff().offer(tone(96_000, 2), Duration::from_secs(1));
+        let controls = Controls::new(&Output::default(), low.format(), None, None);
+        let Fed::Format {
+            decoder,
+            carry,
+            track_frames,
+            track_id,
+            track_gen,
+            start_offset,
+            duration,
+            meter,
+        } = feed_short(low, &controls).0
+        else {
+            panic!("expected another format");
+        };
+        let (writer, _reader) = RingBuffer::new(BUFFER_SECONDS * 96_000 * 2);
+        let (gains, _gains) = RingBuffer::new(32);
+        feed(
+            decoder,
+            writer,
+            gains,
+            &controls,
+            carry,
+            false,
+            rescale_frames(track_frames, 44_100, 96_000),
+            track_id,
+            track_gen,
+            start_offset,
+            duration,
+            meter,
+            96_000,
+            2,
+            &FeedSync::new(true),
+        )
+        .unwrap();
+        let measured = controls.take_completed_measurements();
+        assert_eq!(measured.len(), 1);
+        assert!(
+            (1.4..1.6).contains(&measured[0].measured_secs),
+            "{measured:?}"
+        );
+        // A sine of -12.7 dBFS on both channels.
+        assert!(
+            (measured[0].integrated_lufs + 12.7).abs() < 0.3,
+            "{measured:?}"
+        );
     }
 
     #[test]
@@ -2732,6 +2799,7 @@ mod tests {
                         0,
                         Duration::ZERO,
                         Some(Duration::from_secs(SECS as u64)),
+                        None,
                         to_rate,
                         2,
                         &sync,

@@ -200,6 +200,18 @@ impl LoudnessMeter {
         }
     }
 
+    /// Goes on with the same mix of the song at another sample rate.
+    pub(crate) fn at_rate(self, rate: u32) -> Self {
+        Self {
+            hist: self.hist,
+            abs_gated_count: self.abs_gated_count,
+            abs_gated_energy: self.abs_gated_energy,
+            peak: self.peak,
+            total_frames: crate::output::rescale_frames(self.total_frames, self.rate, rate),
+            ..Self::new(rate, self.channels as u8)
+        }
+    }
+
     /// Feeds interleaved full-scale `i32` PCM frames into the meter.
     pub fn add_frames(&mut self, samples: &[i32]) {
         let ch = self.channels;
