@@ -539,10 +539,13 @@ fn feed(
     track_frames_so_far += (carry.len() / ch) as u64;
 
     let mut tail_a: VecDeque<i32> = VecDeque::new();
+    // Set once the next song could not be decoded: this one plays to its own end, and the player
+    // opens the next one anew.
+    let mut last = false;
 
     loop {
-        // Set where the song is left early for a planned blend.
-        let mut planned: Option<(QueuedTrack, MixPlan)> = None;
+        // Set where the song is left early for a planned blend, with what the block holds past it.
+        let mut planned: Option<(QueuedTrack, MixPlan, Vec<i32>)> = None;
         while let Some(block) = decoder.next_pcm()? {
             any = true;
             if block.rate != rate || block.channels != channels {
@@ -594,8 +597,9 @@ fn feed(
 
             let start = current_start_offset.as_secs_f64();
             let position = start + track_frames_so_far as f64 / f64::from(rate);
-            let join = controls
-                .peek_join(rate, channels, position)
+            let join = (!last)
+                .then(|| controls.peek_join(rate, channels, position))
+                .flatten()
                 .unwrap_or(Join::Gapless);
             let lookahead_frames = match &join {
                 Join::Gapless => 0,
@@ -612,7 +616,7 @@ fn feed(
                     if whole && let Some(next) = controls.take_planned(plan) {
                         tail_a.extend(&block.samples[..keep]);
                         track_frames_so_far -= past as u64;
-                        planned = Some((next, plan.clone()));
+                        planned = Some((next, plan.clone(), block.samples[keep..].to_vec()));
                         break;
                     }
                     controls.drop_plan();
@@ -687,20 +691,27 @@ fn feed(
                 meter.measured_secs(),
             );
         }
-        controls.record_completed_measurement(
-            current_track_id.as_deref(),
-            &meter,
-            current_start_offset,
-            current_duration,
-        );
+        // A song left early is only over once the blend with the next one is ready.
+        let record = |meter: &LoudnessMeter| {
+            controls.record_completed_measurement(
+                current_track_id.as_deref(),
+                meter,
+                current_start_offset,
+                current_duration,
+            );
+        };
+        if planned.is_none() {
+            record(&meter);
+        }
 
         // Check for a prepared next track.
         let position =
             current_start_offset.as_secs_f64() + track_frames_so_far as f64 / f64::from(rate);
         let join = controls.peek_join(rate, channels, position);
-        let (next, plan) = match planned {
-            Some((next, plan)) => (Some(next), Some(plan)),
-            None => (controls.take_next(), None),
+        let (next, plan, rest) = match planned {
+            Some((next, plan, rest)) => (Some(next), Some(plan), rest),
+            None if last => (None, None, Vec::new()),
+            None => (controls.take_next(), None, Vec::new()),
         };
         let Some(mut next) = next else {
             if !flush_deque(
@@ -731,9 +742,6 @@ fn feed(
             let mut carry = Vec::new();
             let mut b_offset = Duration::ZERO;
             if let Some(plan) = &plan {
-                let tail = tail_a.make_contiguous();
-                let from = tail.len() - mixer::planned_tail_frames(plan, rate) * ch;
-                automix::render::fade_away(&mut tail[from..], ch);
                 match mixer::skip_silence(&mut next.decoder) {
                     Ok((c, off)) => {
                         carry = c;
@@ -743,17 +751,16 @@ fn feed(
                         log::warn!(
                             "lyra-audio: next track intro decode failed, finishing current track: {e}"
                         );
-                        let _ = flush_deque(
-                            &mut tail_a,
-                            &mut writer,
-                            ch,
-                            controls,
-                            &mut prefill,
-                            &mut segment_produced,
-                        );
-                        return Ok(Fed::End);
+                        track_frames_so_far += (rest.len() / ch) as u64;
+                        tail_a.extend(rest);
+                        last = true;
+                        continue;
                     }
                 }
+                record(&meter);
+                let tail = tail_a.make_contiguous();
+                let from = tail.len() - mixer::planned_tail_frames(plan, rate) * ch;
+                automix::render::fade_away(&mut tail[from..], ch);
             }
             if !flush_deque(
                 &mut tail_a,
@@ -845,6 +852,12 @@ fn feed(
                 log::warn!(
                     "lyra-audio: next track transition failed, finishing current track: {e}"
                 );
+                if plan.is_some() {
+                    track_frames_so_far += (rest.len() / ch) as u64;
+                    tail_a.extend(rest);
+                    last = true;
+                    continue;
+                }
                 let _ = flush_deque(
                     &mut tail_a,
                     &mut writer,
@@ -856,6 +869,9 @@ fn feed(
                 return Ok(Fed::End);
             }
         };
+        if plan.is_some() {
+            record(&meter);
+        }
         tail_a.clear();
 
         if !prepared.a_prefix.is_empty()
@@ -2289,55 +2305,55 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_planned_blend_leaves_every_other_sample_as_it_was() {
-        const RATE: u32 = 44_100;
-        const SECS: usize = 40;
+    const BLEND_SECS: usize = 40;
+
+    /// Forty seconds at 120 beats a minute, all of it equally loud.
+    fn beat_song(rate: u32, hz: f64) -> Vec<i32> {
         const BEAT: f64 = 0.5;
-        let song = |hz: f64| -> Vec<i32> {
-            (0..SECS * RATE as usize)
-                .flat_map(|i| {
-                    let t = i as f64 / f64::from(RATE);
-                    let kick = (-(t % BEAT) * 20.0).exp() * (t % BEAT * 380.0).sin();
-                    let x = (t * hz * std::f64::consts::TAU).sin() * 0.2 + kick * 0.5;
-                    [(x * 2e9) as i32, (x * 1.9e9) as i32]
-                })
-                .collect()
-        };
+        (0..BLEND_SECS * rate as usize)
+            .flat_map(|i| {
+                let t = i as f64 / f64::from(rate);
+                let kick = (-(t % BEAT) * 20.0).exp() * (t % BEAT * 380.0).sin();
+                let x = (t * hz * std::f64::consts::TAU).sin() * 0.2 + kick * 0.5;
+                [(x * 2e9) as i32, (x * 1.9e9) as i32]
+            })
+            .collect()
+    }
+
+    /// Everything the output gets when `a` is followed by `b` with AutoMix.
+    fn play_blend(rate: u32, a: &[i32], b: Decoder) -> (Vec<i32>, Controls) {
         let analysis = || {
-            let beats: Vec<f64> = (0..SECS * 2).map(|k| k as f64 * BEAT).collect();
+            let beats: Vec<f64> = (0..BLEND_SECS * 2).map(|k| k as f64 * 0.5).collect();
             Arc::new(lyra_core::SongAnalysis {
                 mixable: true,
-                duration: SECS as f64,
+                duration: BLEND_SECS as f64,
                 bars: beats.iter().copied().step_by(4).collect(),
                 phrases: beats.iter().copied().step_by(16).collect(),
                 beats,
-                loudness: vec![-10.0; SECS * 2],
+                loudness: vec![-10.0; BLEND_SECS * 2],
                 ..Default::default()
             })
         };
-        let wav = |pcm: &[i32]| {
-            let bytes = crate::mixer::tests::wav_32bit_stereo(RATE, pcm);
-            Decoder::media(Box::new(std::io::Cursor::new(bytes)), Duration::ZERO, false).unwrap()
-        };
-        let (a, b) = (song(330.0), song(440.0));
-        let decoder = wav(&a);
+        let duration = Some(Duration::from_secs(BLEND_SECS as u64));
+        let bytes = crate::mixer::tests::wav_32bit_stereo(rate, a);
+        let decoder =
+            Decoder::media(Box::new(std::io::Cursor::new(bytes)), Duration::ZERO, false).unwrap();
         let controls = Controls::new(
             &Output::default(),
             decoder.format(),
             Some("a".into()),
-            Some(Duration::from_secs(SECS as u64)),
+            duration,
         );
         controls.queue_next(QueuedTrack {
             track_id: "b".into(),
-            decoder: wav(&b),
+            decoder: b,
             mode: lyra_core::TransitionMode::AutoMix,
             same_album: false,
-            duration: Some(Duration::from_secs(SECS as u64)),
+            duration,
             loudness_gain_db: None,
             analyses: Some((analysis(), analysis())),
         });
-        let (writer, mut reader) = RingBuffer::new(BUFFER_SECONDS * RATE as usize * 2);
+        let (writer, mut reader) = RingBuffer::new(BUFFER_SECONDS * rate as usize * 2);
         let (gains, _gains) = RingBuffer::new(32);
         let sync = FeedSync::new(false);
         let mut played: Vec<i32> = Vec::new();
@@ -2354,15 +2370,15 @@ mod tests {
                     Some("a".into()),
                     0,
                     Duration::ZERO,
-                    Some(Duration::from_secs(SECS as u64)),
-                    RATE,
+                    duration,
+                    rate,
                     2,
                     &sync,
                 )
             });
             // Plays from a full buffer, as the output does.
             while !feeder.is_finished() || reader.slots() > 0 {
-                if feeder.is_finished() || reader.slots() > 3 * RATE as usize * 2 {
+                if feeder.is_finished() || reader.slots() > 3 * rate as usize * 2 {
                     let chunk = reader.read_chunk(reader.slots()).unwrap();
                     let keep = chunk.len() / 2;
                     let keep = if feeder.is_finished() {
@@ -2380,6 +2396,17 @@ mod tests {
             }
             assert!(matches!(feeder.join().unwrap(), Ok(Fed::End)));
         });
+        (played, controls)
+    }
+
+    #[test]
+    fn a_planned_blend_leaves_every_other_sample_as_it_was() {
+        const RATE: u32 = 44_100;
+        let (a, b) = (beat_song(RATE, 330.0), beat_song(RATE, 440.0));
+        let bytes = crate::mixer::tests::wav_32bit_stereo(RATE, &b);
+        let next =
+            Decoder::media(Box::new(std::io::Cursor::new(bytes)), Duration::ZERO, false).unwrap();
+        let (played, controls) = play_blend(RATE, &a, next);
 
         // Eight bars at one tempo, ending with the first song.
         let start = 24 * RATE as usize * 2;
@@ -2394,6 +2421,36 @@ mod tests {
             .store(32 * u64::from(RATE), Ordering::Release);
         assert_eq!(controls.active_track_id().as_deref(), Some("b"));
         assert_eq!(controls.played(), Duration::from_secs(8));
+    }
+
+    /// A song whose connection is gone.
+    struct Dropped;
+
+    impl crate::PacketSource for Dropped {
+        fn next_packet(
+            &mut self,
+        ) -> std::result::Result<Option<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>>
+        {
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into())
+        }
+    }
+
+    #[test]
+    fn a_song_plays_to_its_end_when_the_next_one_fails_in_the_blend() {
+        // AAC-LC in stereo at 44.1 and 48 kHz: the second only follows, at its own rate.
+        for asc in [[0x12, 0x10], [0x11, 0x90]] {
+            const RATE: u32 = 44_100;
+            let a = beat_song(RATE, 330.0);
+            let next = Decoder::aac(&asc, Box::new(Dropped)).unwrap();
+            let (played, controls) = play_blend(RATE, &a, next);
+            assert_eq!(played.len(), a.len());
+            assert!(played == a);
+            assert_eq!(controls.active_track_id().as_deref(), Some("a"));
+            // Its loudness is that of the whole song.
+            let measured = controls.take_completed_measurements();
+            assert_eq!(measured.len(), 1);
+            assert!(measured[0].measured_secs > BLEND_SECS as f32 - 1.0);
+        }
     }
 
     #[test]
