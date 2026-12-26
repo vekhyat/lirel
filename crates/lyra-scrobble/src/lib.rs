@@ -249,8 +249,8 @@ impl Scrobbler {
 
     /// Clears the in-memory session key, invalid-session hold, and queued offline scrobbles
     /// (both in memory and on disk) so one user's queued plays are never submitted to a
-    /// different user who signs in next.
-    pub fn sign_out(&self) {
+    /// different user who signs in next. An error means that the file is still there.
+    pub fn sign_out(&self) -> std::io::Result<()> {
         let mut session = lock(&self.inner.session);
         session.key = None;
         session.generation = session.generation.wrapping_add(1);
@@ -261,9 +261,7 @@ impl Scrobbler {
         runtime.now_playing_unix = 0;
         runtime.play = Default::default();
         runtime.queue = QueueFile::default();
-        if let Err(err) = self.inner.queue_file.forget() {
-            log::warn!("couldn't delete the waiting scrobbles: {err}");
-        }
+        self.inner.queue_file.forget()
     }
 
     /// Returns the configured Last.fm API credentials (`Debug` redacts both fields).

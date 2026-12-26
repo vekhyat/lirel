@@ -16,7 +16,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - Lyra says so when a song, album or playlist can't be added to your library. Before, the mark disappeared again without a word.
 - Lyra no longer drops the listening history waiting for Apple Music when it can't read its file.
-- Signing out of Last.fm and turning off listening history delete the waiting plays even if Lyra couldn't read their file.
+- Signing out of Last.fm and turning off listening history delete the waiting plays even if Lyra couldn't read their file. If Last.fm plays can't be deleted, Lyra says so.
 - Lyra says so when it can't save which duplicates you hid.
 
 ## [0.7.2] - 2026-12-27

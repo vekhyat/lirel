@@ -361,8 +361,13 @@ impl Lyra {
     /// Disconnects Last.fm, clearing the active session and removing saved credentials.
     pub fn lastfm_sign_out(&mut self) {
         self.lastfm.bump_auth_seq();
-        if let Some(scrobbler) = self.lastfm.scrobbler.take() {
-            scrobbler.sign_out();
+        if let Some(scrobbler) = self.lastfm.scrobbler.take()
+            && let Err(err) = scrobbler.sign_out()
+        {
+            log::warn!("couldn't delete the waiting scrobbles: {err}");
+            self.show_error_toast(format!(
+                "Could not delete the plays waiting for Last.fm: {err}"
+            ));
         }
         self.lastfm.pending_scrobbler = None;
         self.lastfm.reauth_return = None;

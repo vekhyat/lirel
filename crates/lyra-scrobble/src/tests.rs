@@ -1033,7 +1033,7 @@ fn accessors_sign_out_and_finish_auth() {
     }
     assert!(scrobbler.session_invalid());
 
-    scrobbler.sign_out();
+    scrobbler.sign_out().unwrap();
     assert!(!scrobbler.is_signed_in());
     assert!(!scrobbler.session_invalid());
     assert_eq!(
@@ -1192,7 +1192,7 @@ fn sign_out_prevents_previous_users_queue_from_submitting_to_next_user() {
     seed(&user_a, 3);
     assert_eq!(user_a.queued_count(), 3);
     assert!(path.exists());
-    user_a.sign_out();
+    user_a.sign_out().unwrap();
     assert_eq!(user_a.queued_count(), 0);
     assert!(!path.exists());
     drop(user_a);

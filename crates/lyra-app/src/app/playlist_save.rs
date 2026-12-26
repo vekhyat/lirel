@@ -3,12 +3,12 @@
 //! Apple takes 100 songs a request and has no request to delete a playlist. When one in the
 //! middle fails, the playlist stays with the first songs, and Lyra offers to add the rest.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use lyra_core::{Error, Playlist, Track};
 
-use super::{Load, Lyra, Toast, ToastAction, ToastKind};
+use super::{Lyra, Toast, ToastAction, ToastKind};
 use crate::backend::Backend;
 
 const BATCH: usize = 100;
@@ -21,7 +21,7 @@ const SETTLE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 30 });
 pub struct Unfinished {
     id: String,
     title: String,
-    total: usize,
+    confirmed: Vec<Track>,
     /// The songs Apple hasn't confirmed, in order.
     left: Vec<Track>,
     failed_at: Instant,
@@ -51,13 +51,15 @@ pub(super) fn create(
         Unfinished {
             id: created.id.clone(),
             title: name.into(),
-            total: tracks.len(),
+            confirmed: first.to_vec(),
             left: left.to_vec(),
             failed_at: Instant::now(),
         },
     );
-    let left = missing.as_ref().map_or(0, |(list, _)| list.left.len());
-    created.tracks = tracks[..tracks.len() - left].to_vec();
+    created.tracks = match &missing {
+        Some((list, _)) => list.confirmed.clone(),
+        None => tracks.to_vec(),
+    };
     Ok((created, missing))
 }
 
@@ -66,21 +68,19 @@ fn add(be: &Backend, mut list: Unfinished) -> Missing {
         let next = list.left.len().min(BATCH);
         if let Err(err) = be.catalog.add_playlist_tracks(&list.id, &list.left[..next]) {
             log::warn!(
-                "{} of {} songs in a playlist not confirmed: {err}",
-                list.left.len(),
-                list.total
+                "{} songs of a playlist not confirmed: {err}",
+                list.left.len()
             );
             list.failed_at = Instant::now();
             return Some((list, err));
         }
-        list.left.drain(..next);
+        list.confirmed.extend(list.left.drain(..next));
     }
     None
 }
 
-/// Adds the songs that the playlist doesn't show.
+/// Adds the songs that the playlist doesn't show. Call it `SETTLE` after the failure.
 fn finish(be: &Backend, mut list: Unfinished) -> Missing {
-    std::thread::sleep(SETTLE.saturating_sub(list.failed_at.elapsed()));
     let shown = match be.catalog.playlist(&list.id) {
         Ok(playlist) => playlist.tracks,
         Err(err) => return Some((list, err)),
@@ -89,13 +89,49 @@ fn finish(be: &Backend, mut list: Unfinished) -> Missing {
         let err = Error::Other("It is still being saved. Try again in a moment.".into());
         return Some((list, err));
     }
-    remove_shown(&mut list.left, &shown);
+    let mut arrived = Copies::of(&shown);
+    // A song can be in the list twice: the confirmed copy is one of those shown.
+    for track in &list.confirmed {
+        arrived.take(track);
+    }
+    let (arrived, left) = list.left.into_iter().partition(|t| arrived.take(t));
+    list.left = left;
+    list.confirmed.extend::<Vec<Track>>(arrived);
     add(be, list)
 }
 
-fn remove_shown(tracks: &mut Vec<Track>, shown: &[Track]) {
-    let shown: HashSet<&str> = shown.iter().flat_map(ids).collect();
-    tracks.retain(|track| !ids(track).any(|id| shown.contains(id)));
+/// The copies of each song in a list, found by either ID and counted once.
+struct Copies<'a> {
+    by_id: HashMap<&'a str, Vec<usize>>,
+    free: Vec<bool>,
+}
+
+impl<'a> Copies<'a> {
+    fn of(tracks: &'a [Track]) -> Self {
+        let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (at, track) in tracks.iter().enumerate() {
+            for id in ids(track) {
+                by_id.entry(id).or_default().push(at);
+            }
+        }
+        Self {
+            by_id,
+            free: vec![true; tracks.len()],
+        }
+    }
+
+    /// Takes one copy of `track`, if there is one left.
+    fn take(&mut self, track: &Track) -> bool {
+        let found = ids(track)
+            .filter_map(|id| self.by_id.get(id))
+            .flatten()
+            .find(|at| self.free[**at])
+            .copied();
+        if let Some(at) = found {
+            self.free[at] = false;
+        }
+        found.is_some()
+    }
 }
 
 /// A song from the catalog has one ID there and another in the library.
@@ -114,8 +150,8 @@ impl Lyra {
         self.toast = Some(Toast {
             text: format!(
                 "Apple Music confirmed only {} of {} songs in \u{201c}{}\u{201d}: {err}",
-                list.total - list.left.len(),
-                list.total,
+                list.confirmed.len(),
+                list.confirmed.len() + list.left.len(),
                 list.title
             ),
             kind: ToastKind::Error,
@@ -126,39 +162,48 @@ impl Lyra {
     }
 
     pub fn add_rest_of_playlist(&mut self) {
-        if self.offline_mode {
-            self.show_error_toast("Turn off Offline Mode to edit playlists.");
-            return;
-        }
         let Some(list) = self.unfinished_playlist.take() else {
             return;
         };
+        if self.offline_mode {
+            self.offer_rest(list, &Error::Other("Offline Mode is on".into()));
+            return;
+        }
         self.show_info_toast(format!(
             "Adding the rest to \u{201c}{}\u{201d}\u{2026}",
             list.title
         ));
+        let wait = SETTLE.saturating_sub(list.failed_at.elapsed());
         if let Some(toast) = &mut self.toast {
-            toast.until += SETTLE.as_secs_f64();
+            toast.until += wait.as_secs_f64();
         }
-        let before = list.clone();
+        self.spawn(
+            "wait for Apple Music",
+            move |_| std::thread::sleep(wait),
+            move |s, ()| {
+                if s.offline_mode {
+                    s.offer_rest(list, &Error::Other("Offline Mode is on".into()));
+                } else {
+                    s.finish_playlist(list);
+                }
+                true
+            },
+        );
+    }
+
+    fn finish_playlist(&mut self, list: Unfinished) {
+        let before = list.confirmed.len();
+        let (id, title) = (list.id.clone(), list.title.clone());
+        let all: Vec<Track> = list.confirmed.iter().chain(&list.left).cloned().collect();
         self.spawn(
             "add the rest of a playlist",
             move |be| finish(be, list),
             move |s, missing| {
-                let mut added = before.left;
-                if let Some((list, _)) = &missing {
-                    remove_shown(&mut added, &list.left);
-                }
-                if let Some(playlist) = s.playlists.get(&before.id).and_then(Load::ready) {
-                    remove_shown(&mut added, &playlist.tracks);
-                }
-                s.append_tracks(&before.id, &added);
+                let now = missing.as_ref().map_or(&all, |(list, _)| &list.confirmed);
+                s.append_tracks(&id, &now[before..]);
                 match missing {
                     Some((list, err)) => s.offer_rest(list, &err),
-                    None => s.show_toast(format!(
-                        "Added the rest to \u{201c}{}\u{201d}",
-                        before.title
-                    )),
+                    None => s.show_toast(format!("Added the rest to \u{201c}{title}\u{201d}")),
                 }
                 true
             },
@@ -188,7 +233,7 @@ mod tests {
         Unfinished {
             id: made.id,
             title: made.title,
-            total: tracks.len(),
+            confirmed: tracks[..BATCH].to_vec(),
             left: tracks[BATCH..].to_vec(),
             failed_at: Instant::now(),
         }
@@ -199,10 +244,13 @@ mod tests {
         // The failed request didn't arrive, did arrive, or one of its songs was added by hand.
         for arrived in [100, 200, 101] {
             let be = Backend::mock();
-            let list = cut_off(&be, songs(0..250), arrived);
+            let mut wanted = songs(0..250);
+            // Kept twice on purpose.
+            wanted[110] = wanted[10].clone();
+            let list = cut_off(&be, wanted.clone(), arrived);
             let id = list.id.clone();
             assert!(finish(&be, list).is_none());
-            assert_eq!(be.catalog.playlist(&id).unwrap().tracks, songs(0..250));
+            assert_eq!(be.catalog.playlist(&id).unwrap().tracks, wanted);
         }
     }
 
