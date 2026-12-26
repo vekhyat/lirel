@@ -296,6 +296,17 @@ impl Store {
         self.root.join("songs").join(digest(id.as_bytes()))
     }
 
+    /// Where the song is now: beside its place if the program ended while replacing it.
+    fn saved_pack(&self, id: &str) -> PathBuf {
+        let pack = self.pack(id);
+        let old = replaced(&pack);
+        if !pack.exists() && old.is_dir() {
+            old
+        } else {
+            pack
+        }
+    }
+
     fn artwork_path(&self, art: &Artwork) -> PathBuf {
         self.root
             .join("artwork")
@@ -329,7 +340,7 @@ impl Store {
         if !self.contains(id) {
             return Ok(None);
         }
-        let track = load_pack(&self.pack(id)).map_err(|_| {
+        let track = load_pack(&self.saved_pack(id)).map_err(|_| {
             Error::Unavailable("This download is damaged. Remove it and download it again.".into())
         })?;
         Ok(Some(track))
@@ -338,7 +349,7 @@ impl Store {
     /// Whether `track`, which [`Self::track`] gave for `id`, is still the file on disk. It may have
     /// been removed or replaced in another quality since. Does not read the audio.
     pub fn still_has(&self, id: &str, track: &Track) -> bool {
-        read_receipt(&self.pack(id))
+        read_receipt(&self.saved_pack(id))
             .is_ok_and(|receipt| track.is_library_file() || receipt.variant == track.variant)
     }
 
@@ -450,7 +461,7 @@ impl Store {
             return entry.status_at(now_unix);
         }
         // Fallback for packs written before `leases.json` existed: inspect receipt metadata only.
-        match read_receipt(&self.pack(id)) {
+        match read_receipt(&self.saved_pack(id)) {
             Ok(receipt)
                 if !receipt.requires_drm || matches!(receipt.variant, Selected::File { .. }) =>
             {
@@ -557,14 +568,15 @@ impl Store {
                 self.save_art(art, &mut fetch_art);
             }
             let target = self.pack(&song.id);
-            let saved = load_pack(&target).ok();
+            let saved_at = self.saved_pack(&song.id);
+            let saved = load_pack(&saved_at).ok();
             let fetched = match &saved {
-                Some(track) if track.is_library_file() || asked_for(&target, wants) => {
+                Some(track) if track.is_library_file() || asked_for(&saved_at, wants) => {
                     Ok(track.clone())
                 }
                 _ => resolve(&song.id).and_then(|(mut track, master)| {
                     if let Some(saved) = saved.as_ref().filter(|s| s.format() == track.format()) {
-                        set_asked_for(&target, wants)?;
+                        set_asked_for(&saved_at, wants)?;
                         return Ok(saved.clone());
                     }
                     fill_song_metadata(&mut track.song, &song);
@@ -718,7 +730,7 @@ impl Store {
                 artwork.insert(self.artwork_path(art));
             }
             for track in &c.tracks {
-                songs.insert(self.pack(&track.id));
+                songs.insert(self.saved_pack(&track.id));
                 song_ids.insert(track.id.clone());
                 if let Some(art) = &track.artwork {
                     artwork.insert(self.artwork_path(art));
@@ -917,9 +929,14 @@ fn save_plain_pack(
     Ok(())
 }
 
+/// Where a pack waits while another takes its place.
+fn replaced(pack: &Path) -> PathBuf {
+    pack.with_extension("old")
+}
+
 /// Puts a finished pack in the place of the one there, which stays if that fails.
 fn replace_pack(staged: &Path, target: &Path) -> io::Result<()> {
-    let old = target.with_extension("old");
+    let old = replaced(target);
     if target.is_dir() {
         if old.exists() {
             fs::remove_dir_all(&old)?;
@@ -1437,7 +1454,27 @@ mod tests {
         fs::write(staged.join("new"), b"new").unwrap();
         replace_pack(&staged, &pack).unwrap();
         assert!(pack.join("new").is_file() && !pack.join(MEDIA).exists());
-        assert!(!pack.with_extension("old").exists());
+        assert!(!replaced(&pack).exists());
+    }
+
+    #[test]
+    fn a_download_survives_a_replacement_that_was_cut_off() {
+        let (dir, store, song) = fixture();
+        store
+            .write_index(&[collection(Kind::Song, "42", vec![song])])
+            .unwrap();
+        let pack = store.pack("42");
+        fs::rename(&pack, replaced(&pack)).unwrap();
+        assert!(store.track("42").unwrap().is_some());
+
+        store.prune_store(&store.list().unwrap());
+        assert!(store.track("42").unwrap().is_some(), "cleaning up keeps it");
+
+        let staged = dir.path().join("staged");
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("new"), b"new").unwrap();
+        replace_pack(&staged, &pack).unwrap();
+        assert!(pack.join("new").is_file() && !replaced(&pack).exists());
     }
 
     #[test]
