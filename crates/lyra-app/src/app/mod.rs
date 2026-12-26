@@ -397,6 +397,8 @@ pub struct Lyra {
     pub output_devices: Load<Vec<AudioOutputDevice>>,
     pub output_device: Option<String>,
     pub output_error: Option<String>,
+    /// Counts the outputs chosen, so that a slow one doesn't replace a later choice.
+    output_choice: Arc<std::sync::atomic::AtomicU64>,
     pub eq_open: bool,
     pub eq_preset_menu_open: bool,
     pub equalizer: EqualizerSettings,
@@ -740,6 +742,7 @@ impl Lyra {
             output_devices: Load::Idle,
             output_device: saved.output_device.clone(),
             output_error: None,
+            output_choice: Arc::default(),
             eq_open: false,
             eq_preset_menu_open: false,
             equalizer: saved.equalizer.clone(),
@@ -1261,6 +1264,12 @@ impl Lyra {
             self.settings.drm = DrmUi::Failed(msg.to_string());
         }
         self.downloads.clear_busy(msg);
+        if matches!(
+            self.update.ui,
+            UpdateUi::Checking | UpdateUi::Installing(..)
+        ) {
+            self.update.ui = UpdateUi::Failed(msg.to_string());
+        }
         self.recommendations.loading = false;
         if let Some(session) = self.queue.station_mut() {
             session.loading = false;
@@ -1542,6 +1551,15 @@ impl Lyra {
                 .map_or(ArtistCatalogResolution::Missing, |cid| {
                     ArtistCatalogResolution::Resolved(cid.to_string())
                 }),
+        }
+    }
+
+    /// The catalog id of an artist, whose own id is another one if they are from the library.
+    pub(crate) fn catalog_artist_id(&self, artist: &lyra_core::Artist) -> Option<String> {
+        let own = artist.catalog_id.as_deref().unwrap_or(&artist.id);
+        match self.resolve_library_artist_catalog_id(own) {
+            ArtistCatalogResolution::Resolved(id) => Some(id),
+            _ => None,
         }
     }
 
@@ -1850,7 +1868,14 @@ impl Lyra {
         match item {
             Item::Album(a) => self.go_from(Page::Album(a.id.clone()), matched),
             Item::Playlist(p) => self.go_from(Page::Playlist(p.id.clone()), matched),
-            Item::Artist(a) => self.go_from(Page::Artist(a.id.clone()), matched),
+            Item::Artist(a) => match self.catalog_artist_id(a) {
+                Some(id) => self.go_from(Page::Artist(id), matched),
+                // Only in the library, for example from the user's own uploads.
+                None => {
+                    self.go(Page::Library(LibTab::Artists));
+                    self.open_library_artist(&a.id);
+                }
+            },
             Item::Station(st) => self.open_station(st.clone()),
             Item::Track(t) => {
                 let t = t.clone();
@@ -2582,5 +2607,38 @@ mod tests {
                 .is_some_and(|t| t.text.contains("isn't available")),
             "ambiguous artist click should inform user without searching"
         );
+    }
+
+    #[test]
+    fn a_library_artist_opens_the_catalog_page_or_stays_in_the_library() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        let artist = |id: &str, catalog_id: Option<&str>| {
+            Item::Artist(lyra_core::Artist {
+                id: id.into(),
+                catalog_id: catalog_id.map(Into::into),
+                name: "Someone".into(),
+                ..Default::default()
+            })
+        };
+        app.open_item(&artist("r.one", Some("artist-1")), String::new());
+        assert_eq!(app.page, Page::Artist("artist-1".into()));
+        app.open_item(&artist("r.two", None), String::new());
+        assert_eq!(app.page, Page::Library(LibTab::Artists));
+        assert_eq!(app.library_artist_id.as_deref(), Some("r.two"));
+        app.create_station_from_artist("r.two");
+        assert!(app.pending_play.is_none() && app.toast.is_some());
+    }
+
+    #[test]
+    fn a_slow_output_does_not_replace_a_later_choice() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.defer_spawns = true;
+        app.select_output_device("slow".into());
+        app.select_output_device("chosen".into());
+        app.output_error = None;
+        app.deferred_spawns.remove(0)(&mut app);
+        assert!(app.output_error.is_none());
+        assert_eq!(app.output_device.as_deref(), Some("chosen"));
     }
 }

@@ -226,6 +226,10 @@ pub fn normalize_query(query: &str) -> String {
     if out.ends_with(' ') {
         out.pop();
     }
+    if out.is_empty() {
+        // Nothing but symbols, like the albums "÷" and "+".
+        return query.trim().to_lowercase();
+    }
     out
 }
 
@@ -2243,5 +2247,15 @@ mod tests {
             &[],
         );
         assert_eq!(blended_homonym.top.len(), 2);
+    }
+
+    #[test]
+    fn titles_made_of_symbols_are_found() {
+        let titles = ["÷", "+", "Divide"].map(normalize_query);
+        assert_eq!(
+            titles.iter().position(|t| *t == normalize_query(" ÷ ")),
+            Some(0)
+        );
+        assert_eq!(normalize_query("  "), "");
     }
 }

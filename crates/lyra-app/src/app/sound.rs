@@ -1,5 +1,8 @@
 //! Audio quality, output device picker, equalizer, and Song "Get Info" sheet.
 
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+
 use lyra_core::{
     DEFAULT_VOCAL_LEVEL, EqualizerPreset, LoudnessSettings, QualityPref, SingAlongSettings,
     SpatialMode, Track, TransitionMode,
@@ -352,14 +355,28 @@ impl Lyra {
         }
         self.save_soon();
         let play = self.play_seq;
+        let latest = Arc::clone(&self.output_choice);
+        let choice = latest.fetch_add(1, Ordering::AcqRel) + 1;
         self.spawn(
             "set output device",
             move |be| {
+                // One switch at a time, and only to the output chosen last.
+                static SWITCHING: Mutex<()> = Mutex::new(());
+                let _one = SWITCHING.lock().unwrap_or_else(|e| e.into_inner());
+                if latest.load(Ordering::Acquire) != choice {
+                    return None;
+                }
                 let res = be.playback.set_output_device(&device_id);
                 let list = be.playback.output_devices().ok();
-                (res, list)
+                Some((res, list))
             },
-            move |s, (res, list)| {
+            move |s, switched| {
+                let Some((res, list)) = switched else {
+                    return false;
+                };
+                if s.output_choice.load(Ordering::Acquire) != choice {
+                    return false;
+                }
                 match res {
                     Ok(()) => {
                         s.output_error = None;
@@ -476,13 +493,13 @@ impl Lyra {
         self.want_art(track.artwork.as_ref(), crate::art::SMALL);
 
         let needs_enrich = !self.offline_mode
-            && !track.id.is_empty()
+            && super::is_catalog_song_id(&track.id)
             && (track.composer.is_none()
                 || track.isrc.is_none()
                 || track.genre.is_none()
                 || track.release_date.is_none()
-                || (super::is_catalog_song_id(&track.id)
-                    && (track.artist_id.is_none() || track.album_id.is_none())));
+                || track.artist_id.is_none()
+                || track.album_id.is_none());
         let id = track.id.clone();
         self.info_sheet = Some(TrackInfoSheet {
             track,

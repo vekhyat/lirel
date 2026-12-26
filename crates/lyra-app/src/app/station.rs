@@ -46,10 +46,17 @@ impl Lyra {
 
     /// `GET /v1/catalog/{storefront}/artists/{id}/station`, then play it.
     pub fn create_station_from_artist(&mut self, id: &str) {
-        let id = id.trim().to_string();
-        if id.is_empty() {
+        if id.trim().is_empty() {
             return;
         }
+        let artist = lyra_core::Artist {
+            id: id.trim().to_string(),
+            ..Default::default()
+        };
+        let Some(id) = self.catalog_artist_id(&artist) else {
+            self.show_info_toast("Apple Music has no station for this artist.");
+            return;
+        };
         self.request_station(None, move |be| be.catalog.station_for_artist(&id));
     }
 
