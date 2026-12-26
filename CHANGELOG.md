@@ -8,7 +8,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Changed
-- Opening Lyra while it is already running shows the window you already have. A second copy used to start, and the two overwrote each other's settings.
+- Opening Lyra while it is already running goes back to the open window. On some Wayland desktops the window is only highlighted if another one covers it. A second copy used to start, and the two overwrote each other's settings.
 
 ### Fixed
 - An update that fails partway, for example on a full disk, leaves the installed version working.
