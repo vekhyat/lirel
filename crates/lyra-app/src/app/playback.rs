@@ -1272,7 +1272,8 @@ impl Lyra {
         if self.status_wake && self.now.is_some() && !self.sync {
             self.poll_status(self.clock);
         }
-        if seq != self.play_seq {
+        // The next output switch goes by whether the song played or was paused before it was lost.
+        if seq != self.play_seq || self.output_lost {
             return false;
         }
         let mut st = match r {

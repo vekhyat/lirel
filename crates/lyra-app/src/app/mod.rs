@@ -2634,6 +2634,30 @@ mod tests {
     }
 
     #[test]
+    fn a_song_lost_between_two_outputs_only_starts_again_if_it_played() {
+        for paused in [false, true] {
+            let mut app = Lyra::new(Backend::mock(), Saved::default());
+            app.sync = true;
+            app.play_album("album-0", Start::Play);
+            app.sync = false;
+            app.defer_spawns = true;
+            let play = app.play_seq;
+            app.select_output_device("chosen".into());
+            app.output_lost = true;
+            if paused {
+                app.toggle_play();
+            }
+            app.on_status(play, Ok(PlayerStatus::default()));
+            app.deferred_spawns.remove(0)(&mut app);
+            assert!(!app.output_lost && app.now.is_some());
+            assert_eq!(app.play_seq != play, !paused);
+            if paused {
+                assert_eq!(app.status.state, PlayerState::Error, "Play opens it again");
+            }
+        }
+    }
+
+    #[test]
     fn a_slow_output_does_not_replace_a_later_choice() {
         let mut app = Lyra::new(Backend::mock(), Saved::default());
         app.defer_spawns = true;

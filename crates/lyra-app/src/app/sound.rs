@@ -363,7 +363,6 @@ impl Lyra {
         }
         self.save_soon();
         let play = self.play_seq;
-        let was_playing = self.is_playing();
         let latest = Arc::clone(&self.output_choice);
         let choice = latest.fetch_add(1, Ordering::AcqRel) + 1;
         self.spawn(
@@ -386,7 +385,7 @@ impl Lyra {
                 if s.output_choice.load(Ordering::Acquire) != choice {
                     // Moving the song reopens it, so a failure stopped it. The next switch, which
                     // only sees that nothing plays, starts it again.
-                    s.output_lost |= res.is_err() && stopped && was_playing;
+                    s.output_lost |= res.is_err() && stopped;
                     return false;
                 }
                 let lost = std::mem::take(&mut s.output_lost);
@@ -394,8 +393,13 @@ impl Lyra {
                     Ok(()) => {
                         s.output_error = None;
                         if lost && stopped {
-                            let pos = s.progress.position_ms(s.clock).max(0.0);
-                            s.open_current_at(pos as u64);
+                            if s.is_playing() {
+                                let pos = s.progress.position_ms(s.clock).max(0.0);
+                                s.open_current_at(pos as u64);
+                            } else {
+                                // It stays silent. Play opens it again, not a stream that is gone.
+                                s.fail_playback(None);
+                            }
                         }
                         if let Some(devices) = list {
                             s.output_devices = Load::Ready(devices);
