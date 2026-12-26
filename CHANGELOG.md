@@ -26,6 +26,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Messages about playback and downloads no longer begin with "engine:".
 - A song goes on when the network is away for a while, as long as enough of it has arrived. Before, a few seconds without a network could stop it a minute later.
 - Songs play on networks that only have IPv6.
+- On Windows, a song goes on after the PC was asleep instead of failing with "no progress".
 
 ## [0.7.2] - 2026-12-27
 
