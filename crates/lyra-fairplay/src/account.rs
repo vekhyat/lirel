@@ -601,10 +601,7 @@ impl Inner {
         match result {
             Ok(fairplay) => {
                 if let Some(fp) = fairplay {
-                    if let Some(cb) = lock(&self.on_key_store_evicted).clone() {
-                        fp.set_on_key_store_evicted_arc(cb);
-                    }
-                    st.fairplay = Some(fp);
+                    self.publish(&mut st, fp);
                 }
                 st.snap = Snapshot {
                     auth: Auth::LoggedIn,
@@ -629,6 +626,17 @@ impl Inner {
         self.after_job(&mut st);
         self.renew_later(&st);
         self.notify(st);
+    }
+
+    /// Hands a started session to the app. It started with the mode of back then, and Offline
+    /// Mode may have been switched since: [`Account::set_offline_mode`] reaches a session only
+    /// once it is here.
+    fn publish(&self, st: &mut State, fp: Arc<FairPlay>) {
+        if let Some(cb) = lock(&self.on_key_store_evicted).clone() {
+            fp.set_on_key_store_evicted_arc(cb);
+        }
+        fp.set_offline_mode(self.offline_mode.load(Ordering::Acquire));
+        st.fairplay = Some(fp);
     }
 
     /// Renews a restored session's tokens on a thread, once, as soon as Lyra is online.
@@ -880,15 +888,12 @@ impl Inner {
                 }
                 signin::note_outcome(self.base(), true, None);
                 let cb = lock(&self.on_key_store_evicted).clone();
-                if let Some(cb) = &cb {
+                if let Some(cb) = cb {
                     // The keys kept for downloads were the previous account's.
                     cb();
                 }
                 if let Some(fp) = fairplay {
-                    if let Some(cb) = cb {
-                        fp.set_on_key_store_evicted_arc(cb);
-                    }
-                    st.fairplay = Some(fp);
+                    self.publish(&mut st, fp);
                 }
                 st.snap.fairplay = Fp::Ready;
                 st.snap.broken = false;
@@ -1695,6 +1700,43 @@ mod tests {
         );
         a.set_offline_mode(false);
         assert!(!a.offline_mode());
+    }
+
+    #[test]
+    fn a_session_starts_in_the_mode_chosen_while_it_was_restoring() {
+        struct Slow {
+            started: mpsc::Sender<()>,
+            go: Mutex<mpsc::Receiver<Arc<FairPlay>>>,
+        }
+        impl Native for Slow {
+            fn start(&self, _: &Paths, _: Option<(&Login, Ask)>, _: StartOptions) -> Started {
+                self.started.send(()).unwrap();
+                Ok(Some(self.go.lock().unwrap().recv().unwrap()))
+            }
+        }
+        for before in [true, false] {
+            let (t, _) = saved_dir("acct-mode-switch");
+            let (started, has_started) = mpsc::channel();
+            let (go, gate) = mpsc::channel();
+            let native = Slow {
+                started,
+                go: Mutex::new(gate),
+            };
+            let opts = StartOptions {
+                offline_mode: before,
+                preserve_key_store: before,
+            };
+            let a = Account::with_options(paths(&t.0), Box::new(native), fast(), opts);
+            a.restore();
+            has_started.recv_timeout(Duration::from_secs(5)).unwrap();
+            a.set_offline_mode(!before);
+            go.send(crate::lock_tests::mock_fairplay_with_options(
+                &t, before, before,
+            ))
+            .unwrap();
+            until("the restored session", || a.fairplay().is_some());
+            assert_eq!(a.fairplay().unwrap().offline_mode(), !before);
+        }
     }
 
     /// A native library whose renewals wait for `answers`. Signing in as another account works.

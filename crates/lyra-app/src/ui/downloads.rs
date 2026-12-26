@@ -36,22 +36,39 @@ pub fn page(s: &Lyra, _width: f32, t: Theme) -> El {
             };
             let overall = ((p.done as f32 + fraction) / p.songs.max(1) as f32).clamp(0.0, 1.0);
             let songs_word = if p.songs == 1 { "song" } else { "songs" };
+            let status = if job.stopping() {
+                "Stopping…".to_owned()
+            } else {
+                format!(
+                    "{} of {} {songs_word} · {}%",
+                    p.done,
+                    p.songs,
+                    (overall * 100.0).floor() as u32
+                )
+            };
             kit::surface_card("download-job", t)
-                .child(kit::label_wrap(
-                    format!("Downloading {}", job.title),
-                    theme::BODY_STRONG,
-                    t.text,
-                ))
-                .child(kit::label(
-                    format!(
-                        "{} of {} {songs_word} · {}%",
-                        p.done,
-                        p.songs,
-                        (overall * 100.0).floor() as u32
-                    ),
-                    theme::SMALL,
-                    t.text2,
-                ))
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(14.0)
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(3.0)
+                                .child(kit::label_wrap(
+                                    format!("Downloading {}", job.title),
+                                    theme::BODY_STRONG,
+                                    t.text,
+                                ))
+                                .child(kit::label(status, theme::SMALL, t.text2)),
+                        )
+                        .child_opt((!job.stopping()).then(|| {
+                            secondary_btn("download-stop", None, "Stop", t)
+                                .on_press(|s: &mut Lyra| s.stop_download())
+                        })),
+                )
                 .child(
                     el().key("download-job-bar")
                         .w_full()
@@ -566,7 +583,7 @@ mod tests {
         let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
         app.sync = true;
         app.page = Page::Library(LibTab::Downloaded);
-        app.downloads.active = Some(crate::app::downloads::Job::for_test(
+        app.downloads.active = Some(crate::app::downloads::Job::preview(
             Pin {
                 kind: Kind::Album,
                 id: "alb-1".into(),
@@ -593,5 +610,9 @@ mod tests {
             fill[2],
             track[2]
         );
+        rt.click("download-stop");
+        rt.frame(0.1);
+        assert!(rt.state.downloads.active.as_ref().unwrap().stopping());
+        assert!(rt.find("download-stop").is_none());
     }
 }

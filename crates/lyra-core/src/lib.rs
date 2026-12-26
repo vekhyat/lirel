@@ -1115,7 +1115,7 @@ pub enum Error {
     DownloadKey,
     #[error("network: {0}")]
     Network(String),
-    #[error("engine: {0}")]
+    #[error("{0}")]
     Engine(String),
     #[error("{0}")]
     Other(String),

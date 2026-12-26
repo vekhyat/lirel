@@ -2886,8 +2886,8 @@ mod tests {
             lookup_error(&status(expired), id, Error::Engine("no stream".into())).to_string()
         };
         assert_eq!(lookup(true, "1"), "Sign in again.");
-        assert_eq!(lookup(true, "i.Upload"), "engine: no stream");
-        assert_eq!(lookup(false, "1"), "engine: no stream");
+        assert_eq!(lookup(true, "i.Upload"), "no stream");
+        assert_eq!(lookup(false, "1"), "no stream");
     }
 
     #[test]
