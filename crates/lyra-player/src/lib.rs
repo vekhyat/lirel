@@ -844,9 +844,8 @@ pub struct NativePlayback {
     account: Arc<Mutex<Option<Arc<Account>>>>,
     agent: lyra_stream::Agent,
     creds: Mutex<Credentials>,
-    /// The last web token that [`Self::renew_developer_token`] brought, for a [`Resolver`] that
-    /// lives as long as the music goes on.
-    renewed_token: Arc<Mutex<Option<String>>>,
+    /// The newest web token, for a [`Resolver`] that lives as long as the music goes on.
+    web_token: Arc<Mutex<Option<String>>>,
     store: Option<lyra_stream::downloads::Store>,
     offline_mode: Arc<AtomicBool>,
     state: Mutex<PlaybackState>,
@@ -885,7 +884,7 @@ impl NativePlayback {
     /// Takes Apple's next web token. It belongs to no account, so songs already looked up stay.
     pub fn renew_developer_token(&self, token: &str) {
         lock(&self.creds).developer_token = token.to_owned();
-        *lock(&self.renewed_token) = Some(token.to_owned());
+        *lock(&self.web_token) = Some(token.to_owned());
     }
 
     fn is_superseded(&self, stamp: OpenStamp) -> bool {
@@ -956,7 +955,7 @@ impl NativePlayback {
             account: Arc::new(Mutex::new(account)),
             agent: lyra_stream::agent(),
             creds: Mutex::default(),
-            renewed_token: Arc::default(),
+            web_token: Arc::default(),
             store,
             offline_mode: Arc::new(AtomicBool::new(offline_mode)),
             state: Mutex::new(PlaybackState::Idle),
@@ -992,7 +991,7 @@ impl NativePlayback {
         Resolver {
             agent: self.agent.clone(),
             creds: lock(&self.creds).clone(),
-            renewed_token: self.renewed_token.clone(),
+            web_token: self.web_token.clone(),
             generation: lock(&self.recent).generation,
             recent: self.recent.clone(),
             account: self.account.clone(),
@@ -1541,7 +1540,7 @@ impl NativePlayback {
 pub(crate) struct Resolver {
     pub(crate) agent: lyra_stream::Agent,
     creds: Credentials,
-    renewed_token: Arc<Mutex<Option<String>>>,
+    web_token: Arc<Mutex<Option<String>>>,
     pub(crate) account: Arc<Mutex<Option<Arc<Account>>>>,
     pub(crate) resolved: Arc<Mutex<Prefetched>>,
     recent: Arc<Mutex<Recent>>,
@@ -1555,7 +1554,7 @@ pub(crate) struct Resolver {
 impl Resolver {
     fn creds(&self) -> Credentials {
         let mut creds = self.creds.clone();
-        if let Some(token) = lock(&self.renewed_token).clone() {
+        if let Some(token) = lock(&self.web_token).clone() {
             creds.developer_token = token;
         }
         creds
@@ -2663,6 +2662,8 @@ impl Playback for NativePlayback {
             return Ok(());
         }
         *current = creds.clone();
+        *lock(&self.web_token) =
+            (!creds.developer_token.is_empty()).then(|| creds.developer_token.clone());
         // Tracks resolved with other tokens or for another storefront must not come back.
         self.forget_resolved();
         Ok(())
