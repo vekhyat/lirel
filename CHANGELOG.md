@@ -24,6 +24,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Turning Offline Mode on stops a running download. It used to go on using the network.
 - Trying an interrupted playlist download again no longer downloads finished songs a second time after the playlist was changed.
 - Messages about playback and downloads no longer begin with "engine:".
+- A song goes on when the network is away for a while, as long as enough of it has arrived. Before, a few seconds without a network could stop it a minute later.
 
 ## [0.7.2] - 2026-12-27
 
