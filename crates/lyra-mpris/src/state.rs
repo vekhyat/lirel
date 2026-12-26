@@ -182,6 +182,8 @@ pub(crate) struct PlayerSnapshot {
     queue: Vec<QueueEntry>,
     queue_explicit: bool,
     volume_hold: Option<(f64, Instant)>,
+    /// The volume was set without a signal: the next update sends it.
+    pub announce_volume: bool,
     position_hold: Option<PositionHold>,
     seeked_pending: Option<i64>,
 }
@@ -214,6 +216,7 @@ impl Default for PlayerSnapshot {
             queue: Vec::new(),
             queue_explicit: false,
             volume_hold: None,
+            announce_volume: false,
             position_hold: None,
             seeked_pending: None,
         }
@@ -412,10 +415,12 @@ impl PlayerSnapshot {
             }
         });
 
+        let announce_volume = std::mem::take(&mut self.announce_volume);
         let diff = UpdateDiff {
             playback_status: (self.playback_status != new_status).then_some(new_status),
             metadata: metadata_diff,
-            volume: ((self.volume - new_volume).abs() > VOLUME_EPSILON).then_some(new_volume),
+            volume: (announce_volume || (self.volume - new_volume).abs() > VOLUME_EPSILON)
+                .then_some(new_volume),
             can_go_next: (self.can_go_next != can_next).then_some(can_next),
             can_go_previous: (self.can_go_previous != can_prev).then_some(can_prev),
             can_play: (self.can_play != has_track).then_some(has_track),

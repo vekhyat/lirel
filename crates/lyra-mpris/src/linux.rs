@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use lyra_core::{PlayerStatus, Track};
 use zbus::blocking::Connection;
@@ -342,9 +342,14 @@ impl LyraControl {
                 "volume must be finite".into(),
             ));
         }
-        // Unlike the MPRIS property, this sends no signal itself: the player's next update does,
-        // so it has to see the change.
-        (self.on_command)(Command::SetVolume(volume.clamp(0.0, 1.0)));
+        let clamped = volume.clamp(0.0, 1.0);
+        {
+            let mut state = lock_unpoisoned(&self.state);
+            state.hold_volume(clamped, Instant::now());
+            // Unlike for the MPRIS property, zbus announces nothing here.
+            state.announce_volume = true;
+        }
+        (self.on_command)(Command::SetVolume(clamped));
         Ok(())
     }
 }

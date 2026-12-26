@@ -709,6 +709,20 @@ mod tests {
     }
 
     #[test]
+    fn a_volume_set_without_a_signal_is_announced_with_the_next_update() {
+        let mut snap = PlayerSnapshot::default();
+        let now = Instant::now();
+        let status = PlayerStatus::default();
+        snap.apply_update(None, &status, 1.0, false, false, now);
+        snap.hold_volume(0.5, now);
+        snap.announce_volume = true;
+        let diff = snap.apply_update(None, &status, 0.5, false, false, now);
+        assert_eq!(diff.volume, Some(0.5));
+        let diff = snap.apply_update(None, &status, 0.5, false, false, now);
+        assert_eq!(diff.volume, None);
+    }
+
+    #[test]
     fn shuffle_and_repeat_changes_are_announced_once() {
         let mut snap = PlayerSnapshot::default();
         let diff = snap.apply_control(true, RepeatMode::One, None, &[]);
