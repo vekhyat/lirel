@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use lyra_core::{PlayerState, PlayerStatus, StreamQuality, Track};
 
-use crate::{ControlStatus, QualitySnapshot, QueueEntry, RepeatMode};
+use crate::{Command, ControlStatus, QualitySnapshot, QueueEntry, RepeatMode};
 
 /// Position delta threshold (versus the extrapolated playback clock) above which
 /// an MPRIS2 `Seeked` signal is emitted.
@@ -182,6 +182,8 @@ pub(crate) struct PlayerSnapshot {
     queue: Vec<QueueEntry>,
     queue_explicit: bool,
     volume_hold: Option<(f64, Instant)>,
+    /// The volume was set without a signal: the next update sends it.
+    pub announce_volume: bool,
     position_hold: Option<PositionHold>,
     seeked_pending: Option<i64>,
 }
@@ -214,6 +216,7 @@ impl Default for PlayerSnapshot {
             queue: Vec::new(),
             queue_explicit: false,
             volume_hold: None,
+            announce_volume: false,
             position_hold: None,
             seeked_pending: None,
         }
@@ -230,6 +233,8 @@ pub(crate) struct UpdateDiff {
     pub can_play: Option<bool>,
     pub can_pause: Option<bool>,
     pub can_seek: Option<bool>,
+    pub shuffle: Option<bool>,
+    pub repeat: Option<RepeatMode>,
     pub seeked_us: Option<i64>,
 }
 
@@ -243,6 +248,8 @@ impl UpdateDiff {
             || self.can_play.is_some()
             || self.can_pause.is_some()
             || self.can_seek.is_some()
+            || self.shuffle.is_some()
+            || self.repeat.is_some()
     }
 }
 
@@ -408,16 +415,19 @@ impl PlayerSnapshot {
             }
         });
 
+        let announce_volume = std::mem::take(&mut self.announce_volume);
         let diff = UpdateDiff {
             playback_status: (self.playback_status != new_status).then_some(new_status),
             metadata: metadata_diff,
-            volume: ((self.volume - new_volume).abs() > VOLUME_EPSILON).then_some(new_volume),
+            volume: (announce_volume || (self.volume - new_volume).abs() > VOLUME_EPSILON)
+                .then_some(new_volume),
             can_go_next: (self.can_go_next != can_next).then_some(can_next),
             can_go_previous: (self.can_go_previous != can_prev).then_some(can_prev),
             can_play: (self.can_play != has_track).then_some(has_track),
             can_pause: (self.can_pause != has_track).then_some(has_track),
             can_seek: (self.can_seek != new_can_seek).then_some(new_can_seek),
             seeked_us,
+            ..Default::default()
         };
 
         self.playback_status = new_status;
@@ -448,7 +458,12 @@ impl PlayerSnapshot {
         repeat: RepeatMode,
         current: Option<&Track>,
         upcoming: &[&Track],
-    ) {
+    ) -> UpdateDiff {
+        let diff = UpdateDiff {
+            shuffle: (self.shuffle != shuffle).then_some(shuffle),
+            repeat: (self.repeat != repeat).then_some(repeat),
+            ..Default::default()
+        };
         self.shuffle = shuffle;
         self.repeat = repeat;
         let expected_len = usize::from(current.is_some()) + upcoming.len();
@@ -461,7 +476,7 @@ impl PlayerSnapshot {
                 .zip(self.queue.iter())
                 .all(|((id, cur), entry)| entry.id == id && entry.current == cur);
         if unchanged {
-            return;
+            return diff;
         }
         self.queue.clear();
         self.queue.reserve(expected_len);
@@ -472,6 +487,7 @@ impl PlayerSnapshot {
             self.queue.push(QueueEntry::from_track(track, false));
         }
         self.queue_explicit = true;
+        diff
     }
 
     /// Builds a rich JSON-serializable snapshot for `org.lyra.Control.StatusJson`.
@@ -539,13 +555,32 @@ impl PlayerSnapshot {
         duration_to_us(pos)
     }
 
+    /// What an MPRIS2 `Seek(offset)` call does. Seeking past the end is the next song.
+    pub(crate) fn seek(&mut self, offset: i64, now: Instant) -> Option<Command> {
+        if !self.can_seek {
+            return None;
+        }
+        let target = self
+            .live_position_us(now)
+            .max(0)
+            .saturating_add(offset)
+            .max(0);
+        if self.metadata.length_us.is_some_and(|end| target > end) {
+            return self.can_go_next.then_some(Command::Next);
+        }
+        // Hold the extrapolated target so a stale status tick cannot emit Seeked backwards.
+        self.hold_position(Duration::from_micros(target as u64), now);
+        Some(Command::Seek(offset))
+    }
+
     /// Validates an MPRIS2 `SetPosition(track_id, position_us)` call against the current track.
     pub(crate) fn validate_set_position(
         &self,
         track_id: &str,
         position_us: i64,
     ) -> Option<Duration> {
-        if position_us < 0 || self.metadata.track_id.as_deref() != Some(track_id) {
+        if !self.can_seek || position_us < 0 || self.metadata.track_id.as_deref() != Some(track_id)
+        {
             return None;
         }
         if let Some(len_us) = self.metadata.length_us

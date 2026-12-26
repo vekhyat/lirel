@@ -22,6 +22,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - You stay signed in when the web token that Lyra gets from Apple runs out, which happens every 70 days. Lyra gets the next one by itself. It used to end your library session and stop Apple Music songs until you signed in again.
 - When Apple does end your library session, Lyra always says so, and Apple Music songs keep playing.
 - Signing in again always renews the library session too. It used to keep the old one, also for another Apple Account.
+- Media controls on Linux can show and set shuffle and repeat, bring a covered window to the front, and go back on the first song. They also follow a volume set with `lyra vol`.
+- Notifications on Linux show names with "&" or "<" in full, and always the newest song when you skip quickly.
+- When Last.fm refuses your API key, Settings says so. Scrobbling used to stop without a word.
+- A mistake in a theme file is shown when you reload themes, and the theme in use stays. Lyra used to switch back to the standard look.
+- Uninstalling lists the folders with downloads and cached music that stay.
 - With AutoMix, a song plays to its end when the next one can't be loaded. Its last seconds used to be cut off.
 - After one of your uploaded songs, the Apple Music songs that follow change quality with your connection again.
 - Turning Offline Mode off while Lyra is still starting works. Apple Music songs used to fail until you turned it on and off again.
