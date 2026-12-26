@@ -399,6 +399,8 @@ pub struct Lyra {
     pub output_error: Option<String>,
     /// Counts the outputs chosen, so that a slow one doesn't replace a later choice.
     output_choice: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// An output that was not wanted any more failed, and took the song with it.
+    output_lost: bool,
     pub eq_open: bool,
     pub eq_preset_menu_open: bool,
     pub equalizer: EqualizerSettings,
@@ -743,6 +745,7 @@ impl Lyra {
             output_device: saved.output_device.clone(),
             output_error: None,
             output_choice: Default::default(),
+            output_lost: false,
             eq_open: false,
             eq_preset_menu_open: false,
             equalizer: saved.equalizer.clone(),

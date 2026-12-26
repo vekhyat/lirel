@@ -19,6 +19,9 @@ pub struct TrackInfoSheet {
     pub album_copyright: Option<String>,
 }
 
+/// Held while the output changes: one change at a time.
+static SWITCHING: Mutex<()> = Mutex::new(());
+
 fn is_legacy_alsa_virtual_id(id: &str) -> bool {
     let lc = id.trim().to_ascii_lowercase();
     matches!(lc.as_str(), "default" | "null" | "pipewire" | "pulse")
@@ -97,6 +100,7 @@ impl Lyra {
         let loudness_norm = self.loudness_norm;
         let sing_along = self.sing_along;
         self.choose_volume();
+        let choice = Arc::clone(&self.output_choice);
         self.spawn(
             "restore audio",
             move |be| {
@@ -105,7 +109,11 @@ impl Lyra {
                 let _ = be.playback.set_loudness_norm(loudness_norm);
                 let _ = be.playback.set_sing_along(sing_along);
                 if let Some(id) = dev.as_deref() {
-                    let _ = be.playback.set_output_device(id);
+                    let _one = SWITCHING.lock().unwrap_or_else(|e| e.into_inner());
+                    // Not once the user has chosen another.
+                    if choice.load(Ordering::Acquire) == 0 {
+                        let _ = be.playback.set_output_device(id);
+                    }
                 }
                 if eq.enabled {
                     let _ = be.playback.set_equalizer(&eq);
@@ -360,8 +368,7 @@ impl Lyra {
         self.spawn(
             "set output device",
             move |be| {
-                // One switch at a time, and only to the output chosen last.
-                static SWITCHING: Mutex<()> = Mutex::new(());
+                // Only to the output chosen last.
                 let _one = SWITCHING.lock().unwrap_or_else(|e| e.into_inner());
                 if latest.load(Ordering::Acquire) != choice {
                     return None;
@@ -374,12 +381,21 @@ impl Lyra {
                 let Some((res, list)) = switched else {
                     return false;
                 };
+                let stopped = play == s.play_seq && s.now.is_some();
                 if s.output_choice.load(Ordering::Acquire) != choice {
+                    // Moving the song reopens it, so a failure stopped it. The next switch, which
+                    // only sees that nothing plays, starts it again.
+                    s.output_lost |= res.is_err() && stopped;
                     return false;
                 }
+                let lost = std::mem::take(&mut s.output_lost);
                 match res {
                     Ok(()) => {
                         s.output_error = None;
+                        if lost && stopped && s.is_playing() {
+                            let pos = s.progress.position_ms(s.clock).max(0.0);
+                            s.open_current_at(pos as u64);
+                        }
                         if let Some(devices) = list {
                             s.output_devices = Load::Ready(devices);
                         }
