@@ -382,7 +382,7 @@ pub fn load_all_themes() -> Vec<CustomTheme> {
 pub fn load_all_themes_in(dir: Option<&Path>) -> Vec<CustomTheme> {
     let mut all = builtin_themes();
     if let Some(dir) = dir {
-        all.extend(load_user_themes(dir));
+        all.extend(load_user_themes(dir).0);
     }
     all
 }
@@ -403,15 +403,15 @@ pub fn initial_color_scheme(saved: &crate::app::Saved) -> rune::ColorScheme {
 
 /// Loads up to [`MAX_USER_THEMES`] valid `.json` theme files from `dir`.
 ///
-/// Oversized (> [`MAX_THEME_FILE_BYTES`]) or malformed files are logged and skipped without
-/// panicking.
-pub fn load_user_themes(dir: &Path) -> Vec<CustomTheme> {
+/// Oversized (> [`MAX_THEME_FILE_BYTES`]) or malformed files are skipped. The second list says
+/// which and why.
+pub fn load_user_themes(dir: &Path) -> (Vec<CustomTheme>, Vec<String>) {
     let entries = match fs::read_dir(dir) {
         Ok(rd) => rd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Default::default(),
         Err(e) => {
             log::warn!("themes: couldn't read {}: {e}", dir.display());
-            return Vec::new();
+            return Default::default();
         }
     };
 
@@ -439,6 +439,12 @@ pub fn load_user_themes(dir: &Path) -> Vec<CustomTheme> {
 
     let mut used_ids = HashSet::new();
     let mut loaded = Vec::new();
+    let mut problems = Vec::new();
+    let mut skip = |path: &Path, why: &dyn std::fmt::Display| {
+        log::warn!("themes: skipping {}: {why}", path.display());
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        problems.push(format!("{name}: {why}"));
+    };
     for path in json_paths {
         if loaded.len() >= MAX_USER_THEMES {
             log::warn!(
@@ -450,7 +456,7 @@ pub fn load_user_themes(dir: &Path) -> Vec<CustomTheme> {
         let meta = match fs::metadata(&path) {
             Ok(m) => m,
             Err(e) => {
-                log::warn!("themes: skipping {}: {e}", path.display());
+                skip(&path, &e);
                 continue;
             }
         };
@@ -458,31 +464,30 @@ pub fn load_user_themes(dir: &Path) -> Vec<CustomTheme> {
             continue;
         }
         if meta.len() > MAX_THEME_FILE_BYTES {
-            log::warn!(
-                "themes: skipping {} ({} bytes exceeds {MAX_THEME_FILE_BYTES} byte limit)",
-                path.display(),
-                meta.len()
+            skip(
+                &path,
+                &format_args!("larger than {MAX_THEME_FILE_BYTES} bytes"),
             );
             continue;
         }
         let bytes = match read_bounded(&path, MAX_THEME_FILE_BYTES) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
-                log::warn!(
-                    "themes: skipping {} (exceeds {MAX_THEME_FILE_BYTES} byte limit)",
-                    path.display()
+                skip(
+                    &path,
+                    &format_args!("larger than {MAX_THEME_FILE_BYTES} bytes"),
                 );
                 continue;
             }
             Err(e) => {
-                log::warn!("themes: couldn't read {}: {e}", path.display());
+                skip(&path, &e);
                 continue;
             }
         };
         let palette: ThemePalette = match serde_json::from_slice(&bytes) {
             Ok(p) => p,
             Err(e) => {
-                log::warn!("themes: ignoring malformed {}: {e}", path.display());
+                skip(&path, &e);
                 continue;
             }
         };
@@ -492,7 +497,7 @@ pub fn load_user_themes(dir: &Path) -> Vec<CustomTheme> {
         let fallback_name = title_case_stem(stem);
         loaded.push(palette.into_custom_theme(id, fallback_name, path));
     }
-    loaded
+    (loaded, problems)
 }
 
 fn read_bounded(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
@@ -743,7 +748,7 @@ mod tests {
         // 6. Non-json file (ignored)
         fs::write(dir.path().join("notes.txt"), "hello").unwrap();
 
-        let themes = load_user_themes(dir.path());
+        let themes = load_user_themes(dir.path()).0;
         assert_eq!(themes.len(), 2);
 
         let minimal = themes
@@ -786,7 +791,7 @@ mod tests {
             assert_eq!(file_mode, 0o600);
         }
 
-        let loaded = load_user_themes(&dir);
+        let loaded = load_user_themes(&dir).0;
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, "user:my-theme");
         assert_eq!(loaded[0].name, "My Theme");
@@ -798,7 +803,7 @@ mod tests {
         // Second call allocates my-theme-2.json instead of overwriting user edits.
         let second = write_sample_theme(&dir).unwrap();
         assert_eq!(second, dir.join("my-theme-2.json"));
-        assert_eq!(load_user_themes(&dir).len(), 2);
+        assert_eq!(load_user_themes(&dir).0.len(), 2);
     }
 
     #[test]
@@ -811,7 +816,7 @@ mod tests {
             )
             .unwrap();
         }
-        let loaded = load_user_themes(dir.path());
+        let loaded = load_user_themes(dir.path()).0;
         assert_eq!(loaded.len(), MAX_USER_THEMES);
     }
 }
