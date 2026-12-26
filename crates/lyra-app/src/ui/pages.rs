@@ -619,6 +619,13 @@ fn search(s: &Lyra, w: f32, sidebar_docked: bool, t: Theme) -> El {
     if s.search_scope == SearchScope::Library {
         let lib = s.library_search_results(query);
         if lib.is_empty() {
+            match s.library_search_gap() {
+                Some(Load::Failed(why)) => {
+                    return c.child(failed("library-search-failed", &why, t));
+                }
+                Some(_) => return c.child(loading("library-search-loading", t)),
+                None => {}
+            }
             let mut empty = col()
                 .key("no-lib-results")
                 .w_full()
@@ -2793,6 +2800,27 @@ mod tests {
             ]
         );
         assert_eq!(more_by_title(""), "More by this artist");
+    }
+
+    #[test]
+    fn a_library_search_says_when_songs_could_not_be_loaded() {
+        use rune::{Env, Runtime, TextEdit};
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.boot();
+        app.page = Page::Search;
+        app.search_scope = SearchScope::Library;
+        app.query = TextEdit::new("zzqx nothing");
+        app.lib_songs = Load::Failed("network: unreachable".into());
+        app.lib_albums = Load::Ready(Vec::new());
+        app.lib_artists = Load::Ready(Vec::new());
+        app.lib_playlists = Load::Ready(Vec::new());
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.click("library-search-failed-retry");
+        rt.frame(0.1);
+        assert!(rt.state.lib_songs.ready().is_some(), "the songs load again");
+        assert!(rt.state.library_search_gap().is_none());
     }
 
     #[test]

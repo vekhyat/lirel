@@ -25,6 +25,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Turning Offline Mode on stops a running download. It used to go on using the network.
 - Trying an interrupted playlist download again no longer downloads finished songs a second time after the playlist was changed.
 - Messages about playback and downloads no longer begin with "engine:".
+- Searching Your Library says when a part of it couldn't be loaded, with a button to try again. It used to say there were no matches.
+- Space presses the focused button in a dialog. It used to pause the music behind it.
+- Uninstalling on Linux leaves programs alone that only share Lyra's command names, and installing no longer replaces them.
 
 ## [0.7.2] - 2026-12-27
 

@@ -214,6 +214,9 @@ impl Lyra {
                     self.genres = Load::Idle;
                     self.load_genres();
                 }
+                if self.search_scope == crate::search::SearchScope::Library {
+                    self.forget_failed_library_loads();
+                }
                 self.results = Load::Idle;
                 self.search_now(true);
                 return;
