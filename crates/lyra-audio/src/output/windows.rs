@@ -4,8 +4,8 @@
 //! An exclusive stream has the device to itself, at the song's own rate and unmixed.
 
 use super::{
-    FeedSync, Interrupted, PendingGains, RenderState, ResetOnDrop, ReturnedRt, RtState,
-    ScheduledGain, TIMEOUT, prefill_frames, render_frames,
+    FeedSync, Interrupted, LoudnessUpdate, PendingGains, RenderState, ResetOnDrop, ReturnedRt,
+    RtState, ScheduledGain, TIMEOUT, prefill_frames, render_frames, update_gains,
 };
 use crate::devices::{self, Com};
 use crate::{
@@ -413,7 +413,7 @@ impl Ramp<'_> {
 
 /// The control loop's side of the settings that change while a song plays.
 struct Settings {
-    norm: (Producer<(bool, f32)>, u64),
+    norm: (Producer<LoudnessUpdate>, u64),
     sing: (Producer<SingAlongSettings>, u64),
     eq: (Producer<Option<Equalizer>>, u64),
 }
@@ -422,7 +422,7 @@ impl Settings {
     /// Hands changed settings to the realtime thread, which takes them up at its next buffer.
     fn sync(&mut self, controls: &Controls) {
         let version = controls.loudness_version.load(Ordering::Acquire);
-        if version != self.norm.1 && self.norm.0.push(controls.effective_loudness()).is_ok() {
+        if version != self.norm.1 && self.norm.0.push(controls.loudness_update()).is_ok() {
             self.norm.1 = version;
         }
         let version = controls.sing_along_version.load(Ordering::Acquire);
@@ -454,7 +454,7 @@ impl RtState {
         let norm_seen = controls.loudness_version.load(Ordering::Acquire);
         let (norm_enabled, norm_gain_db) = controls.effective_loudness();
         let normalizer = GainNormalizer::new(rate, norm_enabled, norm_gain_db);
-        let (norm_tx, norm_rx) = RingBuffer::<(bool, f32)>::new(16);
+        let (norm_tx, norm_rx) = RingBuffer::<LoudnessUpdate>::new(16);
 
         let sing_seen = controls.sing_along_version.load(Ordering::Acquire);
         vocal_reducer.set(controls.sing_along());
@@ -501,15 +501,13 @@ impl RtState {
         let stride = rt.channels * size_of::<i32>();
         let n = dst.len() / stride;
         // Apply any queued live Sound Check, Sing-Along, and EQ updates before writing samples.
-        let mut latest_norm = None;
-        while let Ok(next_norm) = rt.norm_rx.pop() {
-            latest_norm = Some(next_norm);
-        }
-        if let Some((enabled, gain_db)) = latest_norm {
-            rt.normalizer.set(enabled, gain_db);
-        }
         if let Some(gain_rx) = rt.gain_sched_rx.as_mut() {
-            rt.pending_gains.drain_from(gain_rx);
+            update_gains(
+                &mut rt.norm_rx,
+                gain_rx,
+                &mut rt.pending_gains,
+                &mut rt.normalizer,
+            );
         }
         let vocal = rt
             .vocal_reducer

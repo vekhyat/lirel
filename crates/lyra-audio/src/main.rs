@@ -163,7 +163,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 mode,
                 same_album: false,
                 duration: None,
-                loudness_gain_db: None,
+                loudness: None,
                 analyses,
             });
             println!("{} frames submitted", player.wait()?);
@@ -197,7 +197,7 @@ fn play_joined(
             mode,
             same_album: false,
             duration: None,
-            loudness_gain_db: None,
+            loudness: None,
             analyses: None,
         });
         while player.track_transitions() <= played as u64

@@ -60,6 +60,20 @@ pub fn compute_gain_db(measured_lufs: f32, peak: Option<f32>, target_lufs: f32) 
     gain_db
 }
 
+/// How loud one mix of a song is, measured or as Apple says. Its gain also depends on the target
+/// the listener chose, which can change until the song has played.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Loudness {
+    pub integrated_lufs: f32,
+    pub peak: Option<f32>,
+}
+
+impl Loudness {
+    pub fn gain_db(self, target_lufs: f32) -> f32 {
+        compute_gain_db(self.integrated_lufs, self.peak, target_lufs)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct KWeightBiquad {
     b0: f64,
@@ -301,7 +315,10 @@ impl LoudnessMeter {
 pub struct GainNormalizer {
     enabled: bool,
     current_gain: f64,
-    target_gain: f64,
+    /// The gain of the song being heard.
+    song_gain: f64,
+    /// Undoes what a blend took off that song to match the levels of the two. 1.0 outside one.
+    mix_gain: f64,
     smooth_coeff: f64,
 }
 
@@ -319,7 +336,8 @@ impl GainNormalizer {
         Self {
             enabled,
             current_gain: gain,
-            target_gain: gain,
+            song_gain: gain,
+            mix_gain: 1.0,
             smooth_coeff,
         }
     }
@@ -328,35 +346,35 @@ impl GainNormalizer {
     /// track boundary).
     pub fn set(&mut self, enabled: bool, gain_db: f32) {
         self.enabled = enabled;
-        self.target_gain = if enabled { db_to_linear(gain_db) } else { 1.0 };
+        self.song_gain = if enabled { db_to_linear(gain_db) } else { 1.0 };
     }
 
-    /// Updates the track gain in dB for a frame-accurate RT boundary transition while keeping the
-    /// current `enabled` state. When `snap` is `true` (entering/leaving a crossfade overlap whose
-    /// PCM already carries the exact complementary attenuation), updates `current_gain` on the
-    /// exact boundary frame so total output gain stays sample-accurately continuous.
-    pub fn set_track_gain(&mut self, gain_db: f32, snap: bool) {
-        if !self.enabled {
-            return;
-        }
-        let linear = db_to_linear(gain_db);
-        self.target_gain = linear;
-        if snap {
-            self.current_gain = linear;
-        }
+    /// Enters or leaves a blend. From this frame on the samples hold the song `mix_db` too quiet,
+    /// which is made up for at once, whatever the settings are by now.
+    pub(crate) fn set_mix(&mut self, mix_db: f32) {
+        let mix_gain = 10.0_f64.powf(f64::from(mix_db) / 20.0);
+        self.current_gain *= mix_gain / self.mix_gain;
+        self.mix_gain = mix_gain;
+    }
+
+    /// Glides to the gain of the song that takes over, inside a blend or behind the last one.
+    pub(crate) fn next_song(&mut self, gain_db: f32, mix_db: f32) {
+        self.set(self.enabled, gain_db);
+        self.mix_gain = 10.0_f64.powf(f64::from(mix_db) / 20.0);
     }
 
     /// True when disabled and the gain smoother has settled back to unity (`1.0`).
     #[inline]
     pub fn is_bypassed(&self) -> bool {
-        !self.enabled && (self.current_gain - 1.0).abs() < 1e-5
+        !self.enabled && self.mix_gain == 1.0 && (self.current_gain - 1.0).abs() < 1e-5
     }
 
     #[inline(always)]
     fn advance_gain(&mut self) -> f64 {
-        let diff = self.target_gain - self.current_gain;
+        let target = self.song_gain * self.mix_gain;
+        let diff = target - self.current_gain;
         if diff.abs() < 1e-7 {
-            self.current_gain = self.target_gain;
+            self.current_gain = target;
         } else {
             self.current_gain += diff * self.smooth_coeff;
         }

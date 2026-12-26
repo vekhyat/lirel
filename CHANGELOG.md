@@ -37,6 +37,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Messages about playback and downloads no longer begin with "engine:".
 - After you change the quality, Dolby Atmos or Spatial Audio while paused, the next song follows without a gap again, and crossfade and AutoMix work.
 - Sound Check no longer plays the stereo version of a song at the level it measured for the Dolby Atmos version, or the other way round. Lyra measures your songs again as you play them.
+- Turning Sound Check on or off or changing its target just before a song ends reaches the next song too. It used to jump to the old level and stay there until it ended.
 
 ## [0.7.2] - 2026-12-27
 

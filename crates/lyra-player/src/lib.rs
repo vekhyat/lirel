@@ -18,8 +18,8 @@ use analysis::{Analyses, Lookup};
 pub use downloads::{OFFLINE_LEASE_TTL_SECS, OfflineStatus, download_store, media_cache};
 use loudness_cache::{CacheSaver, LoudnessCache};
 use lyra_audio::{
-    ChannelLayout, Decoder, Equalizer, Handoff, Output, Player, PlayerState as AudioState,
-    QueueHandle,
+    ChannelLayout, Decoder, Equalizer, Handoff, Loudness, Output, Player,
+    PlayerState as AudioState, QueueHandle,
 };
 use lyra_core::{
     AudioOutputDevice, Blend, Credentials, DrmAccount, DrmAuthStep, EqualizerSettings, Error,
@@ -223,27 +223,6 @@ pub(crate) struct LiveUpdate {
     pub download: Option<Canceller>,
 }
 
-/// Known loudness source for a track before online measurement finishes:
-/// (1) cached EBU R128 measurement or (2) Apple `iTunNORM` Sound Check atom.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct KnownLoudness {
-    pub integrated_lufs: f32,
-    pub peak: Option<f32>,
-}
-
-impl KnownLoudness {
-    pub(crate) fn from_sound_check(sc: SoundCheck) -> Self {
-        Self {
-            integrated_lufs: lyra_core::DEFAULT_TARGET_LUFS - sc.gain_db,
-            peak: sc.peak,
-        }
-    }
-
-    pub(crate) fn gain_db(self, target_lufs: f32) -> f32 {
-        lyra_audio::compute_gain_db(self.integrated_lufs, self.peak, target_lufs)
-    }
-}
-
 /// Resolves per-track loudness in priority order:
 /// 1. Cached measured EBU R128 LUFS from [`LoudnessCache`]
 /// 2. Apple `iTunNORM` Sound Check metadata from fMP4 `moov`
@@ -253,14 +232,17 @@ pub(crate) fn resolve_known_loudness(
     track_id: &str,
     atmos: bool,
     sound_check: Option<SoundCheck>,
-) -> Option<KnownLoudness> {
+) -> Option<Loudness> {
     if let Some((integrated_lufs, peak)) = lock(cache).get(&loudness_cache::key(track_id, atmos)) {
-        return Some(KnownLoudness {
+        return Some(Loudness {
             integrated_lufs,
             peak: Some(peak),
         });
     }
-    sound_check.map(KnownLoudness::from_sound_check)
+    sound_check.map(|sc| Loudness {
+        integrated_lufs: lyra_core::DEFAULT_TARGET_LUFS - sc.gain_db,
+        peak: sc.peak,
+    })
 }
 
 /// Maximum playback start offset (`2 s`) eligible to save a live loudness measurement to cache.
@@ -353,7 +335,6 @@ pub(crate) struct PromotedCurrent {
     pub meta: TrackMeta,
     pub duration: Duration,
     pub downloaded: bool,
-    pub known_loudness: Option<KnownLoudness>,
     pub has_sound_check: bool,
 }
 
@@ -374,7 +355,6 @@ pub(crate) struct TransitionBridgeState {
     pub live_transitions: u64,
     pub queued_id: Option<String>,
     pub queued_generation: Option<u64>,
-    pub queued_known_loudness: Option<KnownLoudness>,
     pub next_cancel: Option<Arc<Cancels>>,
     pub active_cancels: Vec<Arc<Cancels>>,
     pub pending_live: VecDeque<LiveUpdate>,
@@ -443,7 +423,6 @@ impl TransitionBridge {
         }
         st.queued_id = None;
         st.queued_generation = None;
-        st.queued_known_loudness = None;
         true
     }
 
@@ -479,8 +458,6 @@ struct Current {
     /// The rendition playing, which the supervisor or seamless transitions may change.
     live: Arc<Mutex<Live>>,
     downloaded: bool,
-    /// Known loudness (cached EBU R128 or `iTunNORM`) for live `target_lufs` recalculation.
-    known_loudness: Option<KnownLoudness>,
     /// True when the active track carried Apple `iTunNORM` Sound Check metadata.
     has_sound_check: bool,
     /// True once the finished track's online EBU R128 measurement was saved to the cache.
@@ -580,13 +557,11 @@ impl Current {
                 self.offset = Duration::ZERO;
                 self.duration = next.duration;
                 self.downloaded = next.downloaded;
-                self.known_loudness = next.known_loudness;
                 self.has_sound_check = next.has_sound_check;
                 self.measurement_persisted = false;
             } else if let Some(active_id) = self.player.active_track_id() {
                 self.id = active_id;
                 self.offset = Duration::ZERO;
-                self.known_loudness = None;
                 self.has_sound_check = false;
                 self.measurement_persisted = false;
                 if let Some(dur) = self.player.active_duration() {
@@ -1009,14 +984,14 @@ impl NativePlayback {
         }
     }
 
-    fn output_with_loudness(&self, known: Option<KnownLoudness>, start_offset: Duration) -> Output {
+    fn output_with_loudness(&self, loudness: Option<Loudness>, start_offset: Duration) -> Output {
         let s = lock(&self.settings);
         Output {
             target: s.device.clone(),
             volume: s.volume,
             equalizer: s.equalizer,
             loudness_norm: s.loudness_norm,
-            loudness_gain_db: known.map(|k| k.gain_db(s.loudness_norm.target_lufs)),
+            loudness,
             sing_along: s.sing_along,
             start_offset,
             ..Output::default()
@@ -1242,7 +1217,6 @@ impl NativePlayback {
             meta,
             live,
             downloaded,
-            known_loudness,
             has_sound_check,
             measurement_persisted: false,
             active_transitions: 0,
@@ -2729,16 +2703,8 @@ impl Playback for NativePlayback {
         let state = lock(&self.state);
         lock(&self.settings).loudness_norm = settings;
         if let PlaybackState::Active(c) = &*state {
-            let gain_db = c
-                .known_loudness
-                .map(|known| known.gain_db(settings.target_lufs));
-            c.player.set_loudness_gain_db(gain_db);
             c.player
                 .set_loudness_norm(settings.enabled, settings.target_lufs);
-            let queued_gain = lock(&c.bridge.state)
-                .queued_known_loudness
-                .map(|known| known.gain_db(settings.target_lufs));
-            c.bridge.queue.update_queued_loudness_gain(queued_gain);
         }
         Ok(())
     }

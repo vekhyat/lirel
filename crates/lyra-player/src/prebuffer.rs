@@ -144,7 +144,6 @@ impl Prebuffer {
                 }
                 st.queued_id = None;
                 st.queued_generation = None;
-                st.queued_known_loudness = None;
                 st.for_monitor.pop_front()
             };
             if let Some(next) = next {
@@ -305,13 +304,9 @@ impl Prebuffer {
             return Some(Duration::from_millis(500));
         }
 
-        let (mode, target_device, target_lufs) = {
+        let (mode, target_device) = {
             let s = lock(&self.settings);
-            (
-                s.transition_mode,
-                s.device.clone(),
-                s.loudness_norm.target_lufs,
-            )
+            (s.transition_mode, s.device.clone())
         };
         let promote_window = Duration::from_secs_f32(
             (mode.effective_window_secs() + PROMOTE_EXTRA_SECS).max(PROMOTE_FLOOR_SECS),
@@ -393,13 +388,12 @@ impl Prebuffer {
 
         let mut decoder = opened.decoder;
         let handoff = decoder.handoff();
-        let known_loudness = resolve_known_loudness(
+        let loudness = resolve_known_loudness(
             &self.loudness_cache,
             &id,
             decoder.format().is_atmos(),
             opened.sound_check,
         );
-        let loudness_gain_db = known_loudness.map(|k| k.gain_db(target_lufs));
         let live_update = LiveUpdate {
             want: opened.want,
             quality: opened.quality.clone(),
@@ -412,7 +406,7 @@ impl Prebuffer {
             mode,
             same_album,
             duration: (!b_duration.is_zero()).then_some(b_duration),
-            loudness_gain_db,
+            loudness,
             analyses,
         };
 
@@ -425,7 +419,6 @@ impl Prebuffer {
             st.enqueued += 1;
             st.queued_id = Some(id.clone());
             st.queued_generation = Some(generation);
-            st.queued_known_loudness = known_loudness;
             st.next_cancel = Some(opened.cancels);
             st.pending_live.push_back(live_update);
             st.for_player.push_back(PromotedCurrent {
@@ -433,7 +426,6 @@ impl Prebuffer {
                 meta: next_meta.clone(),
                 duration: b_duration,
                 downloaded: opened.downloaded,
-                known_loudness,
                 has_sound_check: opened.sound_check.is_some(),
             });
             if opened.sound_check.is_some() {

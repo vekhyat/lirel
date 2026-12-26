@@ -121,13 +121,19 @@ fn latency_frames(rate: u32) -> u32 {
 }
 
 /// Frame-accurate RT Sound Check gain update scheduled by the decode thread at exact
-/// crossfade overlap start/end frames or gapless track boundaries.
+/// crossfade overlap start/end frames and wherever another song takes over.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ScheduledGain {
     at_frame: u64,
-    gain_db: f32,
-    snap: bool,
+    /// What the samples from here on lack because the blend matched the levels of its two songs.
+    mix_db: f32,
+    /// The gain of the song that takes over here.
+    song_db: Option<f32>,
 }
+
+/// Sound Check for the RT thread: whether it is on, the gain of the song being heard, and that of
+/// the one behind it once its samples are queued.
+type LoudnessUpdate = (bool, f32, Option<f32>);
 
 /// Fixed-capacity stack queue for pending [`ScheduledGain`] events on the RT audio thread
 /// (zero heap allocations on PipeWire's real-time data loop).
@@ -167,6 +173,14 @@ impl PendingGains {
         self.len += 1;
     }
 
+    /// The settings changed after the next song's gain was scheduled.
+    fn set_next_song(&mut self, gain_db: f32) {
+        let mut queued = self.buf.iter_mut().flatten();
+        if let Some(song_db) = queued.find_map(|ev| ev.song_db.as_mut()) {
+            *song_db = gain_db;
+        }
+    }
+
     #[inline]
     fn peek(&self) -> Option<ScheduledGain> {
         if self.len == 0 { None } else { self.buf[0] }
@@ -182,6 +196,26 @@ impl PendingGains {
         }
         self.len -= 1;
         first
+    }
+}
+
+/// Takes up new Sound Check settings and scheduled gains, ahead of each RT buffer.
+fn update_gains(
+    norm_rx: &mut Consumer<LoudnessUpdate>,
+    gain_rx: &mut Consumer<ScheduledGain>,
+    pending: &mut PendingGains,
+    normalizer: &mut GainNormalizer,
+) {
+    let mut latest = None;
+    while let Ok(update) = norm_rx.pop() {
+        latest = Some(update);
+    }
+    pending.drain_from(gain_rx);
+    if let Some((enabled, song_db, next_db)) = latest {
+        normalizer.set(enabled, song_db);
+        if let Some(next_db) = next_db {
+            pending.set_next_song(next_db);
+        }
     }
 }
 
@@ -288,7 +322,7 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
                     next_format,
                     next_duration,
                     b_offset,
-                    next.loudness_gain_db,
+                    next.loudness,
                 );
                 decoder = next.decoder;
                 carry = samples;
@@ -786,23 +820,18 @@ fn feed(
             if same_format {
                 let next_id = next.track_id.clone();
                 let next_duration = next.duration;
-                let b_gain_db = next.loudness_gain_db.unwrap_or(0.0);
-                let rt_scheduled = gain_sched_tx
-                    .push(ScheduledGain {
-                        at_frame: segment_produced,
-                        gain_db: b_gain_db,
-                        snap: false,
-                    })
-                    .is_ok();
+                let _ = gain_sched_tx.push(ScheduledGain {
+                    at_frame: segment_produced,
+                    mix_db: 0.0,
+                    song_db: Some(controls.gain_of(next.loudness)),
+                });
                 controls.push_boundary(TrackBoundary {
                     at_frame: segment_produced,
                     b_offset: Duration::ZERO,
                     track_id: next.track_id,
                     format: next_fmt,
                     duration: next_duration,
-                    loudness_gain_db: next.loudness_gain_db,
-                    overlap_end_frame: 0,
-                    rt_gain_scheduled: rt_scheduled,
+                    loudness: next.loudness,
                 });
                 decoder = next.decoder;
                 track_frames_so_far = 0;
@@ -825,12 +854,8 @@ fn feed(
         }
 
         // Crossfade or AutoMix transition using buffered Track A tail + Track B head (same rate & channels).
-        let (norm_enabled, gain_a_db) = controls.effective_loudness();
-        let (ov_gain_a, ov_gain_b) = if norm_enabled {
-            (gain_a_db, next.loudness_gain_db.unwrap_or(0.0))
-        } else {
-            (0.0, 0.0)
-        };
+        let (_, ov_gain_a) = controls.effective_loudness();
+        let ov_gain_b = controls.gain_of(next.loudness);
         let mut meter_b = LoudnessMeter::new(next_fmt.rate, next_fmt.channels);
         let tail_slice = tail_a.make_contiguous();
         let prepared = match &plan {
@@ -904,37 +929,21 @@ fn feed(
         let overlap_end = overlap_start + overlap_frames;
         let flip_frame = overlap_start + prepared.flip_offset_in_overlap as u64;
 
-        // Schedule frame-accurate RT Sound Check gain transitions:
-        // - at `overlap_start`, snap to `overlap_ref_db = max(gain_a, gain_b)` matching the <=0 dB PCM compensation
-        // - at `overlap_end`, snap to `gain_b` as Track B resumes unattenuated PCM
-        let mut rt_scheduled = true;
-        if let Some(ref_db) = prepared.overlap_ref_db {
-            if (ref_db - ov_gain_a).abs() > 0.01 {
-                rt_scheduled &= gain_sched_tx
-                    .push(ScheduledGain {
-                        at_frame: overlap_start,
-                        gain_db: ref_db,
-                        snap: true,
-                    })
-                    .is_ok();
-            }
-            if (ov_gain_b - ref_db).abs() > 0.01 {
-                rt_scheduled &= gain_sched_tx
-                    .push(ScheduledGain {
-                        at_frame: overlap_end,
-                        gain_db: ov_gain_b,
-                        snap: true,
-                    })
-                    .is_ok();
-            }
-        } else {
-            rt_scheduled = gain_sched_tx
-                .push(ScheduledGain {
-                    at_frame: flip_frame,
-                    gain_db: ov_gain_b,
-                    snap: false,
-                })
-                .is_ok();
+        // The overlap holds each song below its own level by what separates its gain from the
+        // higher one, which the RT thread makes up for while that song is the one being heard.
+        let (mix_a, mix_b) = prepared
+            .overlap_ref_db
+            .map_or((0.0, 0.0), |db| (db - ov_gain_a, db - ov_gain_b));
+        for (at_frame, mix_db, song_db) in [
+            (overlap_start, mix_a, None),
+            (flip_frame, mix_b, Some(ov_gain_b)),
+            (overlap_end, 0.0, None),
+        ] {
+            let _ = gain_sched_tx.push(ScheduledGain {
+                at_frame,
+                mix_db,
+                song_db,
+            });
         }
 
         if overlap_frames > 0 {
@@ -953,9 +962,7 @@ fn feed(
             track_id: next.track_id.clone(),
             format: next_fmt,
             duration: next.duration,
-            loudness_gain_db: next.loudness_gain_db,
-            overlap_end_frame: overlap_end,
-            rt_gain_scheduled: rt_scheduled,
+            loudness: next.loudness,
         });
 
         if !prepared.overlap.is_empty()
@@ -1122,7 +1129,6 @@ impl RenderState {
         if controls.advance_boundaries(frames) && !controls.stopped.load(Ordering::Acquire) {
             (controls.notify)();
         }
-        controls.finish_overlap_if_reached(frames);
         controls.announce_overlap(frames);
         submitted || filled_silence
     }
@@ -1143,7 +1149,7 @@ struct RtState {
     pending_gains: PendingGains,
     returned: Rc<Cell<Option<ReturnedRt>>>,
     channels: usize,
-    norm_rx: Consumer<(bool, f32)>,
+    norm_rx: Consumer<LoudnessUpdate>,
     normalizer: GainNormalizer,
     sing_rx: Consumer<SingAlongSettings>,
     vocal_reducer: Option<VocalReducer>,
@@ -1427,7 +1433,7 @@ fn render_stream(
     let mut norm_seen = controls.loudness_version.load(Ordering::Acquire);
     let (norm_enabled, norm_gain_db) = controls.effective_loudness();
     let normalizer = GainNormalizer::new(rate, norm_enabled, norm_gain_db);
-    let (mut norm_tx, norm_rx) = RingBuffer::<(bool, f32)>::new(16);
+    let (mut norm_tx, norm_rx) = RingBuffer::<LoudnessUpdate>::new(16);
 
     let mut sing_seen = controls.sing_along_version.load(Ordering::Acquire);
     vocal_reducer.set(controls.sing_along());
@@ -1518,15 +1524,13 @@ fn render_stream(
             };
             let chunk_size = (n * stride) as u32;
             // Apply any queued live Sound Check, Sing-Along, and EQ updates before writing samples.
-            let mut latest_norm = None;
-            while let Ok(next_norm) = rt.norm_rx.pop() {
-                latest_norm = Some(next_norm);
-            }
-            if let Some((enabled, gain_db)) = latest_norm {
-                rt.normalizer.set(enabled, gain_db);
-            }
             if let Some(gain_rx) = rt.gain_sched_rx.as_mut() {
-                rt.pending_gains.drain_from(gain_rx);
+                update_gains(
+                    &mut rt.norm_rx,
+                    gain_rx,
+                    &mut rt.pending_gains,
+                    &mut rt.normalizer,
+                );
             }
             let vocal = rt
                 .vocal_reducer
@@ -1703,7 +1707,7 @@ fn render_stream(
             routes.borrow().devices.enable_cache_publishing();
         }
         let norm_ver = controls.loudness_version.load(Ordering::Acquire);
-        if norm_ver != norm_seen && norm_tx.push(controls.effective_loudness()).is_ok() {
+        if norm_ver != norm_seen && norm_tx.push(controls.loudness_update()).is_ok() {
             norm_seen = norm_ver;
         }
         let sing_ver = controls.sing_along_version.load(Ordering::Acquire);
@@ -1743,9 +1747,7 @@ fn render_stream(
         // Control changes (stop/pause/resume/volume/EQ/prefill) wake the loop immediately via
         // `wake_tx`, so an inactive paused loop needs only a slow fallback tick. The position comes
         // straight from the callback, so a playing one only has to be quick around song changes.
-        let changing = shared.sync.done.load(Ordering::Acquire)
-            || controls.has_pending_boundary()
-            || controls.overlap_end_frame.load(Ordering::Relaxed) > 0;
+        let changing = shared.sync.done.load(Ordering::Acquire) || controls.has_pending_change();
         let poll = if !ready || (active && changing) {
             Duration::from_millis(20)
         } else if active {
@@ -1945,7 +1947,10 @@ fn render_pcm_scheduled(
             .is_some_and(|ev| ev.at_frame <= frame_cursor)
         {
             if let Some(ev) = pending_gains.pop() {
-                normalizer.set_track_gain(ev.gain_db, ev.snap);
+                match ev.song_db {
+                    Some(song_db) => normalizer.next_song(song_db, ev.mix_db),
+                    None => normalizer.set_mix(ev.mix_db),
+                }
             }
         }
         let remaining = total_frames - rendered;
@@ -2369,7 +2374,7 @@ mod tests {
             mode: lyra_core::TransitionMode::AutoMix,
             same_album: false,
             duration,
-            loudness_gain_db: None,
+            loudness: None,
             analyses: Some((analysis(), analysis())),
         });
         let (writer, mut reader) = RingBuffer::new(BUFFER_SECONDS * rate as usize * 2);
@@ -2484,12 +2489,15 @@ mod tests {
         Decoder::media(Box::new(std::io::Cursor::new(bytes)), Duration::ZERO, false).unwrap()
     }
 
-    /// Feeds a song short enough for the ring to its end or its next format.
-    fn feed_short(decoder: Decoder, controls: &Controls) -> Fed {
+    /// Feeds what fits into the ring: a short song and the one queued behind it.
+    fn feed_short(
+        decoder: Decoder,
+        controls: &Controls,
+    ) -> (Fed, Consumer<i32>, Consumer<ScheduledGain>) {
         let rate = decoder.format().rate;
-        let (writer, _reader) = RingBuffer::new(BUFFER_SECONDS * rate as usize * 2);
-        let (gains, _gains) = RingBuffer::new(32);
-        feed(
+        let (writer, reader) = RingBuffer::new(BUFFER_SECONDS * rate as usize * 2);
+        let (gains, gain_rx) = RingBuffer::new(32);
+        let fed = feed(
             decoder,
             writer,
             gains,
@@ -2504,8 +2512,8 @@ mod tests {
             rate,
             2,
             &FeedSync::new(false),
-        )
-        .unwrap()
+        );
+        (fed.unwrap(), reader, gain_rx)
     }
 
     #[test]
@@ -2529,11 +2537,116 @@ mod tests {
         .unwrap();
         stereo.handoff().offer(atmos, Duration::from_secs(1));
         let controls = Controls::new(&Output::default(), stereo.format(), None, None);
-        assert!(matches!(feed_short(stereo, &controls), Fed::End));
+        assert!(matches!(feed_short(stereo, &controls).0, Fed::End));
         let measured = controls.take_completed_measurements();
         assert_eq!(measured.len(), 1);
         assert!(measured[0].atmos);
         assert!(measured[0].measured_secs < 0.6, "{measured:?}");
+    }
+
+    #[test]
+    fn sound_check_changes_reach_the_next_song_while_it_is_already_queued() {
+        const RATE: u32 = 48_000;
+        const LEVEL: i32 = 200_000_000;
+        let flat = || {
+            let pcm = vec![LEVEL; 2 * RATE as usize * 3 / 2];
+            let bytes = crate::mixer::tests::wav_32bit_stereo(RATE, &pcm);
+            Decoder::media(Box::new(std::io::Cursor::new(bytes)), Duration::ZERO, false).unwrap()
+        };
+        let loudness = |integrated_lufs| {
+            Some(crate::Loudness {
+                integrated_lufs,
+                peak: None,
+            })
+        };
+        // Both songs last 1.5 s and join behind each other or over half a second. The change
+        // comes while the first one plays, or in either half of the overlap.
+        for (mode, change_at) in [
+            (lyra_core::TransitionMode::Gapless, 0.5),
+            (lyra_core::TransitionMode::crossfade(0.5, false), 0.5),
+            (lyra_core::TransitionMode::crossfade(0.5, false), 1.1),
+            (lyra_core::TransitionMode::crossfade(0.5, false), 1.35),
+        ] {
+            for (before, after, gain_b) in [
+                ((false, -16.0), (true, -16.0), -2.0),
+                ((true, -16.0), (true, -20.0), -6.0),
+                ((true, -16.0), (false, -16.0), 0.0),
+            ] {
+                let output = Output {
+                    loudness_norm: crate::LoudnessSettings {
+                        enabled: before.0,
+                        target_lufs: before.1,
+                    },
+                    loudness: loudness(-6.0),
+                    ..Output::default()
+                };
+                let a = flat();
+                let controls = Controls::new(&output, a.format(), Some("a".into()), None);
+                controls.queue_next(QueuedTrack {
+                    track_id: "b".into(),
+                    decoder: flat(),
+                    mode,
+                    same_album: false,
+                    duration: None,
+                    loudness: loudness(-14.0),
+                    analyses: None,
+                });
+                let (_, mut reader, mut gain_rx) = feed_short(a, &controls);
+
+                // The output loop and its RT callback, one after the other.
+                let (enabled, gain) = controls.effective_loudness();
+                let mut normalizer = GainNormalizer::new(RATE, enabled, gain);
+                let (mut norm_tx, mut norm_rx) = RingBuffer::new(16);
+                let mut pending = PendingGains::default();
+                let mut vocal = VocalReducer::new(RATE, SingAlongSettings::default());
+                let mut seen = controls.loudness_version.load(Ordering::Acquire);
+                let mut played: Vec<f64> = Vec::new();
+                let mut changed = false;
+                while reader.slots() > 0 {
+                    if !changed && played.len() as f64 >= change_at * f64::from(RATE) {
+                        controls.set_loudness_norm(after.0, after.1);
+                        changed = true;
+                    }
+                    let version = controls.loudness_version.load(Ordering::Acquire);
+                    if version != seen {
+                        norm_tx.push(controls.loudness_update()).unwrap();
+                        seen = version;
+                    }
+                    update_gains(&mut norm_rx, &mut gain_rx, &mut pending, &mut normalizer);
+                    let mut dst = [0u8; QUANTUM * 8];
+                    let n = render_pcm_scheduled(
+                        &mut reader,
+                        2,
+                        played.len() as u64,
+                        &mut pending,
+                        &mut normalizer,
+                        &mut vocal,
+                        &mut dst,
+                    );
+                    played.extend(dst[..n * 8].as_chunks::<8>().0.iter().map(|frame| {
+                        let left = i32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+                        f64::from(left) / f64::from(LEVEL)
+                    }));
+                    let frames = played.len() as u64;
+                    controls.submitted.store(frames, Ordering::Release);
+                    controls.advance_boundaries(frames);
+                }
+
+                let case = format!("{mode:?}, {before:?} to {after:?} at {change_at} s");
+                assert_eq!(controls.active_track_id().as_deref(), Some("b"), "{case}");
+                let want = 10.0_f64.powf(gain_b / 20.0);
+                let end = *played.last().unwrap();
+                assert!(
+                    (end - want).abs() < 0.01,
+                    "{case}: ends at {end}, not {want}"
+                );
+                let jump = played
+                    .array_windows()
+                    .map(|[x, y]| (x - y).abs())
+                    .fold(0.0, f64::max);
+                assert!(jump < 0.002, "{case}: a step of {jump}");
+            }
+        }
     }
 
     #[test]
@@ -2593,7 +2706,7 @@ mod tests {
                 mode: lyra_core::TransitionMode::AutoMix,
                 same_album: false,
                 duration: Some(Duration::from_secs(SECS as u64)),
-                loudness_gain_db: None,
+                loudness: None,
                 analyses: Some((analysis(), analysis())),
             });
             let initial_frames = rescale_frames(
@@ -2709,9 +2822,10 @@ mod tests {
             track_id: "track-b".into(),
             format: fmt_b,
             duration: Some(Duration::from_secs(20)),
-            loudness_gain_db: Some(-4.5),
-            overlap_end_frame: 0,
-            rt_gain_scheduled: false,
+            loudness: Some(crate::Loudness {
+                integrated_lufs: -11.5,
+                peak: None,
+            }),
         });
 
         let render = RenderState::new(FeedSync::new(false), controls.submitted.clone());
@@ -2770,9 +2884,7 @@ mod tests {
             track_id: "track-b".into(),
             format: fmt,
             duration: Some(Duration::from_secs(60)),
-            loudness_gain_db: None,
-            overlap_end_frame: 0,
-            rt_gain_scheduled: false,
+            loudness: None,
         });
         let ver_before = controls.loudness_version.load(Ordering::Acquire);
 
@@ -2817,8 +2929,8 @@ mod tests {
         let mut pending = PendingGains::default();
         pending.push(ScheduledGain {
             at_frame: 4,
-            gain_db: -6.020_6,
-            snap: true,
+            mix_db: -6.020_6,
+            song_db: None,
         });
         let mut dst = [0u8; 8 * STRIDE];
         let written = render_pcm_scheduled(
@@ -2974,8 +3086,8 @@ mod tests {
         let mut pending = PendingGains::default();
         pending.push(ScheduledGain {
             at_frame: 1500,
-            gain_db: -6.020_6,
-            snap: true,
+            mix_db: -6.020_6,
+            song_db: None,
         });
         let quieter = Equalizer {
             preamp_db: -6.020_6,
@@ -3101,8 +3213,8 @@ mod tests {
                 let mut pending = PendingGains::default();
                 pending.push(ScheduledGain {
                     at_frame: boundary as u64,
-                    gain_db: -6.020_6,
-                    snap: true,
+                    mix_db: -6.020_6,
+                    song_db: None,
                 });
                 let quieter = Equalizer {
                     preamp_db: -6.020_6,

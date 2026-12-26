@@ -113,9 +113,7 @@ mod tests {
             track_id: to.into(),
             format: format(RATE as u32),
             duration: None,
-            loudness_gain_db: None,
-            overlap_end_frame: end,
-            rt_gain_scheduled: true,
+            loudness: None,
         });
     }
 
@@ -220,9 +218,7 @@ mod tests {
             track_id: "b".into(),
             format: format(RATE as u32),
             duration: None,
-            loudness_gain_db: None,
-            overlap_end_frame: 0,
-            rt_gain_scheduled: true,
+            loudness: None,
         });
         play_to(&c, 1_500);
         assert_eq!(c.active_track_id().as_deref(), Some("b"));

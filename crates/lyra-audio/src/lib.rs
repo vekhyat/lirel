@@ -25,7 +25,7 @@ pub use decode::{Block, Decoder, Format, Handoff, PacketSource};
 pub use devices::{DeviceKind, OutputDevice, output_devices, output_devices_cached};
 pub use eac3::ChannelLayout;
 pub use eq::{EQ_BANDS_HZ, EqFilter, Equalizer};
-pub use loudness::{GainNormalizer, LoudnessMeter, compute_gain_db};
+pub use loudness::{GainNormalizer, Loudness, LoudnessMeter, compute_gain_db};
 pub use lyra_core::{Blend, LoudnessSettings, SingAlongSettings, TransitionMode};
 pub use mixer::{BassSwapFilter, MixedOverlap, equal_power_gains, mix_overlap, soft_clip_to_i32};
 pub use sing_along::VocalReducer;
@@ -164,8 +164,8 @@ pub struct Output {
     pub equalizer: Option<Equalizer>,
     /// Initial Sound Check / loudness normalisation settings.
     pub loudness_norm: LoudnessSettings,
-    /// Initial known loudness gain in dB (from cache or `iTunNORM`) for the starting track.
-    pub loudness_gain_db: Option<f32>,
+    /// Known loudness of the starting track (from cache or `iTunNORM`), if any.
+    pub loudness: Option<Loudness>,
     /// Initial Sing-Along real-time vocal reduction settings.
     pub sing_along: SingAlongSettings,
     /// For 5.1 output: label the surround pair `RL`/`RR` instead of `SL`/`SR`
@@ -185,7 +185,7 @@ impl Default for Output {
             volume: 1.0,
             equalizer: None,
             loudness_norm: LoudnessSettings::default(),
-            loudness_gain_db: None,
+            loudness: None,
             sing_along: SingAlongSettings::default(),
             surround_rear_51: true,
             start_offset: Duration::ZERO,
@@ -220,8 +220,8 @@ pub struct QueuedTrack {
     pub same_album: bool,
     /// Known total duration of the next track, if available.
     pub duration: Option<Duration>,
-    /// Known Sound Check / cached loudness gain in dB for Track B, if available.
-    pub loudness_gain_db: Option<f32>,
+    /// Known loudness of this track (from cache or `iTunNORM`), if any.
+    pub loudness: Option<Loudness>,
     /// Apple's analysis of the playing song and of this one, for AutoMix. Without it the
     /// transition is planned from the last and first seconds of audio.
     pub analyses: Option<(Arc<SongAnalysis>, Arc<SongAnalysis>)>,
@@ -323,12 +323,8 @@ pub(crate) struct TrackBoundary {
     pub track_id: String,
     pub format: Format,
     pub duration: Option<Duration>,
-    /// Track B's known loudness gain in dB (or `None` to rely on online adaptive measurement).
-    pub loudness_gain_db: Option<f32>,
-    /// Segment frame index at which any crossfade overlap finishes (`0` when gapless).
-    pub overlap_end_frame: u64,
-    /// True when the RT callback already received a frame-accurate `ScheduledGain` for this boundary.
-    pub rt_gain_scheduled: bool,
+    /// Track B's known loudness (or `None` to rely on online adaptive measurement).
+    pub loudness: Option<Loudness>,
 }
 
 struct TrackClock {
@@ -361,10 +357,10 @@ struct Controls {
     equalizer: Mutex<Option<Equalizer>>,
     equalizer_version: AtomicU64,
     loudness_norm: Mutex<LoudnessSettings>,
-    /// Known static gain in dB for the active track (from cache or `iTunNORM`), or `None` when
-    /// measuring online.
-    loudness_gain_db: Mutex<Option<f32>>,
-    /// Conservative online adaptive gain in dB used when `loudness_gain_db` is `None`.
+    /// Known loudness of the active track (from cache or `iTunNORM`), or `None` when measuring
+    /// online.
+    loudness: Mutex<Option<Loudness>>,
+    /// Conservative online adaptive gain in dB used when `loudness` is `None`.
     adaptive_gain_db: Mutex<f32>,
     loudness_version: AtomicU64,
     sing_along: Mutex<SingAlongSettings>,
@@ -375,8 +371,6 @@ struct Controls {
     measured: Mutex<Option<LiveMeasurement>>,
     /// Staged online measurements for upcoming tracks decoded ahead in the ring buffer (keyed by track_gen).
     staged_measurements: Mutex<HashMap<u64, LiveMeasurement>>,
-    /// Segment frame index at which an active crossfade overlap ends (prevents premature adaptive gain bumps).
-    overlap_end_frame: AtomicU64,
     /// Finalized measurements for tracks that completed via seamless transitions.
     completed_measurements: Mutex<Vec<CompletedMeasurement>>,
     outcome: AtomicU8,
@@ -422,7 +416,7 @@ impl Controls {
             equalizer: Mutex::new(output.equalizer),
             equalizer_version: AtomicU64::new(0),
             loudness_norm: Mutex::new(output.loudness_norm.normalized()),
-            loudness_gain_db: Mutex::new(output.loudness_gain_db.filter(|g| g.is_finite())),
+            loudness: Mutex::new(output.loudness),
             adaptive_gain_db: Mutex::new(0.0),
             loudness_version: AtomicU64::new(0),
             sing_along: Mutex::new(output.sing_along.normalized()),
@@ -433,7 +427,6 @@ impl Controls {
             )),
             measured: Mutex::new(None),
             staged_measurements: Mutex::new(HashMap::new()),
-            overlap_end_frame: AtomicU64::new(0),
             completed_measurements: Mutex::new(Vec::new()),
             outcome: AtomicU8::new(RUNNING),
             failure: Mutex::new(None),
@@ -519,7 +512,7 @@ impl Controls {
             return false;
         }
         let mut flipped = false;
-        let mut last_boundary: Option<(u64, Option<f32>, u64, bool)> = None;
+        let mut last_boundary: Option<(u64, Option<Loudness>)> = None;
         {
             let mut clock = lock(&self.clock);
             while clock
@@ -534,25 +527,14 @@ impl Controls {
                 clock.played_before = b.b_offset;
                 clock.segment_start_frame = b.at_frame;
                 let new_gen = self.transitions.fetch_add(1, Ordering::AcqRel) + 1;
-                last_boundary = Some((
-                    new_gen,
-                    b.loudness_gain_db,
-                    b.overlap_end_frame,
-                    b.rt_gain_scheduled,
-                ));
+                last_boundary = Some((new_gen, b.loudness));
                 flipped = true;
             }
             let next = clock.boundaries.front().map_or(u64::MAX, |b| b.at_frame);
             self.next_boundary_frame.store(next, Ordering::Release);
         }
-        if let Some((new_gen, gain_db, overlap_end_frame, rt_scheduled)) = last_boundary {
-            self.activate_track_loudness(
-                new_gen,
-                gain_db,
-                overlap_end_frame,
-                rt_scheduled,
-                frames >= overlap_end_frame,
-            );
+        if let Some((new_gen, loudness)) = last_boundary {
+            self.activate_track_loudness(new_gen, loudness);
         }
         flipped
     }
@@ -562,7 +544,7 @@ impl Controls {
     /// rate switch to Track B's native rate).
     pub(crate) fn next_segment(&self, rate: u32, channels: u8) {
         let mut flipped = self.advance_boundaries(self.submitted.load(Ordering::Acquire));
-        let mut last_boundary: Option<(u64, Option<f32>)> = None;
+        let mut last_boundary: Option<(u64, Option<Loudness>)> = None;
         {
             let mut clock = lock(&self.clock);
             let frames = self.submitted.swap(0, Ordering::AcqRel);
@@ -578,7 +560,7 @@ impl Controls {
                     last.b_offset + frames_time(frames.saturating_sub(last.at_frame), old);
                 clock.segment_start_frame = 0;
                 let new_gen = self.transitions.fetch_add(count, Ordering::AcqRel) + count;
-                last_boundary = Some((new_gen, last.loudness_gain_db));
+                last_boundary = Some((new_gen, last.loudness));
                 flipped = true;
             } else {
                 let delta = frames.saturating_sub(clock.segment_start_frame);
@@ -586,14 +568,13 @@ impl Controls {
                 clock.segment_start_frame = 0;
             }
             self.next_boundary_frame.store(u64::MAX, Ordering::Release);
-            self.overlap_end_frame.store(0, Ordering::Release);
             flipped |= clock.overlaps.clear();
             self.overlap_edge.store(u64::MAX, Ordering::Release);
             clock.format.rate = rate;
             clock.format.channels = channels;
         }
-        if let Some((new_gen, gain_db)) = last_boundary {
-            self.activate_track_loudness(new_gen, gain_db, 0, false, true);
+        if let Some((new_gen, loudness)) = last_boundary {
+            self.activate_track_loudness(new_gen, loudness);
         }
         if flipped && !self.stopped.load(Ordering::Acquire) {
             (self.notify)();
@@ -608,7 +589,7 @@ impl Controls {
         format: Format,
         duration: Option<Duration>,
         b_offset: Duration,
-        loudness_gain_db: Option<f32>,
+        loudness: Option<Loudness>,
     ) {
         let new_gen = {
             let mut clock = lock(&self.clock);
@@ -616,7 +597,6 @@ impl Controls {
             self.rate.store(format.rate, Ordering::Release);
             clock.boundaries.clear();
             self.next_boundary_frame.store(u64::MAX, Ordering::Release);
-            self.overlap_end_frame.store(0, Ordering::Release);
             clock.overlaps.clear();
             self.overlap_edge.store(u64::MAX, Ordering::Release);
             clock.track_id = (!track_id.is_empty()).then_some(track_id);
@@ -626,16 +606,18 @@ impl Controls {
             clock.segment_start_frame = 0;
             self.transitions.fetch_add(1, Ordering::AcqRel) + 1
         };
-        self.activate_track_loudness(new_gen, loudness_gain_db, 0, false, true);
+        self.activate_track_loudness(new_gen, loudness);
         if !self.stopped.load(Ordering::Acquire) {
             (self.notify)();
         }
     }
 
-    /// Whether a song change is queued up ahead of what is playing.
+    /// Whether a song change, or the start or end of a blend, is queued up ahead of what is
+    /// playing.
     #[cfg(unix)]
-    pub(crate) fn has_pending_boundary(&self) -> bool {
+    pub(crate) fn has_pending_change(&self) -> bool {
         self.next_boundary_frame.load(Ordering::Acquire) != u64::MAX
+            || self.overlap_edge.load(Ordering::Acquire) != u64::MAX
     }
 
     /// Advances any crossed boundaries up to `submitted` and returns the monotonic transition count.
@@ -647,30 +629,16 @@ impl Controls {
         self.transitions.load(Ordering::Acquire)
     }
 
-    /// Promotes any staged measurement for `new_gen` into active state and updates Sound Check gain
-    /// without clobbering a frame-accurate crossfade overlap gain that is still playing out.
-    fn activate_track_loudness(
-        &self,
-        new_gen: u64,
-        gain_db: Option<f32>,
-        overlap_end_frame: u64,
-        rt_scheduled: bool,
-        past_overlap: bool,
-    ) {
+    /// Promotes any staged measurement for `new_gen` into active state and updates Sound Check gain.
+    fn activate_track_loudness(&self, new_gen: u64, loudness: Option<Loudness>) {
         let staged = {
             let mut map = lock(&self.staged_measurements);
             map.retain(|&g, _| g >= new_gen);
             map.remove(&new_gen)
         };
         *lock(&self.measured) = staged;
-        self.overlap_end_frame.store(
-            if past_overlap { 0 } else { overlap_end_frame },
-            Ordering::Release,
-        );
-
-        let clean_gain = gain_db.filter(|g| g.is_finite());
-        *lock(&self.loudness_gain_db) = clean_gain;
-        let adaptive = if clean_gain.is_some() {
+        *lock(&self.loudness) = loudness;
+        let adaptive = if loudness.is_some() {
             0.0
         } else if let Some(m) = staged {
             let settings = *lock(&self.loudness_norm);
@@ -684,33 +652,8 @@ impl Controls {
             0.0
         };
         *lock(&self.adaptive_gain_db) = adaptive;
-
-        // If the RT callback did not already receive a frame-accurate ScheduledGain (or the
-        // overlap already finished and an uncached Track B has a non-zero staged adaptive gain),
-        // push the updated loudness now.
-        if !rt_scheduled || (past_overlap && clean_gain.is_none() && adaptive.abs() > 0.15) {
-            self.loudness_version.fetch_add(1, Ordering::Release);
-            self.wake();
-        }
-    }
-
-    /// Called by the output loop once `frames` advances past `overlap_end_frame` so any staged
-    /// adaptive loudness for an uncached Track B takes effect right after the overlap finishes.
-    pub(crate) fn finish_overlap_if_reached(&self, frames: u64) {
-        let end = self.overlap_end_frame.load(Ordering::Acquire);
-        if end == 0 || frames < end {
-            return;
-        }
-        if self
-            .overlap_end_frame
-            .compare_exchange(end, 0, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-            && lock(&self.loudness_gain_db).is_none()
-            && lock(&self.adaptive_gain_db).abs() > 0.15
-        {
-            self.loudness_version.fetch_add(1, Ordering::Release);
-            self.wake();
-        }
+        self.loudness_version.fetch_add(1, Ordering::Release);
+        self.wake();
     }
 
     /// Audio handed to PipeWire so far for the active track, across rates.
@@ -830,28 +773,30 @@ impl Controls {
         if !settings.enabled {
             return (false, 0.0);
         }
-        let gain_db = match *lock(&self.loudness_gain_db) {
-            Some(db) => db,
+        let gain_db = match *lock(&self.loudness) {
+            Some(loudness) => loudness.gain_db(settings.target_lufs),
             None => *lock(&self.adaptive_gain_db),
         };
         (true, gain_db)
     }
 
+    /// The gain a track of this loudness gets with the settings as they are now.
+    pub(crate) fn gain_of(&self, loudness: Option<Loudness>) -> f32 {
+        let settings = *lock(&self.loudness_norm);
+        loudness
+            .filter(|_| settings.enabled)
+            .map_or(0.0, |l| l.gain_db(settings.target_lufs))
+    }
+
+    /// [`Self::effective_loudness`], and the gain of the track behind the next boundary.
+    pub(crate) fn loudness_update(&self) -> (bool, f32, Option<f32>) {
+        let (enabled, gain_db) = self.effective_loudness();
+        let next = lock(&self.clock).boundaries.front().map(|b| b.loudness);
+        (enabled, gain_db, next.map(|l| self.gain_of(l)))
+    }
+
     pub(crate) fn sing_along(&self) -> SingAlongSettings {
         *lock(&self.sing_along)
-    }
-
-    fn apply_track_loudness_gain(&self, gain_db: Option<f32>) {
-        *lock(&self.loudness_gain_db) = gain_db.filter(|g| g.is_finite());
-        if gain_db.is_some() {
-            *lock(&self.adaptive_gain_db) = 0.0;
-        }
-        self.loudness_version.fetch_add(1, Ordering::Release);
-        self.wake();
-    }
-
-    pub(crate) fn set_loudness_gain_db(&self, gain_db: Option<f32>) {
-        self.apply_track_loudness_gain(gain_db);
     }
 
     pub(crate) fn set_loudness_norm(&self, enabled: bool, target_lufs: f32) {
@@ -861,8 +806,8 @@ impl Controls {
         }
         .normalized();
         *lock(&self.loudness_norm) = settings;
-        // Recompute adaptive gain immediately if no static gain is set and we already have a reading.
-        if lock(&self.loudness_gain_db).is_none()
+        // Recompute adaptive gain immediately if no loudness is known and we already have a reading.
+        if lock(&self.loudness).is_none()
             && let Some(m) = *lock(&self.measured)
         {
             *lock(&self.adaptive_gain_db) = Self::adaptive_gain(
@@ -934,7 +879,7 @@ impl Controls {
             return;
         }
         *lock(&self.measured) = Some(reading);
-        if lock(&self.loudness_gain_db).is_none() {
+        if lock(&self.loudness).is_none() {
             let settings = *lock(&self.loudness_norm);
             let adaptive =
                 Self::adaptive_gain(integrated_lufs, peak, measured_secs, settings.target_lufs);
@@ -942,11 +887,8 @@ impl Controls {
             if (*slot - adaptive).abs() > 0.15 {
                 *slot = adaptive;
                 drop(slot);
-                let frames = self.submitted.load(Ordering::Acquire);
-                if frames >= self.overlap_end_frame.load(Ordering::Acquire) {
-                    self.loudness_version.fetch_add(1, Ordering::Release);
-                    self.wake();
-                }
+                self.loudness_version.fetch_add(1, Ordering::Release);
+                self.wake();
             }
         }
     }
@@ -978,12 +920,6 @@ impl Controls {
             start_offset,
             duration,
         });
-    }
-
-    pub(crate) fn update_queued_loudness_gain(&self, gain_db: Option<f32>) {
-        if let Some(next) = lock(&self.next_track).as_mut() {
-            next.track.loudness_gain_db = gain_db.filter(|g| g.is_finite());
-        }
     }
 
     pub(crate) fn take_completed_measurements(&self) -> Vec<CompletedMeasurement> {
@@ -1048,10 +984,6 @@ impl QueueHandle {
 
     pub fn take_completed_measurements(&self) -> Vec<CompletedMeasurement> {
         self.controls.take_completed_measurements()
-    }
-
-    pub fn update_queued_loudness_gain(&self, gain_db: Option<f32>) {
-        self.controls.update_queued_loudness_gain(gain_db);
     }
 }
 
@@ -1244,12 +1176,6 @@ impl Player {
             .equalizer_version
             .fetch_add(1, Ordering::Release);
         self.controls.wake();
-    }
-
-    /// Sets or clears the known Sound Check / cached loudness gain (in dB) for the active track.
-    /// `None` switches back to conservative online adaptive measurement.
-    pub fn set_loudness_gain_db(&self, gain_db: Option<f32>) {
-        self.controls.set_loudness_gain_db(gain_db);
     }
 
     /// Enables or disables loudness normalisation and updates the target loudness in LUFS.
