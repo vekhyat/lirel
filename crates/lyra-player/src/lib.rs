@@ -762,6 +762,8 @@ fn failure_of(download: Option<&Canceller>, why: String) -> Failure {
         Some(download) if !download.is_complete() && download.buffered() == 0 => {
             Failure::Connection
         }
+        // An upload is read without a download of its own. Its error names the network.
+        None if why.contains("network: ") => Failure::Connection,
         _ => Failure::Other(why),
     }
 }
@@ -3481,6 +3483,8 @@ mod tests {
         assert_eq!(failure("https://127.0.0.1:9/".into()), Failure::Connection);
         let song = format!("file://{}", fixture_m4a().display());
         assert_eq!(failure(song), Failure::Other("decrypt".into()));
+        let upload = "file: network: request could not be completed";
+        assert_eq!(failure_of(None, upload.into()), Failure::Connection);
     }
 
     #[test]
