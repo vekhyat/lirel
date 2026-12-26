@@ -241,6 +241,12 @@ impl History {
         self.delivery.configure(self.enabled.then_some(creds));
     }
 
+    /// Deletes the file of plays that wait for Apple Music, also one that couldn't be read, for a
+    /// user who turns the history off. Being offline or signed out is no reason to.
+    pub fn forget(&self) {
+        self.delivery.forget();
+    }
+
     pub fn finish(&mut self, event: Option<PlayEvent>) {
         let mut session = std::mem::take(&mut self.session);
         if self.enabled

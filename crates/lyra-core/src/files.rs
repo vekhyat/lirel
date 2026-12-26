@@ -162,17 +162,19 @@ impl StateFile {
     pub fn remove(&self) -> io::Result<()> {
         let _writing = lock(&self.0.writing);
         lock(&self.0.queued).take();
-        match self.target()?.map(std::fs::remove_file) {
-            Some(Err(err)) if err.kind() != io::ErrorKind::NotFound => Err(err),
-            _ => Ok(()),
-        }
+        self.target()?.map_or(Ok(()), delete)
     }
 
     /// Deletes the file because the user wants what is in it gone, whether or not it could be
     /// read. Later values are saved again.
     pub fn forget(&self) -> io::Result<()> {
+        let _writing = lock(&self.0.writing);
+        lock(&self.0.queued).take();
+        if let Some(path) = &self.0.path {
+            delete(path)?;
+        }
         lock(&self.0.refused).take();
-        self.remove()
+        Ok(())
     }
 
     /// Leaves `value` for the next [`Self::write_queued`], in place of one still waiting.
@@ -198,6 +200,13 @@ impl StateFile {
             Some(why) => Err(io::Error::other(why.clone())),
             None => Ok(self.0.path.as_deref()),
         }
+    }
+}
+
+fn delete(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
     }
 }
 
@@ -266,6 +275,18 @@ mod tests {
         assert!(!path.is_symlink());
         file.save(&vec![2]).unwrap();
         assert_eq!(StateFile::open(path).0, Some(vec![2]));
+    }
+
+    /// A folder in the file's place can be neither read nor deleted as a file.
+    #[test]
+    fn a_file_that_cannot_be_deleted_stays_protected() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("list.json");
+        std::fs::create_dir(&path).unwrap();
+        let (_, file) = StateFile::open::<Vec<u32>>(path);
+        let refused = file.save(&vec![1]).unwrap_err().to_string();
+        assert!(file.forget().is_err());
+        assert_eq!(file.save(&vec![1]).unwrap_err().to_string(), refused);
     }
 
     #[test]

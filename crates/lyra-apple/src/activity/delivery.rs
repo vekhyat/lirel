@@ -152,6 +152,8 @@ fn post(
 
 enum Command {
     Configure(u64, Option<[u8; 32]>),
+    /// Deletes the file, also one that couldn't be read.
+    Forget,
     Append(Vec<Record>),
     Sent(u64, Vec<String>, Option<u16>),
     Shutdown,
@@ -196,6 +198,10 @@ impl Worker {
         let _ = self
             .tx
             .send(Command::Configure(generation, creds.map(account)));
+    }
+
+    pub(super) fn forget(&self) {
+        let _ = self.tx.send(Command::Forget);
     }
 
     pub(super) fn enqueue(&self, events: Vec<Record>) {
@@ -250,12 +256,12 @@ fn run(
         match rx.recv_timeout(wait) {
             Ok(Command::Configure(current, owner)) => {
                 generation = current;
-                if owner.is_none()
-                    && let Err(err) = file.forget()
-                {
+                dirty = queue.configure(owner);
+            }
+            Ok(Command::Forget) => {
+                if let Err(err) = file.forget() {
                     log::warn!("Could not delete the Apple Music play activity queue: {err}");
                 }
-                dirty = queue.configure(owner);
             }
             Ok(Command::Append(events)) => {
                 if queue.owner.is_some() && !events.is_empty() {
@@ -544,6 +550,25 @@ mod tests {
             assert!(!path.exists());
             assert!(listener.accept().is_err());
         }
+    }
+
+    /// A link to itself can't be read by anyone, root included.
+    #[cfg(unix)]
+    #[test]
+    fn only_turning_history_off_deletes_a_file_that_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activity.json");
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        let (mut history, _listener, _) = fixture(path.clone());
+        history.configure(false, &credentials());
+        history.configure(true, &credentials());
+        history.close();
+        assert!(path.is_symlink());
+
+        let (history, _listener, _) = fixture(path.clone());
+        history.forget();
+        history.close();
+        assert!(!path.is_symlink());
     }
 
     fn qualified_play(history: &mut History) -> lyra_core::play::PlayTracker {

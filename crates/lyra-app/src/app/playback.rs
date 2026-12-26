@@ -32,6 +32,12 @@ impl Lyra {
     pub fn toggle_listening_history(&mut self) {
         self.listening_history = !self.listening_history;
         self.configure_history();
+        #[cfg(feature = "real")]
+        if let Some(history) = &self.history
+            && !self.listening_history
+        {
+            history.forget();
+        }
         self.save_soon();
     }
 
