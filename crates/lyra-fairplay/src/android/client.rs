@@ -1170,6 +1170,8 @@ impl Client {
     /// `refresh` with `calls` held.
     fn reset_session(&self) -> bool {
         let a = self.apple;
+        // This renews it. An end reported from here on is a new one.
+        recovery::take_lease_lost();
         self.epoch.fetch_add(1, Ordering::SeqCst);
         let yes: u8 = 1;
         let reset = call("lease refresh", || {
@@ -2020,6 +2022,20 @@ mod tests {
             assert_eq!(client.decrypt(new, renewed, &mut sample), Ok(()));
             // Another song still holds the old key.
             assert_eq!(client.decrypt(old, epoch, &mut sample), Err(true));
+            client.open_key(c"0", PREFETCH_KEY).unwrap();
+            assert_eq!(LEASE_REQUESTS.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn is_not_renewed_twice_when_recovery_was_faster() {
+            let _serial = serial();
+            let dir = TempDir::new("expired-key-recovery");
+            let client = playing(&dir);
+            let (key, epoch) = client.open_key(c"0", PREFETCH_KEY).unwrap();
+            DECRYPT_RC.store(KEY_EXPIRED, Ordering::SeqCst);
+            assert_eq!(client.decrypt(key, epoch, &mut [0; 32]), Err(true));
+
+            assert!(client.refresh());
             client.open_key(c"0", PREFETCH_KEY).unwrap();
             assert_eq!(LEASE_REQUESTS.load(Ordering::SeqCst), 1);
         }
