@@ -2449,7 +2449,7 @@ mod tests {
             // Its loudness is that of the whole song.
             let measured = controls.take_completed_measurements();
             assert_eq!(measured.len(), 1);
-            assert!(measured[0].measured_secs > BLEND_SECS as f64 - 1.0);
+            assert!(measured[0].measured_secs > BLEND_SECS as f32 - 1.0);
         }
     }
 
