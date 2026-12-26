@@ -317,7 +317,8 @@ pub struct Lyra {
     pub smart_playlist_editor: Option<SmartPlaylistEditor>,
     /// True while exporting a Smart Playlist to Apple Music (prevents duplicate double-click exports).
     pub export_busy: bool,
-    unfinished_playlist: Option<playlist_save::Unfinished>,
+    /// The one the last message was about comes last.
+    unfinished_playlists: Vec<playlist_save::Unfinished>,
     /// Most recently deleted Smart Playlist `(original_index, playlist)` for Undo support.
     pub last_deleted_smart_playlist: Option<(usize, crate::smart_playlist::SmartPlaylist)>,
     pub(crate) smart_playlist_cache: RefCell<smart_playlists::SmartPlaylistEvalCache>,
@@ -686,7 +687,7 @@ impl Lyra {
             smart_playlists,
             smart_playlist_editor: None,
             export_busy: false,
-            unfinished_playlist: None,
+            unfinished_playlists: Vec::new(),
             last_deleted_smart_playlist: None,
             smart_playlist_cache: RefCell::new(smart_playlists::SmartPlaylistEvalCache::default()),
             smart_playlist_file,

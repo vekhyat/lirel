@@ -147,9 +147,7 @@ impl Lyra {
     /// Whether songs are missing in this playlist. Its menu offers to add them, also after the
     /// message is gone.
     pub fn can_add_rest(&self, id: &str) -> bool {
-        self.unfinished_playlist
-            .as_ref()
-            .is_some_and(|list| list.id == id)
+        self.unfinished_playlists.iter().any(|list| list.id == id)
     }
 
     /// Says that a playlist is incomplete and why, with a button that adds the rest.
@@ -166,13 +164,21 @@ impl Lyra {
             until: self.clock + 20.0,
             action: Some(ToastAction::AddRest),
         });
-        self.unfinished_playlist = Some(list);
+        self.unfinished_playlists.push(list);
     }
 
-    pub fn add_rest_of_playlist(&mut self) {
-        let Some(list) = self.unfinished_playlist.take() else {
+    /// For the button in the message.
+    pub fn add_rest_of_last_playlist(&mut self) {
+        if let Some(list) = self.unfinished_playlists.last() {
+            self.add_rest_of_playlist(&list.id.clone());
+        }
+    }
+
+    pub fn add_rest_of_playlist(&mut self, id: &str) {
+        let Some(at) = self.unfinished_playlists.iter().position(|l| l.id == id) else {
             return;
         };
+        let list = self.unfinished_playlists.remove(at);
         if self.offline_mode {
             self.offer_rest(list, &Error::Other("Offline Mode is on".into()));
             return;
@@ -281,12 +287,15 @@ mod tests {
         s.load_library_playlists();
         s.load_playlist(&id);
         s.offer_rest(list, &Error::NotFound);
-        s.show_info_toast("Something else");
+        let other = cut_off(&s.be, songs(0..250), 100);
+        let other_id = other.id.clone();
+        s.offer_rest(other, &Error::NotFound);
         assert!(s.can_add_rest(&id));
 
         s.add_tracks_to_playlist(&id, songs(100..101));
-        s.add_rest_of_playlist();
+        s.add_rest_of_playlist(&id);
         assert!(!s.can_add_rest(&id));
+        assert!(s.can_add_rest(&other_id));
         let on_screen: Vec<&str> = s.playlists[&id]
             .ready()
             .unwrap()

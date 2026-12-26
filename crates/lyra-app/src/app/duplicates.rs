@@ -698,7 +698,7 @@ mod tests {
         assert!(toast.text.contains("100 of 101 songs"), "{}", toast.text);
 
         let id = id.clone();
-        s.add_rest_of_playlist();
+        s.add_rest_of_last_playlist();
         let toast = s.toast.as_ref().unwrap();
         assert_eq!(toast.action, Some(crate::app::ToastAction::AddRest));
         assert_eq!(s.playlists[&id].ready().unwrap().tracks.len(), 100);

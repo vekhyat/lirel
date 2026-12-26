@@ -621,7 +621,7 @@ pub fn toast_capsule(
                 crate::app::ToastAction::UndoHideDuplicates => {
                     s.undo_hide_duplicates();
                 }
-                crate::app::ToastAction::AddRest => s.add_rest_of_playlist(),
+                crate::app::ToastAction::AddRest => s.add_rest_of_last_playlist(),
             })
             .child(label(action_label, theme::SMALL_STRONG, t.accent_text))
     });

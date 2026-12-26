@@ -497,7 +497,7 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
         ("pin", MenuTarget::Playlist(p)) => s.toggle_playlist_pin(p),
         ("reset", MenuTarget::Playlist(p)) => s.reset_track_order(p),
         ("find-duplicates", MenuTarget::Playlist(p)) => s.open_playlist_duplicates(p),
-        ("add-rest", MenuTarget::Playlist(_)) => s.add_rest_of_playlist(),
+        ("add-rest", MenuTarget::Playlist(p)) => s.add_rest_of_playlist(p),
         ("add", target) => {
             let anchor = s
                 .menu
