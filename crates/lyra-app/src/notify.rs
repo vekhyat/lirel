@@ -236,6 +236,9 @@ fn send_freedesktop(
         hints.insert("image-data", Value::from(image_struct));
     }
 
+    // One at a time from here: the next song's has to see this one's id to replace it.
+    static SENDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = SENDING.lock().unwrap_or_else(|e| e.into_inner());
     if !is_latest() {
         return Ok(());
     }
