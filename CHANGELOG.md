@@ -23,6 +23,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - When you switch quickly between audio outputs, the last one you choose is used. A slow one that failed could stop the music.
 - Searching your library finds titles made of symbols, like "÷".
 - Song info for your uploads opens without asking Apple for a song it doesn't have.
+- Media controls on Linux can show and set shuffle and repeat, bring a covered window to the front, and go back on the first song. They also follow a volume set with `lyra vol`.
+- Notifications on Linux show names with "&" or "<" in full, and always the newest song when you skip quickly.
+- When Last.fm refuses your API key, Settings says so. Scrobbling used to stop without a word.
+- A mistake in a theme file is shown when you reload themes, and the theme in use stays. Lyra used to switch back to the standard look.
+- Uninstalling lists the folders with downloads and cached music that stay.
 - With AutoMix, a song plays to its end when the next one can't be loaded. Its last seconds used to be cut off.
 - After one of your uploaded songs, the Apple Music songs that follow change quality with your connection again.
 - Turning Offline Mode off while Lyra is still starting works. Apple Music songs used to fail until you turned it on and off again.

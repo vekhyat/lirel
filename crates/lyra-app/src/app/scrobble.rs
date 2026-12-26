@@ -35,6 +35,8 @@ pub struct LastFmState {
     pub error: Option<String>,
     pub queued_count: usize,
     pub session_invalid: bool,
+    /// Why Last.fm refuses the API key. Nothing is sent until the user connects with another.
+    pub halted: Option<String>,
     pub enabled: bool,
     /// Bumped on auth transitions so stale worker callbacks and disk writes are ignored.
     auth_seq: u64,
@@ -62,6 +64,7 @@ impl LastFmState {
             error: None,
             queued_count: 0,
             session_invalid: false,
+            halted: None,
             enabled,
             auth_seq: 0,
             auth_epoch: Arc::new(AtomicU64::new(0)),
@@ -88,9 +91,11 @@ impl LastFmState {
         if let Some(scrobbler) = &self.scrobbler {
             self.queued_count = scrobbler.queued_count();
             self.session_invalid = scrobbler.session_invalid();
+            self.halted = scrobbler.permanent_error();
         } else {
             self.queued_count = 0;
             self.session_invalid = false;
+            self.halted = None;
         }
     }
 }
