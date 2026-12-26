@@ -24,6 +24,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Songs you play in Offline Mode reach your Apple Music history when you go online. Turning Offline Mode on used to delete the plays that were still waiting.
 - Home shows Recently Played once when Lyra isn't in English.
 - Search marks artists that are in your library.
+- With AutoMix, a song plays to its end when the next one can't be loaded. Its last seconds used to be cut off.
+- After one of your uploaded songs, the Apple Music songs that follow change quality with your connection again.
 - Turning Offline Mode off while Lyra is still starting works. Apple Music songs used to fail until you turned it on and off again.
 - Turning Offline Mode on stops a running download. It used to go on using the network.
 - Trying an interrupted playlist download again no longer downloads finished songs a second time after the playlist was changed.
