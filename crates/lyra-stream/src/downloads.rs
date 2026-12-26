@@ -447,14 +447,15 @@ impl Store {
     }
 
     /// Publish each completed song into the collection. Retrying a collection reuses
-    /// its completed packs and fetches only tracks that are still missing.
+    /// its completed packs and fetches only tracks that are still missing. `progress` returns
+    /// false to stop the download, which keeps the songs completed so far.
     pub fn pin(
         &self,
         agent: &ureq::Agent,
         collection: Collection,
         resolve: impl FnMut(&str) -> Result<(Track, Option<Master>)>,
         fetch_art: impl FnMut(&Artwork) -> Option<Vec<u8>>,
-        progress: impl FnMut(Progress),
+        progress: impl FnMut(Progress) -> bool,
     ) -> Result<()> {
         self.pin_with_lease(agent, collection, resolve, fetch_art, progress, |_| None)
     }
@@ -468,12 +469,13 @@ impl Store {
         collection: Collection,
         mut resolve: impl FnMut(&str) -> Result<(Track, Option<Master>)>,
         mut fetch_art: impl FnMut(&Artwork) -> Option<Vec<u8>>,
-        mut progress: impl FnMut(Progress),
+        mut progress: impl FnMut(Progress) -> bool,
         mut warm_lease: impl FnMut(&Track) -> Option<u64>,
     ) -> Result<()> {
         let _lock = self.lock_changes()?;
         let mut index = self.list()?;
-        self.prune_store(&index);
+        // An interrupted attempt leaves songs that no collection lists yet. Those wanted now stay.
+        self.prune_store(index.iter().chain([&collection]));
         let Collection {
             pin,
             title,
@@ -511,11 +513,13 @@ impl Store {
         let mut skipped = 0usize;
         let mut first_unavailable: Option<Error> = None;
         for (done, song) in tracks.into_iter().enumerate() {
-            progress(Progress {
+            if !progress(Progress {
                 done,
                 songs: expected,
                 ..Progress::default()
-            });
+            }) {
+                return Err(Error::Stopped);
+            }
             if is_collection && !song.playable() {
                 log::warn!(
                     "skipping unavailable song {} while downloading {:?} {}",
@@ -557,7 +561,7 @@ impl Store {
                             songs: expected,
                             bytes,
                             total,
-                        });
+                        })
                     })?;
                     load_pack(&target)?
                 }
@@ -664,11 +668,11 @@ impl Store {
         }
     }
 
-    fn prune_store(&self, index: &[Collection]) {
+    fn prune_store<'a>(&self, wanted: impl IntoIterator<Item = &'a Collection>) {
         let mut songs = HashSet::new();
         let mut song_ids = HashSet::new();
         let mut artwork = HashSet::new();
-        for c in index {
+        for c in wanted {
             if let Some(art) = &c.artwork {
                 artwork.insert(self.artwork_path(art));
             }
@@ -730,7 +734,7 @@ fn save_pack(
     target: &Path,
     track: Track,
     master: Option<Master>,
-    progress: impl FnMut(u64, u64),
+    progress: impl FnMut(u64, u64) -> bool,
 ) -> Result<()> {
     if track.is_library_file() {
         save_plain_pack(agent, target, track, progress)
@@ -746,7 +750,7 @@ fn save_plain_pack(
     agent: &ureq::Agent,
     target: &Path,
     track: Track,
-    mut progress: impl FnMut(u64, u64),
+    mut progress: impl FnMut(u64, u64) -> bool,
 ) -> Result<()> {
     let Selected::File { url } = &track.variant else {
         return Err(Error::Unavailable(
@@ -830,7 +834,9 @@ fn save_plain_pack(
                 .ok_or_else(|| Error::Unavailable("Uploaded song exceeds maximum size.".into()))?;
             file.write_all(&buf[..n])?;
             hash.update(&buf[..n]);
-            progress(offset, known_total.unwrap_or(offset));
+            if !progress(offset, known_total.unwrap_or(offset)) {
+                return Err(Error::Stopped);
+            }
         }
         match known_total {
             Some(total) if offset == total => break,
@@ -876,7 +882,7 @@ fn save_stream_pack(
     target: &Path,
     track: Track,
     mut master: Master,
-    mut progress: impl FnMut(u64, u64),
+    mut progress: impl FnMut(u64, u64) -> bool,
 ) -> Result<()> {
     let dir = target.parent().expect("song pack has a parent");
     fs::create_dir_all(dir)?;
@@ -933,7 +939,9 @@ fn save_stream_pack(
             file.write_all(&buf[..n])?;
             hash.update(&buf[..n]);
             offset += n as u64;
-            progress(offset, total);
+            if !progress(offset, total) {
+                return Err(Error::Stopped);
+            }
         }
         if offset == total {
             break;
@@ -1161,7 +1169,10 @@ mod tests {
                 playlist.clone(),
                 |_| panic!("already pinned"),
                 |_| panic!("no artwork"),
-                |p| status = p,
+                |p| {
+                    status = p;
+                    true
+                },
             )
             .unwrap();
 
@@ -1199,7 +1210,7 @@ mod tests {
             album,
             |_| Err(Error::Unavailable("fixture stopped".into())),
             |_| None,
-            |_| {},
+            |_| true,
         );
         assert!(result.is_err());
         let saved = store.list().unwrap();
@@ -1210,6 +1221,51 @@ mod tests {
         bytes[0] ^= 1;
         fs::write(path, bytes).unwrap();
         assert!(store.track("42").is_err());
+    }
+
+    #[test]
+    fn a_retry_keeps_songs_that_no_collection_lists_yet() {
+        let (_dir, store, song) = fixture();
+        let missing = |id: &str| lyra_core::Track {
+            id: id.into(),
+            ..song.clone()
+        };
+        // An interrupted download of a playlist that got new first songs since: "42" is on disk,
+        // and the shorter new order was not saved over the old one.
+        let old = collection(Kind::Playlist, "p.1", vec![missing("7"), missing("8")]);
+        store.write_index(std::slice::from_ref(&old)).unwrap();
+        let mut asked = Vec::new();
+        let edited = vec![song.clone(), missing("43"), missing("7"), missing("8")];
+        let result = store.pin(
+            &crate::agent(),
+            collection(Kind::Playlist, "p.1", edited),
+            |id| {
+                asked.push(id.to_owned());
+                Err(Error::Http("offline again".into()))
+            },
+            |_| None,
+            |_| true,
+        );
+        assert!(result.is_err());
+        assert_eq!(asked, ["43"]);
+    }
+
+    #[test]
+    fn a_stopped_download_asks_for_nothing_more_and_keeps_its_songs() {
+        let (_dir, store, song) = fixture();
+        let other = lyra_core::Track {
+            id: "43".into(),
+            ..song.clone()
+        };
+        let result = store.pin(
+            &crate::agent(),
+            collection(Kind::Album, "100", vec![song, other]),
+            |_| panic!("asked for a song after the stop"),
+            |_| None,
+            |p| p.done == 0,
+        );
+        assert!(matches!(result, Err(Error::Stopped)));
+        assert_eq!(store.list().unwrap()[0].tracks.len(), 1);
     }
 
     #[test]
@@ -1262,7 +1318,7 @@ mod tests {
                     ))
                 },
                 |_| Some(art_bytes.to_vec()),
-                |_| {},
+                |_| true,
             )
             .unwrap();
 
@@ -1419,7 +1475,7 @@ mod tests {
                     ))
                 },
                 |_| None,
-                |_| {},
+                |_| true,
                 |track| {
                     warmed_ids.push(track.song.id.clone());
                     Some(now_unix_secs())
@@ -1504,7 +1560,7 @@ mod tests {
                     ))
                 },
                 |_| None,
-                |_| {},
+                |_| true,
             )
             .expect("album download should skip unavailable songs and complete");
 
@@ -1532,7 +1588,7 @@ mod tests {
                 single_missing,
                 |id| Err(Error::SongUnavailable(id.to_owned())),
                 |_| None,
-                |_| {},
+                |_| true,
             ),
             Err(Error::SongUnavailable(_))
         ));

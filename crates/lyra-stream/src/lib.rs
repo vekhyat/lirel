@@ -54,6 +54,9 @@ pub enum Error {
     SongUnavailable(String),
     #[error("not available: {0}")]
     Unavailable(String),
+    /// The caller of a download stopped it.
+    #[error("the download was stopped")]
+    Stopped,
 }
 
 impl From<ureq::Error> for Error {

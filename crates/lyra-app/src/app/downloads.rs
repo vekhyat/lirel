@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -110,16 +113,22 @@ pub struct Job {
     pub title: String,
     pub progress: Progress,
     pending: Arc<Mutex<Progress>>,
+    stop: Arc<AtomicBool>,
 }
 
-#[cfg(test)]
 impl Job {
-    pub fn for_test(pin: Pin, title: impl Into<String>, progress: Progress) -> Self {
+    pub fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// A job that downloads nothing, for tests and scenes.
+    pub fn preview(pin: Pin, title: impl Into<String>, progress: Progress) -> Self {
         Self {
             pin,
             title: title.into(),
             progress,
             pending: Arc::new(Mutex::new(progress)),
+            stop: Arc::default(),
         }
     }
 }
@@ -176,6 +185,7 @@ impl Lyra {
         } else {
             self.suggest.cancel();
             self.searcher.cancel();
+            self.stop_download();
             self.show_info_toast("Offline Mode on — playing from downloads only");
         }
         self.save_soon();
@@ -355,11 +365,13 @@ impl Lyra {
             ..Progress::default()
         };
         let pending = Arc::new(Mutex::new(progress));
+        let stop = Arc::<AtomicBool>::default();
         self.downloads.active = Some(Job {
             pin,
             title,
             progress,
             pending: pending.clone(),
+            stop: stop.clone(),
         });
         let quality = self.playback_pref();
         self.show_info_toast("Downloading music. View progress in Downloaded.");
@@ -372,22 +384,28 @@ impl Lyra {
                         collection,
                         quality,
                         |art| be.catalog.image(&art.url(crate::art::LARGE)).ok(),
-                        |p| *pending.lock().unwrap_or_else(|e| e.into_inner()) = p,
+                        |p| {
+                            *pending.lock().unwrap_or_else(|e| e.into_inner()) = p;
+                            !stop.load(Ordering::Relaxed)
+                        },
                     ),
                     None => Ok(()),
                 };
                 #[cfg(not(feature = "real"))]
                 let result: lyra_core::Result<()> = {
-                    let _ = (be, collection, quality, pending);
+                    let _ = (be, collection, quality, pending, stop);
                     Ok(())
                 };
                 (result, list_with_statuses())
             },
             |s, (result, (list, statuses))| {
-                s.downloads.active = None;
+                let job = s.downloads.active.take();
                 s.receive_downloads(list, statuses);
                 match result {
                     Ok(()) => s.show_toast("Download complete"),
+                    Err(_) if job.is_some_and(|job| job.stopping()) => {
+                        s.show_info_toast("Download stopped. Finished songs are kept.");
+                    }
                     Err(e) => {
                         let message = format!("Download incomplete. {e}");
                         s.downloads.problem = Some(message.clone());
@@ -397,6 +415,13 @@ impl Lyra {
                 true
             },
         );
+    }
+
+    /// Stops the running download. The songs it has finished stay.
+    pub fn stop_download(&mut self) {
+        if let Some(job) = &self.downloads.active {
+            job.stop.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn remove_download(&mut self, pin: Pin) {

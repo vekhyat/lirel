@@ -234,7 +234,7 @@ fn mock_fairplay(t: &TempDir) -> Arc<FairPlay> {
     mock_fairplay_with_options(t, false, false)
 }
 
-fn mock_fairplay_with_options(
+pub(crate) fn mock_fairplay_with_options(
     t: &TempDir,
     offline_mode: bool,
     preserved_key_store: bool,
