@@ -747,7 +747,10 @@ impl Queue {
         } else {
             self.pos.map_or(self.order.len(), |p| p + 1)
         };
-        self.manual_end = self.manual_end.max(at) + tracks.len();
+        // A station keeps count of the songs added to it by itself.
+        if !is_track_station {
+            self.manual_end = self.manual_end.max(at) + tracks.len();
+        }
         self.insert_at(at, tracks, is_track_station);
     }
 
@@ -1150,6 +1153,15 @@ mod tests {
         q.set_shuffle(false);
         assert_eq!(id(&q), "x");
         assert_eq!(q.remaining(), 5 - last);
+    }
+
+    #[test]
+    fn a_refused_station_song_goes_on_after_a_request_was_removed() {
+        let mut q = Queue::default();
+        q.set_station(track_station_session(), vec![track("s1")]);
+        q.play_next(vec![track("x")]);
+        assert!(q.edit_upcoming(0, "x", QueueEdit::Remove));
+        assert!(q.skip_unavailable().is_none());
     }
 
     #[test]

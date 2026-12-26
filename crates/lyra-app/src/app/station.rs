@@ -183,6 +183,8 @@ impl Lyra {
             tracks,
         );
         self.start_current(lyra_core::play::EndReason::SkipForward);
+        // The first page can be so short that no other song would ask for the next.
+        self.maybe_refill_station();
     }
 
     fn apply_station_refill(
