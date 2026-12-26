@@ -3381,6 +3381,65 @@ mod tests {
                 }
             }
         }
+    #[test]
+    fn a_quality_switch_replaces_an_address_the_server_rejects() {
+        let pb = playback();
+        let at = |mut track: StreamTrack, url: &str| {
+            track.media.as_mut().unwrap().file_url = url.into();
+            track
+        };
+        let mut aac = at(resolved_track(), "https://cdn.test/aac");
+        aac.variant = Selected::Aac(AacVariant {
+            url: String::new(),
+            bitrate_kbps: 256,
+        });
+        let mut renditions = Renditions::new(
+            LOSSLESS_PREF,
+            LOSSLESS,
+            at(resolved_track(), "https://cdn.test/old"),
+        );
+        renditions.aac = Some(aac);
+        let ctx = Prebuffer {
+            resolver: pb.resolver(),
+            fairplay: None,
+            live: Arc::new(Mutex::new(Live {
+                want: Want::Aac,
+                quality: StreamQuality::default(),
+                renditions,
+                download: None,
+            })),
+            decoded: Decoder::open(fixture_m4a()).unwrap().handoff(),
+            cancels: Arc::default(),
+            remaining: Duration::ZERO,
+            offset: Duration::ZERO,
+            duration: Duration::ZERO,
+            current_meta: TrackMeta::default(),
+            settings: Arc::default(),
+            loudness_cache: Arc::default(),
+            loudness_saver: Arc::default(),
+            bridge: None,
+        };
+        let open = |track: &StreamTrack| match track.media.as_ref().unwrap().file_url.as_str() {
+            "https://cdn.test/new" => Ok(()),
+            _ => Err(lyra_stream::Error::Status(403)),
+        };
+        let found = Arc::new(AtomicU64::new(0));
+        let switch = |lookups: Arc<AtomicU64>| {
+            let lookup = move |_: &Resolver, _: &str, pref, _: &AtomicBool| {
+                assert_eq!(pref, LOSSLESS_PREF);
+                lookups.fetch_add(1, Ordering::SeqCst);
+                Ok(at(resolved_track(), "https://cdn.test/new"))
+            };
+            adapt::open_rendition(&ctx, true, lookup, open)
+        };
+        let (want, ..) = switch(found.clone()).expect("the stream opens again");
+        assert_eq!(want, LOSSLESS);
+        // Still AAC until the decoder takes the other one over.
+        assert_eq!(lock(&ctx.live).track().codec(), Some(Codec::Aac));
+        assert!(switch(found.clone()).is_some());
+        assert_eq!(found.load(Ordering::SeqCst), 1, "the new address was kept");
+    }
+
     }
 
     #[test]
