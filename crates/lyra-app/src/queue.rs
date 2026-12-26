@@ -464,11 +464,6 @@ impl Queue {
             || (self.repeat() != Repeat::Off && !self.order.is_empty())
     }
 
-    pub fn can_prev(&self) -> bool {
-        let Some(p) = self.pos else { return false };
-        p > 0 || (self.repeat() == Repeat::All && !self.order.is_empty())
-    }
-
     /// The next track for the Next button: wraps under `Repeat::All` and `Repeat::One`.
     pub fn next(&mut self) -> Option<&Track> {
         // A rejected first song leaves the cursor before the first playable
@@ -1131,31 +1126,21 @@ mod tests {
     }
 
     #[test]
-    fn can_next_and_can_prev_reflect_bounds_and_repeat() {
+    fn can_next_reflects_bounds_and_repeat() {
         let mut q = Queue::default();
         assert!(!q.can_next());
-        assert!(!q.can_prev());
 
         q.set(tracks(2), Start::Track(0));
         assert!(q.can_next());
-        assert!(!q.can_prev());
 
         assert!(q.next().is_some());
         assert!(!q.can_next());
-        assert!(q.can_prev());
 
         q.repeat = Repeat::All;
         assert!(q.can_next());
-        assert!(q.can_prev());
-
-        q.set(tracks(2), Start::Track(0));
-        q.repeat = Repeat::All;
-        assert!(q.can_next());
-        assert!(q.can_prev());
 
         q.repeat = Repeat::One;
         assert!(q.can_next());
-        assert!(!q.can_prev());
     }
 
     #[test]
