@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use lyra_core::{Album, Item, LibraryAdd, Lyrics, Playlist, RadioHome, Shelf, Track};
 
-use super::{LibTab, Load, Lyra, Page, apply_track_order, startup};
+use super::{LibTab, Load, Lyra, Page, PendingPlay, apply_track_order, startup};
 use crate::sort::{AlbumSort, ArtistSort, SongSort};
 
 const PAGE_CACHE: usize = 24;
@@ -613,7 +613,18 @@ impl Lyra {
             _ => {}
         }
         self.be.forget_catalog_cache();
+        let play = self.pending_play.take();
         self.refresh_startup_catalog();
+        // The load that a Play button waited for starts over with it.
+        match play {
+            Some(PendingPlay::Album { id, start }) => self.play_album(&id, start),
+            Some(PendingPlay::Playlist { id, start }) => self.play_playlist(&id, start),
+            other => self.pending_play = other,
+        }
+        if self.page == Page::Search {
+            self.search_cache.clear();
+            self.search_now(false);
+        }
         if let Some(id) = self.now.as_ref().map(|track| track.id.clone()) {
             self.load_lyrics(&id);
         }
@@ -1879,6 +1890,27 @@ mod tests {
         assert!(app.lib_songs.ready().is_some() && app.lib_artists.ready().is_some());
         // Recently added, songs, artists and albums.
         assert_eq!(app.deferred_spawns.len(), 4);
+    }
+
+    #[test]
+    fn refresh_keeps_a_waiting_play_button_and_searches_again() {
+        let mut app = player();
+        app.defer_spawns = true;
+        app.play_album("album-0", crate::queue::Start::Play);
+        app.refresh();
+        while !app.deferred_spawns.is_empty() {
+            app.deferred_spawns.remove(0)(&mut app);
+        }
+        assert!(app.now.is_some());
+
+        let mut app = player();
+        app.go(Page::Search);
+        app.query = rune::TextEdit::new("Neon");
+        app.search_now(true);
+        assert!(app.results.ready().is_some());
+        app.results = Load::Idle;
+        app.refresh();
+        assert!(app.results.ready().is_some());
     }
 
     #[test]
