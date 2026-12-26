@@ -164,6 +164,12 @@ impl Prebuffer {
                 self.offset = Duration::ZERO;
                 self.duration = next.duration;
                 self.remaining = next.duration;
+                if self.fairplay.is_none() {
+                    // Playback began with an upload, which needs no session. A stream after it
+                    // changes quality with the network like any other, and that opens keys.
+                    let account = lock(&self.resolver.account).clone();
+                    self.fairplay = account.and_then(|account| account.fairplay());
+                }
                 *supervisor = match (next.download, self.fairplay.is_some()) {
                     (Some(dl), true) => Some(Supervisor::new(
                         Duration::ZERO,
