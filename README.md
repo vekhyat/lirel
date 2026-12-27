@@ -131,6 +131,8 @@ To set the right sample rate for your DAC, follow the lossless audio guide for
 
 - **Synced lyrics.** Press `L` to open the lyrics panel or `F` for full-screen
   Now Playing. Click a line to jump to that part of the song.
+- **Pronunciation and translation.** Hindi, Japanese and other lyrics show how
+  they are pronounced, with the original under each line, where Apple Music has it.
 - **Sing-Along (Beta).** Turn down the vocals on stereo tracks while you sing.
   Mono and surround tracks play unchanged.
 - **Fonts.** Choose from eight bundled lyrics fonts and adjust the size and weight.

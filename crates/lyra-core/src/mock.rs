@@ -1038,6 +1038,7 @@ impl Catalog for MockCatalog {
         ];
         Ok(Lyrics {
             synced: true,
+            atmos_offset_ms: 0,
             lines: LINES
                 .iter()
                 .enumerate()
@@ -1049,7 +1050,6 @@ impl Catalog for MockCatalog {
                         start_ms: base,
                         end_ms: base + 3800,
                         text: (*t).into(),
-                        agent: None,
                         words: parts
                             .into_iter()
                             .enumerate()
@@ -1057,9 +1057,9 @@ impl Catalog for MockCatalog {
                                 start_ms: base + k as u64 * 3400 / n,
                                 end_ms: base + (k as u64 + 1) * 3400 / n,
                                 text: w.into(),
-                                background: false,
                             })
                             .collect(),
+                        ..Default::default()
                     }
                 })
                 .collect(),

@@ -476,6 +476,10 @@ fn a_song_is_not_called_lyricless_while_its_lyrics_load() {
     let failed = Load::Failed("offline".into());
     rt.state.lyrics.insert("a".into(), failed);
     settle(&mut rt);
+    assert!(!shows(&rt, NONE) && shows(&rt, "Couldn't load the lyrics"));
+    let none = Load::Ready(lyra_core::Lyrics::default());
+    rt.state.lyrics.insert("a".into(), none);
+    settle(&mut rt);
     assert!(shows(&rt, NONE));
 }
 

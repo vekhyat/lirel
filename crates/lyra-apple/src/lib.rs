@@ -1805,28 +1805,24 @@ impl Catalog for AppleMusic {
                 .map(|lyrics| (*lyrics).clone())
                 .ok_or(lyra_core::Error::NotFound);
         }
-        // Apple has none only if it says so both times. A failed request proves nothing.
-        let mut absent = true;
-        match fetch_lyrics(|kind| {
-            let page = self.get_catalog_typed(
+        let tag = self.locale_tag()?;
+        let script = locale::language_script(&tag);
+        let fetched = fetch_lyrics(|kind| {
+            self.get_catalog_typed(
                 &format!("/v1/catalog/{sf}/songs/{id}/{kind}"),
-                &[("extend", "ttmlLocalizations")],
-            );
-            absent &= matches!(page, Ok(_) | Err(lyra_core::Error::NotFound));
-            page
-        }) {
-            Ok(parsed) => {
-                self.cache_lyrics(&sf, &id, Some(Arc::new(parsed.clone())));
-                Ok(parsed)
-            }
-            Err(lyra_core::Error::NotFound) => {
-                if absent {
-                    self.cache_lyrics(&sf, &id, None);
-                }
-                Err(lyra_core::Error::NotFound)
-            }
-            Err(err) => Err(err),
+                &[
+                    ("extend", "ttmlLocalizations"),
+                    ("l[lyrics]", tag.as_str()),
+                    ("l[script]", script.as_str()),
+                ],
+            )
+        });
+        match &fetched {
+            Ok(parsed) => self.cache_lyrics(&sf, &id, Some(Arc::new(parsed.clone()))),
+            Err(lyra_core::Error::NotFound) => self.cache_lyrics(&sf, &id, None),
+            Err(_) => {}
         }
+        fetched
     }
 
     fn library_playlists(&self) -> lyra_core::Result<Vec<Playlist>> {
@@ -2064,6 +2060,7 @@ impl Catalog for AppleMusic {
 }
 
 /// Prefer syllable lyrics, falling back to line-timed lyrics unless rate-limited/offline.
+/// `NotFound` means that Apple has neither.
 fn fetch_lyrics(
     mut get: impl FnMut(&str) -> lyra_core::Result<ApiPage<RawLyricsItem>>,
 ) -> lyra_core::Result<Lyrics> {
@@ -2074,7 +2071,7 @@ fn fetch_lyrics(
             .next()
             .ok_or(lyra_core::Error::NotFound)?
             .attributes;
-        for candidate in [attrs.ttml, attrs.ttml_localizations].into_iter().flatten() {
+        for candidate in [attrs.ttml_localizations, attrs.ttml].into_iter().flatten() {
             let parsed = lyrics::parse_ttml(&candidate);
             if !parsed.lines.is_empty() {
                 return Ok(parsed);
@@ -2085,7 +2082,11 @@ fn fetch_lyrics(
     match get("syllable-lyrics").and_then(parse) {
         Ok(lyrics) => Ok(lyrics),
         Err(err) if lyric_failure_blocks_fallback(&err) => Err(err),
-        Err(_) => get("lyrics").and_then(parse),
+        // That there are no line lyrics says nothing about the request that failed.
+        Err(first) => match get("lyrics").and_then(parse) {
+            Err(lyra_core::Error::NotFound) => Err(first),
+            other => other,
+        },
     }
 }
 
@@ -4635,7 +4636,7 @@ mod network_and_cache_tests {
             server.clear_requests();
             assert!(matches!(
                 client.lyrics("half-track"),
-                Err(lyra_core::Error::NotFound)
+                Err(lyra_core::Error::Network(_))
             ));
             assert_eq!(server.count_matching("/songs/half-track/"), 2);
         }

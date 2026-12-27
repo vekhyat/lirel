@@ -34,6 +34,7 @@ mod desktop;
 pub mod downloads;
 mod duplicates;
 mod lyrics;
+pub use lyrics::{Light, dot_times};
 mod playback;
 mod playlist_edit;
 mod playlist_save;
@@ -242,6 +243,8 @@ pub struct Lyra {
     pub media_cache_gib: u32,
     pub offline_mode: bool,
     pub clock: f64,
+    /// When `clock` was last set.
+    clock_at: std::time::Instant,
 
     pub page: Page,
     pub expanded_shelf: Option<String>,
@@ -441,8 +444,8 @@ pub struct Lyra {
     /// Least recently played lyric ids. The cap evicts from the front.
     lyric_order: VecDeque<String>,
     pub lyric_line: Option<usize>,
-    /// Playback position the active line's word fill is painted at; `None` when the active
-    /// line has no word timing or no lyrics are on screen (so the view isn't rebuilt for it).
+    /// The moment in the lyrics that is drawn. It stands still while nothing in them changes, so
+    /// the view isn't rebuilt. `None` with no synced lyrics on screen.
     pub lyric_fill_ms: Option<f64>,
     /// Set when the active line moved and the scroller has not caught up yet.
     lyric_scroll_pending: bool,
@@ -466,6 +469,8 @@ pub struct Lyra {
     ended_handled: bool,
     /// Bumped by every seek, so only the newest one reports a failure.
     seek_seq: u64,
+    /// Changes with every seek, pause and resume: older status answers are out of date.
+    transport_seq: u64,
     /// Where the current song was last reopened after its stream died, in milliseconds.
     reopened_at: Option<f64>,
     /// The last song was given up on, and none has played since.
@@ -518,6 +523,8 @@ pub struct Lyra {
     pub lyrics_font: crate::theme::LyricsFont,
     pub lyrics_size: crate::theme::LyricsSize,
     pub lyrics_weight: crate::theme::LyricsWeight,
+    pub lyrics_pronunciation: bool,
+    pub lyrics_translation: bool,
     pub interface_font: crate::theme::InterfaceFont,
     /// Font name typed in Settings, used for the interface or for lyrics.
     pub custom_font_input: TextEdit,
@@ -658,6 +665,7 @@ impl Lyra {
             media_cache_gib: saved.media_cache_gib,
             offline_mode: saved.offline_mode,
             clock: 0.0,
+            clock_at: std::time::Instant::now(),
             page: saved.page.clone(),
             expanded_shelf: None,
             back: Vec::new(),
@@ -799,6 +807,7 @@ impl Lyra {
             last_status: -1.0,
             ended_handled: false,
             seek_seq: 0,
+            transport_seq: 0,
             reopened_at: None,
             gave_up: false,
             play_seq: 0,
@@ -830,6 +839,8 @@ impl Lyra {
             lyrics_font: saved.lyrics_font,
             lyrics_size: saved.lyrics_size,
             lyrics_weight: saved.lyrics_weight,
+            lyrics_pronunciation: saved.lyrics_pronunciation,
+            lyrics_translation: saved.lyrics_translation,
             interface_font: saved.interface_font,
             custom_font_input: TextEdit::new(
                 saved
@@ -912,7 +923,23 @@ impl Lyra {
             font: self.lyrics_font,
             size: self.lyrics_size,
             weight: self.lyrics_weight,
+            pronunciation: self.lyrics_pronunciation,
+            translation: self.lyrics_translation,
         }
+    }
+
+    pub fn toggle_lyrics_pronunciation(&mut self, tx: &mut rune::Tx) {
+        self.lyrics_pronunciation = !self.lyrics_pronunciation;
+        self.lyric_scroll_pending = true;
+        self.save_soon();
+        self.follow_lyrics(tx);
+    }
+
+    pub fn toggle_lyrics_translation(&mut self, tx: &mut rune::Tx) {
+        self.lyrics_translation = !self.lyrics_translation;
+        self.lyric_scroll_pending = true;
+        self.save_soon();
+        self.follow_lyrics(tx);
     }
 
     pub fn set_lyrics_size(&mut self, size: crate::theme::LyricsSize, tx: &mut rune::Tx) {

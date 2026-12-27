@@ -160,6 +160,9 @@ pub struct Saved {
     pub lyrics_size: crate::theme::LyricsSize,
     #[serde(default)]
     pub lyrics_weight: crate::theme::LyricsWeight,
+    /// Show the pronunciation of lyrics in another script, where Apple has it.
+    pub lyrics_pronunciation: bool,
+    pub lyrics_translation: bool,
     /// Typeface for everything except lyrics.
     #[serde(default)]
     pub interface_font: crate::theme::InterfaceFont,
@@ -233,6 +236,8 @@ impl Default for Saved {
             lyrics_font: crate::theme::LyricsFont::default(),
             lyrics_size: Default::default(),
             lyrics_weight: Default::default(),
+            lyrics_pronunciation: true,
+            lyrics_translation: false,
             interface_font: Default::default(),
             window: None,
             pinned_playlists: Vec::new(),
@@ -292,6 +297,8 @@ impl Lyra {
             lyrics_font: self.lyrics_font,
             lyrics_size: self.lyrics_size,
             lyrics_weight: self.lyrics_weight,
+            lyrics_pronunciation: self.lyrics_pronunciation,
+            lyrics_translation: self.lyrics_translation,
             interface_font: self.interface_font,
             window: self.window,
             pinned_playlists: self.pinned_playlists.clone(),
@@ -417,6 +424,8 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         lyrics_font: field!(lyrics_font),
         lyrics_size: field!(lyrics_size),
         lyrics_weight: field!(lyrics_weight),
+        lyrics_pronunciation: field!(lyrics_pronunciation),
+        lyrics_translation: field!(lyrics_translation),
         interface_font: field!(interface_font),
         window: field!(window),
         pinned_playlists: field!(pinned_playlists),

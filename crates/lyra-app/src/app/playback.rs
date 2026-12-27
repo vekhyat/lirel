@@ -550,7 +550,16 @@ impl Lyra {
         )
     }
 
+    /// Sets the clock to now. It stands still while nothing is drawn, such as when paused.
+    fn catch_up_clock(&mut self) {
+        if !self.sync {
+            self.clock += self.clock_at.elapsed().as_secs_f64();
+            self.clock_at = std::time::Instant::now();
+        }
+    }
+
     pub fn toggle_play(&mut self) {
+        self.catch_up_clock();
         match self.status.state {
             PlayerState::Playing | PlayerState::Loading => {
                 self.set_transport_running(false);
@@ -668,6 +677,9 @@ impl Lyra {
     }
 
     fn set_transport_running(&mut self, running: bool) {
+        self.transport_seq += 1;
+        // A poll could still see the song playing before the player gets to pause it.
+        self.status_wake &= running;
         self.status.state = if running {
             PlayerState::Playing
         } else {
@@ -708,6 +720,7 @@ impl Lyra {
     }
 
     pub fn seek_ms(&mut self, ms: f64) {
+        self.catch_up_clock();
         // After Stop there is nothing to seek in.
         let stopped = self.now.is_none() || self.status.state == PlayerState::Idle;
         if stopped || self.stream_hold() {
@@ -736,8 +749,9 @@ impl Lyra {
         self.end_mix();
         self.ended_handled = false;
         self.lyric_glide = None;
-        self.lyric_line = self.lyric_index(ms);
-        self.lyric_fill_ms = self.lyric_fill(ms, false).0;
+        let sung = self.lyric_time(ms);
+        self.lyric_line = self.lyric_index(sung);
+        self.lyric_fill_ms = self.lyric_fill(sung, false).0;
         self.lyric_scroll_pending = true;
         let seek_to = ms as u64;
         self.send_seek(seek_to);
@@ -750,11 +764,26 @@ impl Lyra {
     /// A seek reopens the stream, which can fail like `play` does. Nothing else reports that.
     fn send_seek(&mut self, ms: u64) {
         self.seek_seq += 1;
+        self.transport_seq += 1;
+        // The player is asked where it is once it has got there.
+        self.last_status = self.clock;
         let (play, seek) = (self.play_seq, self.seek_seq);
         self.spawn(
             "seek",
             move |be| be.playback.seek(ms),
-            move |s, r| r.is_err_and(|e| s.seek_failed(play, seek, e)),
+            move |s, r| {
+                if let Err(e) = r {
+                    return s.seek_failed(play, seek, e);
+                }
+                let latest = (play, seek) == (s.play_seq, s.seek_seq);
+                if latest && s.status.state == PlayerState::Playing {
+                    s.status_wake = true;
+                    if !s.status_in_flight {
+                        s.status_answered();
+                    }
+                }
+                false
+            },
         );
     }
 
@@ -802,6 +831,7 @@ impl Lyra {
     }
 
     pub fn seek_by(&mut self, delta_ms: f64) {
+        self.catch_up_clock();
         let pos = self.progress.position_ms(self.clock);
         self.seek_ms(pos + delta_ms);
     }
@@ -1047,6 +1077,7 @@ impl Lyra {
     /// Periodic drift checks, plus an immediate status check on output drain.
     pub fn tick(&mut self, t: f64, tx: &mut Tx) -> bool {
         self.clock = t;
+        self.clock_at = std::time::Instant::now();
         let mut changed = self.follow_current_row(tx);
         changed |= self.retry_recommendations(tx);
         // Redraw the setup progress bar while the libraries download.
@@ -1089,14 +1120,14 @@ impl Lyra {
                 }
                 return changed;
             }
-            let pos = self.progress.position_ms(t);
+            let pos = self.lyric_time(self.progress.position_ms(t));
             let line = self.lyric_index(pos);
             if line != self.lyric_line {
                 self.lyric_line = line;
                 changed = true;
                 self.lyric_scroll_pending = true;
             }
-            changed |= self.update_lyric_glide(pos, playing, tx);
+            changed |= self.update_lyric_glide(pos);
             let held = self.lyric_hand.held(t);
             let release = self.lyric_was_held && !held;
             self.lyric_was_held = held;
@@ -1165,11 +1196,18 @@ impl Lyra {
         self.status_wake = false;
         self.last_status = t;
         self.status_in_flight = true;
-        let seq = self.play_seq;
+        let (play, transport) = (self.play_seq, self.transport_seq);
         self.spawn(
             "status",
             |be| be.playback.status(),
-            move |s, r| s.on_status(seq, r),
+            move |s, r| {
+                // An answer from before a seek or a pause would undo it on screen.
+                if transport != s.transport_seq {
+                    s.status_answered();
+                    return false;
+                }
+                s.on_status(play, r)
+            },
         );
     }
 
@@ -1334,11 +1372,16 @@ impl Lyra {
         self.prefetch();
     }
 
-    pub(super) fn on_status(&mut self, seq: u64, r: lyra_core::Result<PlayerStatus>) -> bool {
+    /// No poll is out. Sends the next one if something asked for it meanwhile.
+    fn status_answered(&mut self) {
         self.status_in_flight = false;
         if self.status_wake && self.now.is_some() && !self.sync {
             self.poll_status(self.clock);
         }
+    }
+
+    pub(super) fn on_status(&mut self, seq: u64, r: lyra_core::Result<PlayerStatus>) -> bool {
+        self.status_answered();
         // While the output changes the player can be empty for a moment. What the song did before
         // that decides how it goes on.
         if seq != self.play_seq || self.switching_output == Some(seq) {

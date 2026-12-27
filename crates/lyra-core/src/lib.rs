@@ -603,16 +603,22 @@ pub struct SearchSuggestions {
 }
 
 /// Time-synced lyrics (TTML from Apple).
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Hash)]
 pub struct Lyrics {
     pub lines: Vec<LyricLine>,
     pub synced: bool,
+    /// How much later the song starts in its Dolby Atmos mix, which can have another intro.
+    #[serde(default)]
+    pub atmos_offset_ms: i64,
 }
 
-/// One displayed line. `words` is empty when the source has no word or syllable times.
+/// One displayed line. A line with no text is an instrumental break. `words` is empty when the source has no word or syllable times.
 /// When it is non-empty, concatenating each [`LyricWord::text`] reproduces `text`, spaces included.
 /// `agent` is the TTML `ttm:agent` id, so a duet can sit on opposite sides.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+///
+/// Lines are in the order of their `start_ms`, except that a backing vocal stays beside the
+/// line it accompanies. Lines can overlap: singers answer each other before the last word ends.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Hash)]
 pub struct LyricLine {
     pub start_ms: u64,
     pub end_ms: u64,
@@ -623,17 +629,31 @@ pub struct LyricLine {
     /// Singer id from `ttm:agent`. Empty when the line names nobody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// A harmony or ad-lib sung with the line beside it
+    /// (`ttm:role="x-bg"` / `itunes:vocal="background"`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub background: bool,
+    /// How the line sounds, in the script of the listener's language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pronunciation: Option<LyricText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<String>,
+}
+
+/// A line's text and word times, as in [`LyricLine`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Hash)]
+pub struct LyricText {
+    pub text: String,
+    #[serde(default)]
+    pub words: Vec<LyricWord>,
 }
 
 /// A timed slice of a [`LyricLine`]. `text` keeps the spacing needed to rebuild the line.
-/// `background` marks a harmony or ad-lib (`ttm:role="x-bg"` / `itunes:vocal="background"`).
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Hash)]
 pub struct LyricWord {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub background: bool,
 }
 
 fn is_false(v: &bool) -> bool {

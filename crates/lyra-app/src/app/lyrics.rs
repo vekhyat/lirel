@@ -2,51 +2,166 @@
 
 use std::time::Duration;
 
-use lyra_core::Lyrics;
+use lyra_core::{LyricLine, Lyrics, PlayerState};
 use rune::Tx;
 
 use super::{Load, Lyra, Panel};
+use crate::theme::LyricsType;
+use crate::ui::lyrics::shown;
+
+/// How long a backing vocal takes to light up, and to go out after its last word.
+const BACKING_FADE_MS: f64 = 250.0;
 
 /// A single eased movement across the cue. Short lines share their available
 /// time between the incoming and outgoing movements so the two never overlap.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Glide {
     from: usize,
+    to: usize,
     fraction: f32,
 }
 
-fn timing(ly: &Lyrics, i: usize) -> (f64, f64) {
+/// The line that the lyrics move to before or after line `i`. Backing vocals are not one.
+fn lead_before(ly: &Lyrics, i: usize) -> Option<usize> {
+    ly.lines[..i].iter().rposition(|l| !l.background)
+}
+
+fn lead_after(ly: &Lyrics, i: usize) -> Option<usize> {
+    let rest = &ly.lines[i + 1..];
+    rest.iter().position(|l| !l.background).map(|n| i + 1 + n)
+}
+
+/// When line `i` lights up. For a lead this is also when the lyrics move to it.
+fn arrival(ly: &Lyrics, i: usize) -> (f64, f64) {
     let cue = ly.lines[i].start_ms as f64;
-    let before = cue - ly.lines[i - 1].start_ms as f64;
-    let after = ly
-        .lines
-        .get(i + 1)
-        .map_or(1000.0, |l| l.start_ms as f64 - cue);
+    if ly.lines[i].background {
+        return (cue, cue + BACKING_FADE_MS);
+    }
+    let start = |i: usize| ly.lines[i].start_ms as f64;
+    let before = cue - lead_before(ly, i).map_or(0.0, start);
+    let after = lead_after(ly, i).map_or(1000.0, |next| start(next) - cue);
     (
         cue - (before.max(0.0) * 0.36).min(230.0),
         cue + (after.max(0.0) * 0.64).min(410.0),
     )
 }
 
-fn glide_at(ly: &Lyrics, current: usize, pos: f64) -> Option<Glide> {
-    for i in [current, current + 1] {
-        if i == 0 || i >= ly.lines.len() {
-            continue;
+/// When line `i` goes out: as the next one arrives, or once it is sung if that is later.
+fn departure(ly: &Lyrics, i: usize) -> Option<(f64, f64)> {
+    let end = ly.lines[i].end_ms as f64;
+    if ly.lines[i].background {
+        return Some((end, end + BACKING_FADE_MS));
+    }
+    let (from, to) = arrival(ly, lead_after(ly, i)?);
+    let late = (end - from).max(0.0);
+    Some((from + late, to + late))
+}
+
+fn ease((from, to): (f64, f64), pos: f64) -> f32 {
+    if pos >= to {
+        return 1.0;
+    }
+    let f = ((pos - from) / (to - from)).max(0.0) as f32;
+    f * f * (3.0 - 2.0 * f)
+}
+
+/// How lit a line is, from 0 to 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Light {
+    /// Its text. A line with word times is all here from its start, and its words light up one
+    /// by one.
+    pub text: f32,
+    /// What is around the text, which comes in smoothly: its notes, and how sharp it is.
+    pub rest: f32,
+}
+
+/// The light of line `i`. More than one can be lit: a singer often comes in before the last one
+/// is done, and backing vocals are sung over the lead.
+fn light(ly: &Lyrics, i: usize, pos: f64, ty: LyricsType, reduce_motion: bool) -> Light {
+    let line = &ly.lines[i];
+    let begun = pos >= line.start_ms as f64;
+    let departure = departure(ly, i);
+    if reduce_motion {
+        let next = lead_after(ly, i).filter(|_| !line.background);
+        let until = line.end_ms.max(next.map_or(0, |n| ly.lines[n].start_ms)) as f64;
+        let on = f32::from(begun && (departure.is_none() || pos < until));
+        return Light { text: on, rest: on };
+    }
+    let stays = 1.0 - departure.map_or(0.0, |d| ease(d, pos));
+    let rest = ease(arrival(ly, i), pos).min(stays);
+    let text = if shown(line, ty).words.is_empty() {
+        rest
+    } else {
+        f32::from(begun).min(stays)
+    };
+    Light { text, rest }
+}
+
+/// The times at which the dots of an instrumental break light up.
+pub fn dot_times(line: &LyricLine) -> [f64; 3] {
+    let third = line.end_ms.saturating_sub(line.start_ms) as f64 / 3.0;
+    [0.0, 1.0, 2.0].map(|k| line.start_ms as f64 + k * third)
+}
+
+/// The moment to draw at `pos`, and the time until the next one. While something moves that is
+/// `pos` itself, at the rate of the display. Otherwise it is the last time that anything
+/// changed, so that nothing is rebuilt until the next change.
+fn moment(ly: &Lyrics, pos: f64, ty: LyricsType, reduce_motion: bool) -> (f64, Option<f64>) {
+    let (mut last, mut next) = (f64::NEG_INFINITY, f64::INFINITY);
+    let mut moving = false;
+    let mut change = |at: f64| {
+        if at <= pos {
+            last = last.max(at);
+        } else {
+            next = next.min(at);
         }
-        let (start, end) = timing(ly, i);
-        if start <= pos && pos < end {
-            let f = ((pos - start) / (end - start)) as f32;
-            return Some(Glide {
-                from: i - 1,
-                fraction: f * f * (3.0 - 2.0 * f),
-            });
+    };
+    for (i, line) in ly.lines.iter().enumerate() {
+        let mut period = |from: f64, to: f64| {
+            change(from);
+            change(to);
+            moving |= !reduce_motion && from <= pos && pos < to;
+        };
+        if !reduce_motion {
+            let (from, to) = arrival(ly, i);
+            period(from, to);
+            if let Some((from, to)) = departure(ly, i) {
+                period(from, to);
+            }
+        }
+        for word in shown(line, ty).words {
+            period(word.start_ms as f64, word.end_ms as f64);
+        }
+        change(line.start_ms as f64);
+        change(line.end_ms as f64);
+        if line.text.is_empty() {
+            dot_times(line).into_iter().for_each(&mut change);
         }
     }
-    None
+    if moving {
+        (pos, Some(0.0))
+    } else {
+        (last, next.is_finite().then_some(next - pos))
+    }
+}
+
+fn glide_at(ly: &Lyrics, current: usize, pos: f64) -> Option<Glide> {
+    [Some(current), lead_after(ly, current)]
+        .into_iter()
+        .flatten()
+        .find_map(|to| {
+            let from = lead_before(ly, to)?;
+            let (start, end) = arrival(ly, to);
+            (start <= pos && pos < end).then(|| Glide {
+                from,
+                to,
+                fraction: ease((start, end), pos),
+            })
+        })
 }
 
 impl Lyra {
-    pub(super) fn update_lyric_glide(&mut self, pos: f64, playing: bool, tx: &mut Tx) -> bool {
+    pub(super) fn update_lyric_glide(&mut self, pos: f64) -> bool {
         let next = if !self.reduce_motion
             && self.lyrics_on_screen()
             && !self.lyric_hand.held(self.clock)
@@ -56,9 +171,6 @@ impl Lyra {
         } else {
             None
         };
-        if next.is_some() && playing {
-            tx.wake_after(Duration::ZERO);
-        }
         if next == self.lyric_glide {
             return false;
         }
@@ -67,15 +179,42 @@ impl Lyra {
         true
     }
 
+    /// The time in the lyrics when the song is at `ms`. They are timed to the stereo mix.
+    pub(super) fn lyric_time(&self, ms: f64) -> f64 {
+        ms - self.lyric_shift()
+    }
+
+    fn lyric_shift(&self) -> f64 {
+        let atmos = self.quality.as_ref().is_some_and(|q| q.is_atmos());
+        self.current_lyrics()
+            .filter(|_| atmos)
+            .map_or(0.0, |ly| ly.atmos_offset_ms as f64)
+    }
+
+    /// Plays from a line that starts at `ms` in the lyrics.
+    pub fn seek_to_lyric(&mut self, ms: u64, tx: &mut Tx) {
+        self.lyric_hand.clear();
+        self.seek_ms((ms as f64 + self.lyric_shift()).max(0.0));
+        self.follow_lyrics(tx);
+    }
+
+    /// How lit line `i` is, from 0 to 1.
+    pub fn lyric_light(&self, i: usize) -> Light {
+        match (self.lyric_fill_ms, self.current_lyrics()) {
+            (Some(pos), Some(ly)) => light(ly, i, pos, self.lyrics_type(), self.reduce_motion),
+            _ => Light::default(),
+        }
+    }
+
     /// Focus and scroll share one playhead, including when playback pauses.
-    pub fn lyric_transition(&self) -> Option<(usize, f32)> {
-        self.lyric_glide.map(|g| (g.from, g.fraction))
+    pub fn lyric_transition(&self) -> Option<(usize, usize, f32)> {
+        self.lyric_glide.map(|g| (g.from, g.to, g.fraction))
     }
 
     fn lyric_target(&self, current: usize, y: impl Fn(usize) -> f32) -> f32 {
         if let Some(g) = self.lyric_glide {
             let start = y(g.from);
-            start + (y(g.from + 1) - start) * g.fraction
+            start + (y(g.to) - start) * g.fraction
         } else {
             y(current)
         }
@@ -86,14 +225,26 @@ impl Lyra {
             .as_ref()
             .and_then(|t| self.lyrics.get(&t.id))
             .and_then(Load::ready)
+            .filter(|ly| !ly.lines.is_empty())
     }
 
     /// The current song's lyrics are on their way, so it is too early to say it has none.
     pub fn lyrics_loading(&self) -> bool {
         self.now
             .as_ref()
+            .is_some_and(|t| match self.lyrics.get(&t.id) {
+                Some(load) => matches!(load, Load::Loading),
+                // They are asked for once the song is open.
+                None => !self.offline_mode && self.status.state == PlayerState::Loading,
+            })
+    }
+
+    /// The request for the current song's lyrics failed. It may have some.
+    pub fn lyrics_failed(&self) -> bool {
+        self.now
+            .as_ref()
             .and_then(|t| self.lyrics.get(&t.id))
-            .is_some_and(|load| matches!(load, Load::Loading))
+            .is_some_and(|load| matches!(load, Load::Failed(_)))
     }
 
     pub(super) fn lyrics_on_screen(&self) -> bool {
@@ -144,6 +295,7 @@ impl Lyra {
                 Panel::Lyrics
             };
             if self.panel == Panel::Lyrics {
+                self.retry_lyrics();
                 self.lyric_hand.clear();
                 self.lyric_scroll_pending = true;
             }
@@ -155,74 +307,23 @@ impl Lyra {
         self.lyrics_options_open = false;
         self.font_menu = None;
         if panel == Panel::Lyrics {
+            self.retry_lyrics();
             self.lyric_hand.clear();
             self.lyric_scroll_pending = true;
         }
     }
 
-    /// The word-fill clock for the active line and how soon lyrics next need a frame:
-    /// display-rate (`Duration::ZERO`, vsync-paced by Rune) while a word-timed line is on screen
-    /// and playing, or at exact word/line boundaries otherwise. Pure local clock work: no extra
-    /// status polls.
+    /// The moment that the lyrics on screen show, and how soon they next need a frame.
     pub(super) fn lyric_fill(&self, pos: f64, playing: bool) -> (Option<f64>, Option<Duration>) {
-        if !self.lyrics_on_screen() {
-            return (None, None);
-        }
-        let next_line_wake = || -> Option<Duration> {
-            if !playing {
-                return None;
-            }
-            let ly = self.current_lyrics()?;
-            if !ly.synced {
-                return None;
-            }
-            let next_i = self.lyric_line.map_or(0, |i| i + 1);
-            let next_start = ly.lines.get(next_i)?.start_ms as f64;
-            let wake_at = if !self.reduce_motion && next_i > 0 {
-                let (start, _) = timing(ly, next_i);
-                if start > pos { start } else { next_start }
-            } else {
-                next_start
-            };
-            let wait_ms = (wake_at - pos).ceil().clamp(0.0, 1000.0) as u64;
-            Some(Duration::from_millis(wait_ms))
-        };
-        let Some(l) = self
-            .lyric_line
-            .and_then(|i| self.current_lyrics()?.lines.get(i))
-            .filter(|l| crate::ui::lyrics::has_words(l))
+        let Some(ly) = self
+            .current_lyrics()
+            .filter(|ly| ly.synced && self.lyrics_on_screen())
         else {
-            return (None, next_line_wake());
+            return (None, None);
         };
-        let next = l.words.iter().find(|w| w.start_ms as f64 > pos);
-        if self.reduce_motion {
-            // Snap to the end of the last word begun, so whole words light at once.
-            let fill = l
-                .words
-                .iter()
-                .rfind(|w| w.start_ms as f64 <= pos)
-                .map_or(l.start_ms as f64, |w| w.end_ms as f64);
-            let wake = next
-                .map(|w| {
-                    Duration::from_millis(((w.start_ms as f64 - pos).ceil() as u64).clamp(16, 1000))
-                })
-                .or_else(next_line_wake);
-            return (Some(fill), wake.filter(|_| playing));
-        }
-        // Between words nothing moves, so sleep until the next one.
-        let sung = l
-            .words
-            .iter()
-            .any(|w| (w.start_ms as f64..w.end_ms as f64).contains(&pos));
-        let wake = match next {
-            _ if !playing => None,
-            _ if sung => Some(Duration::ZERO),
-            Some(w) => Some(Duration::from_millis(
-                (w.start_ms as f64 - pos).ceil().clamp(0.0, 1000.0) as u64,
-            )),
-            None => next_line_wake(),
-        };
-        (Some(pos), wake)
+        let (at, wait) = moment(ly, pos, self.lyrics_type(), self.reduce_motion);
+        let wake = wait.map(|ms| self.progress.wait(ms, self.clock));
+        (Some(at), wake.filter(|_| playing))
     }
 
     /// The fullscreen lyric viewport changed size. Follow once the width is known.
@@ -284,12 +385,14 @@ impl Lyra {
         if self.fs_lyric_w < 1.0 || self.fs_lyric_h < 1.0 {
             return false;
         }
-        let (Some(i), Some(lyrics)) = (self.lyric_line, self.current_lyrics()) else {
+        let Some(lyrics) = self.current_lyrics().filter(|ly| ly.synced) else {
             return true;
         };
-        if !lyrics.synced {
+        let Some(i) = self.lyric_line else {
+            // Before the first line, such as after a seek back from the last verse.
+            self.scroll_lyrics(tx, ly::FS_SCROLL, 0.0);
             return true;
-        }
+        };
         let y = self.lyric_target(i, |n| {
             ly::fs_scroll_y(
                 lyrics,
@@ -305,12 +408,14 @@ impl Lyra {
 
     fn follow_drawer_lyrics(&self, tx: &mut Tx) -> bool {
         use crate::ui::lyrics as ly;
-        let (Some(i), Some(lyrics)) = (self.lyric_line, self.current_lyrics()) else {
+        let Some(lyrics) = self.current_lyrics().filter(|ly| ly.synced) else {
             return true;
         };
-        if !lyrics.synced {
+        let Some(i) = self.lyric_line else {
+            // Before the first line, such as after a seek back from the last verse.
+            self.scroll_lyrics(tx, "drawer-scroll", 0.0);
             return true;
-        }
+        };
         let drawer_w = if self.drawer_lyric_w >= 1.0 {
             self.drawer_lyric_w
         } else if self.mini.active {
@@ -326,29 +431,12 @@ impl Lyra {
         true
     }
 
+    /// The line that the lyrics are at: the last one begun.
     pub(super) fn lyric_index(&self, pos_ms: f64) -> Option<usize> {
         let ly = self.current_lyrics().filter(|l| l.synced)?;
-        let lines = &ly.lines;
-        if let Some(cur) = self.lyric_line
-            && let Some(line) = lines.get(cur)
-            && (line.start_ms as f64) <= pos_ms
-        {
-            if lines
-                .get(cur + 1)
-                .is_none_or(|next| pos_ms < next.start_ms as f64)
-            {
-                return Some(cur);
-            }
-            if lines
-                .get(cur + 2)
-                .is_none_or(|after| pos_ms < after.start_ms as f64)
-            {
-                return Some(cur + 1);
-            }
-        }
-        lines
-            .partition_point(|l| (l.start_ms as f64) <= pos_ms)
-            .checked_sub(1)
+        ly.lines
+            .iter()
+            .rposition(|l| !l.background && l.start_ms as f64 <= pos_ms)
     }
 }
 
@@ -382,12 +470,11 @@ mod tests {
         let mut app = player();
         app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
         app.panel = Panel::Lyrics;
-        let mut tx = Tx::default();
         let mut samples = Vec::new();
         for ms in (3750..=4450).step_by(10) {
             let pos = f64::from(ms);
             app.lyric_line = app.lyric_index(pos);
-            app.update_lyric_glide(pos, true, &mut tx);
+            app.update_lyric_glide(pos);
             samples.push(app.lyric_target(app.lyric_line.unwrap(), |i| i as f32 * 110.0));
         }
         assert_eq!(samples[0], 0.0);
@@ -399,8 +486,38 @@ mod tests {
         );
         assert!((25.0..45.0).contains(&samples[25]));
         app.reduce_motion = true;
-        app.update_lyric_glide(4000.0, true, &mut tx);
+        app.update_lyric_glide(4000.0);
         assert!(app.lyric_glide.is_none());
+    }
+
+    fn line(start_ms: u64, end_ms: u64, text: &str) -> LyricLine {
+        LyricLine {
+            start_ms,
+            end_ms,
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+
+    fn showing(lines: Vec<LyricLine>) -> Lyra {
+        let mut app = player();
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
+        app.panel = Panel::Lyrics;
+        app.lyrics.insert(
+            "a".into(),
+            Load::Ready(Lyrics {
+                synced: true,
+                lines,
+                atmos_offset_ms: 0,
+            }),
+        );
+        app
+    }
+
+    fn lights(app: &mut Lyra, pos: f64) -> Vec<f32> {
+        app.seek_ms(pos);
+        let count = app.current_lyrics().unwrap().lines.len();
+        (0..count).map(|i| app.lyric_light(i).text).collect()
     }
 
     #[test]
@@ -408,47 +525,141 @@ mod tests {
         let mut app = player();
         app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
         app.panel = Panel::Lyrics;
-        app.seek_ms(4_100.0);
+        app.seek_ms(4_600.0);
         assert_eq!(app.lyric_line, Some(1));
-        assert_eq!(app.lyric_fill(4100.0, false), (Some(4100.0), None));
-        assert_eq!(app.lyric_fill(4100.0, true).1, Some(Duration::ZERO));
+        assert_eq!(app.lyric_fill(4600.0, false), (Some(4600.0), None));
+        assert_eq!(app.lyric_fill(4600.0, true).1, Some(Duration::ZERO));
         app.reduce_motion = true;
-        let (fill, wake) = app.lyric_fill(4100.0, true);
-        assert!(fill.unwrap() > 4100.0);
+        let (fill, wake) = app.lyric_fill(4600.0, true);
+        assert_eq!(fill, Some(4566.0), "the last word begun");
         assert!(wake.unwrap() > Duration::ZERO);
     }
 
     #[test]
     fn word_animation_rests_between_words() {
-        let mut app = player();
-        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
-        app.panel = Panel::Lyrics;
         let word = |text: &str, start_ms, end_ms| lyra_core::LyricWord {
             text: text.into(),
             start_ms,
             end_ms,
-            ..Default::default()
         };
-        let line = lyra_core::LyricLine {
-            start_ms: 1_000,
-            end_ms: 3_000,
-            text: "One two".into(),
-            agent: None,
+        let app = showing(vec![LyricLine {
             words: vec![word("One ", 1_000, 1_400), word("two", 2_000, 2_600)],
-        };
-        app.lyrics.insert(
-            "a".into(),
-            Load::Ready(Lyrics {
-                synced: true,
-                lines: vec![line],
-            }),
+            ..line(1_000, 3_000, "One two")
+        }]);
+        let at = |pos| app.lyric_fill(pos, true);
+        assert_eq!(at(1_200.0), (Some(1_200.0), Some(Duration::ZERO)));
+        assert_eq!(
+            at(1_500.0),
+            (Some(1_410.0), Some(Duration::from_millis(500)))
         );
-        app.lyric_line = Some(0);
-        let wake = |pos| app.lyric_fill(pos, true).1;
-        assert_eq!(wake(1_200.0), Some(Duration::ZERO));
-        assert_eq!(wake(1_400.0), Some(Duration::from_millis(600)));
-        assert_eq!(wake(2_000.0), Some(Duration::ZERO));
-        assert_eq!(wake(2_700.0), None, "the last word is lit");
+        assert_eq!(at(2_000.0).1, Some(Duration::ZERO));
+        assert_eq!(at(3_100.0).1, None, "nothing is left to change");
+    }
+
+    #[test]
+    fn a_line_stays_lit_until_it_is_sung_even_when_the_next_has_begun() {
+        // "Agar Tum Saath Ho": one singer comes in over the other's last word.
+        let mut app = showing(vec![
+            line(1_000, 5_500, "One"),
+            line(5_000, 8_000, "Two"),
+            line(8_000, 9_000, "Three"),
+        ]);
+        assert_eq!(lights(&mut app, 3_000.0), [1.0, 0.0, 0.0]);
+        assert_eq!(lights(&mut app, 5_450.0), [1.0, 1.0, 0.0]);
+        assert_eq!(app.lyric_line, Some(1));
+        let fading = lights(&mut app, 5_800.0)[0];
+        assert!((0.1..0.9).contains(&fading), "{fading}");
+        assert_eq!(lights(&mut app, 6_500.0), [0.0, 1.0, 0.0]);
+        app.reduce_motion = true;
+        assert_eq!(lights(&mut app, 5_450.0), [1.0, 1.0, 0.0]);
+        assert_eq!(lights(&mut app, 5_550.0), [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_line_with_word_times_comes_into_focus_smoothly() {
+        let mut app = showing(vec![
+            line(1_000, 4_000, "One"),
+            LyricLine {
+                words: vec![lyra_core::LyricWord {
+                    start_ms: 5_000,
+                    end_ms: 6_000,
+                    text: "Two".into(),
+                }],
+                ..line(5_000, 6_000, "Two")
+            },
+        ]);
+        let mut last = 0.0;
+        for ms in (4_700..5_500).step_by(10) {
+            app.seek_ms(f64::from(ms));
+            let light = app.lyric_light(1);
+            assert_eq!(light.text, f32::from(ms >= 5_000));
+            assert!((0.0..0.05).contains(&(light.rest - last)), "a jump at {ms}");
+            last = light.rest;
+        }
+        assert_eq!(last, 1.0);
+    }
+
+    #[test]
+    fn backing_vocals_light_up_without_moving_the_lyrics() {
+        let mut app = showing(vec![
+            line(1_000, 4_000, "Lead"),
+            LyricLine {
+                background: true,
+                ..line(2_000, 3_000, "backing")
+            },
+            line(6_000, 7_000, "Next"),
+        ]);
+        assert_eq!(lights(&mut app, 2_500.0), [1.0, 1.0, 0.0]);
+        assert_eq!(app.lyric_line, Some(0));
+        assert_eq!(lights(&mut app, 3_500.0), [1.0, 0.0, 0.0]);
+        app.update_lyric_glide(6_000.0);
+        let glide = app.lyric_glide.unwrap();
+        assert_eq!((glide.from, glide.to), (0, 2));
+    }
+
+    #[test]
+    fn the_atmos_mix_can_start_later_than_the_lyrics() {
+        let mut app = showing(vec![line(1_000, 4_000, "One"), line(5_000, 9_000, "Two")]);
+        let Some(Load::Ready(ly)) = app.lyrics.get_mut("a") else {
+            panic!("no lyrics");
+        };
+        ly.atmos_offset_ms = 2_000;
+        app.seek_ms(6_000.0);
+        assert_eq!(app.lyric_line, Some(1));
+        app.quality = Some(lyra_core::StreamQuality {
+            codec: "atmos".into(),
+            ..Default::default()
+        });
+        app.seek_ms(6_000.0);
+        assert_eq!(app.lyric_line, Some(0));
+        let Some(Load::Ready(ly)) = app.lyrics.get_mut("a") else {
+            panic!("no lyrics");
+        };
+        ly.lines[0].start_ms = 0;
+        assert_eq!(
+            lights(&mut app, 1_000.0),
+            [0.0, 0.0],
+            "2 s before it starts"
+        );
+        app.seek_to_lyric(5_000, &mut Tx::default());
+        assert_eq!(app.lyric_line, Some(1));
+        assert_eq!(app.status.position, Duration::from_millis(7_000));
+    }
+
+    #[test]
+    fn a_failed_request_is_not_a_song_without_lyrics() {
+        let mut app = showing(Vec::new());
+        assert!(app.current_lyrics().is_none(), "Apple has none");
+        assert!(!app.lyrics_failed());
+        app.lyrics
+            .insert("a".into(), Load::Failed("HTTP 500".into()));
+        assert!(app.lyrics_failed());
+        // Opening the panel again asks again.
+        let mut tx = Tx::default();
+        app.toggle_lyrics(&mut tx);
+        app.toggle_lyrics(&mut tx);
+        assert!(!app.lyrics_failed());
+        assert!(app.current_lyrics().is_some());
     }
 
     #[test]
