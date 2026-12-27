@@ -79,6 +79,14 @@ pub enum PlaybarStyle {
     MacOs,
 }
 
+/// Full-screen Now Playing visual layout.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum FullscreenLayout {
+    #[default]
+    Immersive,
+    Classic,
+}
+
 /// Theme preference (`System` follows the OS appearance; default is `Dark`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Appearance {
@@ -159,6 +167,7 @@ pub struct Saved {
     /// Bottom playback bar style: floating Liquid Glass capsule or macOS Tahoe floating pill.
     #[serde(default)]
     pub playbar_style: PlaybarStyle,
+    pub fullscreen_layout: FullscreenLayout,
     /// Typography preset for Lyrics sidebar and full-screen Now Playing.
     #[serde(default)]
     pub lyrics_font: crate::theme::LyricsFont,
@@ -242,6 +251,7 @@ impl Default for Saved {
             accent: Default::default(),
             sidebar_logo: SidebarLogo::default(),
             playbar_style: PlaybarStyle::default(),
+            fullscreen_layout: FullscreenLayout::default(),
             lyrics_font: crate::theme::LyricsFont::default(),
             lyrics_size: Default::default(),
             lyrics_weight: Default::default(),
@@ -318,6 +328,7 @@ impl Lyra {
             accent: self.accent,
             sidebar_logo: self.sidebar_logo,
             playbar_style: self.playbar_style,
+            fullscreen_layout: self.fullscreen_layout,
             lyrics_font: self.lyrics_font,
             lyrics_size: self.lyrics_size,
             lyrics_weight: self.lyrics_weight,
@@ -451,6 +462,7 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         accent: field!(accent),
         sidebar_logo: json_field(value, "sidebar_logo", default_logo),
         playbar_style: field!(playbar_style),
+        fullscreen_layout: field!(fullscreen_layout),
         lyrics_font: field!(lyrics_font),
         lyrics_size: field!(lyrics_size),
         lyrics_weight: field!(lyrics_weight),
@@ -950,6 +962,31 @@ mod tests {
         assert_eq!(back.library_sort, stored.library_sort);
         let from_val = saved_from_value(&serde_json::to_value(&stored).unwrap());
         assert_eq!(from_val.library_sort, stored.library_sort);
+    }
+
+    #[test]
+    fn fullscreen_layout_defaults_to_immersive_and_survives_restart() {
+        for raw in [
+            serde_json::json!({}),
+            serde_json::json!({"fullscreen_layout": "unknown"}),
+        ] {
+            assert_eq!(
+                saved_from_value(&raw).fullscreen_layout,
+                FullscreenLayout::Immersive
+            );
+        }
+        for layout in [FullscreenLayout::Classic, FullscreenLayout::Immersive] {
+            let mut app = Lyra::new(crate::backend::Backend::mock(), Saved::default());
+            app.fullscreen_layout = layout;
+            let saved = app.snapshot_saved();
+            let value = serde_json::to_value(&saved).unwrap();
+            let restored = saved_from_value(&value);
+            assert_eq!(restored.fullscreen_layout, layout);
+            assert_eq!(
+                Lyra::new(crate::backend::Backend::mock(), restored).fullscreen_layout,
+                layout
+            );
+        }
     }
 
     #[test]

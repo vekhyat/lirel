@@ -52,7 +52,9 @@ pub use account::{AccountUi, DrmUi, SettingsState};
 pub use desktop::FrameLaunch;
 pub use duplicates::DuplicateState;
 pub use playlists::{PlaylistDrag, PlaylistMenu, apply_track_order, is_favorite_songs};
-pub use prefs::{Appearance, PlaybarStyle, Saved, SidebarLogo, WindowFrame, load_saved};
+pub use prefs::{
+    Appearance, FullscreenLayout, PlaybarStyle, Saved, SidebarLogo, WindowFrame, load_saved,
+};
 pub use scrobble::{LastFmState, LastFmStatus};
 pub use smart_playlists::{RulePicker, SmartPlaylistEditor, SmartRuleDraft};
 pub use sound::TrackInfoSheet;
@@ -524,6 +526,7 @@ pub struct Lyra {
     pub accent_hex_error: Option<String>,
     pub sidebar_logo: SidebarLogo,
     pub playbar_style: PlaybarStyle,
+    pub fullscreen_layout: FullscreenLayout,
     pub lyrics_font: crate::theme::LyricsFont,
     pub lyrics_size: crate::theme::LyricsSize,
     pub lyrics_weight: crate::theme::LyricsWeight,
@@ -844,6 +847,7 @@ impl Lyra {
             accent_hex_error: None,
             sidebar_logo: saved.sidebar_logo,
             playbar_style: saved.playbar_style,
+            fullscreen_layout: saved.fullscreen_layout,
             lyrics_font: saved.lyrics_font,
             lyrics_size: saved.lyrics_size,
             lyrics_weight: saved.lyrics_weight,
@@ -923,6 +927,25 @@ impl Lyra {
         }
         self.playbar_style = style;
         self.save_soon();
+    }
+
+    pub fn set_fullscreen_layout(&mut self, layout: FullscreenLayout, tx: &mut rune::Tx) {
+        if self.fullscreen_layout == layout {
+            return;
+        }
+        self.fullscreen_layout = layout;
+        self.lyric_scroll_pending = true;
+        self.save_soon();
+        self.follow_lyrics(tx);
+    }
+
+    /// The square MiniPlayer keeps its own layout and always uses immersive lyrics.
+    pub fn fullscreen_lyrics_layout(&self) -> FullscreenLayout {
+        if self.mini.active {
+            FullscreenLayout::Immersive
+        } else {
+            self.fullscreen_layout
+        }
     }
 
     /// The lyrics font, size and weight together.

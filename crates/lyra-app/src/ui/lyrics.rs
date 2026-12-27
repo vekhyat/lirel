@@ -14,7 +14,7 @@ use rune::text::Span;
 use rune::{Beat, Color, El, LoopSpec, Sequence, col, el, memo, row, text};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::app::{Light, Lyra, dot_times};
+use crate::app::{FullscreenLayout, Light, Lyra, dot_times};
 use crate::icons;
 use crate::theme::{self, Theme};
 use crate::ui::kit::{self, ChildOpt};
@@ -306,10 +306,17 @@ pub fn lead_pad(heights: &[f32], anchor: f32) -> f32 {
     (anchor - heights.first().copied().unwrap_or(0.0) * 0.5).max(0.0)
 }
 
-fn fs_metrics(w: f32, h: f32, ty: theme::LyricsType) -> (rune::TextStyle, f32, f32) {
+fn fs_metrics(
+    w: f32,
+    h: f32,
+    ty: theme::LyricsType,
+    layout: FullscreenLayout,
+) -> (rune::TextStyle, f32, f32) {
     let compact = h < 360.0 || w < 440.0;
     if compact {
         (ty.fullscreen_style(true), 16.0, 0.42)
+    } else if layout == FullscreenLayout::Classic {
+        (ty.fullscreen_style(false), BIG_GAP, BIG_ANCHOR)
     } else {
         // Larger in a larger window, in steps, so that dragging its edge seldom draws new letters.
         let k = (w / 560.0).min(h / 700.0).clamp(1.0, 1.6);
@@ -322,8 +329,15 @@ fn fs_metrics(w: f32, h: f32, ty: theme::LyricsType) -> (rune::TextStyle, f32, f
     }
 }
 
-pub fn fs_scroll_y(ly: &Lyrics, w: f32, h: f32, i: usize, ty: theme::LyricsType) -> f32 {
-    let (style, gap, anchor) = fs_metrics(w, h, ty);
+pub fn fs_scroll_y(
+    ly: &Lyrics,
+    w: f32,
+    h: f32,
+    i: usize,
+    ty: theme::LyricsType,
+    layout: FullscreenLayout,
+) -> f32 {
+    let (style, gap, anchor) = fs_metrics(w, h, ty, layout);
     let fp = lyrics_fingerprint(ly);
     let column = column_layout(ly, fp, ty, style, w, gap, big_blank_h());
     centered_scroll(&column.tops, &column.heights, i, h * anchor)
@@ -786,7 +800,8 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
         return el().key("fs-lyrics").w(w).h(h).center().child_opt(none);
     };
     let ty = s.lyrics_type();
-    let (style, big_gap, anchor_frac) = fs_metrics(w, h, ty);
+    let layout = s.fullscreen_lyrics_layout();
+    let (style, big_gap, anchor_frac) = fs_metrics(w, h, ty, layout);
     let fp = lyrics_fingerprint(ly);
     let Column { heights, wraps, .. } = column_layout(ly, fp, ty, style, w, big_gap, big_blank_h());
     let ends_right = ends_right(&ly.lines);
@@ -797,7 +812,11 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
         opacity,
         style: line_style(l, style),
         width: w,
-        wrap: wraps[i],
+        wrap: if layout == FullscreenLayout::Classic {
+            w
+        } else {
+            wraps[i]
+        },
         end: ends_right.get(i) == Some(&true),
     };
     if !ly.synced {
@@ -805,7 +824,7 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
         for (i, l) in ly.lines.iter().enumerate() {
             c = c.child(memo(
                 format!("L{i}"),
-                (fp, i, w.to_bits(), ty, style.size.to_bits()),
+                (fp, i, w.to_bits(), ty, style.size.to_bits(), layout),
                 || {
                     let white = Color::WHITE.alpha(0.82);
                     ink(i, l, white, white, 1.0)
@@ -848,6 +867,7 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
                 w.to_bits(),
                 ty,
                 style.size.to_bits(),
+                layout,
                 opacity.to_bits(),
                 blur.to_bits(),
                 note.to_bits(),
@@ -1190,13 +1210,24 @@ mod tests {
         use crate::ui::mini::{MiniStyle, SQUARE_DRAWER_SIZE};
         use rune::{Env, Runtime};
 
-        for (mini, size) in [
-            (false, (1440.0, 900.0)),
-            (false, (900.0, 900.0)),
-            (false, (560.0, 700.0)),
-            (true, SQUARE_DRAWER_SIZE),
+        use FullscreenLayout::{Classic, Immersive};
+        for (mini, size, layout) in [
+            (false, (1440.0, 900.0), Immersive),
+            (false, (900.0, 900.0), Immersive),
+            (false, (560.0, 700.0), Immersive),
+            (true, SQUARE_DRAWER_SIZE, Immersive),
+            (false, (1440.0, 900.0), Classic),
+            (false, (900.0, 900.0), Classic),
+            (false, (560.0, 700.0), Classic),
+            (true, SQUARE_DRAWER_SIZE, Classic),
         ] {
-            let mut s = Lyra::new(Backend::mock(), Saved::default());
+            let mut s = Lyra::new(
+                Backend::mock(),
+                Saved {
+                    fullscreen_layout: layout,
+                    ..Saved::default()
+                },
+            );
             s.sync = true;
             let track = lyra_core::Track {
                 id: "t1".into(),
@@ -1224,6 +1255,10 @@ mod tests {
             s.mini.active = mini;
             s.mini.style = MiniStyle::Square;
             s.mini.panel = Panel::Lyrics;
+            assert_eq!(
+                s.fullscreen_lyrics_layout(),
+                if mini { Immersive } else { layout }
+            );
             let mut rt = Runtime::new(s, crate::ui::view, size, Env::default());
             rt.frame(0.0);
             let view = rt.presented(FS_SCROLL).unwrap().0;
