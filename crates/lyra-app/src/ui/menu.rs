@@ -224,11 +224,12 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             if s.can_add_rest(id) {
                 v.push(item("add-rest", "Add the Rest"));
             }
-            let library = s
-                .playlists
-                .get(id)
-                .and_then(Load::ready)
-                .is_some_and(|p| p.is_library);
+            // One that was never opened is known from the list of the library's playlists.
+            let library = id.starts_with("p.")
+                || s.playlists
+                    .get(id)
+                    .and_then(Load::ready)
+                    .is_some_and(|p| p.is_library);
             if library {
                 v.extend([
                     Line::Sep,
