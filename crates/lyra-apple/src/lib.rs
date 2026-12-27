@@ -25,7 +25,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lyra_core::net;
@@ -294,9 +294,17 @@ fn lru_put<V>(
     });
 }
 
+type TokenListener = Box<dyn Fn(&str) + Send + Sync>;
+
 struct Inner {
     agent: ureq::Agent,
     creds: Mutex<CredsState>,
+    /// Apple refused the signed-in session; the next credentials clear this.
+    session_ended: AtomicBool,
+    on_token_renewed: OnceLock<TokenListener>,
+    /// The web token a test's Apple gives next; without one it gives the same again.
+    #[cfg(test)]
+    next_token: Mutex<Option<String>>,
     storefront_lock: Mutex<()>,
     locale: Mutex<Option<locale::Cache>>,
     cache: Mutex<CatalogCache>,
@@ -324,6 +332,10 @@ impl AppleMusic {
             inner: Arc::new(Inner {
                 agent: agent(),
                 creds: Mutex::new(CredsState::new(creds)),
+                session_ended: AtomicBool::new(false),
+                on_token_renewed: OnceLock::new(),
+                #[cfg(test)]
+                next_token: Mutex::new(None),
                 storefront_lock: Mutex::new(()),
                 locale: Mutex::new(None),
                 cache: Mutex::new(CatalogCache::default()),
@@ -339,6 +351,10 @@ impl AppleMusic {
             inner: Arc::new(Inner {
                 agent,
                 creds: Mutex::new(CredsState::new(creds)),
+                session_ended: AtomicBool::new(false),
+                on_token_renewed: OnceLock::new(),
+                #[cfg(test)]
+                next_token: Mutex::new(None),
                 storefront_lock: Mutex::new(()),
                 locale: Mutex::new(None),
                 cache: Mutex::new(CatalogCache::default()),
@@ -406,9 +422,24 @@ impl AppleMusic {
     }
 
     pub fn set_credentials(&self, creds: Credentials) {
-        *lock(&self.inner.creds) = CredsState::new(creds);
+        {
+            let mut state = lock(&self.inner.creds);
+            *state = CredsState::new(creds);
+            self.inner.session_ended.store(false, Ordering::Release);
+        }
         *lock(&self.inner.locale) = None;
         lock(&self.inner.cache).clear();
+    }
+
+    /// Whether Apple refused the session these credentials belonged to. They are gone then.
+    pub fn session_ended(&self) -> bool {
+        self.inner.session_ended.load(Ordering::Acquire)
+    }
+
+    /// Calls `f` with each new web token this client gets, for others that keep a copy of it.
+    /// Set it once.
+    pub fn on_token_renewed(&self, f: impl Fn(&str) + Send + Sync + 'static) {
+        let _ = self.inner.on_token_renewed.set(Box::new(f));
     }
 
     pub fn clear_cache(&self) {
@@ -535,46 +566,78 @@ impl AppleMusic {
         }
     }
 
+    /// Gets the next web token if the one in use has run out.
+    pub fn renew_web_token(&self) -> lyra_core::Result<()> {
+        self.auth_headers(false).map(drop)
+    }
+
+    /// The web token belongs to Apple's web player, not to the account: it runs out every few
+    /// weeks and anyone can get the next one, so its end never ends the user's session.
     fn auth_headers(&self, require_user: bool) -> lyra_core::Result<AuthHeaders> {
-        let now = token::unix_now();
         {
-            let mut state = lock(&self.inner.creds);
-            if signed_in_exp_expired(&state, now) {
-                state.clear_session();
-                drop(state);
-                lock(&self.inner.cache).clear();
-                return Err(lyra_core::Error::SessionExpired);
-            }
-            if stored_token_reusable(&state, now) {
+            let state = lock(&self.inner.creds);
+            if stored_token_reusable(&state, token::unix_now()) {
                 return state.auth_headers(require_user);
             }
             if require_user && state.media_user_token.is_none() {
                 return Err(lyra_core::Error::Unauthorized);
             }
         }
-        let jwt = token::fetch_developer_token_with(&self.inner.agent)?;
+        let jwt = self.fetch_web_token(None)?;
         let mut state = lock(&self.inner.creds);
-        let now = token::unix_now();
-        if signed_in_exp_expired(&state, now) {
-            state.clear_session();
-            drop(state);
-            lock(&self.inner.cache).clear();
-            return Err(lyra_core::Error::SessionExpired);
+        let renewed = !stored_token_reusable(&state, token::unix_now());
+        if renewed {
+            state.set_developer_token(jwt.clone());
         }
-        if !stored_token_reusable(&state, now) {
-            state.set_developer_token(jwt);
+        let headers = state.auth_headers(require_user);
+        drop(state);
+        if renewed && let Some(tell) = self.inner.on_token_renewed.get() {
+            tell(&jwt);
         }
-        state.auth_headers(require_user)
+        headers
     }
 
-    #[cfg(test)]
-    fn developer_token(&self) -> lyra_core::Result<String> {
-        let headers = self.auth_headers(false)?;
-        Ok(headers
-            .authorization
-            .strip_prefix("Bearer ")
-            .unwrap_or(&headers.authorization)
-            .to_string())
+    /// A web token, other than `refused` if Apple has another one.
+    fn fetch_web_token(&self, refused: Option<&str>) -> lyra_core::Result<String> {
+        #[cfg(test)]
+        if self.is_custom_test_base() {
+            let next = lock(&self.inner.next_token).clone();
+            return Ok(next.unwrap_or_else(|| refused.unwrap_or_default().to_owned()));
+        }
+        token::fetch_developer_token_with(&self.inner.agent, refused)
+    }
+
+    /// New headers after Apple answered `used` with 401, if the web token was the reason. `None`
+    /// when Apple has no other token to give: it refused the session.
+    fn after_refusal(&self, used: &AuthHeaders) -> lyra_core::Result<Option<AuthHeaders>> {
+        let same_account = |state: &CredsState| state.media_user_token == used.media_user_token;
+        {
+            let state = lock(&self.inner.creds);
+            if !same_account(&state) {
+                return Ok(None);
+            }
+            if state.authorization != used.authorization {
+                return state.auth_headers(false).map(Some); // renewed meanwhile
+            }
+        }
+        let refused = used.authorization.trim_start_matches("Bearer ");
+        let jwt = self.fetch_web_token(Some(refused))?;
+        if jwt == refused {
+            return Ok(None);
+        }
+        let headers = {
+            let mut state = lock(&self.inner.creds);
+            if !same_account(&state) {
+                return Ok(None);
+            }
+            state.set_developer_token(jwt.clone());
+            state.auth_headers(false)?
+        };
+        log::info!("Apple refused the web token; continuing with a new one");
+        if let Some(tell) = self.inner.on_token_renewed.get() {
+            tell(&jwt);
+        }
+        Ok(Some(headers))
     }
 
     /// Ends the session Apple refused. False when another one has replaced it since the
@@ -590,6 +653,7 @@ impl AppleMusic {
             return false;
         }
         state.clear_session();
+        self.inner.session_ended.store(true, Ordering::Release);
         drop(state);
         lock(&self.inner.cache).clear();
         true
@@ -742,7 +806,24 @@ impl AppleMusic {
     }
 
     fn fetch_bytes(&self, url: &str, query: &[(&str, &str)]) -> lyra_core::Result<Vec<u8>> {
-        let auth = self.auth_headers(false)?;
+        let mut auth = self.auth_headers(false)?;
+        let mut fetched = self.fetch_with(&auth, url, query)?;
+        if fetched.status == 401
+            && let Some(renewed) = self.after_refusal(&auth)?
+        {
+            auth = renewed;
+            fetched = self.fetch_with(&auth, url, query)?;
+        }
+        self.check_status(&auth, fetched.status, fetched.retry_after)?;
+        Ok(fetched.body)
+    }
+
+    fn fetch_with(
+        &self,
+        auth: &AuthHeaders,
+        url: &str,
+        query: &[(&str, &str)],
+    ) -> lyra_core::Result<HttpText> {
         let mut headers = [
             ("Authorization", auth.authorization.as_ref()),
             ("Origin", "https://music.apple.com"),
@@ -759,16 +840,14 @@ impl AppleMusic {
         } else {
             &headers[..5]
         };
-        let fetched = get_limited(
+        get_limited(
             &self.inner.agent,
             url,
             header_slice,
             query,
             JSON_BODY_LIMIT,
             |candidate| self.url_allowed(candidate),
-        )?;
-        self.check_status(&auth, fetched.status, fetched.retry_after)?;
-        Ok(fetched.body)
+        )
     }
 
     fn fetch_typed<T: DeserializeOwned>(
@@ -829,14 +908,33 @@ impl AppleMusic {
         if !self.url_allowed(&target) {
             return Err(lyra_core::Error::Other("refused request url".into()));
         }
-        let auth = self.auth_headers(true)?;
+        let mut auth = self.auth_headers(true)?;
+        let mut answer = self.post_with(&auth, &target, body)?;
+        if answer.0 == 401
+            && let Some(renewed) = self.after_refusal(&auth)?
+        {
+            auth = renewed;
+            answer = self.post_with(&auth, &target, body)?;
+        }
+        let (status, retry_after, bytes) = answer;
+        self.check_status(&auth, status, retry_after)?;
+        Ok(bytes)
+    }
+
+    /// The status, `Retry-After` and body.
+    fn post_with(
+        &self,
+        auth: &AuthHeaders,
+        target: &str,
+        body: Option<&serde_json::Value>,
+    ) -> lyra_core::Result<(u16, Option<Duration>, Vec<u8>)> {
         let mut_token = auth.media_user_token.as_deref().unwrap_or("");
         let mut attempt = 1u32;
         let mut response = loop {
             let req = self
                 .inner
                 .agent
-                .post(&target)
+                .post(target)
                 .header("Authorization", auth.authorization.as_ref())
                 .header("Media-User-Token", mut_token)
                 .header("Origin", "https://music.apple.com")
@@ -870,8 +968,7 @@ impl AppleMusic {
             .limit(JSON_BODY_LIMIT)
             .read_to_vec()
             .map_err(map_ureq)?;
-        self.check_status(&auth, status, retry_after)?;
-        Ok(bytes)
+        Ok((status, retry_after, bytes))
     }
 
     /// Streams typed pages directly through `on_item`, freeing each page before fetching the next.
@@ -2825,13 +2922,6 @@ fn redact_cookie<'a>(input: Cow<'a, str>, name: &str) -> Cow<'a, str> {
     Cow::Owned(out)
 }
 
-fn signed_in_exp_expired(state: &CredsState, now: u64) -> bool {
-    state.media_user_token.is_some()
-        && state
-            .developer_token_exp
-            .is_some_and(|exp| !token::token_fresh(exp, now))
-}
-
 fn stored_token_reusable(state: &CredsState, now: u64) -> bool {
     !state.creds.developer_token.is_empty()
         && state
@@ -3015,20 +3105,6 @@ mod tests {
         }
         assert!(out.contains("<redacted>"));
         assert!(out.contains("theme=dark"));
-    }
-
-    #[test]
-    fn expired_signed_in_developer_token_drops_the_pair_once() {
-        let client = AppleMusic::new(Credentials {
-            developer_token: "eyJhbGciOiJub25lIn0.eyJleHAiOjF9.e30".into(),
-            media_user_token: "mut-secret".into(),
-            storefront: "us".into(),
-        });
-        let err = client.developer_token().unwrap_err();
-        assert!(matches!(err, lyra_core::Error::SessionExpired));
-        assert!(!err.to_string().contains("mut-secret"));
-        let creds = client.credentials();
-        assert!(creds.developer_token.is_empty() && creds.media_user_token.is_empty());
     }
 
     #[test]
@@ -3820,6 +3896,46 @@ mod network_and_cache_tests {
                 Err(lyra_core::Error::SessionExpired)
             ));
             assert!(client.credentials().media_user_token.is_empty());
+        }
+    }
+
+    /// `{"exp":1}`: ran out in 1970.
+    const OLD_TOKEN: &str = "eyJhbGciOiJub25lIn0.eyJleHAiOjF9.e30";
+
+    #[test]
+    fn a_web_token_that_ran_out_is_replaced_and_the_session_stays() {
+        let server = FakeAmp::start(|_, _, _| Some((200, r#"{"data":[]}"#.into())));
+        let client = test_client(&server.base, "us");
+        client.set_credentials(Credentials {
+            developer_token: OLD_TOKEN.into(),
+            ..client.credentials()
+        });
+        *lock(&client.inner.next_token) = Some("next-token".into());
+        let told = Arc::<Mutex<Vec<String>>>::default();
+        let log = told.clone();
+        client.on_token_renewed(move |token| lock(&log).push(token.to_owned()));
+
+        client.add_favorite_song("123").unwrap();
+        let creds = client.credentials();
+        assert_eq!(creds.developer_token, "next-token");
+        assert_eq!(creds.media_user_token, "mut-test");
+        assert_eq!(*lock(&told), ["next-token"]);
+        assert!(!client.session_ended());
+    }
+
+    #[test]
+    fn a_refused_web_token_is_replaced_once_before_the_session_ends() {
+        for (answers, kept) in [([401, 200], true), ([401, 401], false)] {
+            let server = FakeAmp::start(move |_, _, seq| {
+                Some((answers[seq.min(1)], r#"{"data":[]}"#.into()))
+            });
+            let client = test_client(&server.base, "us");
+            *lock(&client.inner.next_token) = Some("next-token".into());
+            let result = client.add_favorite_song("123");
+            assert_eq!(result.is_ok(), kept, "{result:?}");
+            assert_eq!(server.total_requests(), 2);
+            assert_eq!(client.session_ended(), !kept);
+            assert_eq!(client.credentials().media_user_token.is_empty(), !kept);
         }
     }
 
