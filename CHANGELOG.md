@@ -84,6 +84,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Sound Check follows when a song changes between Dolby Atmos and stereo with your connection. The stereo version used to keep the level meant for the Dolby Atmos one until the song ended.
 - Sound Check also learns the level of a song whose quality changed with your connection while it played.
 - Your uploaded AAC songs follow each other without a gap when they belong together. Lyra used to play the short silence that AAC files have at their start and end.
+- Clicking anywhere in a search or filter field lets you type. The space around the text, and the gap before the clear button, used to do nothing.
 - Search marks artists that are in your library.
 - Media controls on Linux can show and set shuffle and repeat, bring a covered window to the front, and go back on the first song. They also follow a volume set with `lyra vol`.
 - Notifications on Linux show names with "&" or "<" in full, and always the newest song when you skip quickly.
