@@ -740,12 +740,17 @@ fn play(
                 "no progress at {rate} Hz; check device availability and other streams"
             )));
         }
+        let waiting = Instant::now();
         // The device wakes a playing stream each time it wants audio.
         let events = [stream.wants_audio.0, changed.0];
         // SAFETY: live events.
         let woken =
             unsafe { WaitForMultipleObjects(&events, false, if playing { 100 } else { 250 }) };
         asked = woken == WAIT_OBJECT_0;
+        // The computer slept: the clock went on, but the device could not.
+        if waiting.elapsed() > Duration::from_secs(1) {
+            last_progress = Instant::now();
+        }
     }
     // SAFETY: a live client.
     let _ = unsafe { stream.client.Stop() };

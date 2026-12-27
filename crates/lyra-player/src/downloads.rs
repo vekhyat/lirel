@@ -32,8 +32,19 @@ pub(super) fn system_store() -> Option<Store> {
     Store::system().ok()
 }
 
-pub(super) fn pinned_track_in(store: Option<&Store>, id: &str) -> Result<Option<Track>> {
-    store.map_or(Ok(None), |store| store.track(id).map_err(stream_err))
+/// The download of song `id`. A damaged one counts only in Offline Mode: else the song streams.
+pub(super) fn pinned_track_in(
+    store: Option<&Store>,
+    id: &str,
+    offline_mode: bool,
+) -> Result<Option<Track>> {
+    match store.map_or(Ok(None), |store| store.track(id)) {
+        Err(e) if !offline_mode => {
+            log::warn!("streaming {id}: {e}");
+            Ok(None)
+        }
+        found => found.map_err(stream_err),
+    }
 }
 
 /// Opens a pinned unencrypted library file directly from disk with zero network
@@ -412,6 +423,29 @@ mod tests {
                 .tracks
                 .contains_key(&("999999".into(), pref))
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_damaged_download_streams_unless_offline() {
+        let root = temp_dir("damaged");
+        let store = Store::in_dir(root.clone());
+        let song = pin_fixture_upload(&store, "i.Damaged1");
+        let path = store.track(&song.id).unwrap().unwrap().local_file_path();
+        std::fs::write(path.unwrap(), b"cut").unwrap();
+
+        let pb = NativePlayback::with_store(store);
+        let pref = PlaybackPref::new(QualityPref::Lossless, false);
+        assert!(
+            pb.resolver()
+                .resolve_cached(&song.id, pref)
+                .unwrap()
+                .is_none()
+        );
+        pb.set_offline_mode(true);
+        let error = pb.resolver().resolve_cached(&song.id, pref).unwrap_err();
+        assert!(error.to_string().contains("damaged"), "{error}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

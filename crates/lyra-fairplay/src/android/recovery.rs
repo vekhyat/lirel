@@ -6,10 +6,12 @@
 //! - A playback error schedules a refresh on the recovery thread: a new lease, every key
 //!   context reset, the prefetch key reopened. Until it succeeds, key and playlist requests
 //!   are refused; failures retry with backoff (1, 2, 5, 10, then every 30 s). A refused
-//!   request cuts the wait short, so playback works again soon after the network does.
+//!   request cuts the wait short, so playback works again soon after the network does. In
+//!   Offline Mode the refresh is left to the first request after it, as after a lease end.
 //!
 //! Apple's callbacks must return at once, so they only queue work here.
 
+use super::Client;
 use crate::{lock, wait_while};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -129,12 +131,9 @@ fn worker() {
         pause(delay);
 
         STATE.store(REFRESHING, Ordering::SeqCst);
-        // Offline, a refresh can only fail, and it would reset the keys of the song that plays.
-        let ok = super::client().is_some_and(|c| !c.is_offline() && c.refresh());
-        if ok {
+        if super::client().is_some_and(recover) {
             failures = 0;
             STATE.store(RUNNING, Ordering::SeqCst);
-            log::info!("FairPlay recovered");
         } else {
             failures += 1;
             STATE.store(FAILED, Ordering::SeqCst);
@@ -143,6 +142,21 @@ fn worker() {
             *lock(&PENDING) += 1;
         }
     }
+}
+
+/// Refreshes the lease and the keys. False if that has to be tried again.
+pub(super) fn recover(client: &Client) -> bool {
+    if client.is_offline() {
+        // A refresh would fail, and reset the keys of the song that plays. The first request
+        // after Offline Mode makes it.
+        lease_ended_again();
+        return true;
+    }
+    let ok = client.refresh();
+    if ok {
+        log::info!("FairPlay recovered");
+    }
+    ok
 }
 
 #[cfg(test)]
