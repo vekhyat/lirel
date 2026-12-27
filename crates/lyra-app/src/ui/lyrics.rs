@@ -1130,13 +1130,15 @@ mod tests {
     fn rows_come_out_even_without_adding_one() {
         let style = theme::LyricsType::default().fullscreen_style(false);
         let rows = |text: &str, w| rune::text::measure_line_metrics(text, style, Some(w));
-        let width = 420.0;
         for text in [
             "Every window holds a light and every light holds a name",
             "हर खिड़की में एक रोशनी है और हर रोशनी का एक नाम है",
             "كل نافذة فيها ضوء وكل ضوء له اسم يعرفه البحر",
             "窓ごとに灯りがともる夜の海辺を歩",
         ] {
+            // Font fallback changes the advance, especially for Japanese on CI.
+            // Leave a short second row for the balancer to redistribute.
+            let width = rune::text::advance(text, style) * 0.8;
             let wrap = balanced(text, style, width);
             let (before, after) = (rows(text, width), rows(text, wrap));
             assert!(before.len() > 1, "{text} takes more than one row");
@@ -1149,6 +1151,7 @@ mod tests {
             };
             assert!(shortest(&after) > width * 0.4, "{text}");
         }
+        let width = 420.0;
         assert_eq!(balanced("Pray for me", style, width), width);
         assert_eq!(balanced(&"o".repeat(80), style, width), width);
     }
