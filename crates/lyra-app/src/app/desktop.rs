@@ -10,6 +10,9 @@ use crate::notify::{format_window_title, notice_for, should_notify, window_title
 use crate::tray::TrayController;
 use crate::ui::mini::MiniStyle;
 
+/// How many of the songs that follow other programs, such as the terminal player, are told.
+const QUEUE_SHOWN: usize = 50;
+
 impl Lyra {
     // ── MPRIS2 ──────────────────────────────────────────────────────────────
 
@@ -82,7 +85,23 @@ impl Lyra {
             lyra_mpris::Command::PlayTracks { track_ids, start } => {
                 self.play_tracks_from_control(track_ids, start);
             }
+            lyra_mpris::Command::PlayQueueItem { index, track_id } => {
+                self.play_queue_item_from_control(index, &track_id);
+            }
             lyra_mpris::Command::Raise | lyra_mpris::Command::Quit => {}
+        }
+    }
+
+    fn play_queue_item_from_control(&mut self, index: usize, track_id: &str) {
+        let upcoming = self.queue.upcoming_refs(QUEUE_SHOWN);
+        let ids = self.now.iter().chain(upcoming).map(|t| t.id.as_str());
+        match lyra_mpris::find_queue_item(ids, index, track_id) {
+            Some(0) if self.queue.current().is_some() && !self.stream_hold() => {
+                self.start_current(lyra_core::play::EndReason::SkipForward);
+            }
+            Some(at) if at > 0 && self.queue.station().is_none() => self.jump_upcoming(at - 1),
+            Some(_) => self.show_info_toast("A station's songs play in their order."),
+            None => self.show_info_toast("That song is no longer in the queue."),
         }
     }
 
@@ -220,7 +239,7 @@ impl Lyra {
             crate::queue::Repeat::All => lyra_mpris::RepeatMode::All,
             crate::queue::Repeat::One => lyra_mpris::RepeatMode::One,
         };
-        let upcoming = self.queue.upcoming_refs(50);
+        let upcoming = self.queue.upcoming_refs(QUEUE_SHOWN);
         mpris.update_control(self.queue.shuffle(), repeat, self.now.as_ref(), &upcoming);
     }
 

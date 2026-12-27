@@ -26,7 +26,7 @@ use crate::format::{
     format_playlists_human, format_progress_bar, format_search_human, format_tracks_human,
     sanitize_terminal, state_icon, truncate_text,
 };
-use crate::term::{Key, KeyReader, TerminalGuard, terminal_size, termination_signal};
+use crate::term::{Key, KeyReader, READS_KEYS, TerminalGuard, terminal_size, termination_signal};
 
 /// Filtered search payload emitted by `search --json`.
 #[derive(Serialize)]
@@ -136,6 +136,7 @@ impl Standalone {
                 let _ = native.set_credentials(&creds);
             }
             let pb: Arc<dyn Playback> = native;
+            creds::load_sound_settings().apply(pb.as_ref());
             self.playback = Some(Arc::clone(&pb));
             Ok(pb)
         }
@@ -245,36 +246,37 @@ impl Standalone {
         let mut volume = self.defaults.volume_pct;
         let _ = pb.set_volume(volume);
 
-        let first_quality = pb.play(&tracks[0], pref, 0).map_err(format_core_err)?;
-        prefetch_upcoming(&pb, &tracks, 0, pref);
+        let mut idx = 0;
+        let first_quality = start_playable(&pb, &tracks, &mut idx, pref, &mut print_skipped)?;
 
         // Non-TTY execution: in mock mode return immediate structured/text output so scripted runs
         // and unit tests complete deterministically; in real mode stream until the queue finishes.
-        if !io::stdout().is_terminal() {
+        // So does a terminal whose keys can't be read, as on Windows.
+        if !io::stdout().is_terminal() || !READS_KEYS {
             if self.mock {
                 let out = if json {
                     to_pretty_json(&PlayJsonOutput {
                         label: &label,
-                        track: &tracks[0],
+                        track: &tracks[idx],
                         quality: Some(first_quality.label()),
                         queue_len: tracks.len(),
                     })?
                 } else {
                     format!(
                         "▶ Playing {} — {} ({}) [{}]\n",
-                        sanitize_terminal(&tracks[0].title),
-                        sanitize_terminal(&tracks[0].artist),
+                        sanitize_terminal(&tracks[idx].title),
+                        sanitize_terminal(&tracks[idx].artist),
                         sanitize_terminal(&first_quality.label()),
-                        sanitize_terminal(&tracks[0].id)
+                        sanitize_terminal(&tracks[idx].id)
                     )
                 };
                 let _ = pb.stop();
                 return Ok(out);
             }
-            return play_non_tty_loop(&pb, &tracks, pref, first_quality);
+            return play_non_tty_loop(&pb, &tracks, idx, pref, first_quality);
         }
 
-        run_live_player_bar(&pb, &label, &tracks, pref, &mut volume, first_quality)?;
+        run_live_player_bar(&pb, &label, &tracks, idx, pref, &mut volume, first_quality)?;
         Ok(String::new())
     }
 }
@@ -462,6 +464,58 @@ fn prefetch_upcoming(
     let _ = pb.prefetch(&tracks[idx + 1..slice_end], pref);
 }
 
+/// How many songs in a row may be left out because they can't be played.
+const MAX_REFUSED: u32 = 5;
+
+/// Whether to go on with the next song after `refused` in a row, the last one because of `err`.
+/// Not without a connection or a sign-in, which that one needs too.
+pub fn may_skip(err: &CoreError, refused: u32) -> bool {
+    let every_song = match err {
+        CoreError::Unauthorized | CoreError::SessionExpired | CoreError::Network(_) => true,
+        // The player passes on what its download reported.
+        CoreError::Engine(why) => why.contains("network: "),
+        _ => false,
+    };
+    !every_song && refused < MAX_REFUSED
+}
+
+/// Plays `tracks[*idx]`, or the first song after it that can be played. `skipped` hears about
+/// those left out.
+fn start_playable(
+    pb: &Arc<dyn Playback>,
+    tracks: &[Track],
+    idx: &mut usize,
+    pref: lyra_core::PlaybackPref,
+    skipped: &mut dyn FnMut(&Track, &str),
+) -> Result<StreamQuality, String> {
+    let mut refused = 0;
+    loop {
+        match pb.play(&tracks[*idx], pref, 0) {
+            Ok(quality) => {
+                prefetch_upcoming(pb, tracks, *idx, pref);
+                return Ok(quality);
+            }
+            Err(err) => {
+                refused += 1;
+                if !may_skip(&err, refused) || *idx + 1 >= tracks.len() {
+                    return Err(format_core_err(err));
+                }
+                skipped(&tracks[*idx], &describe_core_err(&err));
+                *idx += 1;
+            }
+        }
+    }
+}
+
+fn print_skipped(track: &Track, why: &str) {
+    eprintln!("lyra-cli: {}", skip_message(track, why));
+}
+
+fn skip_message(track: &Track, why: &str) -> String {
+    let title = sanitize_terminal(&track.title);
+    format!("Skipped \"{title}\": {}", sanitize_terminal(why))
+}
+
 /// Detects a seamless backend track advance (`idx -> idx + 1`) from `PlayerStatus` so the
 /// standalone CLI follows gapless/crossfade transitions without looping Track 2 forever.
 fn detect_seamless_advance(
@@ -496,10 +550,10 @@ fn detect_seamless_advance(
 fn play_non_tty_loop(
     pb: &Arc<dyn Playback>,
     tracks: &[Track],
+    mut idx: usize,
     pref: lyra_core::PlaybackPref,
     initial_quality: StreamQuality,
 ) -> Result<String, String> {
-    let mut idx = 0usize;
     let mut quality = initial_quality;
     let mut last_transition_seq: Option<u64> = None;
     loop {
@@ -542,8 +596,7 @@ fn play_non_tty_loop(
         }
         idx += 1;
         last_transition_seq = None;
-        quality = pb.play(&tracks[idx], pref, 0).map_err(format_core_err)?;
-        prefetch_upcoming(pb, tracks, idx, pref);
+        quality = start_playable(pb, tracks, &mut idx, pref, &mut print_skipped)?;
     }
 }
 
@@ -551,6 +604,7 @@ fn run_live_player_bar(
     pb: &Arc<dyn Playback>,
     label: &str,
     tracks: &[Track],
+    mut idx: usize,
     pref: lyra_core::PlaybackPref,
     volume: &mut u8,
     initial_quality: StreamQuality,
@@ -558,8 +612,8 @@ fn run_live_player_bar(
     let _guard = TerminalGuard::enter_raw(false)
         .map_err(|e| format!("failed to enter raw terminal mode: {e}"))?;
     let mut reader = KeyReader::new();
-    let mut idx = 0usize;
     let mut quality = initial_quality;
+    let mut notice: Option<String> = None;
     let mut paused = false;
     let mut last_transition_seq: Option<u64> = None;
     let mut last_draw = Instant::now() - Duration::from_secs(1);
@@ -571,11 +625,20 @@ fn run_live_player_bar(
         let _ = out.flush();
     }
 
+    let start = |idx: &mut usize, notice: &mut Option<String>| {
+        *notice = None;
+        start_playable(pb, tracks, idx, pref, &mut |track, why| {
+            *notice = Some(skip_message(track, why));
+        })
+    };
     let result = loop {
         if termination_signal().is_some() {
             break Ok(());
         }
-        let status = pb.status().unwrap_or_default();
+        let status = match pb.status() {
+            Ok(status) => status,
+            Err(e) => break Err(format_core_err(e)),
+        };
         if let Some(live_q) = &status.quality {
             quality = live_q.clone();
         }
@@ -588,13 +651,12 @@ fn run_live_player_bar(
             if idx + 1 < tracks.len() {
                 idx += 1;
                 last_transition_seq = None;
-                match pb.play(&tracks[idx], pref, 0) {
+                match start(&mut idx, &mut notice) {
                     Ok(q) => {
                         quality = q;
                         paused = false;
-                        prefetch_upcoming(pb, tracks, idx, pref);
                     }
-                    Err(e) => break Err(format_core_err(e)),
+                    Err(e) => break Err(e),
                 }
                 continue;
             }
@@ -629,6 +691,7 @@ fn run_live_player_bar(
                 dur_ms,
                 &quality.label(),
                 *volume,
+                notice.as_deref(),
             );
             last_draw = Instant::now();
         }
@@ -651,10 +714,12 @@ fn run_live_player_bar(
                         if idx + 1 < tracks.len() {
                             idx += 1;
                             last_transition_seq = None;
-                            if let Ok(q) = pb.play(&tracks[idx], pref, 0) {
-                                quality = q;
-                                paused = false;
-                                prefetch_upcoming(pb, tracks, idx, pref);
+                            match start(&mut idx, &mut notice) {
+                                Ok(q) => {
+                                    quality = q;
+                                    paused = false;
+                                }
+                                Err(e) => break Err(e),
                             }
                         }
                     }
@@ -664,10 +729,12 @@ fn run_live_player_bar(
                         } else {
                             idx -= 1;
                             last_transition_seq = None;
-                            if let Ok(q) = pb.play(&tracks[idx], pref, 0) {
-                                quality = q;
-                                paused = false;
-                                prefetch_upcoming(pb, tracks, idx, pref);
+                            match start(&mut idx, &mut notice) {
+                                Ok(q) => {
+                                    quality = q;
+                                    paused = false;
+                                }
+                                Err(e) => break Err(e),
                             }
                         }
                     }
@@ -719,6 +786,7 @@ fn draw_inline_bar(
     dur_ms: u64,
     quality_label: &str,
     volume: u8,
+    notice: Option<&str>,
 ) {
     let (cols, _) = terminal_size();
     let max_w = cols.max(40);
@@ -753,7 +821,8 @@ fn draw_inline_bar(
         .clamp(10, 36);
     let bar = format_progress_bar(pos_ms, dur_ms, bar_w);
     let line2 = format!("  {bar}{suffix}");
-    let line3 = "  [Space] Play/Pause  [n/p] Next/Prev  [←/→] Seek  [+/-] Vol  [q] Quit";
+    let keys = "[Space] Play/Pause  [n/p] Next/Prev  [←/→] Seek  [+/-] Vol  [q] Quit";
+    let line3 = format!("  {}", notice.unwrap_or(keys));
 
     let mut out = io::stdout().lock();
     let _ = write!(
@@ -761,12 +830,16 @@ fn draw_inline_bar(
         "\r\x1b[2K\x1b[1m{}\x1b[0m\n\r\x1b[2K{}\n\r\x1b[2K\x1b[2m{}\x1b[0m\x1b[2A\r",
         truncate_text(&line1, max_w),
         truncate_text(&line2, max_w),
-        truncate_text(line3, max_w),
+        truncate_text(&line3, max_w),
     );
     let _ = out.flush();
 }
 
 pub fn format_core_err(err: CoreError) -> String {
+    describe_core_err(&err)
+}
+
+pub fn describe_core_err(err: &CoreError) -> String {
     match err {
         CoreError::Unauthorized => {
             "not signed in to Apple Music (sign in via the Lyra desktop app, or pass `--mock`)"
@@ -784,6 +857,21 @@ fn to_pretty_json<T: Serialize>(value: &T) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_songs_that_apple_refuses_are_skipped() {
+        assert!(may_skip(&CoreError::SongUnavailable, 1));
+        assert!(may_skip(
+            &CoreError::Engine("no key".into()),
+            MAX_REFUSED - 1
+        ));
+        assert!(!may_skip(&CoreError::Engine("no key".into()), MAX_REFUSED));
+        assert!(!may_skip(
+            &CoreError::Engine("network: timed out".into()),
+            1
+        ));
+        assert!(!may_skip(&CoreError::Unauthorized, 1));
+    }
 
     #[test]
     fn mock_search_supports_filters_limits_and_json() {

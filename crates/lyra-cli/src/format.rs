@@ -1,6 +1,7 @@
 //! Duration, progress bar, text truncation, and human/JSON output formatters.
 
 use std::fmt::Write as _;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use lyra_core::{Album, Artist, Lyrics, Playlist, SearchResults, Track};
 use lyra_mpris::{ControlStatus, QueueEntry};
@@ -68,27 +69,32 @@ pub fn format_progress_bar(position_ms: u64, duration_ms: u64, width: usize) -> 
     out
 }
 
-/// Truncates `text` to at most `max_chars` Unicode scalar values, appending `…` if cut.
-pub fn truncate_text(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let count = text.chars().count();
-    if count <= max_chars {
+/// Cuts `text` to at most `max` terminal columns, ending it with `…`. Chinese, Japanese and
+/// Korean characters and most emoji take two.
+pub fn truncate_text(text: &str, max: usize) -> String {
+    if text.width() <= max {
         return text.to_string();
     }
-    if max_chars == 1 {
-        return "…".to_string();
+    if max == 0 {
+        return String::new();
     }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
+    let mut left = max - 1;
+    let mut out: String = text
+        .chars()
+        .take_while(|c| {
+            let fits = left.checked_sub(c.width().unwrap_or(0));
+            left = fits.unwrap_or(0);
+            fits.is_some()
+        })
+        .collect();
     out.push('…');
     out
 }
 
-/// Pads `text` on the right with spaces to exactly `width` characters, truncating first if wider.
+/// Pads `text` on the right with spaces to exactly `width` columns, truncating first if wider.
 pub fn pad_column(text: &str, width: usize) -> String {
     let cut = truncate_text(text, width);
-    let len = cut.chars().count();
+    let len = cut.width();
     if len >= width {
         return cut;
     }
@@ -480,6 +486,13 @@ pub fn format_lyrics_human(lyrics: &Lyrics) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_characters_take_two_columns() {
+        assert_eq!(pad_column("夜に駆ける", 12), "夜に駆ける  ");
+        assert_eq!(pad_column("夜に駆ける", 6), "夜に… ");
+        assert_eq!(truncate_text("夜に駆ける", 10), "夜に駆ける");
+    }
     use lyra_mpris::{QualitySnapshot, RepeatMode};
 
     #[test]

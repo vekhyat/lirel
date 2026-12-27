@@ -286,6 +286,9 @@ mod unix {
         }
     }
 
+    /// Whether keys can be read one at a time, as the player's controls need.
+    pub const READS_KEYS: bool = true;
+
     /// RAII guard that enters raw mode and guarantees restoration on drop, panic, or `SIGTERM`.
     pub struct TerminalGuard {
         _private: (),
@@ -462,6 +465,9 @@ mod unix {
     }
 
     pub struct TerminalGuard;
+
+    /// Whether keys can be read one at a time, as the player's controls need.
+    pub const READS_KEYS: bool = false;
 
     impl TerminalGuard {
         pub fn enter_raw(_alt_screen: bool) -> io::Result<Self> {

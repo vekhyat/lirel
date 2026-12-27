@@ -30,9 +30,13 @@ lyra-mpris = { workspace = true }
 lyra-player = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }

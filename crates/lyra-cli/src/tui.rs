@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
 
 use lyra_core::{
-    Album, Catalog, Playback, PlaybackPref, PlayerState, Playlist, SearchResults, StreamQuality,
-    Track,
+    Album, Artist, Catalog, Playback, PlaybackPref, PlayerState, Playlist, SearchResults,
+    StreamQuality, Track,
 };
 use lyra_mpris::{ControlStatus, QualitySnapshot, QueueEntry, RepeatMode};
 
@@ -26,7 +26,7 @@ use crate::format::{
     truncate_text,
 };
 use crate::remote::{RemoteClient, RemoteControl};
-use crate::standalone::{fetch_favorites, format_core_err};
+use crate::standalone::{describe_core_err, fetch_favorites, format_core_err, may_skip};
 use crate::term::{Key, KeyReader, TerminalGuard, terminal_size, termination_signal, write_frame};
 
 fn unavailable_track_message(title: &str) -> String {
@@ -94,6 +94,31 @@ pub enum DetailView {
         tracks: Vec<Track>,
         return_to: TuiTab,
     },
+    /// An artist's top songs.
+    Artist {
+        id: String,
+        name: String,
+        tracks: Vec<Track>,
+        return_to: TuiTab,
+    },
+}
+
+impl DetailView {
+    fn tracks(&self) -> &[Track] {
+        match self {
+            Self::Album { tracks, .. }
+            | Self::Playlist { tracks, .. }
+            | Self::Artist { tracks, .. } => tracks,
+        }
+    }
+
+    fn return_to(&self) -> TuiTab {
+        match self {
+            Self::Album { return_to, .. }
+            | Self::Playlist { return_to, .. }
+            | Self::Artist { return_to, .. } => *return_to,
+        }
+    }
 }
 
 /// Flattened selectable entry inside the Search tab.
@@ -101,6 +126,7 @@ pub enum DetailView {
 pub enum SearchRow {
     Track(Track),
     Album(Album),
+    Artist(Box<Artist>),
     Playlist(Playlist),
 }
 
@@ -115,7 +141,8 @@ pub trait TuiBackend {
     /// Adds songs to the end of the queue. A Lyra window has no command for this, so in remote
     /// mode its queue keeps the songs it was started with.
     fn append_tracks(&mut self, _tracks: Vec<Track>) {}
-    fn play_queue_index(&mut self, index: usize) -> Result<(), String>;
+    /// Goes to a song that the queue showed at `index`. It may have moved up since.
+    fn play_queue_item(&mut self, index: usize, song: &QueueEntry) -> Result<(), String>;
     fn toggle_play(&mut self) -> Result<(), String>;
     fn next(&mut self) -> Result<(), String>;
     fn prev(&mut self) -> Result<(), String>;
@@ -217,25 +244,45 @@ impl StandaloneTuiBackend {
     }
 
     fn start_index(&mut self, idx: usize) -> Result<(), String> {
-        let Some(track) = self.queue.get(idx).cloned() else {
-            return Err("queue index out of range".to_string());
-        };
-        let _ = self.playback.set_volume(self.volume_pct);
-        let q = match self.playback.play(&track, self.pref, 0) {
-            Ok(q) => q,
-            Err(err) => {
-                let msg = format_core_err(err);
-                self.last_error = Some(msg.clone());
-                return Err(msg);
-            }
-        };
+        self.try_start(idx).map_err(format_core_err)
+    }
+
+    fn try_start(&mut self, idx: usize) -> lyra_core::Result<()> {
+        let track = self.queue.get(idx).cloned();
+        let track = track.ok_or(lyra_core::Error::NotFound)?;
+        // Also when it fails: the player has let go of the song before, and Next goes on from here.
         self.current = Some(idx);
-        self.quality = Some(q);
+        self.quality = None;
         self.auto_advance_blocked = false;
         self.last_transition_seq = None;
-        self.last_error = None;
-        self.prefetch_from(idx);
-        Ok(())
+        let _ = self.playback.set_volume(self.volume_pct);
+        match self.playback.play(&track, self.pref, 0) {
+            Ok(q) => {
+                self.quality = Some(q);
+                self.last_error = None;
+                self.prefetch_from(idx);
+                Ok(())
+            }
+            Err(err) => {
+                self.last_error = Some(describe_core_err(&err));
+                Err(err)
+            }
+        }
+    }
+
+    /// Starts the song after `idx`, or the first one after it that Apple gives.
+    fn start_after(&mut self, mut idx: usize) -> Result<(), String> {
+        let mut refused = 0;
+        loop {
+            idx += 1;
+            let Err(err) = self.try_start(idx) else {
+                return Ok(());
+            };
+            refused += 1;
+            if !may_skip(&err, refused) || idx + 1 >= self.queue.len() {
+                return Err(format_core_err(err));
+            }
+        }
     }
 }
 
@@ -339,14 +386,12 @@ impl TuiBackend for StandaloneTuiBackend {
         }
     }
 
-    fn play_queue_index(&mut self, index: usize) -> Result<(), String> {
+    fn play_queue_item(&mut self, index: usize, song: &QueueEntry) -> Result<(), String> {
         let cur = self.current.unwrap_or(0);
-        let abs = cur.saturating_add(index);
-        if abs >= self.queue.len() {
-            return Ok(());
-        }
-        self.auto_advance_blocked = false;
-        self.start_index(abs)
+        let ids = self.queue.iter().skip(cur).map(|t| t.id.as_str());
+        let at = lyra_mpris::find_queue_item(ids, index, &song.id)
+            .ok_or("That song is no longer in the queue")?;
+        self.start_index(cur + at)
     }
 
     fn toggle_play(&mut self) -> Result<(), String> {
@@ -429,7 +474,7 @@ impl TuiBackend for StandaloneTuiBackend {
             && st.state == PlayerState::Ended
             && let Some(cur) = self.current
             && cur + 1 < self.queue.len()
-            && let Err(err) = self.start_index(cur + 1)
+            && let Err(err) = self.start_after(cur)
         {
             self.auto_advance_blocked = true;
             self.last_error = Some(format!("Auto-advance failed: {err}"));
@@ -479,13 +524,8 @@ impl<R: RemoteControl> TuiBackend for RemoteTuiBackend<R> {
         self.remote.play_tracks(&ids, mapped_start)
     }
 
-    fn play_queue_index(&mut self, index: usize) -> Result<(), String> {
-        let entries = self.remote.queue()?;
-        if index >= entries.len() {
-            return Ok(());
-        }
-        let ids: Vec<String> = entries.into_iter().map(|e| e.id).collect();
-        self.remote.play_tracks(&ids, index)
+    fn play_queue_item(&mut self, index: usize, song: &QueueEntry) -> Result<(), String> {
+        self.remote.play_queue_item(index, &song.id)
     }
 
     fn toggle_play(&mut self) -> Result<(), String> {
@@ -515,7 +555,7 @@ impl<R: RemoteControl> TuiBackend for RemoteTuiBackend<R> {
 enum PlayerCmd {
     PlayTracks(Vec<Track>, usize),
     AppendTracks(Vec<Track>),
-    PlayQueueIndex(usize),
+    PlayQueueItem(usize, QueueEntry),
     Toggle,
     Next,
     Prev,
@@ -641,19 +681,15 @@ impl PlayerWorker {
             match &command {
                 Ok(PlayerCmd::PlayTracks(tracks, start)) => shared
                     .publish_loading(tracks.get(*start).map(|t| QueueEntry::from_track(t, true))),
-                Ok(PlayerCmd::PlayQueueIndex(index)) => {
-                    let song = match &shared.snapshot().queue {
-                        Ok(queue) => queue.get(*index).cloned(),
-                        Err(_) => None,
-                    };
-                    shared.publish_loading(song);
+                Ok(PlayerCmd::PlayQueueItem(_, song)) => {
+                    shared.publish_loading(Some(song.clone()));
                 }
                 Ok(PlayerCmd::Next | PlayerCmd::Prev) => shared.publish_loading(None),
                 _ => {}
             }
             let result = match command {
                 Ok(PlayerCmd::PlayTracks(tracks, start)) => backend.play_tracks(tracks, start),
-                Ok(PlayerCmd::PlayQueueIndex(index)) => backend.play_queue_index(index),
+                Ok(PlayerCmd::PlayQueueItem(index, song)) => backend.play_queue_item(index, &song),
                 Ok(PlayerCmd::Toggle) => backend.toggle_play(),
                 Ok(PlayerCmd::Next) => backend.next(),
                 Ok(PlayerCmd::Prev) => backend.prev(),
@@ -723,8 +759,8 @@ impl TuiBackend for PlayerWorker {
         let _ = self.send(PlayerCmd::AppendTracks(tracks));
     }
 
-    fn play_queue_index(&mut self, index: usize) -> Result<(), String> {
-        self.send(PlayerCmd::PlayQueueIndex(index))
+    fn play_queue_item(&mut self, index: usize, song: &QueueEntry) -> Result<(), String> {
+        self.send(PlayerCmd::PlayQueueItem(index, song.clone()))
     }
 
     fn toggle_play(&mut self) -> Result<(), String> {
@@ -784,6 +820,7 @@ enum Loaded {
     Search(String, Result<SearchResults, String>),
     Album(TuiTab, Result<Album, String>),
     Playlist(TuiTab, Result<Playlist, String>),
+    Artist(TuiTab, Result<Artist, String>),
 }
 
 struct LoadMsg {
@@ -1003,11 +1040,7 @@ impl TuiApp {
 
     pub fn current_len(&self) -> usize {
         if let Some(detail) = &self.detail {
-            return match detail {
-                DetailView::Album { tracks, .. } | DetailView::Playlist { tracks, .. } => {
-                    tracks.len()
-                }
-            };
+            return detail.tracks().len();
         }
         match self.tab {
             TuiTab::Songs => self.songs.as_ref().map_or(0, Vec::len),
@@ -1169,6 +1202,14 @@ impl TuiApp {
                     return_to,
                 }));
             }
+            Loaded::Artist(return_to, result) => {
+                self.show_detail(result.map(|artist| DetailView::Artist {
+                    id: artist.id,
+                    name: artist.name,
+                    tracks: artist.top_songs,
+                    return_to,
+                }));
+            }
         }
         self.clamp_selection();
     }
@@ -1220,8 +1261,14 @@ impl TuiApp {
             Ok(res) => {
                 let songs = res.songs.into_iter().take(20).map(SearchRow::Track);
                 let albums = res.albums.into_iter().take(10).map(SearchRow::Album);
+                let artists = res.artists.into_iter().take(5);
+                let artists = artists.map(|artist| SearchRow::Artist(Box::new(artist)));
                 let playlists = res.playlists.into_iter().take(10).map(SearchRow::Playlist);
-                self.search_rows = songs.chain(albums).chain(playlists).collect();
+                self.search_rows = songs
+                    .chain(albums)
+                    .chain(artists)
+                    .chain(playlists)
+                    .collect();
                 if self.search_rows.is_empty() && self.tab == TuiTab::Search {
                     self.notice = Some(format!("No results for \"{query}\""));
                 }
@@ -1275,7 +1322,27 @@ impl TuiApp {
             Key::Char('5') => self.switch_tab(TuiTab::Queue, backend),
             Key::Char('r') => {
                 self.notice = None;
-                self.ensure_tab_loaded(backend, true);
+                match self.detail.clone() {
+                    Some(DetailView::Album {
+                        id,
+                        title,
+                        return_to,
+                        ..
+                    }) => self.open_album(id, &title, return_to, backend),
+                    Some(DetailView::Playlist {
+                        id,
+                        title,
+                        return_to,
+                        ..
+                    }) => self.open_playlist(id, &title, return_to, backend),
+                    Some(DetailView::Artist {
+                        id,
+                        name,
+                        return_to,
+                        ..
+                    }) => self.open_artist(id, &name, return_to, backend),
+                    None => self.ensure_tab_loaded(backend, true),
+                }
                 self.refresh_status(backend);
             }
             Key::Char('j') | Key::Down => self.move_selection(1),
@@ -1297,10 +1364,7 @@ impl TuiApp {
                     self.loader.cancel(Slot::Detail);
                     self.notice = None;
                 } else if let Some(detail) = self.detail.take() {
-                    self.tab = match detail {
-                        DetailView::Album { return_to, .. }
-                        | DetailView::Playlist { return_to, .. } => return_to,
-                    };
+                    self.tab = detail.return_to();
                     self.selected = 0;
                     self.scroll = 0;
                     self.notice = None;
@@ -1420,11 +1484,7 @@ impl TuiApp {
 
     fn activate_selected(&mut self, backend: &mut dyn TuiBackend) {
         if let Some(detail) = &self.detail {
-            let tracks = match detail {
-                DetailView::Album { tracks, .. } | DetailView::Playlist { tracks, .. } => {
-                    tracks.clone()
-                }
-            };
+            let tracks = detail.tracks().to_vec();
             if !tracks.is_empty() {
                 self.play_selected_tracks(tracks, self.selected, backend);
             }
@@ -1459,8 +1519,8 @@ impl TuiApp {
                 }
             }
             TuiTab::Queue => {
-                if self.selected < self.queue.len() {
-                    if let Err(e) = backend.play_queue_index(self.selected) {
+                if let Some(song) = self.queue.get(self.selected) {
+                    if let Err(e) = backend.play_queue_item(self.selected, song) {
                         self.playback_error = Some(e.clone());
                         self.notice = Some(e);
                     } else {
@@ -1491,6 +1551,9 @@ impl TuiApp {
                     }
                     Some(SearchRow::Album(album)) => {
                         self.open_album(album.id, &album.title, TuiTab::Search, backend);
+                    }
+                    Some(SearchRow::Artist(artist)) => {
+                        self.open_artist(artist.id, &artist.name, TuiTab::Search, backend);
                     }
                     Some(SearchRow::Playlist(pl)) => {
                         self.open_playlist(pl.id, &pl.title, TuiTab::Search, backend);
@@ -1526,6 +1589,20 @@ impl TuiApp {
         self.load(Slot::Detail, backend, move |catalog, send| {
             let playlist = catalog.playlist(&id).map_err(format_core_err);
             send(Loaded::Playlist(return_to, playlist));
+        });
+    }
+
+    fn open_artist(
+        &mut self,
+        id: String,
+        name: &str,
+        return_to: TuiTab,
+        backend: &mut dyn TuiBackend,
+    ) {
+        self.notice = Some(format!("Opening {name}…"));
+        self.load(Slot::Detail, backend, move |catalog, send| {
+            let artist = catalog.artist(&id).map_err(format_core_err);
+            send(Loaded::Artist(return_to, artist));
         });
     }
 
@@ -1589,6 +1666,11 @@ impl TuiApp {
                         " Album: {} — {} [{}]  (Esc/Backspace to go back)",
                         sanitize_terminal(title),
                         sanitize_terminal(artist),
+                        sanitize_terminal(id)
+                    ),
+                    DetailView::Artist { id, name, .. } => format!(
+                        " Top songs: {} [{}]  (Esc/Backspace to go back)",
+                        sanitize_terminal(name),
                         sanitize_terminal(id)
                     ),
                     DetailView::Playlist {
@@ -1797,9 +1879,7 @@ impl TuiApp {
         }
         let active_id = self.now_playing.track_id.as_deref();
         if let Some(detail) = &self.detail {
-            let tracks = match detail {
-                DetailView::Album { tracks, .. } | DetailView::Playlist { tracks, .. } => tracks,
-            };
+            let tracks = detail.tracks();
             let end = end.min(tracks.len());
             return format_track_rows(&tracks[start..end], start, active_id, width);
         }
@@ -1864,7 +1944,8 @@ impl TuiApp {
                 .unwrap_or_default(),
             TuiTab::Queue => {
                 let end = end.min(self.queue.len());
-                let title_w = width.saturating_sub(36).max(14);
+                let artist_w = artist_width(width);
+                let title_w = width.saturating_sub(artist_w + 18).max(8);
                 self.queue[start..end]
                     .iter()
                     .enumerate()
@@ -1876,7 +1957,7 @@ impl TuiApp {
                             " {marker} {:>2}. {}  {}  {:>5}",
                             i + 1,
                             pad_column(&sanitize_terminal(&entry.title), title_w),
-                            pad_column(&sanitize_terminal(&entry.artist), 18),
+                            pad_column(&sanitize_terminal(&entry.artist), artist_w),
                             dur
                         )
                     })
@@ -1884,7 +1965,8 @@ impl TuiApp {
             }
             TuiTab::Search => {
                 let end = end.min(self.search_rows.len());
-                let title_w = width.saturating_sub(40).max(14);
+                let artist_w = artist_width(width);
+                let title_w = width.saturating_sub(artist_w + 22).max(8);
                 self.search_rows[start..end]
                     .iter()
                     .map(|row| match row {
@@ -1893,7 +1975,7 @@ impl TuiApp {
                             format!(
                                 " [Song]     {}  {}  {:>5}",
                                 pad_column(&sanitize_terminal(&t.title), title_w),
-                                pad_column(&sanitize_terminal(&t.artist), 18),
+                                pad_column(&sanitize_terminal(&t.artist), artist_w),
                                 dur
                             )
                         }
@@ -1902,8 +1984,15 @@ impl TuiApp {
                             format!(
                                 " [Album]    {}  {}  {:>5}",
                                 pad_column(&sanitize_terminal(&a.title), title_w),
-                                pad_column(&sanitize_terminal(&a.artist), 18),
+                                pad_column(&sanitize_terminal(&a.artist), artist_w),
                                 year
+                            )
+                        }
+                        SearchRow::Artist(a) => {
+                            format!(
+                                " [Artist]   {}  {}",
+                                pad_column(&sanitize_terminal(&a.name), title_w),
+                                sanitize_terminal(a.genre.as_deref().unwrap_or_default())
                             )
                         }
                         SearchRow::Playlist(p) => {
@@ -1918,6 +2007,10 @@ impl TuiApp {
             }
         }
     }
+}
+
+fn artist_width(width: usize) -> usize {
+    if width >= 60 { 18 } else { 10 }
 }
 
 fn progress_bar_width(position_ms: u64, duration_ms: u64, width: usize) -> usize {
@@ -1963,10 +2056,12 @@ fn format_track_rows(
     active_id: Option<&str>,
     width: usize,
 ) -> Vec<String> {
-    // Marker and number (7), three gaps (6), artist, album and duration (5) share the row.
-    let title_w = width.saturating_sub(52).max(14);
-    let artist_w = 18;
-    let album_w = 16;
+    // Marker and number (7), the gaps (2 each), artist, album and duration (5) share the row. A
+    // narrow terminal has no room for the album.
+    let artist_w = artist_width(width);
+    let album_w = if width >= 72 { 16 } else { 0 };
+    let album_space = if album_w > 0 { album_w + 2 } else { 0 };
+    let title_w = width.saturating_sub(16 + artist_w + album_space).max(8);
     tracks
         .iter()
         .enumerate()
@@ -1980,12 +2075,17 @@ fn format_track_rows(
                 " "
             };
             let dur = format_duration_ms(t.duration_ms);
+            let album = pad_column(&sanitize_terminal(&t.album), album_w);
+            let album = if album_w > 0 {
+                format!("{album}  ")
+            } else {
+                String::new()
+            };
             format!(
-                " {marker}{:>3}. {}  {}  {}  {:>5}",
+                " {marker}{:>3}. {}  {}  {album}{:>5}",
                 i + 1,
                 pad_column(&sanitize_terminal(&t.title), title_w),
                 pad_column(&sanitize_terminal(&t.artist), artist_w),
-                pad_column(&sanitize_terminal(&t.album), album_w),
                 dur
             )
         })
@@ -2559,6 +2659,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingRemote {
         played: std::sync::Mutex<Vec<(Vec<String>, usize)>>,
+        jumps: std::sync::Mutex<Vec<(usize, String)>>,
         queue_entries: std::sync::Mutex<Vec<QueueEntry>>,
     }
 
@@ -2571,6 +2672,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((track_ids.to_vec(), start));
+            Ok(())
+        }
+        fn play_queue_item(&self, index: usize, track_id: &str) -> Result<(), String> {
+            let mut jumps = self.jumps.lock().unwrap();
+            jumps.push((index, track_id.to_string()));
             Ok(())
         }
         fn pause(&self) -> Result<(), String> {
@@ -2657,14 +2763,75 @@ mod tests {
             assert_eq!(calls[0].0[2], "170000000004");
         }
 
-        // Queue tab index 1 preserves the full queue via PlayTracks.
+        // The Queue tab names the song it showed, and leaves the window's queue as it is.
         press(&mut app, Key::Char('5'), &mut backend);
         press(&mut app, Key::Down, &mut backend);
         press(&mut app, Key::Enter, &mut backend);
-        {
-            let calls = backend.remote.played.lock().unwrap();
-            assert_eq!(calls.len(), 2);
-            assert_eq!(calls[1], (vec!["q1".into(), "q2".into()], 1));
+        assert_eq!(backend.remote.played.lock().unwrap().len(), 1);
+        assert_eq!(*backend.remote.jumps.lock().unwrap(), [(1, "q2".into())]);
+    }
+
+    fn songs(ids: &[&str]) -> Vec<Track> {
+        let song = |id: &&str| Track {
+            id: id.to_string(),
+            title: id.to_string(),
+            ..Track::default()
+        };
+        ids.iter().map(song).collect()
+    }
+
+    fn scripted(fail: &str) -> (Arc<ScriptedPlayback>, StandaloneTuiBackend) {
+        let pb = Arc::new(ScriptedPlayback::new(PlayerState::Idle, Some(fail)));
+        let backend = StandaloneTuiBackend::new(
+            Arc::new(lyra_core::mock::MockCatalog::default()),
+            Arc::clone(&pb) as Arc<dyn Playback>,
+            AudioDefaults::default(),
+            true,
+        );
+        (pb, backend)
+    }
+
+    #[test]
+    fn next_goes_on_after_a_refused_song() {
+        let (pb, mut backend) = scripted("b");
+        backend.play_tracks(songs(&["a", "b", "c"]), 0).unwrap();
+        assert!(backend.next().is_err());
+        assert_eq!(backend.queue().unwrap().len(), 2);
+        backend.next().unwrap();
+        assert_eq!(*pb.play_calls.lock().unwrap(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_shorter_list_that_fails_to_start_leaves_a_readable_queue() {
+        let (_pb, mut backend) = scripted("d");
+        backend.play_tracks(songs(&["a", "b", "c"]), 2).unwrap();
+        assert!(backend.play_tracks(songs(&["d"]), 0).is_err());
+        assert_eq!(backend.queue().unwrap()[0].id, "d");
+    }
+
+    #[test]
+    fn the_queue_plays_the_song_that_was_shown() {
+        let (pb, mut backend) = scripted("");
+        backend
+            .play_tracks(songs(&["a", "b", "c", "d"]), 0)
+            .unwrap();
+        let shown = backend.queue().unwrap();
+        backend.next().unwrap();
+        backend.play_queue_item(2, &shown[2]).unwrap();
+        assert_eq!(*pb.play_calls.lock().unwrap(), ["a", "b", "c"]);
+        assert!(backend.play_queue_item(1, &shown[1]).is_err(), "b played");
+    }
+
+    #[test]
+    fn rows_fit_a_narrow_terminal_and_keep_the_length() {
+        let mut song = songs(&["a"]).remove(0);
+        song.title = "夜に駆ける".repeat(4);
+        song.artist = "Artist with a long name".into();
+        song.duration_ms = 225_000;
+        for width in [40, 60, 72, 100] {
+            let row = &format_track_rows(&[song.clone()], 0, None, width)[0];
+            assert_eq!(unicode_width::UnicodeWidthStr::width(row.as_str()), width);
+            assert!(row.ends_with(" 3:45"), "{row}");
         }
     }
 

@@ -64,7 +64,8 @@ curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash
 
 #### AppImage
 
-The AppImage needs no terminal.
+The AppImage needs no terminal. To use the terminal player from it, add `tui`:
+`./Lyra-<version>-x86_64.AppImage tui`.
 
 1. Download `Lyra-<version>-x86_64.AppImage` from the
    [latest release](https://github.com/vekhyat/lyra/releases/latest) page.

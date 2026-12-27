@@ -15,6 +15,8 @@ use crate::standalone::resolve_play_target;
 pub trait RemoteControl {
     fn play(&self) -> Result<(), String>;
     fn play_tracks(&self, track_ids: &[String], start: usize) -> Result<(), String>;
+    /// Goes to a song of the queue that [`Self::queue`] gave at `index`.
+    fn play_queue_item(&self, index: usize, track_id: &str) -> Result<(), String>;
     fn pause(&self) -> Result<(), String>;
     fn toggle(&self) -> Result<(), String>;
     fn next(&self) -> Result<(), String>;
@@ -153,6 +155,21 @@ mod platform {
                      (update/restart Lyra to play multi-track queues remotely)"
                 )),
                 Err(err) => Err(format!("{CONTROL_INTERFACE}.PlayTracks failed: {err}")),
+            }
+        }
+
+        pub fn play_queue_item(&self, index: usize, track_id: &str) -> Result<(), String> {
+            let index = u32::try_from(index).unwrap_or(u32::MAX);
+            match self
+                .control_proxy
+                .call::<_, _, ()>("PlayQueueItem", &(index, track_id))
+            {
+                Err(err) if is_unknown_method(&err) => {
+                    Err("restart the Lyra window, which is an older version".to_string())
+                }
+                result => {
+                    result.map_err(|e| format!("{CONTROL_INTERFACE}.PlayQueueItem failed: {e}"))
+                }
             }
         }
 
@@ -373,6 +390,9 @@ mod platform {
         pub fn play_tracks(&self, _track_ids: &[String], _start: usize) -> Result<(), String> {
             Err("D-Bus remote control is only available on Linux".to_string())
         }
+        pub fn play_queue_item(&self, _index: usize, _track_id: &str) -> Result<(), String> {
+            Err("D-Bus remote control is only available on Linux".to_string())
+        }
         pub fn pause(&self) -> Result<(), String> {
             Err("D-Bus remote control is only available on Linux".to_string())
         }
@@ -414,6 +434,9 @@ impl RemoteControl for RemoteClient {
     }
     fn play_tracks(&self, track_ids: &[String], start: usize) -> Result<(), String> {
         RemoteClient::play_tracks(self, track_ids, start)
+    }
+    fn play_queue_item(&self, index: usize, track_id: &str) -> Result<(), String> {
+        RemoteClient::play_queue_item(self, index, track_id)
     }
     fn pause(&self) -> Result<(), String> {
         RemoteClient::pause(self)
@@ -546,6 +569,9 @@ mod tests {
     }
 
     impl RemoteControl for RecordingRemote {
+        fn play_queue_item(&self, _index: usize, _track_id: &str) -> Result<(), String> {
+            Ok(())
+        }
         fn play(&self) -> Result<(), String> {
             Ok(())
         }

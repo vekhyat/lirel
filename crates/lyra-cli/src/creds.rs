@@ -1,16 +1,20 @@
 //! Read-only loader for Lyra's saved Apple Music credentials and playback preferences.
 //!
-//! Checks both the OS Secret Service (`org.freedesktop.secrets` over blocking `zbus` on Linux)
-//! and the fallback config file (`~/.config/lyra/credentials.json`), selecting the newest
+//! Checks both the OS store (`org.freedesktop.secrets` over blocking `zbus` on Linux, Credential
+//! Manager on Windows) and the fallback config file (`~/.config/lyra/credentials.json`), selecting the newest
 //! generation just like `lyra-app`. Never panics or fails when credentials or D-Bus are absent.
 #![cfg_attr(not(feature = "real"), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
 
-use lyra_core::{Credentials, PlaybackPref, QualityPref, SpatialMode};
+use lyra_core::{
+    Credentials, EqualizerSettings, LoudnessSettings, Playback, PlaybackPref, QualityPref,
+    SingAlongSettings, SpatialMode, TransitionMode,
+};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const SECRET_SERVICE_NAME: &str = "dev.lyra.apple-music";
 
 #[derive(Clone, Debug, Deserialize)]
@@ -23,10 +27,34 @@ struct StoredSession {
     forgotten: bool,
 }
 
+#[derive(Deserialize)]
+struct PrefsEnvelope<T> {
+    lyra: Option<T>,
+}
+
+/// What Settings says about the sound, for the player to follow.
 #[derive(Clone, Debug, Default, Deserialize)]
-struct PrefsEnvelope {
-    #[serde(default)]
-    lyra: Option<SavedAudioPrefs>,
+#[serde(default)]
+pub struct SoundSettings {
+    output_device: Option<String>,
+    equalizer: EqualizerSettings,
+    transition_mode: TransitionMode,
+    loudness_norm: LoudnessSettings,
+    sing_along: SingAlongSettings,
+}
+
+impl SoundSettings {
+    pub fn apply(&self, playback: &dyn Playback) {
+        let _ = playback.set_transition_mode(self.transition_mode);
+        let _ = playback.set_loudness_norm(self.loudness_norm);
+        let _ = playback.set_sing_along(self.sing_along);
+        if let Some(id) = &self.output_device {
+            let _ = playback.set_output_device(id);
+        }
+        if self.equalizer.enabled {
+            let _ = playback.set_equalizer(&self.equalizer);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -43,7 +71,7 @@ impl Default for SavedAudioPrefs {
     fn default() -> Self {
         Self {
             volume: 0.8,
-            quality: QualityPref::Lossless,
+            quality: QualityPref::HiResLossless,
             dolby_atmos: false,
             atmos_spatial_only: false,
             spatial_audio: SpatialMode::Auto,
@@ -62,7 +90,7 @@ impl Default for AudioDefaults {
     fn default() -> Self {
         Self {
             volume_pct: 80,
-            pref: PlaybackPref::from(QualityPref::Lossless),
+            pref: PlaybackPref::from(QualityPref::HiResLossless),
         }
     }
 }
@@ -102,7 +130,7 @@ fn pick_newest_session(
     }
 }
 
-/// Reads saved credentials from Secret Service (Linux) and/or `~/.config/lyra/credentials.json`.
+/// Reads saved credentials from the OS store and/or `~/.config/lyra/credentials.json`.
 /// Returns `None` cleanly if signed out, unavailable, or unreadable.
 pub fn load_credentials() -> Option<Credentials> {
     let from_vault = read_secret_service().and_then(|bytes| decode_session(&bytes));
@@ -118,14 +146,22 @@ pub fn load_audio_defaults() -> AudioDefaults {
     load_audio_defaults_from(&dir)
 }
 
+/// Reads the saved sound settings from `~/.config/lyra/prefs.json`.
+pub fn load_sound_settings() -> SoundSettings {
+    config_dir()
+        .and_then(|dir| read_prefs(&dir))
+        .unwrap_or_default()
+}
+
+fn read_prefs<T: DeserializeOwned>(dir: &Path) -> Option<T> {
+    let bytes = std::fs::read(dir.join("prefs.json")).ok()?;
+    serde_json::from_slice::<PrefsEnvelope<T>>(&bytes)
+        .ok()?
+        .lyra
+}
+
 fn load_audio_defaults_from(dir: &Path) -> AudioDefaults {
-    let Ok(bytes) = std::fs::read(dir.join("prefs.json")) else {
-        return AudioDefaults::default();
-    };
-    let Ok(env) = serde_json::from_slice::<PrefsEnvelope>(&bytes) else {
-        return AudioDefaults::default();
-    };
-    let Some(saved) = env.lyra else {
+    let Some(saved) = read_prefs::<SavedAudioPrefs>(dir) else {
         return AudioDefaults::default();
     };
     let volume_pct = if saved.volume.is_finite() {
@@ -196,7 +232,34 @@ fn read_secret_service() -> Option<Vec<u8>> {
     result
 }
 
-#[cfg(not(target_os = "linux"))]
+/// The window keeps the session as one generic credential named after the service.
+#[cfg(windows)]
+fn read_secret_service() -> Option<Vec<u8>> {
+    use windows_sys::Win32::Security::Credentials::{
+        CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW,
+    };
+
+    let name: Vec<u16> = SECRET_SERVICE_NAME.encode_utf16().chain([0]).collect();
+    let mut found: *mut CREDENTIALW = std::ptr::null_mut();
+    // SAFETY: `name` ends with a zero and outlives the call, and `found` is a valid place for the
+    // pointer that Windows writes on success.
+    if unsafe { CredReadW(name.as_ptr(), CRED_TYPE_GENERIC, 0, &mut found) } == 0 {
+        return None;
+    }
+    // SAFETY: the call succeeded, so `found` points to a credential that stays valid until
+    // `CredFree`, and its blob has the given size. An empty blob can have a null pointer.
+    unsafe {
+        let credential = &*found;
+        let secret = (!credential.CredentialBlob.is_null()).then(|| {
+            let len = credential.CredentialBlobSize as usize;
+            std::slice::from_raw_parts(credential.CredentialBlob, len).to_vec()
+        });
+        CredFree(found.cast());
+        secret
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn read_secret_service() -> Option<Vec<u8>> {
     None
 }
@@ -239,6 +302,21 @@ mod tests {
         let versioned = br#"{"developer_token":"dev","media_user_token":"mut","storefront":"us","generation":42,"forgotten":false}"#;
         let parsed2 = decode_session(versioned).expect("versioned credentials json");
         assert_eq!(parsed2.generation, 42);
+    }
+
+    #[test]
+    fn the_sound_settings_of_the_window_are_read() {
+        let json = r#"{"lyra":{"output_device":"dac","transition_mode":"AutoMix",
+            "equalizer":{"enabled":true},"page":"Home"}}"#;
+        let dir = std::env::temp_dir().join(format!("lyra-cli-sound-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("prefs.json"), json).unwrap();
+        let sound: Option<SoundSettings> = read_prefs(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let sound = sound.unwrap();
+        assert_eq!(sound.output_device.as_deref(), Some("dac"));
+        assert_eq!(sound.transition_mode, TransitionMode::AutoMix);
+        assert!(sound.equalizer.enabled);
     }
 
     #[test]

@@ -353,6 +353,12 @@ LYRA_DIR="$HERE/usr/lib/lyra"
 export LD_LIBRARY_PATH="$LYRA_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PATH="$LYRA_DIR${PATH:+:$PATH}"
 
+# Commands of the terminal player, such as `tui` or `search`. Without one, the window opens.
+case "${1:-}" in
+    tui|play|pause|toggle|next|prev|previous|stop|seek|vol|volume|status|queue|search|library|album|playlist|artist|lyrics|help|version|--json|--remote|--standalone)
+        exec "$LYRA_DIR/lyra-cli" "$@"
+        ;;
+esac
 exec "$LYRA_DIR/lyra" "$@"
 EOF
     chmod 755 "$APPDIR/AppRun"

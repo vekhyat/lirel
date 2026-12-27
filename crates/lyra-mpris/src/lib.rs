@@ -187,8 +187,24 @@ pub enum Command {
         track_ids: Vec<String>,
         start: usize,
     },
+    /// Go to a song of the queue as `QueueJson` gave it (`org.lyra.Control.PlayQueueItem`).
+    PlayQueueItem {
+        index: usize,
+        track_id: String,
+    },
     Raise,
     Quit,
+}
+
+/// Where a song that was at `index` of the queue is now. The current song is the first, so songs
+/// only move up while the music plays. `None` once it has played.
+pub fn find_queue_item<'a>(
+    queue: impl IntoIterator<Item = &'a str>,
+    index: usize,
+    track_id: &str,
+) -> Option<usize> {
+    let ids = queue.into_iter().take(index + 1).enumerate();
+    ids.filter(|(_, id)| *id == track_id).last().map(|(i, _)| i)
 }
 
 /// Validates and trims `org.lyra.Control.PlayTracks` arguments.
@@ -974,6 +990,15 @@ mod tests {
                 track_ids: vec!["1440935467".into(), "987654321".into()],
                 start: 1,
             }
+        );
+
+        let queue = ["b", "c", "b", "d"];
+        assert_eq!(crate::find_queue_item(queue, 2, "b"), Some(2));
+        assert_eq!(crate::find_queue_item(queue, 2, "c"), Some(1), "moved up");
+        assert_eq!(
+            crate::find_queue_item(queue, 1, "a"),
+            None,
+            "already played"
         );
 
         assert!(crate::validate_play_tracks(&[], 0).is_err());

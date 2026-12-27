@@ -35,6 +35,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Turning Offline Mode on stops a running download. It used to go on using the network.
 - Trying an interrupted playlist download again no longer downloads finished songs a second time after the playlist was changed.
 - Messages about playback and downloads no longer begin with "engine:".
+- In the terminal player, picking a song in the queue plays the song you see and keeps the rest of the window's queue. It used to cut the queue to about 50 songs.
+- The terminal player goes on with the next song when Apple refuses one, and shows why. It used to stop there, or try the same song again.
+- The terminal player no longer stops responding when a newly chosen album or playlist can't start.
+- Without the window, the terminal player follows your sound settings: output device, equalizer, Sound Check, transitions and Sing-Along.
+- Searching in the terminal player finds artists, and R in an open album or playlist loads that one again.
+- Chinese, Japanese and Korean titles no longer break the lines of the terminal player, and song lengths fit in narrow terminals.
+- On Windows, `lyra-cli` uses your sign-in from the window, and `lyra-cli play` plays instead of ending with an error.
+- The AppImage starts the terminal player with commands such as `tui` or `search`.
 
 ## [0.7.2] - 2026-12-27
 
