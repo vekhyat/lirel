@@ -12,6 +12,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Linux, Settings → Appearance can limit animations to 60 fps when you leave Lyra alone. This can save power on high-refresh displays. The limit is off by default and takes effect after you restart Lyra.
 
 ### Changed
+- Builds configured with a Last.fm API key offer a choice between that key and your own. Existing connections keep their original key.
 - In a wide window, the cover fills the left half of full-screen Now Playing and fades into the light behind the lyrics or the queue. The song and its controls are on a glass card on the cover. (Design by AP12314, #90)
 - The lyrics in full screen grow with the window. Lines that need several rows break into rows of about the same length, in the side panel too.
 - With the lyrics and the queue closed, the cover in full screen grows with the window.

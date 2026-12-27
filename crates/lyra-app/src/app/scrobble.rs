@@ -11,10 +11,11 @@ use super::Lyra;
 use crate::scrobble_store::{self, LastFmCredentials};
 
 /// Current Last.fm connection step shown in Settings.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub enum LastFmStatus {
     #[default]
     Disconnected,
+    Unavailable,
     AwaitingAuth {
         token: String,
         url: String,
@@ -24,10 +25,33 @@ pub enum LastFmStatus {
     },
 }
 
+// The pending URL contains both the API key and the temporary token.
+impl std::fmt::Debug for LastFmStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Disconnected => "Disconnected",
+            Self::Unavailable => "Unavailable",
+            Self::AwaitingAuth { .. } => "AwaitingAuth",
+            Self::Connected { .. } => "Connected",
+        })
+    }
+}
+
+fn api_pair(key: Option<&str>, secret: Option<&str>) -> Option<ScrobbleConfig> {
+    let key = key?.trim();
+    let secret = secret?.trim();
+    (!key.is_empty() && !secret.is_empty()).then(|| ScrobbleConfig {
+        api_key: key.to_owned(),
+        api_secret: secret.to_owned(),
+    })
+}
+
 /// Encapsulated Last.fm scrobbling state held by [`Lyra`].
 pub struct LastFmState {
     pub scrobbler: Option<Scrobbler>,
     pub status: LastFmStatus,
+    pub built_in: Option<ScrobbleConfig>,
+    personal: bool,
     pub api_key_input: TextEdit,
     pub api_secret_input: SecretInput,
     pub busy: bool,
@@ -57,6 +81,11 @@ impl LastFmState {
         Self {
             scrobbler: None,
             status: LastFmStatus::Disconnected,
+            built_in: api_pair(
+                option_env!("LYRA_LASTFM_API_KEY"),
+                option_env!("LYRA_LASTFM_API_SECRET"),
+            ),
+            personal: false,
             api_key_input: TextEdit::new(""),
             api_secret_input: SecretInput::empty().single_line(),
             busy: false,
@@ -73,6 +102,18 @@ impl LastFmState {
             pending_scrobbler: None,
             reauth_return: None,
         }
+    }
+
+    pub fn using_built_in(&self) -> bool {
+        self.built_in.is_some() && !self.personal
+    }
+
+    fn selected_config(&self) -> Option<ScrobbleConfig> {
+        if self.using_built_in() {
+            return self.built_in.clone();
+        }
+        self.api_secret_input
+            .expose_secret(|secret| api_pair(Some(&self.api_key_input.text), Some(secret)))
     }
 
     fn bump_auth_seq(&mut self) -> u64 {
@@ -106,6 +147,8 @@ impl Lyra {
         if self.sync || self.be.mock {
             return;
         }
+        // Wait for a saved connection before offering a new one.
+        self.lastfm.busy = true;
         let seq = self.lastfm.auth_seq;
         self.spawn(
             "lastfm restore",
@@ -114,11 +157,16 @@ impl Lyra {
                 if s.lastfm.auth_seq != seq {
                     return false;
                 }
-                let Some(creds) = stored.filter(LastFmCredentials::is_complete) else {
-                    return false;
+                s.lastfm.busy = false;
+                let Some(creds) = stored else {
+                    return true;
                 };
-                let scrobbler = Scrobbler::new(creds.config(), Some(creds.session_key));
-                s.lastfm.scrobbler = Some(scrobbler);
+                let Some(config) = creds.config(s.lastfm.built_in.as_ref()) else {
+                    s.lastfm.status = LastFmStatus::Unavailable;
+                    return true;
+                };
+                s.lastfm.personal = !creds.is_built_in();
+                s.lastfm.scrobbler = Some(Scrobbler::new(config, Some(creds.session_key)));
                 s.lastfm.status = LastFmStatus::Connected {
                     username: creds.username,
                 };
@@ -138,28 +186,31 @@ impl Lyra {
         );
     }
 
+    pub fn lastfm_switch_key(&mut self) {
+        if self.lastfm.busy
+            || self.lastfm.built_in.is_none()
+            || self.lastfm.status != LastFmStatus::Disconnected
+        {
+            return;
+        }
+        self.lastfm.personal = !self.lastfm.personal;
+        self.lastfm.error = None;
+        self.lastfm.pending_scrobbler = None;
+    }
+
     /// Step 1 of Last.fm auth: validates API key & secret, requests a token on a background
     /// thread, opens the HTTPS authorization URL in the user's browser, and enters step 2.
     pub fn lastfm_begin_auth(&mut self) {
-        if self.lastfm.busy {
+        if self.lastfm.busy || self.lastfm.status != LastFmStatus::Disconnected {
             return;
         }
         if self.offline_mode {
             self.lastfm.error = Some("Turn off Offline Mode to connect to Last.fm.".into());
             return;
         }
-        let api_key = self.lastfm.api_key_input.text.trim().to_string();
-        let api_secret = self
-            .lastfm
-            .api_secret_input
-            .expose_secret(|secret| secret.trim().to_string());
-        if api_key.is_empty() || api_secret.is_empty() {
+        let Some(cfg) = self.lastfm.selected_config() else {
             self.lastfm.error = Some("Enter your Last.fm API key and API secret.".into());
             return;
-        }
-        let cfg = ScrobbleConfig {
-            api_key,
-            api_secret,
         };
         let scrobbler = Scrobbler::new(cfg, None);
         self.start_lastfm_auth(scrobbler, None);
@@ -229,7 +280,7 @@ impl Lyra {
                 self.lastfm.error = None;
             }
             Err(err) => {
-                self.lastfm.error = Some(friendly_error(&err));
+                self.lastfm.error = Some(friendly_error(&err, self.lastfm.using_built_in()));
             }
         }
         true
@@ -269,19 +320,14 @@ impl Lyra {
         let epoch_guard = Arc::clone(&self.lastfm.auth_epoch);
         self.lastfm.error = None;
         let persist = !self.be.mock;
+        let built_in = self.lastfm.using_built_in();
         let Some(handle) = self.handle.clone() else {
             return;
         };
         self.lastfm.busy = true;
         if let Err(err) = rune::task::spawn("lastfm finish auth", move || {
             let outcome = scrobbler.finish_auth(&token).map(|session| {
-                let cfg = scrobbler.config();
-                let creds = LastFmCredentials {
-                    api_key: cfg.api_key.clone(),
-                    api_secret: cfg.api_secret.clone(),
-                    session_key: session.key,
-                    username: session.username.clone(),
-                };
+                let creds = LastFmCredentials::new(scrobbler.config(), session, built_in);
                 // Check epoch BEFORE persisting credentials so cancel / sign-out cannot
                 // be undone by an in-flight completion!
                 let save_err = if persist && epoch_guard.load(Ordering::Acquire) == seq {
@@ -289,7 +335,7 @@ impl Lyra {
                 } else {
                     None
                 };
-                (scrobbler, session.username, save_err)
+                (scrobbler, creds.username, save_err)
             });
             handle.update_if(move |s, _| s.apply_finish_auth(seq, outcome));
         }) {
@@ -338,7 +384,7 @@ impl Lyra {
                 }
             }
             Err(err) => {
-                self.lastfm.error = Some(friendly_error(&err));
+                self.lastfm.error = Some(friendly_error(&err, self.lastfm.using_built_in()));
             }
         }
         true
@@ -366,9 +412,12 @@ impl Lyra {
     /// Disconnects Last.fm, clearing the active session and removing saved credentials.
     pub fn lastfm_sign_out(&mut self) {
         self.lastfm.bump_auth_seq();
-        if let Some(scrobbler) = self.lastfm.scrobbler.take()
-            && let Err(err) = scrobbler.sign_out()
-        {
+        let cleared = match self.lastfm.scrobbler.take() {
+            Some(scrobbler) => scrobbler.sign_out(),
+            None if self.lastfm.status == LastFmStatus::Unavailable => Scrobbler::forget_queue(),
+            None => Ok(()),
+        };
+        if let Err(err) = cleared {
             log::warn!("couldn't delete the waiting scrobbles: {err}");
             self.show_error_toast(format!(
                 "Could not delete the plays waiting for Last.fm: {err}"
@@ -383,12 +432,19 @@ impl Lyra {
         self.lastfm.flushing = self.lastfm.active_flushes > 0;
         self.lastfm.flush_again = false;
         self.lastfm.error = None;
-        self.lastfm.queued_count = 0;
-        self.lastfm.session_invalid = false;
+        self.lastfm.refresh_from_scrobbler();
         self.lastfm.api_key_input = TextEdit::new("");
         self.lastfm.api_secret_input = SecretInput::empty().single_line();
         if !self.sync && !self.be.mock {
-            self.spawn("lastfm sign-out", |_| scrobble_store::clear(), |_, _| false);
+            self.lastfm.busy = true;
+            self.spawn(
+                "lastfm sign-out",
+                |_| scrobble_store::clear(),
+                |s, _| {
+                    s.lastfm.busy = false;
+                    true
+                },
+            );
         }
     }
 
@@ -490,7 +546,7 @@ impl Lyra {
     }
 }
 
-fn friendly_error(err: &ScrobbleError) -> String {
+fn friendly_error(err: &ScrobbleError, built_in: bool) -> String {
     match err {
         ScrobbleError::InvalidSession => {
             "Your Last.fm session expired. Please authorize again.".into()
@@ -501,14 +557,18 @@ fn friendly_error(err: &ScrobbleError) -> String {
         ScrobbleError::Network(_) => {
             "Couldn't reach Last.fm. Check your internet connection and try again.".into()
         }
-        ScrobbleError::Api { code: 14, .. } => {
+        ScrobbleError::Api { code: 14 } => {
             "Authorization hasn't been approved yet. Allow Lyra in your browser first, then click Complete Sign-In.".into()
         }
-        ScrobbleError::Api { code: 10, .. } => "Invalid Last.fm API key.".into(),
-        ScrobbleError::Api { code: 13, .. } => {
+        ScrobbleError::Api { code: 4 | 10 | 13 | 26 } if built_in => {
+            "Last.fm refused the built-in key. Try your own API key instead.".into()
+        }
+        ScrobbleError::Api { code: 26 } => "Last.fm suspended this API key.".into(),
+        ScrobbleError::Api { code: 10 } => "Invalid Last.fm API key.".into(),
+        ScrobbleError::Api { code: 13 } => {
             "Invalid Last.fm API secret. Check your shared secret and try again.".into()
         }
-        ScrobbleError::Api { code: 4, .. } => {
+        ScrobbleError::Api { code: 4 } => {
             "Last.fm authentication failed. Check your API key and secret.".into()
         }
         other => other.to_string(),
@@ -725,10 +785,98 @@ mod tests {
     }
 
     #[test]
+    fn lastfm_selects_only_complete_pairs_and_keeps_manual_setup_separate() {
+        for (key, secret) in [
+            (None, None),
+            (Some("key"), None),
+            (None, Some("secret")),
+            (Some("  "), Some("secret")),
+            (Some("key"), Some("\n")),
+        ] {
+            assert!(api_pair(key, secret).is_none());
+        }
+
+        let mut app = test_app();
+        app.lastfm.built_in = api_pair(Some(" app-key "), Some(" app-secret\n"));
+        app.lastfm.api_key_input = TextEdit::new(" user-key ");
+        let cfg = app.lastfm.selected_config().unwrap();
+        assert_eq!(cfg.api_key, "app-key");
+        assert_eq!(cfg.api_secret, "app-secret");
+        app.lastfm_switch_key();
+        assert!(app.lastfm.selected_config().is_none());
+        app.lastfm.api_secret_input = SecretInput::new(" user-secret ").single_line();
+        let cfg = app.lastfm.selected_config().unwrap();
+        assert_eq!(cfg.api_key, "user-key");
+        assert_eq!(cfg.api_secret, "user-secret");
+    }
+
+    #[test]
+    fn lastfm_build_settings_choose_the_default_without_filling_personal_fields() {
+        let state = LastFmState::new(true);
+        let configured = [
+            option_env!("LYRA_LASTFM_API_KEY"),
+            option_env!("LYRA_LASTFM_API_SECRET"),
+        ]
+        .iter()
+        .all(|value| value.is_some_and(|s| !s.trim().is_empty()));
+        assert_eq!(state.using_built_in(), configured);
+        assert!(state.api_key_input.text.is_empty());
+        assert!(state.api_secret_input.is_empty());
+    }
+
+    #[test]
+    fn lastfm_rejected_builtin_key_offers_manual_setup() {
+        let mut app = test_app();
+        app.lastfm.built_in = api_pair(Some("app-key"), Some("app-secret"));
+        app.apply_begin_auth(
+            app.lastfm.auth_seq,
+            Err(ScrobbleError::Api { code: 26 }),
+            None,
+        );
+        assert!(
+            app.lastfm
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("your own API key")
+        );
+        app.lastfm_switch_key();
+        assert!(app.lastfm.error.is_none());
+        assert!(app.lastfm.selected_config().is_none());
+    }
+
+    #[test]
+    fn lastfm_reauthorization_uses_the_connected_key_and_hides_pending_tokens() {
+        let mut app = test_app();
+        let dir = tempfile::tempdir().unwrap();
+        app.lastfm.built_in = api_pair(Some("another-key"), Some("another-secret"));
+        app.lastfm.personal = true;
+        app.lastfm.scrobbler = Some(test_scrobbler(&dir, Some("saved")));
+        app.lastfm.status = LastFmStatus::Connected { username: None };
+        app.lastfm_reauthorize();
+        let pending = app.lastfm.pending_scrobbler.as_ref().unwrap();
+        assert_eq!(pending.config().api_key, "test-key");
+        assert_eq!(pending.config().api_secret, "test-secret");
+        app.apply_begin_auth(
+            app.lastfm.auth_seq,
+            Ok((
+                "https://www.last.fm/api/auth/?api_key=test-key&token=dummy".into(),
+                "dummy".into(),
+            )),
+            None,
+        );
+        assert_eq!(format!("{:?}", app.lastfm.status), "AwaitingAuth");
+        app.lastfm_cancel_auth();
+        assert!(!app.lastfm.using_built_in());
+        assert!(app.lastfm.is_active());
+    }
+
+    #[test]
     fn auth_state_machine_validates_inputs_urls_and_transitions() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app();
 
+        app.lastfm.built_in = None;
         // Empty inputs produce an error instead of starting auth.
         app.lastfm_begin_auth();
         assert!(app.lastfm.error.is_some());

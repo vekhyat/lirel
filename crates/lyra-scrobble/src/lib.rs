@@ -1,6 +1,6 @@
 //! Optional Last.fm scrobbling for Lyra.
 //!
-//! Blocking [`ureq`] client for API 2.0 (no async runtime). The user supplies their own Last.fm
+//! Blocking [`ureq`] client for API 2.0 (no async runtime). The caller supplies a Last.fm
 //! API account via [`ScrobbleConfig`]. Auth is `auth.getToken`, a browser allow step, then
 //! `auth.getSession`. Plays are counted from status ticks and queued in
 //! `~/.local/state/lyra/scrobble-queue.json` until [`Scrobbler::flush`] submits them.
@@ -264,6 +264,14 @@ impl Scrobbler {
         self.inner.queue_file.forget()
     }
 
+    /// Disconnect a saved account when this build lacks its API key and cannot open a session.
+    pub fn forget_queue() -> std::io::Result<()> {
+        match std::fs::remove_file(default_queue_path()) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
     /// Returns the configured Last.fm API credentials (`Debug` redacts both fields).
     pub fn config(&self) -> &ScrobbleConfig {
         &self.inner.config
@@ -288,7 +296,7 @@ impl Scrobbler {
         let now = self.inner.clock.unix_secs();
         {
             let mut runtime = lock(&self.inner.runtime);
-            if runtime.session_invalid {
+            if runtime.session_invalid || runtime.permanent_error.is_some() {
                 return;
             }
             let same = runtime

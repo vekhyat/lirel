@@ -6,6 +6,11 @@ on:
       ref:
         required: true
         type: string
+    secrets:
+      release_lastfm_key:
+        required: false
+      release_lastfm_secret:
+        required: false
   # Exercise the full release profile when the packaging process changes.
   pull_request:
     paths:
@@ -35,6 +40,9 @@ jobs:
           [ -x "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ] || choco install innosetup --no-progress -y
       # Keep Cargo's release optimizations. The fast Windows PR build disables LTO.
       - run: scripts/package-windows.sh
+        env:
+          LYRA_LASTFM_API_KEY: ${{ github.event_name != 'pull_request' && secrets.release_lastfm_key || '' }}
+          LYRA_LASTFM_API_SECRET: ${{ github.event_name != 'pull_request' && secrets.release_lastfm_secret || '' }}
       - name: Install, launch and uninstall
         shell: pwsh
         run: scripts/smoke-windows.ps1
