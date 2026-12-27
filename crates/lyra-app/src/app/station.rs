@@ -1,10 +1,21 @@
 //! Radio stations, personal/seed station creation, and track-station refill.
 
+use std::time::Duration;
+
 use lyra_core::{Station, StationTracks};
+use rune::Tx;
 
 use super::{Load, Lyra, Page, PendingPlay};
 use crate::backend::Backend;
 use crate::station::{LIVE_NOTICE, StationSession};
+
+/// When to ask Apple again for a station's next songs, after it gave none.
+#[derive(Default)]
+pub(super) struct Retry {
+    station: u64,
+    failures: u32,
+    at: Option<f64>,
+}
 
 impl Lyra {
     pub fn station_loading(&self, id: &str) -> bool {
@@ -172,6 +183,8 @@ impl Lyra {
             tracks,
         );
         self.start_current(lyra_core::play::EndReason::SkipForward);
+        // The first page can be so short that no other song would ask for the next.
+        self.maybe_refill_station();
     }
 
     fn apply_station_refill(
@@ -191,6 +204,10 @@ impl Lyra {
             Ok(page) => page,
             Err(err) => {
                 log::warn!("station refill failed: {err}");
+                use lyra_core::Error::{NotFound, SessionExpired, Unauthorized};
+                if !matches!(err, NotFound | SessionExpired | Unauthorized) {
+                    self.retry_station_later(generation);
+                }
                 self.note_session_error(&err);
                 return true;
             }
@@ -202,10 +219,14 @@ impl Lyra {
         let waiting = self.status.state == lyra_core::PlayerState::Ended
             && (self.now.is_none() || self.ended_handled);
         if tracks.is_empty() {
-            if waiting {
+            // Apple may go on giving songs that this station has played or that can't play. Asks
+            // again also while a song plays, to have the next one in time.
+            if self.retry_station_later(generation) == 1 && waiting {
+                self.station_retry.at = None;
                 self.maybe_refill_station();
             }
         } else {
+            self.station_retry = Retry::default();
             self.want_arts(
                 tracks.iter().map(|t| t.artwork.as_ref()),
                 crate::art::SMALL,
@@ -220,6 +241,36 @@ impl Lyra {
             }
         }
         true
+    }
+
+    /// Waits longer after each failure in a row. How many there were.
+    fn retry_station_later(&mut self, station: u64) -> u32 {
+        if self.station_retry.station != station {
+            self.station_retry = Retry {
+                station,
+                ..Default::default()
+            };
+        }
+        let wait = 10.0 * f64::from(1 << self.station_retry.failures.min(5));
+        self.station_retry.failures += 1;
+        self.station_retry.at = Some(self.clock + wait);
+        self.station_retry.failures
+    }
+
+    /// Asks again for songs that a station failed to get, also once its last one has ended.
+    pub fn tick_station(&mut self, tx: &mut Tx) {
+        let Some(at) = self.station_retry.at else {
+            return;
+        };
+        let station = self.queue.station().map(|session| session.generation);
+        if station != Some(self.station_retry.station) || self.offline_mode {
+            self.station_retry.at = None;
+        } else if self.clock >= at {
+            self.station_retry.at = None;
+            self.maybe_refill_station();
+        } else {
+            tx.wake_after(Duration::from_secs_f64(at - self.clock));
+        }
     }
 
     pub(super) fn maybe_refill_station(&mut self) {
@@ -330,6 +381,35 @@ mod tests {
         app.sync = true;
         app.apply_station_refill(generation, Ok(page("ready")));
         assert_eq!(app.now.as_ref().unwrap().id, "ready");
+    }
+
+    #[test]
+    fn a_station_that_gives_nothing_new_is_asked_less_and_less() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.autoplay = false;
+        let page = StationTracks {
+            tracks: vec![lyra_core::Track {
+                id: "same".into(),
+                ..Default::default()
+            }],
+            has_more: true,
+        };
+        app.activate_station(Station::default(), page.clone());
+        app.sync = false;
+        app.finish_play(app.play_seq, 0, Err(lyra_core::Error::SongUnavailable));
+        let generation = app.queue.station().unwrap().generation;
+        app.apply_station_refill(generation, Ok(page.clone()));
+        assert!(
+            app.queue.station().unwrap().loading,
+            "asks once more at once"
+        );
+        app.apply_station_refill(generation, Ok(page));
+        assert!(!app.queue.station().unwrap().loading);
+        assert_eq!(app.station_retry.at, Some(app.clock + 20.0));
+        app.clock += 21.0;
+        app.tick_station(&mut Tx::default());
+        assert!(app.queue.station().unwrap().loading);
     }
 
     #[test]
@@ -550,6 +630,30 @@ mod tests {
         // Subsequent refill attempt succeeds cleanly.
         app.sync = true;
         app.maybe_refill_station();
+        assert!(app.queue.track_ids().len() > 8);
+    }
+
+    #[test]
+    fn a_station_asks_again_when_it_only_got_songs_it_has_played() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.play_station("ra.pop");
+        app.sync = false;
+        for _ in 0..6 {
+            app.next();
+        }
+        let session = app.queue.station().unwrap();
+        assert!(session.loading);
+        let generation = session.generation;
+        let mut played = app.be.catalog.station_tracks("ra.pop", 0).unwrap();
+        played.has_more = true;
+        assert!(app.apply_station_refill(generation, Ok(played)));
+
+        assert_eq!(app.status.state, lyra_core::PlayerState::Loading);
+        assert!(app.station_retry.at.is_some());
+        app.clock += 11.0;
+        app.sync = true;
+        app.tick_station(&mut Tx::default());
         assert!(app.queue.track_ids().len() > 8);
     }
 

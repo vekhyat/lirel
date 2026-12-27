@@ -2285,17 +2285,11 @@ fn playlist_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t:
                 },
                 w,
                 t,
-                move |s, start| s.play_playlist(&pid, start),
+                move |s, start| s.play_shown_playlist(&pid, start),
                 move |s| s.add_playlist_to_library(&pid_add),
             );
-            let sort = s.library_sort.playlist_tracks;
-            let desc = s.library_sort.playlist_tracks_desc;
-            let query = s.playlist_filter.text.as_str();
-            let filtered = !query.trim().is_empty();
-            let indices = s
-                .lib_view_cache
-                .borrow_mut()
-                .playlist_tracks(id, &p.tracks, sort, desc, query);
+            let filtered = !s.playlist_filter.text.trim().is_empty();
+            let indices = s.shown_playlist_tracks(id, &p.tracks);
             let tools = playlist_tools(s, indices.len(), p.tracks.len(), filtered, t);
             let foot = if filtered && indices.is_empty() {
                 None
@@ -3122,10 +3116,10 @@ mod tests {
         assert!(rt.find("playlist-filter-empty").is_none());
         assert!(rt.find("trk-a-0").is_some());
 
-        // Hero Play still works seamlessly
+        // Hero Play starts with the first song shown, not the playlist's own first one.
         rt.click("hero-play");
         rt.frame(0.05);
-        assert_eq!(rt.state.now.as_ref().map(|t| t.id.as_str()), Some("trk-z"));
+        assert_eq!(rt.state.now.as_ref().map(|t| t.id.as_str()), Some("trk-a"));
 
         // Return sort to Manual asc -> reorder re-enabled
         rt.click("playlist-sort-btn");
