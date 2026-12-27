@@ -88,6 +88,15 @@ impl Error {
         matches!(error, Some(Self::Status(401 | 403 | 410)))
     }
 
+    /// Whether a download that ends this way for one song would for the others too.
+    fn concerns_every_song(&self) -> bool {
+        match self {
+            Self::Stopped | Self::Status(401) => true,
+            Self::Io(e) => e.kind() == std::io::ErrorKind::StorageFull,
+            _ => false,
+        }
+    }
+
     /// A dropped or stalled connection, or a server hiccup: worth asking again.
     fn is_transient(&self) -> bool {
         matches!(self, Error::Http(_) | Error::Io(_))

@@ -44,6 +44,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - After one of your uploaded songs, the Apple Music songs that follow change quality with your connection again.
 - Turning Offline Mode off while Lyra is still starting works. Apple Music songs used to fail until you turned it on and off again.
 - Turning Offline Mode on stops a running download. It used to go on using the network.
+- A playlist download goes on when one song can't be downloaded, and the Downloaded page names the songs that are missing. Before, it stopped at that song every time.
+- Downloading an album, playlist or song again after choosing another quality replaces the files. "Download again" is in the "…" menu, and it also gets songs that were added to a playlist since.
+- Downloads marked "Available offline" also play when the connection is gone and Offline Mode is off.
+- Seeking in a song works after its download was removed.
+- If the key of a download no longer works in Offline Mode, Lyra says how to refresh it instead of showing a general error.
 - Trying an interrupted playlist download again no longer downloads finished songs a second time after the playlist was changed.
 - Messages about playback and downloads no longer begin with "engine:".
 - After you change the quality, Dolby Atmos or Spatial Audio while paused, the next song follows without a gap again, and crossfade and AutoMix work.

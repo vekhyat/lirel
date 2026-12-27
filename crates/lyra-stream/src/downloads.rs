@@ -28,7 +28,7 @@ use crate::{
     fmp4,
     hls::{self, CbcsMedia, Master},
     media::Source,
-    stream::{Selected, Track},
+    stream::{Selected, Track, Want},
 };
 
 const MEDIA: &str = "media.mp4";
@@ -41,6 +41,9 @@ const MAX_PLAIN_BYTES: u64 = 2 << 30;
 pub const OFFLINE_LEASE_TTL_SECS: u64 = 4 * 60 * 60;
 /// Maximum tolerated backward wall-clock skew when evaluating cached lease timestamps.
 const MAX_CLOCK_SKEW_SECS: u64 = 300;
+
+/// How many songs in a row may fail on the connection before a download gives up on the rest.
+const UNREACHABLE: u32 = 3;
 
 /// Offline playback readiness of a pinned track at a given timestamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +159,10 @@ fn default_requires_drm() -> bool {
 struct Receipt {
     song: Song,
     variant: Selected,
+    /// The renditions asked for, best first. The song may only have a later one, and asking for
+    /// the same again would find the same.
+    #[serde(default)]
+    wants: Vec<Want>,
     #[serde(default)]
     master: Option<Master>,
     #[serde(default)]
@@ -289,6 +296,17 @@ impl Store {
         self.root.join("songs").join(digest(id.as_bytes()))
     }
 
+    /// Where the song is now: beside its place if the program ended while replacing it.
+    fn saved_pack(&self, id: &str) -> PathBuf {
+        let pack = self.pack(id);
+        let old = replaced(&pack);
+        if !pack.exists() && old.is_dir() {
+            old
+        } else {
+            pack
+        }
+    }
+
     fn artwork_path(&self, art: &Artwork) -> PathBuf {
         self.root
             .join("artwork")
@@ -322,10 +340,17 @@ impl Store {
         if !self.contains(id) {
             return Ok(None);
         }
-        let track = load_pack(&self.pack(id)).map_err(|_| {
+        let track = load_pack(&self.saved_pack(id)).map_err(|_| {
             Error::Unavailable("This download is damaged. Remove it and download it again.".into())
         })?;
         Ok(Some(track))
+    }
+
+    /// Whether `track`, which [`Self::track`] gave for `id`, is still the file on disk. It may have
+    /// been removed or replaced in another quality since. Does not read the audio.
+    pub fn still_has(&self, id: &str, track: &Track) -> bool {
+        read_receipt(&self.saved_pack(id))
+            .is_ok_and(|receipt| track.is_library_file() || receipt.variant == track.variant)
     }
 
     /// Records or updates offline DRM lease metadata for `id` in `leases.json`.
@@ -436,7 +461,7 @@ impl Store {
             return entry.status_at(now_unix);
         }
         // Fallback for packs written before `leases.json` existed: inspect receipt metadata only.
-        match read_receipt(&self.pack(id)) {
+        match read_receipt(&self.saved_pack(id)) {
             Ok(receipt)
                 if !receipt.requires_drm || matches!(receipt.variant, Selected::File { .. }) =>
             {
@@ -448,7 +473,8 @@ impl Store {
 
     /// Publish each completed song into the collection. Retrying a collection reuses
     /// its completed packs and fetches only tracks that are still missing. `progress` returns
-    /// false to stop the download, which keeps the songs completed so far.
+    /// false to stop the download, which keeps the songs completed so far. Songs that fail are
+    /// left out; returns their titles.
     pub fn pin(
         &self,
         agent: &ureq::Agent,
@@ -456,22 +482,27 @@ impl Store {
         resolve: impl FnMut(&str) -> Result<(Track, Option<Master>)>,
         fetch_art: impl FnMut(&Artwork) -> Option<Vec<u8>>,
         progress: impl FnMut(Progress) -> bool,
-    ) -> Result<()> {
-        self.pin_with_lease(agent, collection, resolve, fetch_art, progress, |_| None)
+    ) -> Result<Vec<String>> {
+        self.pin_with_lease(agent, collection, &[], resolve, fetch_art, progress, |_| {
+            None
+        })
     }
 
-    /// Like [`Self::pin`], invoking `warm_lease` for each pinned FairPlay catalog track so
+    /// Like [`Self::pin`], replacing songs that were downloaded for other `wants` than those
+    /// `resolve` looks for, and invoking `warm_lease` for each pinned FairPlay catalog track so
     /// the caller can keep its keys while online and return when the oldest was made
     /// (`Some(unix_secs)`) to stamp in `leases.json`.
+    #[allow(clippy::too_many_arguments)]
     pub fn pin_with_lease(
         &self,
         agent: &ureq::Agent,
         collection: Collection,
+        wants: &[Want],
         mut resolve: impl FnMut(&str) -> Result<(Track, Option<Master>)>,
         mut fetch_art: impl FnMut(&Artwork) -> Option<Vec<u8>>,
         mut progress: impl FnMut(Progress) -> bool,
         mut warm_lease: impl FnMut(&Track) -> Option<u64>,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let _lock = self.lock_changes()?;
         let mut index = self.list()?;
         // An interrupted attempt leaves songs that no collection lists yet. Those wanted now stay.
@@ -511,7 +542,9 @@ impl Store {
         // Build the visible order from the original album or playlist, including repeats.
         pinned.tracks.clear();
         let mut skipped = 0usize;
-        let mut first_unavailable: Option<Error> = None;
+        let mut failed = Vec::new();
+        let mut first_error = None;
+        let mut unreachable = 0;
         for (done, song) in tracks.into_iter().enumerate() {
             if !progress(Progress {
                 done,
@@ -535,27 +568,19 @@ impl Store {
                 self.save_art(art, &mut fetch_art);
             }
             let target = self.pack(&song.id);
-            let pinned_track = match load_pack(&target) {
-                Ok(existing) => existing,
-                Err(_) => {
-                    let (mut track, master) = match resolve(&song.id) {
-                        Ok(resolved) => resolved,
-                        Err(e @ Error::SongUnavailable(_)) if is_collection => {
-                            log::warn!(
-                                "skipping unavailable song {} while downloading {:?} {}: {e}",
-                                song.id,
-                                pin.kind,
-                                pin.id
-                            );
-                            first_unavailable.get_or_insert(e);
-                            skipped += 1;
-                            pinned.expected = expected.saturating_sub(skipped);
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    };
+            let saved_at = self.saved_pack(&song.id);
+            let saved = load_pack(&saved_at).ok();
+            let fetched = match &saved {
+                Some(track) if track.is_library_file() || asked_for(&saved_at, wants) => {
+                    Ok(track.clone())
+                }
+                _ => resolve(&song.id).and_then(|(mut track, master)| {
+                    if let Some(saved) = saved.as_ref().filter(|s| s.format() == track.format()) {
+                        set_asked_for(&saved_at, wants)?;
+                        return Ok(saved.clone());
+                    }
                     fill_song_metadata(&mut track.song, &song);
-                    save_pack(agent, &target, track, master, |bytes, total| {
+                    save_pack(agent, &target, track, wants, master, |bytes, total| {
                         progress(Progress {
                             done,
                             songs: expected,
@@ -563,7 +588,36 @@ impl Store {
                             total,
                         })
                     })?;
-                    load_pack(&target)?
+                    // Keys kept until now may be for another rendition.
+                    self.record_lease_at(&song.id, true, None)?;
+                    load_pack(&target)
+                }),
+            };
+            let pinned_track = match fetched {
+                Ok(track) => {
+                    unreachable = 0;
+                    track
+                }
+                Err(e) if !is_collection || e.concerns_every_song() => return Err(e),
+                Err(e) => {
+                    log::warn!("no {} for {:?} {}: {e}", song.id, pin.kind, pin.id);
+                    let unavailable = matches!(e, Error::SongUnavailable(_));
+                    unreachable = if e.is_transient() { unreachable + 1 } else { 0 };
+                    if unreachable == UNREACHABLE {
+                        return Err(e);
+                    }
+                    failed.push(song.title.clone());
+                    first_error.get_or_insert(e);
+                    let Some(saved) = saved else {
+                        if unavailable {
+                            // Trying again cannot help: the collection is complete without it.
+                            skipped += 1;
+                            pinned.expected = expected.saturating_sub(skipped);
+                        }
+                        continue;
+                    };
+                    // It stays as it is.
+                    saved
                 }
             };
             let requires_drm = !pinned_track.is_library_file();
@@ -625,12 +679,11 @@ impl Store {
             self.write_index(&index)?;
         }
         if pinned.tracks.is_empty() {
-            return Err(first_unavailable.unwrap_or_else(|| {
+            return Err(first_error.unwrap_or_else(|| {
                 Error::Unavailable("There are no downloadable songs here.".into())
             }));
         }
-        if skipped > 0 {
-            pinned.expected = pinned.tracks.len();
+        if skipped > 0 || !failed.is_empty() {
             if let Some(existing) = index.iter_mut().find(|c| c.pin == pin) {
                 existing.clone_from(&pinned);
             } else {
@@ -644,7 +697,7 @@ impl Store {
             ..Progress::default()
         });
         self.prune_store(&index);
-        Ok(())
+        Ok(failed)
     }
 
     pub fn remove(&self, pin: &Pin) -> Result<()> {
@@ -677,7 +730,7 @@ impl Store {
                 artwork.insert(self.artwork_path(art));
             }
             for track in &c.tracks {
-                songs.insert(self.pack(&track.id));
+                songs.insert(self.saved_pack(&track.id));
                 song_ids.insert(track.id.clone());
                 if let Some(art) = &track.artwork {
                     artwork.insert(self.artwork_path(art));
@@ -733,6 +786,7 @@ fn save_pack(
     agent: &ureq::Agent,
     target: &Path,
     track: Track,
+    wants: &[Want],
     master: Option<Master>,
     progress: impl FnMut(u64, u64) -> bool,
 ) -> Result<()> {
@@ -742,7 +796,7 @@ fn save_pack(
         let master = master.ok_or_else(|| {
             Error::Unavailable("Missing master playlist for catalog download.".into())
         })?;
-        save_stream_pack(agent, target, track, master, progress)
+        save_stream_pack(agent, target, track, wants, master, progress)
     }
 }
 
@@ -859,6 +913,7 @@ fn save_plain_pack(
         variant: Selected::File {
             url: sanitized_url(url),
         },
+        wants: Vec::new(),
         master: None,
         media: None,
         filename: Some(PLAIN_MEDIA.to_owned()),
@@ -869,11 +924,31 @@ fn save_plain_pack(
     atomic_write(&staging.path().join("song.json"), |file| {
         write_json(file, &receipt)
     })?;
-    if target.is_dir() {
-        fs::remove_dir_all(target)?;
-    }
-    fs::rename(staging.path(), target)?;
+    replace_pack(staging.path(), target)?;
     crate::folder::sync(dir)?;
+    Ok(())
+}
+
+/// Where a pack waits while another takes its place.
+fn replaced(pack: &Path) -> PathBuf {
+    pack.with_extension("old")
+}
+
+/// Puts a finished pack in the place of the one there, which stays if that fails.
+fn replace_pack(staged: &Path, target: &Path) -> io::Result<()> {
+    let old = replaced(target);
+    if target.is_dir() {
+        if old.exists() {
+            fs::remove_dir_all(&old)?;
+        }
+        fs::rename(target, &old)?;
+    }
+    if let Err(e) = fs::rename(staged, target) {
+        let _ = fs::rename(&old, target);
+        return Err(e);
+    }
+    // One that a player still reads can stay behind: the next download clears it away.
+    let _ = fs::remove_dir_all(&old);
     Ok(())
 }
 
@@ -881,6 +956,7 @@ fn save_stream_pack(
     agent: &ureq::Agent,
     target: &Path,
     track: Track,
+    wants: &[Want],
     mut master: Master,
     mut progress: impl FnMut(u64, u64) -> bool,
 ) -> Result<()> {
@@ -978,6 +1054,7 @@ fn save_stream_pack(
     let receipt = Receipt {
         song,
         variant,
+        wants: wants.to_vec(),
         master: Some(master),
         media: Some(media),
         filename: Some(MEDIA.to_owned()),
@@ -988,10 +1065,7 @@ fn save_stream_pack(
     atomic_write(&staging.path().join("song.json"), |file| {
         write_json(file, &receipt)
     })?;
-    if target.is_dir() {
-        fs::remove_dir_all(target)?;
-    }
-    fs::rename(staging.path(), target)?;
+    replace_pack(staging.path(), target)?;
     crate::folder::sync(dir)?;
     Ok(())
 }
@@ -1008,6 +1082,18 @@ fn sanitized_url(url: &str) -> String {
 
 fn read_receipt(path: &Path) -> Result<Receipt> {
     read_json(File::open(path.join("song.json"))?)
+}
+
+/// Whether the song saved in `pack` was downloaded for `wants`.
+fn asked_for(pack: &Path, wants: &[Want]) -> bool {
+    read_receipt(pack).is_ok_and(|receipt| receipt.wants == wants)
+}
+
+fn set_asked_for(pack: &Path, wants: &[Want]) -> Result<()> {
+    let mut receipt = read_receipt(pack)?;
+    receipt.wants = wants.to_vec();
+    atomic_write(&pack.join("song.json"), |file| write_json(file, &receipt))?;
+    Ok(())
 }
 
 fn verify_file_checksum(mut file: File, expected_len: u64, expected_hex: &str) -> Result<()> {
@@ -1124,6 +1210,7 @@ mod tests {
                 url: "https://example.com/media.m3u8".into(),
                 bitrate_kbps: 256,
             }),
+            wants: Vec::new(),
             master: Some(Master {
                 variants: Vec::new(),
             }),
@@ -1208,7 +1295,7 @@ mod tests {
         let result = store.pin(
             &crate::agent(),
             album,
-            |_| Err(Error::Unavailable("fixture stopped".into())),
+            |_| Err(Error::Status(401)),
             |_| None,
             |_| true,
         );
@@ -1247,7 +1334,147 @@ mod tests {
             |_| true,
         );
         assert!(result.is_err());
-        assert_eq!(asked, ["43"]);
+        assert_eq!(asked, ["43", "7", "8"]);
+    }
+
+    #[test]
+    fn a_song_that_fails_is_left_out_and_named() {
+        let (_dir, store, song) = fixture();
+        let track = |id: &str| lyra_core::Track {
+            id: id.into(),
+            title: format!("Song {id}"),
+            ..song.clone()
+        };
+        let pin = |ids: &[&str], error: fn() -> Error| {
+            let mut asked = 0;
+            let songs = ids.iter().map(|id| track(id)).collect();
+            let result = store.pin(
+                &crate::agent(),
+                collection(Kind::Playlist, "p.1", songs),
+                |_| {
+                    asked += 1;
+                    Err(error())
+                },
+                |_| None,
+                |_| true,
+            );
+            (result, asked)
+        };
+        let no_stream = || Error::Unavailable("no stream for this song".into());
+        let offline = || Error::Http("offline".into());
+
+        let (result, _) = pin(&["1", "42", "2"], no_stream);
+        assert_eq!(result.unwrap(), ["Song 1", "Song 2"]);
+        let saved = store.list().unwrap();
+        assert_eq!(saved[0].tracks[0].id, "42");
+        assert!(!saved[0].complete(), "trying again may help");
+        // A short outage costs a song, not the rest of the playlist.
+        let (result, _) = pin(&["1", "2", "42"], offline);
+        assert_eq!(result.unwrap().len(), 2);
+
+        // What stops every song stops the download.
+        let (result, asked) = pin(&["42", "1", "2", "3", "4", "5"], offline);
+        assert!(matches!(result, Err(Error::Http(_))) && asked == 3);
+        let (result, asked) = pin(&["42", "1", "2"], || Error::Status(401));
+        assert!(matches!(result, Err(Error::Status(401))) && asked == 1);
+        let full = || io::Error::from(io::ErrorKind::StorageFull).into();
+        let (result, asked) = pin(&["42", "1", "2"], full);
+        assert!(result.is_err() && asked == 1);
+    }
+
+    #[test]
+    fn asking_for_another_quality_replaces_a_song_that_has_it() {
+        const LOSSLESS: &[Want] = &[Want::Alac { hi_res: true }, Want::Aac];
+        let (_dir, store, song) = fixture();
+        let pin = |playlist: bool, wants: &[Want], answer: &dyn Fn() -> Result<Track>| {
+            let (kind, id) = match playlist {
+                true => (Kind::Playlist, "p.1"),
+                false => (Kind::Song, "42"),
+            };
+            let mut asked = 0;
+            let result = store.pin_with_lease(
+                &crate::agent(),
+                collection(kind, id, vec![song.clone()]),
+                wants,
+                |_| {
+                    asked += 1;
+                    answer().map(|track| (track, None))
+                },
+                |_| None,
+                |_| true,
+                |_| Some(now_unix_secs()),
+            );
+            (result, asked)
+        };
+        let saved = || load_pack(&store.pack("42")).unwrap();
+        let same = || Ok(saved());
+        // Downloaded by an older Lyra, which did not write down what was asked for.
+        assert_eq!(pin(false, &[Want::Aac], &same).1, 1);
+        assert_eq!(pin(false, &[Want::Aac], &same).1, 0);
+
+        // The song only exists as AAC. That is found out once.
+        assert_eq!(pin(true, LOSSLESS, &same).1, 1);
+        assert_eq!(pin(true, LOSSLESS, &same).1, 0);
+
+        // A failure keeps what is there, and the next download tries again.
+        let (result, asked) = pin(true, &[Want::Atmos], &|| {
+            Err(Error::Unavailable("no stream".into()))
+        });
+        assert_eq!((result.unwrap().len(), asked), (1, 1));
+        assert_eq!(store.list().unwrap()[1].tracks.len(), 1);
+        assert_eq!(saved().codec(), Some(crate::stream::Codec::Aac));
+
+        let dir = tempfile::tempdir().unwrap();
+        let better = dir.path().join("better");
+        fs::write(&better, b"a better rendition").unwrap();
+        let better: String = Url::from_file_path(better).unwrap().into();
+        let (result, asked) = pin(true, &[Want::Atmos], &|| {
+            Ok(Track {
+                variant: Selected::File {
+                    url: better.clone(),
+                },
+                media: None,
+                ..saved()
+            })
+        });
+        assert_eq!((result.unwrap().len(), asked), (0, 1));
+        let path = saved().local_file_path().unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"a better rendition");
+    }
+
+    #[test]
+    fn a_pack_that_cannot_be_replaced_stays() {
+        let (dir, store, _song) = fixture();
+        let pack = store.pack("42");
+        assert!(replace_pack(&dir.path().join("missing"), &pack).is_err());
+        assert!(load_pack(&pack).is_ok());
+
+        let staged = dir.path().join("staged");
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("new"), b"new").unwrap();
+        replace_pack(&staged, &pack).unwrap();
+        assert!(pack.join("new").is_file() && !pack.join(MEDIA).exists());
+        assert!(!replaced(&pack).exists());
+    }
+
+    #[test]
+    fn a_download_survives_a_replacement_that_was_cut_off() {
+        let (dir, store, song) = fixture();
+        store
+            .write_index(&[collection(Kind::Song, "42", vec![song])])
+            .unwrap();
+        let pack = store.pack("42");
+        fs::rename(&pack, replaced(&pack)).unwrap();
+        assert!(store.track("42").unwrap().is_some());
+
+        store.prune_store(&store.list().unwrap());
+        assert!(store.track("42").unwrap().is_some(), "cleaning up keeps it");
+
+        let staged = dir.path().join("staged");
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("new"), b"new").unwrap();
+        replace_pack(&staged, &pack).unwrap();
+        assert!(pack.join("new").is_file() && !replaced(&pack).exists());
     }
 
     #[test]
@@ -1452,6 +1679,7 @@ mod tests {
             .pin_with_lease(
                 &crate::agent(),
                 mixed,
+                &[],
                 |id| {
                     assert_eq!(id, "i.Plain1");
                     Ok((
