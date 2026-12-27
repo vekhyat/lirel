@@ -28,6 +28,7 @@ mod duplicates;
 mod icons;
 mod keep_awake;
 mod keys;
+mod motion;
 mod notify;
 mod play_stats;
 mod progress;
@@ -245,6 +246,7 @@ fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {
     changed |= s.drain_art();
     changed |= s.tick(t, tx);
     changed |= s.tick_downloads(tx);
+    changed |= s.films.tick(tx);
     changed |= s.tick_updates(tx);
     s.tick_station(tx);
     if let Some(url) = s.open_link.take() {
@@ -258,6 +260,7 @@ fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {
 
 fn on_focus(s: &mut Lyra, focused: bool, _tx: &mut Tx) {
     s.window_focused = focused;
+    s.films.focus(focused);
 }
 
 fn on_placement(s: &mut Lyra, p: WindowPlacement, tx: &mut Tx) -> bool {

@@ -155,6 +155,18 @@ To set the right sample rate for your DAC, follow the lossless audio guide for
 - **Linux window frame (Beta).** Put the window buttons inside Lyra's top bar on
   KDE Plasma and other supported desktops.
 
+#### Animated covers
+
+Animated covers are off by default. Choose a resolution in **Settings → Appearance**
+to enable them on supported albums. Offline Mode plays cached loops only. Reduce
+motion or disabling the media cache keeps covers still. Use **Clear cache** to
+remove loops along with cached audio.
+
+Windows uses Media Foundation. Linux needs GStreamer with MP4 and H.264 support
+(`gstreamer1.0-plugins-base`, `gstreamer1.0-plugins-good` and `gstreamer1.0-libav`
+on Ubuntu, or `gst-plugins-base`, `gst-plugins-good` and `gst-libav` on Arch).
+Restart Lyra after installing codecs.
+
 ### Library, playlists and discovery
 
 <table>

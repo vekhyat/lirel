@@ -139,6 +139,8 @@ pub struct Saved {
     pub spatial_audio: SpatialMode,
     pub sidebar_open: bool,
     pub media_cache_gib: u32,
+    /// Maximum side length in pixels. Zero keeps still covers.
+    pub animated_artwork_px: u32,
     /// Play exclusively from pinned downloads, skip network requests, and preserve FairPlay keys.
     pub offline_mode: bool,
     pub reduce_motion: bool,
@@ -226,6 +228,7 @@ impl Default for Saved {
             spatial_audio: SpatialMode::Auto,
             sidebar_open: true,
             media_cache_gib: 2,
+            animated_artwork_px: 0,
             offline_mode: false,
             reduce_motion: false,
             limit_ambient_fps: false,
@@ -300,6 +303,7 @@ impl Lyra {
             spatial_audio: self.spatial_audio,
             sidebar_open: self.sidebar_open,
             media_cache_gib: self.media_cache_gib,
+            animated_artwork_px: self.animated_artwork_px,
             offline_mode: self.offline_mode,
             reduce_motion: self.reduce_motion,
             limit_ambient_fps: self.limit_ambient_fps,
@@ -428,6 +432,10 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         spatial_audio: field!(spatial_audio),
         sidebar_open: field!(sidebar_open),
         media_cache_gib: field!(media_cache_gib).min(10),
+        animated_artwork_px: match field!(animated_artwork_px) {
+            px @ (486 | 768 | 1080) => px,
+            _ => 0,
+        },
         offline_mode: field!(offline_mode),
         reduce_motion: field!(reduce_motion),
         limit_ambient_fps: field!(limit_ambient_fps),
@@ -545,6 +553,24 @@ mod tests {
             ..Saved::default()
         };
         assert!(saved_from_value(&serde_json::to_value(saved).unwrap()).discord_presence);
+    }
+
+    #[test]
+    fn animated_artwork_requires_an_explicit_supported_size() {
+        for raw in [
+            r#"{}"#,
+            r#"{"motion_cover":1080}"#,
+            r#"{"animated_artwork_px":9000}"#,
+        ] {
+            assert_eq!(
+                saved_from_value(&serde_json::from_str(raw).unwrap()).animated_artwork_px,
+                0
+            );
+        }
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Saved::default());
+        app.animated_artwork_px = 768;
+        let value = serde_json::to_value(app.snapshot_saved()).unwrap();
+        assert_eq!(saved_from_value(&value).animated_artwork_px, 768);
     }
 
     #[test]

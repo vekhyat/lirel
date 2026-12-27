@@ -1070,6 +1070,30 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         t,
         |s, logo, _| s.sidebar_logo = logo,
     );
+    let films = segmented_choice(
+        "animated-artwork-resolution",
+        s.animated_artwork_px,
+        [(0, "Off"), (486, "486p"), (768, "768p"), (1080, "1080p")],
+        264.0,
+        t,
+        |s, px, _| {
+            s.animated_artwork_px = px;
+            s.films.reset();
+        },
+    );
+    let hint = if s.films.decoder_missing() {
+        if cfg!(target_os = "linux") {
+            "Animated covers need GStreamer with an H.264 decoder. Install the base, good and libav plugins and restart Lyra."
+        } else {
+            "Animated covers need H.264 video support. Check your system media components and restart Lyra."
+        }
+    } else if s.media_cache_gib == 0 {
+        "Turn on the media cache to use animated covers."
+    } else if t.reduced_motion {
+        "Reduce motion keeps covers still."
+    } else {
+        "Some albums have silent loops in Now Playing and on the album page. Higher resolutions use more data. Clear them with the media cache."
+    };
     let mut sections = vec![theme_palette_section(s, t)];
     if let Some(mode_row) = theme_row {
         sections.push(mode_row);
@@ -1078,6 +1102,11 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         accent_color_section(s, t),
         playbar_row,
         setting_row("Sidebar logo", logos, t),
+        col()
+            .w_full()
+            .gap(4.0)
+            .child(setting_row("Animated covers", films, t))
+            .child(kit::label_wrap(hint, theme::SMALL, t.text3)),
         toggle_row(
             "rm-switch",
             "Reduce motion",
@@ -1086,6 +1115,7 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
             t,
             |s| {
                 s.reduce_motion = !s.reduce_motion;
+                s.films.reset();
                 s.save_soon();
             },
         ),

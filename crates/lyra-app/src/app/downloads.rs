@@ -158,6 +158,7 @@ impl Lyra {
         self.offline_mode = !self.offline_mode;
         let offline = self.offline_mode;
         self.art_loader.set_offline_mode(offline);
+        self.films.reset();
         #[cfg(feature = "real")]
         if let Some(native) = &self.be.native {
             native.set_offline_mode(offline);
@@ -485,12 +486,14 @@ impl Lyra {
             return;
         }
         self.media_cache_gib = gib;
+        self.films.reset();
         self.save_soon();
         self.update_cache(CacheAction::Limit(gib));
     }
 
     pub fn clear_media_cache(&mut self) {
         if !self.downloads.cache_busy {
+            self.films.reset();
             self.update_cache(CacheAction::Clear);
         }
     }
