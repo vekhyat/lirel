@@ -52,7 +52,7 @@ pub struct Standalone {
     catalog: Arc<dyn Catalog>,
     playback: Option<Arc<dyn Playback>>,
     #[cfg(feature = "real")]
-    creds: Credentials,
+    apple: Option<lyra_apple::AppleMusic>,
     mock: bool,
     defaults: AudioDefaults,
     native_started: bool,
@@ -65,7 +65,7 @@ impl Standalone {
             catalog: Arc::new(lyra_core::mock::MockCatalog::default()),
             playback: Some(Arc::new(lyra_core::mock::MockPlayback::default())),
             #[cfg(feature = "real")]
-            creds: Credentials::default(),
+            apple: None,
             mock: true,
             defaults: AudioDefaults::default(),
             native_started: false,
@@ -78,11 +78,11 @@ impl Standalone {
     #[cfg(feature = "real")]
     pub fn new_real() -> Self {
         let creds = creds::load_credentials().unwrap_or_default();
-        let apple = lyra_apple::AppleMusic::new(creds.clone());
+        let apple = lyra_apple::AppleMusic::new(creds);
         Self {
-            catalog: Arc::new(apple),
+            catalog: Arc::new(apple.clone()),
+            apple: Some(apple),
             playback: None,
-            creds,
             mock: false,
             defaults: creds::load_audio_defaults(),
             native_started: false,
@@ -126,14 +126,19 @@ impl Standalone {
         {
             let native = Arc::new(lyra_player::NativePlayback::new());
             self.native_started = true;
-            if self.creds.signed_in() {
-                if let Err(e) = native.set_credentials(&self.creds) {
-                    log::warn!("failed to apply credentials to playback: {e}");
-                }
-            } else if let Ok(dev) = lyra_apple::AppleMusic::fetch_developer_token() {
-                let mut creds = self.creds.clone();
+            let mut creds = Credentials::default();
+            if let Some(apple) = &self.apple {
+                let player = native.clone();
+                apple.on_token_renewed(move |token| player.renew_developer_token(token));
+                creds = apple.credentials();
+            }
+            if !creds.signed_in()
+                && let Ok(dev) = lyra_apple::AppleMusic::fetch_developer_token()
+            {
                 creds.developer_token = dev;
-                let _ = native.set_credentials(&creds);
+            }
+            if let Err(e) = native.set_credentials(&creds) {
+                log::warn!("failed to apply credentials to playback: {e}");
             }
             let pb: Arc<dyn Playback> = native;
             self.playback = Some(Arc::clone(&pb));

@@ -24,6 +24,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - When you switch quickly between audio outputs, the last one you choose is used. A slow one that failed could stop the music.
 - Searching your library finds titles made of symbols, like "÷".
 - Song info for your uploads opens without asking Apple for a song it doesn't have.
+- You stay signed in when the web token that Lyra gets from Apple runs out, which happens every 70 days. Lyra gets the next one by itself. It used to end your library session and stop Apple Music songs until you signed in again.
+- When Apple does end your library session, Lyra always says so, and Apple Music songs keep playing.
+- Signing in again always renews the library session too. It used to keep the old one, also for another Apple Account.
 - Your library stays on screen while Lyra loads it again after you add something. It used to go empty, which took long in a large library. A new album's artist appears in Artists right away.
 - Songs you play in Offline Mode reach your Apple Music history when you go online. Turning Offline Mode on used to delete the plays that were still waiting.
 - Home shows Recently Played once when Lyra isn't in English.
