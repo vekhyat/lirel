@@ -640,6 +640,10 @@ impl Lyra {
             self.search_now(false);
         }
         if let Some(id) = self.now.as_ref().map(|track| track.id.clone()) {
+            // A song without lyrics may have got some.
+            if self.current_lyrics().is_none() {
+                self.lyrics.remove(&id);
+            }
             self.load_lyrics(&id);
         }
         self.show_info_toast("Refreshing");
@@ -1724,6 +1728,9 @@ impl Lyra {
         if let Some(id) = self.now.as_ref().map(|t| t.id.clone())
             && matches!(self.lyrics.get(&id), Some(Load::Failed(_)))
         {
+            if self.offline_mode {
+                self.show_info_toast("Turn off Offline Mode to load the lyrics.");
+            }
             self.load_lyrics(&id);
         }
     }
@@ -1959,6 +1966,16 @@ mod tests {
             app.deferred_spawns.remove(0)(&mut app);
         }
         assert!(app.albums["album-0"].ready().is_some());
+    }
+
+    #[test]
+    fn refresh_asks_again_for_lyrics_that_a_song_did_not_have() {
+        let mut app = player();
+        app.now = Some(song("a", 180_000));
+        app.lyrics
+            .insert("a".into(), Load::Ready(Lyrics::default()));
+        app.refresh();
+        assert!(app.current_lyrics().is_some());
     }
 
     #[test]
