@@ -7,20 +7,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-28
+
 ### Added
 - Optional animated album covers in Now Playing and on album pages, adapted from AP12314’s work in #90. Enable them in Appearance. They share the media cache and respect Reduce motion.
 - On Linux, Settings → Appearance can limit animations to 60 fps when you leave Lyra alone. This can save power on high-refresh displays. The limit is off by default and takes effect after you restart Lyra.
-
-### Changed
-- Builds configured with a Last.fm API key offer a choice between that key and your own. Existing connections keep their original key.
-- In a wide window, the cover fills the left half of full-screen Now Playing and fades into the light behind the lyrics or the queue. The song and its controls are on a glass card on the cover. (Design by AP12314, #90)
-- The lyrics in full screen grow with the window. Lines that need several rows break into rows of about the same length, in the side panel too.
-- With the lyrics and the queue closed, the cover in full screen grows with the window.
-- The MiniPlayer always shows the song and its controls, now with shuffle, repeat, Favourite and the player menu. The cover fades out behind them. Lyrics and the queue fill the window over the cover's colours. (Design by AP12314, #90)
-
-## [0.7.3] - 2026-12-27
-
-### Added
 - Lyrics in another script show how they are pronounced, with the original under each line, for songs where Apple Music has this. A switch in the lyrics options turns it off. Another one shows Apple's translation.
 - Three dots count down a long intro, as in Apple Music. They used to appear only between two lines.
 - When only part of a long playlist reaches Apple Music, "Add the Rest" adds the songs that aren't in it. The button is in the message and in the playlist's "…" menu until you close Lyra. It can take half a minute, because Apple Music shows new songs with a delay and Lyra checks what arrived first.
@@ -30,6 +21,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Stop a running download with the Stop button on the Downloaded page or from the menu of what you are downloading. The songs it has finished stay.
 
 ### Changed
+- In a wide window, the cover fills the left half of full-screen Now Playing and fades into the light behind the lyrics or the queue. The song and its controls are on a glass card on the cover. (Design by AP12314, #90)
+- The lyrics in full screen grow with the window. Lines that need several rows break into rows of about the same length, in the side panel too.
+- With the lyrics and the queue closed, the cover in full screen grows with the window.
+- The MiniPlayer always shows the song and its controls, now with shuffle, repeat, Favourite and the player menu. The cover fades out behind them. Lyrics and the queue fill the window over the cover's colours. (Design by AP12314, #90)
 - Backing vocals are on a smaller line of their own and light up while the lead goes on.
 - Plays wait for Last.fm for two weeks, which is how long Last.fm accepts them, however many there are.
 - The crossfade setting says that songs with different sample rates follow each other without a blend.
