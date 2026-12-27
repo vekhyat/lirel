@@ -9,6 +9,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 - When only part of a long playlist reaches Apple Music, "Add the Rest" adds the songs that aren't in it. The button is in the message and in the playlist's "…" menu until you close Lyra. It can take half a minute, because Apple Music shows new songs with a delay and Lyra checks what arrived first.
+- Covers of albums, playlists, songs and artists have a menu with Play Next, Add to Playlist, Download and more. Right-click the cover, or use its "…" button.
+- Albums with several discs show where each disc begins.
 - Press Ctrl+R to load the open page, Home and your library again, for example after adding a song on your phone.
 - Stop a running download with the Stop button on the Downloaded page or from the menu of what you are downloading. The songs it has finished stay.
 
@@ -20,7 +22,20 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Lyra no longer drops the listening history waiting for Apple Music when it can't read its file.
 - Signing out of Last.fm and turning off listening history delete the waiting plays even if Lyra couldn't read their file. If Last.fm plays can't be deleted, Lyra says so.
 - Lyra says so when it can't save which duplicates you hid.
+- Pin Playlist is in the menu of playlists you haven't opened yet.
+- The queue shows 50 songs and says how many more there are.
+- Pages that can't load show the real reason. "Check your connection" is only there when the connection is the problem.
+- Shuffle and repeat are off while a station plays, because they do nothing there.
+- With the Apple Music playbar style, the "…" menu is there when nothing plays.
 - Turning shuffle off while a Play Next song plays goes on with the album. The rest of it used to be gone. Waiting Play Next songs also stay next when you turn shuffle on or off.
+- In the terminal player, picking a song in the queue plays the song you see and keeps the rest of the window's queue. It used to cut the queue to about 50 songs.
+- The terminal player goes on with the next song when Apple refuses one, and shows why. It used to stop there, or try the same song again.
+- The terminal player no longer stops responding when a newly chosen album or playlist can't start.
+- Without the window, the terminal player follows your sound settings: output device, equalizer, Sound Check, transitions and Sing-Along.
+- Searching in the terminal player finds artists, and R in an open album or playlist loads that one again.
+- Chinese, Japanese and Korean titles no longer break the lines of the terminal player, and song lengths fit in narrow terminals.
+- On Windows, `lyra-cli` uses your sign-in from the window, and `lyra-cli play` plays instead of ending with an error.
+- The AppImage starts the terminal player with commands such as `tui` or `search`.
 - Play and Shuffle on a playlist follow the sorting and filter you see.
 - When an album or playlist can't be loaded, its Play button says why. It used to do nothing.
 - Clicking a music video opens it in your browser and leaves your music playing. It used to stop the music with "This song is unavailable". Music videos in a playlist are skipped.
@@ -50,14 +65,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - If the key of a download no longer works in Offline Mode, Lyra says how to refresh it instead of showing a general error.
 - Trying an interrupted playlist download again no longer downloads finished songs a second time after the playlist was changed.
 - Messages about playback and downloads no longer begin with "engine:".
-- In the terminal player, picking a song in the queue plays the song you see and keeps the rest of the window's queue. It used to cut the queue to about 50 songs.
-- The terminal player goes on with the next song when Apple refuses one, and shows why. It used to stop there, or try the same song again.
-- The terminal player no longer stops responding when a newly chosen album or playlist can't start.
-- Without the window, the terminal player follows your sound settings: output device, equalizer, Sound Check, transitions and Sing-Along.
-- Searching in the terminal player finds artists, and R in an open album or playlist loads that one again.
-- Chinese, Japanese and Korean titles no longer break the lines of the terminal player, and song lengths fit in narrow terminals.
-- On Windows, `lyra-cli` uses your sign-in from the window, and `lyra-cli play` plays instead of ending with an error.
-- The AppImage starts the terminal player with commands such as `tui` or `search`.
+- Searching Your Library says when a part of it couldn't be loaded, with a button to try again. It used to say there were no matches.
+- Space presses the focused button in a dialog. It used to pause the music behind it.
+- Uninstalling on Linux leaves programs alone that only share Lyra's command names, and installing no longer replaces them.
 - A song goes on when the network is away for a while, as long as enough of it has arrived. Before, a few seconds without a network could stop it a minute later.
 - Lyra can change the quality again after a long pause, when the address of the song has expired.
 - If the Apple Music session can't start, for example because another Lyra is using it, Lyra tries again when you play a song and tells you the reason. Before, it asked you to sign in until you restarted it.
