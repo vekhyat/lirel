@@ -260,9 +260,7 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
         );
         let fed = fed?;
         if matches!(fed, Fed::End) {
-            result?;
-            controls.wait_until_heard();
-            return Ok(());
+            return result;
         }
         target = still_connected(output.clone());
         match fed {
@@ -3054,18 +3052,15 @@ mod tests {
     }
 
     #[test]
-    fn the_song_ends_when_its_end_is_heard() {
+    fn the_last_song_is_active_once_the_output_ends() {
         let controls = one_second_on_bluetooth();
         push_song(&controls, None);
         // Shorter than what is on its way.
         hand_over(&controls, 100);
         assert_eq!(controls.active_track_id(), None);
-        let start = Instant::now();
-        controls.wait_until_heard();
-        assert!(start.elapsed() >= Duration::from_millis(250));
+        controls.finish(&Ok(()));
         assert_eq!(controls.transition_seq(), 1);
         assert_eq!(controls.active_track_id().as_deref(), Some("b"));
-        assert_eq!(controls.played(), Duration::from_millis(100));
     }
 
     #[test]

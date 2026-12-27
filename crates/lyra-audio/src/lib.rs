@@ -677,18 +677,6 @@ impl Controls {
         frames.saturating_sub((pending.as_nanos() * rate / 1_000_000_000) as u64)
     }
 
-    /// Waits for the end of the song to come out, with the changes that are still ahead of it.
-    pub(crate) fn wait_until_heard(&self) {
-        while !self.stopped.load(Ordering::Acquire) {
-            self.transition_seq();
-            let (_, pending) = self.in_flight.snapshot();
-            if pending.is_zero() {
-                return;
-            }
-            thread::park_timeout(pending.min(Duration::from_millis(20)));
-        }
-    }
-
     /// Advances active track metadata when the frames heard cross any
     /// queued [`TrackBoundary`]. Returns true if at least one transition occurred.
     pub(crate) fn advance_boundaries(&self, frames: u64) -> bool {
@@ -1136,6 +1124,8 @@ impl Controls {
     }
 
     fn finish(&self, result: &Result<()>) {
+        // The next song opens now, whatever is still on its way.
+        self.advance_boundaries(self.in_flight.submitted.load(Ordering::Acquire));
         match result {
             Ok(()) => self.outcome.store(FINISHED, Ordering::Release),
             Err(e) => {
