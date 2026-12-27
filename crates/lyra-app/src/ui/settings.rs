@@ -1119,6 +1119,18 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
                 s.save_soon();
             },
         ),
+        #[cfg(target_os = "linux")]
+        toggle_row(
+            "ambient-frame-limit",
+            "Limit idle animations to 60 fps",
+            "Save power on high-refresh displays. Lyrics may look less smooth. Scrolling temporarily lifts the limit. Restart Lyra to apply.",
+            s.limit_ambient_fps,
+            t,
+            |s| {
+                s.limit_ambient_fps = !s.limit_ambient_fps;
+                s.save_soon();
+            },
+        ),
         toggle_row(
             "rt-switch",
             "Reduce transparency",
@@ -1863,6 +1875,28 @@ mod tests {
         narrow_rt.frame(0.5);
         assert!(narrow_rt.find("theme-palette-catppuccin-mocha").is_some());
         assert!(narrow_rt.find("accent-hex-apply").is_some());
+    }
+
+    #[test]
+    fn ambient_frame_limit_is_only_offered_on_linux() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Settings);
+        let mut rt = Runtime::new(app, crate::ui::view, (1200.0, 3200.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.5);
+
+        if cfg!(target_os = "linux") {
+            assert!(!rt.state.limit_ambient_fps);
+            rt.click("ambient-frame-limit");
+            rt.frame(0.3);
+            assert!(rt.state.limit_ambient_fps);
+            rt.click("ambient-frame-limit");
+            assert!(!rt.state.limit_ambient_fps);
+        } else {
+            assert!(rt.find("ambient-frame-limit").is_none());
+        }
     }
 
     #[test]

@@ -144,6 +144,7 @@ pub struct Saved {
     /// Play exclusively from pinned downloads, skip network requests, and preserve FairPlay keys.
     pub offline_mode: bool,
     pub reduce_motion: bool,
+    pub limit_ambient_fps: bool,
     /// Opaque chrome instead of Liquid Glass (also follows the system setting).
     pub reduce_transparency: bool,
     pub appearance: Appearance,
@@ -230,6 +231,7 @@ impl Default for Saved {
             animated_artwork_px: 0,
             offline_mode: false,
             reduce_motion: false,
+            limit_ambient_fps: false,
             reduce_transparency: false,
             appearance: Appearance::Dark,
             custom_theme: None,
@@ -265,6 +267,18 @@ impl Default for Saved {
     }
 }
 
+impl Saved {
+    /// Rune sets this when the window opens. On Windows, precision touchpad
+    /// gestures bypass the input path that lifts the cap.
+    pub fn ambient_fps(&self) -> f32 {
+        if cfg!(target_os = "linux") && self.limit_ambient_fps {
+            60.0
+        } else {
+            0.0
+        }
+    }
+}
+
 impl Lyra {
     fn snapshot_saved(&self) -> Saved {
         Saved {
@@ -292,6 +306,7 @@ impl Lyra {
             animated_artwork_px: self.animated_artwork_px,
             offline_mode: self.offline_mode,
             reduce_motion: self.reduce_motion,
+            limit_ambient_fps: self.limit_ambient_fps,
             reduce_transparency: self.reduce_transparency,
             appearance: self.appearance,
             custom_theme: self.custom_theme.clone(),
@@ -423,6 +438,7 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         },
         offline_mode: field!(offline_mode),
         reduce_motion: field!(reduce_motion),
+        limit_ambient_fps: field!(limit_ambient_fps),
         reduce_transparency: field!(reduce_transparency),
         appearance: field!(appearance),
         custom_theme: field!(custom_theme).filter(|id| !id.trim().is_empty()),
@@ -501,6 +517,28 @@ mod tests {
         assert_eq!(
             after["other"], file["other"],
             "other keys stay as they were"
+        );
+    }
+
+    #[test]
+    fn ambient_frame_limit_defaults_off_and_survives_restart() {
+        for raw in [
+            serde_json::json!({}),
+            serde_json::json!({"reduce_motion": true}),
+            serde_json::json!({"limit_ambient_fps": "true"}),
+        ] {
+            assert_eq!(saved_from_value(&raw).ambient_fps(), 0.0);
+        }
+
+        let saved = saved_from_value(&serde_json::json!({"limit_ambient_fps": true}));
+        let app = Lyra::new(crate::backend::Backend::mock(), saved);
+        let json = serde_json::to_value(app.snapshot_saved()).unwrap();
+        let restored = saved_from_value(&json);
+        assert!(restored.limit_ambient_fps);
+        assert!(!restored.reduce_motion);
+        assert_eq!(
+            restored.ambient_fps(),
+            if cfg!(target_os = "linux") { 60.0 } else { 0.0 }
         );
     }
 
