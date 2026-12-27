@@ -666,7 +666,7 @@ fn json_error_codes_map_through_the_http_client() {
                 "{code} -> {err}"
             ),
             "retry" => match err {
-                ScrobbleError::Retryable { code: got, .. } => assert_eq!(got, code),
+                ScrobbleError::Retryable { code: got } => assert_eq!(got, code),
                 other => panic!("{code} -> {other}"),
             },
             "rate" => assert!(matches!(err, ScrobbleError::RateLimited), "{code} -> {err}"),
@@ -1257,6 +1257,12 @@ fn permanent_api_key_errors_halt_retries_and_surface_error() {
             .permanent_error()
             .unwrap_or_else(|| panic!("expected permanent_error for code {code}"));
         assert!(perm.contains(&code.to_string()), "got: {perm}");
+        assert!(
+            !perm.contains("nope"),
+            "server messages may echo credentials"
+        );
+        scrobbler.now_playing(&track("halted", 180_000));
+        assert!(lock(&scrobbler.inner.runtime).now_playing_key.is_none());
 
         // Advancing time or calling flush_now must NOT retry permanently rejected API keys forever.
         clock.advance(Duration::from_secs(3600));

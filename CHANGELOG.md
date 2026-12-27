@@ -8,19 +8,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
-- Optional animated album covers in Now Playing and on album pages, adapted from AP12314’s work in #90. Enable them in Appearance. They share the media cache and respect Reduce motion.
-- On Linux, Settings → Appearance can limit animations to 60 fps when you leave Lyra alone. This can save power on high-refresh displays. The limit is off by default and takes effect after you restart Lyra.
 - Lyra is available in Simplified Chinese. It follows the system's language, and Settings → Appearance has a choice of language. Titles from Apple Music are not affected.
 
-### Changed
-- In a wide window, the cover fills the left half of full-screen Now Playing and fades into the light behind the lyrics or the queue. The song and its controls are on a glass card on the cover. (Design by AP12314, #90)
-- The lyrics in full screen grow with the window. Lines that need several rows break into rows of about the same length, in the side panel too.
-- With the lyrics and the queue closed, the cover in full screen grows with the window.
-- The MiniPlayer always shows the song and its controls, now with shuffle, repeat, Favourite and the player menu. The cover fades out behind them. Lyrics and the queue fill the window over the cover's colours. (Design by AP12314, #90)
-
-## [0.7.3] - 2026-12-27
+## [0.7.3] - 2026-12-28
 
 ### Added
+- Optional animated album covers in Now Playing and on album pages, adapted from AP12314’s work in #90. Enable them in Appearance. They share the media cache and respect Reduce motion.
+- On Linux, Settings → Appearance can limit animations to 60 fps when you leave Lyra alone. This can save power on high-refresh displays. The limit is off by default and takes effect after you restart Lyra.
 - Lyrics in another script show how they are pronounced, with the original under each line, for songs where Apple Music has this. A switch in the lyrics options turns it off. Another one shows Apple's translation.
 - Three dots count down a long intro, as in Apple Music. They used to appear only between two lines.
 - When only part of a long playlist reaches Apple Music, "Add the Rest" adds the songs that aren't in it. The button is in the message and in the playlist's "…" menu until you close Lyra. It can take half a minute, because Apple Music shows new songs with a delay and Lyra checks what arrived first.
@@ -30,6 +24,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Stop a running download with the Stop button on the Downloaded page or from the menu of what you are downloading. The songs it has finished stay.
 
 ### Changed
+- In a wide window, the cover fills the left half of full-screen Now Playing and fades into the light behind the lyrics or the queue. The song and its controls are on a glass card on the cover. (Design by AP12314, #90)
+- The lyrics in full screen grow with the window. Lines that need several rows break into rows of about the same length, in the side panel too.
+- With the lyrics and the queue closed, the cover in full screen grows with the window.
+- The MiniPlayer always shows the song and its controls, now with shuffle, repeat, Favourite and the player menu. The cover fades out behind them. Lyrics and the queue fill the window over the cover's colours. (Design by AP12314, #90)
 - Backing vocals are on a smaller line of their own and light up while the lead goes on.
 - Plays wait for Last.fm for two weeks, which is how long Last.fm accepts them, however many there are.
 - The crossfade setting says that songs with different sample rates follow each other without a blend.
@@ -89,6 +87,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Sound Check follows when a song changes between Dolby Atmos and stereo with your connection. The stereo version used to keep the level meant for the Dolby Atmos one until the song ended.
 - Sound Check also learns the level of a song whose quality changed with your connection while it played.
 - Your uploaded AAC songs follow each other without a gap when they belong together. Lyra used to play the short silence that AAC files have at their start and end.
+- Clicking anywhere in a search or filter field lets you type. The space around the text, and the gap before the clear button, used to do nothing.
 - Search marks artists that are in your library.
 - Media controls on Linux can show and set shuffle and repeat, bring a covered window to the front, and go back on the first song. They also follow a volume set with `lyra vol`.
 - Notifications on Linux show names with "&" or "<" in full, and always the newest song when you skip quickly.

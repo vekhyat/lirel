@@ -907,7 +907,7 @@ mod tests {
     use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit};
 
     use super::*;
-    use crate::app::Saved;
+    use crate::app::{LibTab, Saved};
     use crate::backend::Backend;
 
     fn player() -> Lyra {
@@ -1021,6 +1021,114 @@ mod tests {
         );
         assert!(app.accept_search(app.catalog_gen, "daft".into(), Err("offline".into())));
         assert!(matches!(app.results, Load::Failed(_)));
+    }
+
+    fn field_rect(rt: &Runtime<Lyra>, key: &str) -> Option<[f32; 4]> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .map(|e| e.rect)
+    }
+
+    /// Points all over a search field, up to its clear button when it shows one.
+    fn field_points(rt: &Runtime<Lyra>, field: &str, clear: &str) -> [(f32, f32); 6] {
+        let [x, y, w, h] = field_rect(rt, field).expect(field);
+        let end = field_rect(rt, clear).map_or(x + w, |c| c[0]);
+        let mid = y + h / 2.0;
+        [
+            (x + 4.0, mid),
+            (x + 14.0, mid),
+            (x + w / 2.0, y + 2.0),
+            (x + w / 2.0, mid),
+            (x + w / 2.0, y + h - 2.0),
+            (end - 3.0, mid),
+        ]
+    }
+
+    fn press_at(rt: &mut Runtime<Lyra>, (x, y): (f32, f32)) {
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+    }
+
+    #[test]
+    fn a_press_anywhere_in_a_library_filter_focuses_it() {
+        for text in ["", "a"] {
+            let mut app = player();
+            app.boot();
+            app.go(Page::Library(LibTab::Albums));
+            app.album_filter = TextEdit::new(text);
+            let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(1.0 / 60.0);
+            for at in field_points(&rt, "filter-albums", "filter-albums-clear") {
+                rt.update(|_, tx| tx.blur());
+                rt.frame(1.0 / 60.0);
+                press_at(&mut rt, at);
+                type_text(&mut rt, "x");
+                assert!(
+                    rt.state.album_filter.text.contains('x'),
+                    "{text:?} at {at:?}: typing went elsewhere"
+                );
+                rt.update(move |s, _| s.album_filter = TextEdit::new(text));
+                rt.settle_all();
+                rt.frame(1.0 / 60.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_anywhere_in_a_search_field_focuses_it() {
+        // The docked sidebar, its overlay in a narrow window, and the field on the Search page.
+        for (width, overlay, field, clear) in [
+            (1440.0, false, "sidebar-search-box", "sidebar-search-clear"),
+            (700.0, true, "sidebar-search-box", "sidebar-search-clear"),
+            (700.0, false, "search-field", "clear-search"),
+        ] {
+            for query in ["", "neon"] {
+                let mut app = player();
+                app.boot();
+                app.go(if field == "search-field" {
+                    Page::Search
+                } else {
+                    Page::Home
+                });
+                app.sidebar_overlay = overlay;
+                app.query = TextEdit::new(query);
+                let mut rt = Runtime::new(app, crate::ui::view, (width, 900.0), Env::default());
+                rt.frame(0.0);
+                rt.settle_all();
+                rt.frame(1.0 / 60.0);
+                assert_eq!(field_rect(&rt, clear).is_some(), !query.is_empty());
+                for point in field_points(&rt, field, clear) {
+                    let at = format!("{field} at {width}, {query:?}, {point:?}");
+                    rt.update(|s, tx| {
+                        if field == "sidebar-search-box" {
+                            s.go(Page::Home);
+                        }
+                        s.sidebar_overlay = overlay;
+                        tx.blur();
+                    });
+                    rt.settle_all();
+                    rt.frame(1.0 / 60.0);
+                    assert!(!rt.state.search_focused, "{at}: still focused");
+                    press_at(&mut rt, point);
+                    assert!(rt.state.search_focused, "{at}: not focused");
+                    assert_eq!(rt.state.page, Page::Search, "{at}");
+                    assert_eq!(rt.state.query.text, query, "{at}");
+                    type_text(&mut rt, "x");
+                    assert!(
+                        rt.state.query.text.contains('x'),
+                        "{at}: typing went elsewhere"
+                    );
+                    rt.update(move |s, _| s.query = TextEdit::new(query));
+                }
+            }
+        }
     }
 
     #[test]

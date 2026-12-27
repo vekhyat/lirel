@@ -18,10 +18,10 @@ pub enum ScrobbleError {
     RateLimited,
     /// Last.fm errors 11 and 16. Safe to retry.
     #[error("last.fm temporarily unavailable ({code})")]
-    Retryable { code: i64, message: String },
+    Retryable { code: i64 },
     /// Any other Last.fm `error` code (bad key, bad signature, missing parameter, …).
-    #[error("last.fm api error {code}: {message}")]
-    Api { code: i64, message: String },
+    #[error("last.fm api error {code}")]
+    Api { code: i64 },
     /// Transport failure. The queue is kept.
     #[error("network: {0}")]
     Network(String),
@@ -30,12 +30,12 @@ pub enum ScrobbleError {
     Other(String),
 }
 
-pub(crate) fn from_api(code: i64, message: String) -> ScrobbleError {
+pub(crate) fn from_api(code: i64) -> ScrobbleError {
     match code {
         9 => ScrobbleError::InvalidSession,
-        11 | 16 => ScrobbleError::Retryable { code, message },
+        11 | 16 => ScrobbleError::Retryable { code },
         29 => ScrobbleError::RateLimited,
-        _ => ScrobbleError::Api { code, message },
+        _ => ScrobbleError::Api { code },
     }
 }
 
@@ -50,12 +50,8 @@ pub(crate) fn parse_response(status: u16, body: &str) -> Result<Value, ScrobbleE
         Err(_) => return Err(status_only(status)),
     };
     if let Some(code) = error_code(&value) {
-        let message = value
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        return Err(from_api(code, message));
+        // Server text can echo request fields. Only the code belongs in logs and Settings.
+        return Err(from_api(code));
     }
     if !(200..300).contains(&status) {
         return Err(status_only(status));
@@ -93,10 +89,8 @@ pub(crate) fn disposition(err: &ScrobbleError) -> FailureDisposition {
     match err {
         ScrobbleError::InvalidSession => FailureDisposition::InvalidSession,
         ScrobbleError::RateLimited => FailureDisposition::Retry { rate_limited: true },
-        ScrobbleError::Api { code: 6, .. } => FailureDisposition::DropBatch,
-        ScrobbleError::Api {
-            code: 10 | 13 | 26, ..
-        } => FailureDisposition::PermanentKeyError,
+        ScrobbleError::Api { code: 6 } => FailureDisposition::DropBatch,
+        ScrobbleError::Api { code: 10 | 13 | 26 } => FailureDisposition::PermanentKeyError,
         _ => FailureDisposition::Retry {
             rate_limited: false,
         },

@@ -537,6 +537,8 @@ pub fn ghost_input(input: El, typed: &str, suffix: Option<&str>, font: TextStyle
         .child(input.w_full())
 }
 
+/// The frame around a [`search_input`]. The input is only as tall as its text and stops short of
+/// the clear button; as a textbox, the frame passes presses around it on to the input.
 #[allow(clippy::too_many_arguments)]
 pub fn search_box(
     key: &str,
@@ -561,6 +563,7 @@ pub fn search_box(
         .radius(radius)
         .fill(fill)
         .border(border.0, border.1)
+        .role("textbox")
         .child(ic(&icons::SEARCH, icon_size, icon_color))
         .child(input)
         .child_opt(clear_btn)

@@ -10,8 +10,9 @@
 
 use std::path::{Path, PathBuf};
 
-use lyra_scrobble::ScrobbleConfig;
+use lyra_scrobble::{AuthSession, ScrobbleConfig};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const SERVICE: &str = "lyra-lastfm";
 const ACCOUNT: &str = "lastfm-session";
@@ -22,26 +23,58 @@ const FALLBACK_FILE: &str = "lastfm.json";
 /// `Debug` redacts `api_secret` and `session_key` (and `api_key`).
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastFmCredentials {
-    pub api_key: String,
-    pub api_secret: String,
+    // Older records always contain the user's pair. Never replace it with the build's.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    api_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    api_secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    built_in_key_id: Option<[u8; 32]>,
     pub session_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
 }
 
 impl LastFmCredentials {
-    /// True when API key, API secret, and session key are all present and non-empty.
-    pub fn is_complete(&self) -> bool {
-        !self.api_key.trim().is_empty()
-            && !self.api_secret.trim().is_empty()
-            && !self.session_key.trim().is_empty()
+    pub fn new(cfg: &ScrobbleConfig, session: AuthSession, built_in: bool) -> Self {
+        let mut creds = Self {
+            session_key: session.key,
+            username: session.username,
+            ..Self::default()
+        };
+        if built_in {
+            creds.built_in_key_id = Some(Sha256::digest(&cfg.api_key).into());
+        } else {
+            creds.api_key.clone_from(&cfg.api_key);
+            creds.api_secret.clone_from(&cfg.api_secret);
+        }
+        creds
     }
 
-    pub fn config(&self) -> ScrobbleConfig {
-        ScrobbleConfig {
+    pub fn is_built_in(&self) -> bool {
+        self.built_in_key_id.is_some()
+    }
+
+    fn is_complete(&self) -> bool {
+        !self.session_key.trim().is_empty()
+            && if self.is_built_in() {
+                self.api_key.is_empty() && self.api_secret.is_empty()
+            } else {
+                !self.api_key.trim().is_empty() && !self.api_secret.trim().is_empty()
+            }
+    }
+
+    /// A session belongs to one API key. A build with another key cannot use it.
+    pub fn config(&self, built_in: Option<&ScrobbleConfig>) -> Option<ScrobbleConfig> {
+        if let Some(id) = self.built_in_key_id {
+            let cfg = built_in?;
+            let current: [u8; 32] = Sha256::digest(&cfg.api_key).into();
+            return (id == current).then(|| cfg.clone());
+        }
+        Some(ScrobbleConfig {
             api_key: self.api_key.clone(),
             api_secret: self.api_secret.clone(),
-        }
+        })
     }
 }
 
@@ -272,6 +305,7 @@ mod tests {
 
     fn sample_creds(session: &str) -> LastFmCredentials {
         LastFmCredentials {
+            built_in_key_id: None,
             api_key: "key-12345".into(),
             api_secret: "super-secret-lastfm-value".into(),
             session_key: session.into(),
@@ -350,6 +384,51 @@ mod tests {
         assert!(!shown.contains("key-12345"), "{shown}");
         assert!(shown.contains("<redacted>"), "{shown}");
         assert!(shown.contains("rj"), "{shown}");
+    }
+
+    #[test]
+    fn built_in_session_stores_neither_value_and_requires_the_original_key() {
+        let cfg = ScrobbleConfig {
+            api_key: "build-key".into(),
+            api_secret: "build-secret".into(),
+        };
+        let session = AuthSession {
+            key: "dummy-session".into(),
+            username: None,
+        };
+        let creds = LastFmCredentials::new(&cfg, session, true);
+        let vault = MemVault::unavailable();
+        let dir = tempfile::tempdir().unwrap();
+        save_in(&vault, Some(dir.path()), false, &creds).unwrap();
+        let json = std::fs::read_to_string(fallback_path(dir.path())).unwrap();
+        assert!(!json.contains("build-key") && !json.contains("build-secret"));
+        let saved = load_in(&vault, Some(dir.path()), false).unwrap();
+        assert!(saved.config(None).is_none());
+        let other = ScrobbleConfig {
+            api_key: "other-key".into(),
+            api_secret: "other-secret".into(),
+        };
+        assert!(saved.config(Some(&other)).is_none());
+        let restored = saved.config(Some(&cfg)).unwrap();
+        assert_eq!(restored.api_secret, cfg.api_secret);
+        assert_eq!(saved.session_key, "dummy-session");
+    }
+
+    #[test]
+    fn legacy_personal_credentials_survive_a_configured_build() {
+        let raw = br#"{"api_key":"personal","api_secret":"personal-secret","session_key":"sk"}"#;
+        let vault = MemVault::ok(Some(raw.to_vec()));
+        let saved = load_in(&vault, None, false).unwrap();
+        let built_in = ScrobbleConfig {
+            api_key: "built-in".into(),
+            api_secret: "other".into(),
+        };
+        assert!(!saved.is_built_in());
+        for cfg in [None, Some(&built_in)] {
+            let restored = saved.config(cfg).unwrap();
+            assert_eq!(restored.api_key, "personal");
+            assert_eq!(restored.api_secret, "personal-secret");
+        }
     }
 
     #[test]
@@ -441,6 +520,7 @@ mod tests {
         assert_eq!(load_in(&vault_up, Some(dir.path()), false), Some(updated));
 
         let incomplete = LastFmCredentials {
+            built_in_key_id: None,
             api_key: "key".into(),
             api_secret: "".into(),
             session_key: "sk".into(),
