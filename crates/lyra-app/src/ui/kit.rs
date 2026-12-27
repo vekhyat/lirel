@@ -116,6 +116,13 @@ pub fn glass(e: El, radius: f32, tint: Tint, t: Theme) -> El {
     )
 }
 
+/// The dark theme, for what floats over artwork whatever the app's own theme.
+pub fn over_art(s: &Lyra, t: Theme) -> Theme {
+    let mut d = Theme::resolve(true, 1.0, s.accent);
+    (d.hair, d.reduced_motion, d.glass.solid) = (t.hair, t.reduced_motion, t.glass.solid);
+    d
+}
+
 pub fn glass_btn(key: &str, i: &'static Icon, title: &str, t: Theme) -> El {
     let btn = button_box(key, 34.0, 34.0, 0.0, title)
         .hover_brightness(if t.dark { 1.25 } else { 0.96 })

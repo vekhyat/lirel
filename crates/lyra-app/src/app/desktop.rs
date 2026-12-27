@@ -284,8 +284,7 @@ impl Lyra {
             if tx.window_maximized() {
                 tx.toggle_maximized();
             }
-            tx.set_window_size_limits(Some(crate::ui::mini::MIN_SIZE), None);
-            tx.resize_window(self.mini.target_size());
+            self.fit_mini(tx);
             if let Some(wh) = &self.window_handle {
                 wh.set_always_on_top(self.mini.on_top);
             }
@@ -311,13 +310,19 @@ impl Lyra {
         self.save_soon();
     }
 
+    fn fit_mini(&self, tx: &mut Tx) {
+        tx.set_window_size_limits(Some(self.mini.style.min_size()), None);
+        tx.resize_window(self.mini.target_size());
+    }
+
     pub fn set_mini_style(&mut self, style: MiniStyle, tx: &mut Tx) {
         if self.mini.style == style {
             return;
         }
         self.mini.style = style;
+        self.lyric_scroll_pending = true;
         if self.mini.active {
-            tx.resize_window(self.mini.target_size());
+            self.fit_mini(tx);
         }
         self.save_soon();
     }

@@ -39,8 +39,15 @@ const NOTE_GAP: f32 = 3.0;
 #[derive(Clone)]
 struct ColumnMemo {
     key: u64,
+    column: Column,
+}
+
+/// Where the lines are, and how wide each one's text is before it breaks into another row.
+#[derive(Clone)]
+struct Column {
     heights: Arc<[f32]>,
     tops: Arc<[f32]>,
+    wraps: Arc<[f32]>,
 }
 
 #[derive(Clone, Copy)]
@@ -145,7 +152,7 @@ fn column_layout(
     w: f32,
     gap: f32,
     blank_h: f32,
-) -> (Arc<[f32]>, Arc<[f32]>) {
+) -> Column {
     let key = [
         fp,
         w.to_bits() as u64,
@@ -157,7 +164,7 @@ fn column_layout(
     .into_iter()
     .fold(0u64, mix_u64);
     if let Some(hit) = lru2_get(&COLUMN_MEMO, |c| c.key == key) {
-        return (hit.heights, hit.tops);
+        return hit.column;
     }
     let height = |text: &str, style: rune::TextStyle| {
         let measured = rune::text::measure(text, &[], style, Some(w));
@@ -172,6 +179,7 @@ fn column_layout(
             }
             let (line, style) = (shown(l, ty), line_style(l, style));
             let notes = line.notes.into_iter().flatten();
+            // `balanced` keeps the number of rows, so the full width measures the same.
             height(line.text, style)
                 + notes
                     .map(|note| NOTE_GAP + height(note, scaled(style, NOTE_SCALE)))
@@ -179,16 +187,45 @@ fn column_layout(
         })
         .collect::<Vec<_>>()
         .into();
-    let tops: Arc<[f32]> = column_tops(&ly.lines, &heights, gap).into();
+    let column = Column {
+        tops: column_tops(&ly.lines, &heights, gap).into(),
+        heights,
+        wraps: (ly.lines.iter())
+            .map(|l| balanced(shown(l, ty).text, line_style(l, style), w))
+            .collect(),
+    };
     lru2_put(
         &COLUMN_MEMO,
         ColumnMemo {
             key,
-            heights: Arc::clone(&heights),
-            tops: Arc::clone(&tops),
+            column: column.clone(),
         },
     );
-    (heights, tops)
+    column
+}
+
+/// The narrowest `text` can be in as few rows as it takes in `width`, so that they come out about
+/// as long as each other.
+fn balanced(text: &str, style: rune::TextStyle, width: f32) -> f32 {
+    let height = |w: f32| rune::text::measure(text, &[], style, Some(w)).1;
+    let least = height(width);
+    if least < style.line_height * 1.5 {
+        return width;
+    }
+    // Chinese and Japanese break between any two characters.
+    let words = text.split(|c: char| c.is_whitespace() || ('\u{2e80}'..='\u{9fff}').contains(&c));
+    let longest = words.map(|word| rune::text::advance(word, style));
+    let mut low = longest.fold(width * 0.5, f32::max).ceil();
+    let mut high = width;
+    while high - low > 4.0 {
+        let mid = (low + high) * 0.5;
+        if height(mid) > least {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    high
 }
 
 pub fn drawer_blank_h() -> f32 {
@@ -274,20 +311,27 @@ fn fs_metrics(w: f32, h: f32, ty: theme::LyricsType) -> (rune::TextStyle, f32, f
     if compact {
         (ty.fullscreen_style(true), 16.0, 0.42)
     } else {
-        (ty.fullscreen_style(false), BIG_GAP, BIG_ANCHOR)
+        // Larger in a larger window, in steps, so that dragging its edge seldom draws new letters.
+        let k = (w / 560.0).min(h / 700.0).clamp(1.0, 1.6);
+        let k = (k * 10.0).floor() / 10.0;
+        (
+            scaled(ty.fullscreen_style(false), k),
+            BIG_GAP * k,
+            BIG_ANCHOR,
+        )
     }
 }
 
 pub fn fs_scroll_y(ly: &Lyrics, w: f32, h: f32, i: usize, ty: theme::LyricsType) -> f32 {
     let (style, gap, anchor) = fs_metrics(w, h, ty);
     let fp = lyrics_fingerprint(ly);
-    let (heights, tops) = column_layout(ly, fp, ty, style, w, gap, big_blank_h());
-    centered_scroll(&tops, &heights, i, h * anchor)
+    let column = column_layout(ly, fp, ty, style, w, gap, big_blank_h());
+    centered_scroll(&column.tops, &column.heights, i, h * anchor)
 }
 
 pub fn drawer_scroll_y(ly: &Lyrics, w: f32, h: f32, i: usize, ty: theme::LyricsType) -> f32 {
     let fp = lyrics_fingerprint(ly);
-    let (_, tops) = column_layout(
+    let tops = column_layout(
         ly,
         fp,
         ty,
@@ -295,7 +339,8 @@ pub fn drawer_scroll_y(ly: &Lyrics, w: f32, h: f32, i: usize, ty: theme::LyricsT
         w,
         DRAWER_GAP,
         drawer_blank_h(),
-    );
+    )
+    .tops;
     let anchor = if h >= 1.0 {
         DRAWER_ANCHOR.min(0.35 * h)
     } else {
@@ -425,20 +470,21 @@ struct Ink {
     opacity: f32,
     style: rune::TextStyle,
     width: f32,
+    /// The part of `width` that the text which lights up may take.
+    wrap: f32,
     end: bool,
 }
 
 impl Ink {
-    fn text(&self, content: &str, style: rune::TextStyle) -> El {
-        text(content)
-            .font(style)
-            .w(self.width)
-            .wrap()
-            .align(if self.end {
-                rune::Align::End
-            } else {
-                rune::Align::Start
-            })
+    /// `content` in the first `wrap` points of the column, or the last ones for a second singer.
+    fn text(&self, content: &str, style: rune::TextStyle, wrap: f32) -> El {
+        let spare = self.width - wrap;
+        let text = text(content).font(style).w(self.width).wrap();
+        if self.end {
+            text.pl(spare).align(rune::Align::End)
+        } else {
+            text.pr(spare).align(rune::Align::Start)
+        }
     }
 
     fn sweep_geometry(&self, line: &str, byte: usize, active: &LyricWord) -> Option<SweepGeometry> {
@@ -449,7 +495,8 @@ impl Ink {
         let start = byte + active.text.len() - active.text.trim_start().len();
         let stop = start + syllable.len();
         let mut h = DefaultHasher::new();
-        (line, start, stop, self.width.to_bits(), self.end).hash(&mut h);
+        (line, start, stop, self.end).hash(&mut h);
+        (self.width.to_bits(), self.wrap.to_bits()).hash(&mut h);
         let key = mix_u64(h.finish(), style_hash(self.style));
         if let Some(hit) = lru2_get(&SWEEP_MEMO, |g| g.key == key) {
             return Some(hit);
@@ -462,7 +509,7 @@ impl Ink {
                 .find(char::is_whitespace)
                 .unwrap_or(line.len() - stop);
         let word = &line[a..b];
-        let rows = rune::text::measure_line_metrics(line, self.style, Some(self.width));
+        let rows = rune::text::measure_line_metrics(line, self.style, Some(self.wrap));
         let row = rows
             .iter()
             .find(|r| r.range.start <= a && b <= r.range.end)?;
@@ -561,14 +608,18 @@ impl Ink {
         spans.push(Span::new(g.a, g.b).color(self.lit.alpha(0.0)));
         Some(
             el().w(self.width)
-                .child(self.text(line, self.style).color(self.dim).spans(spans))
+                .child(
+                    self.text(line, self.style, self.wrap)
+                        .color(self.dim)
+                        .spans(spans),
+                )
                 .child(front),
         )
     }
 
     /// The line, with the words lit that are sung by `pos`. All of it is lit without a `pos`.
     fn render(&self, line: &Shown, pos: Option<f64>, whole: bool) -> El {
-        let base = || self.text(line.text, self.style);
+        let base = || self.text(line.text, self.style, self.wrap);
         let sung = match pos {
             Some(pos) if !line.words.is_empty() => (!whole)
                 .then(|| self.sweep(line.text, line.words, pos))
@@ -588,7 +639,8 @@ impl Ink {
         let note = self.note.alpha(self.note.a * 0.72);
         let mut lines = col().w(self.width).gap(NOTE_GAP).child(sung);
         for text in line.notes.into_iter().flatten() {
-            lines = lines.child(self.text(text, scaled(self.style, NOTE_SCALE)).color(note));
+            let style = scaled(self.style, NOTE_SCALE);
+            lines = lines.child(self.text(text, style, self.width).color(note));
         }
         lines
     }
@@ -638,6 +690,7 @@ pub fn drawer(s: &Lyra, w: f32, t: Theme) -> El {
     let ty = s.lyrics_type();
     let style = ty.drawer_style();
     let fp = lyrics_fingerprint(ly);
+    let wraps = column_layout(ly, fp, ty, style, w, DRAWER_GAP, drawer_blank_h()).wraps;
     let ends_right = ends_right(&ly.lines);
     let mut c = col()
         .key("lyrics-compact")
@@ -659,6 +712,7 @@ pub fn drawer(s: &Lyra, w: f32, t: Theme) -> El {
             opacity: 1.0,
             style: line_style(l, style),
             width: w,
+            wrap: wraps[i],
             end: ends_right.get(i) == Some(&true),
         };
         let line = shown(l, ty);
@@ -734,6 +788,7 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
     let ty = s.lyrics_type();
     let (style, big_gap, anchor_frac) = fs_metrics(w, h, ty);
     let fp = lyrics_fingerprint(ly);
+    let Column { heights, wraps, .. } = column_layout(ly, fp, ty, style, w, big_gap, big_blank_h());
     let ends_right = ends_right(&ly.lines);
     let ink = |i: usize, l: &LyricLine, lit, note, opacity| Ink {
         lit,
@@ -742,6 +797,7 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
         opacity,
         style: line_style(l, style),
         width: w,
+        wrap: wraps[i],
         end: ends_right.get(i) == Some(&true),
     };
     if !ly.synced {
@@ -766,7 +822,6 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
             .child(kit::scroll_col("fs-lyrics-plain", 48.0).h_full().child(c));
     }
 
-    let (heights, _) = column_layout(ly, fp, ty, style, w, big_gap, big_blank_h());
     let anchor = h * anchor_frac;
     let sharp = reduced || s.lyric_hand.held(s.clock);
     let mut c = col()
@@ -983,6 +1038,7 @@ mod tests {
             opacity: 1.0,
             style: theme::LyricsType::default().fullscreen_style(false),
             width: 600.0,
+            wrap: 600.0,
             end: false,
         };
         let word = |text: &str, start_ms| LyricWord {
@@ -1054,7 +1110,7 @@ mod tests {
         };
         let ty = theme::LyricsType::default();
         let (fp, style) = (lyrics_fingerprint(&ly), ty.fullscreen_style(false));
-        let heights = |w| column_layout(&ly, fp, ty, style, w, BIG_GAP, 24.0).0;
+        let heights = |w| column_layout(&ly, fp, ty, style, w, BIG_GAP, 24.0).heights;
         let first = heights(420.0);
         for _ in 0..30 {
             let cached = heights(420.0);
@@ -1068,6 +1124,135 @@ mod tests {
             !Arc::ptr_eq(&resized, &first),
             "different width must compute a separate column layout"
         );
+    }
+
+    #[test]
+    fn rows_come_out_even_without_adding_one() {
+        let style = theme::LyricsType::default().fullscreen_style(false);
+        let rows = |text: &str, w| rune::text::measure_line_metrics(text, style, Some(w));
+        for text in [
+            "Every window holds a light and every light holds a name",
+            "हर खिड़की में एक रोशनी है और हर रोशनी का एक नाम है",
+            "كل نافذة فيها ضوء وكل ضوء له اسم يعرفه البحر",
+            "窓ごとに灯りがともる夜の海辺を歩",
+        ] {
+            // Font fallback changes the advance, especially for Japanese on CI.
+            // Leave a short second row for the balancer to redistribute.
+            let width = rune::text::advance(text, style) * 0.8;
+            let wrap = balanced(text, style, width);
+            let (before, after) = (rows(text, width), rows(text, wrap));
+            assert!(before.len() > 1, "{text} takes more than one row");
+            assert_eq!(after.len(), before.len(), "{text}");
+            let shortest = |rows: &[rune::text::MeasuredLineMetrics]| {
+                let widths = rows
+                    .iter()
+                    .map(|r| rune::text::advance(text[r.range.clone()].trim_end(), style));
+                widths.fold(f32::MAX, f32::min)
+            };
+            assert!(shortest(&after) > width * 0.4, "{text}");
+        }
+        let width = 420.0;
+        assert_eq!(balanced("Pray for me", style, width), width);
+        assert_eq!(balanced(&"o".repeat(80), style, width), width);
+    }
+
+    #[test]
+    fn a_second_singers_word_lights_up_in_its_balanced_row() {
+        let text = "Every window holds a light and every light holds a name";
+        let style = theme::LyricsType::default().fullscreen_style(false);
+        let ink = |end| Ink {
+            lit: Color::WHITE,
+            dim: Color::BLACK,
+            note: Color::WHITE,
+            opacity: 1.0,
+            style,
+            width: 420.0,
+            wrap: balanced(text, style, 420.0),
+            end,
+        };
+        let word = LyricWord {
+            start_ms: 0,
+            end_ms: 1_000,
+            text: "name".into(),
+        };
+        let byte = text.len() - "name".len();
+        let at = |end| ink(end).sweep_geometry(text, byte, &word).unwrap();
+        // The line's last word ends at the edge of the column it is aligned to.
+        let right = at(true);
+        assert!((right.x + right.width - 420.0).abs() < 1.0);
+        assert!(at(false).x + at(false).width < ink(false).wrap + 1.0);
+    }
+
+    #[test]
+    fn the_large_lyrics_follow_the_song_in_every_view_that_has_them() {
+        use crate::app::{Panel, Saved};
+        use crate::backend::Backend;
+        use crate::ui::mini::{MiniStyle, SQUARE_DRAWER_SIZE};
+        use rune::{Env, Runtime};
+
+        for (mini, size) in [
+            (false, (1440.0, 900.0)),
+            (false, (900.0, 900.0)),
+            (false, (560.0, 700.0)),
+            (true, SQUARE_DRAWER_SIZE),
+        ] {
+            let mut s = Lyra::new(Backend::mock(), Saved::default());
+            s.sync = true;
+            let track = lyra_core::Track {
+                id: "t1".into(),
+                title: "Song".into(),
+                duration_ms: 180_000,
+                ..Default::default()
+            };
+            s.play_tracks(vec![track], Start::Track(0));
+            let lines = (0..40).map(|i| LyricLine {
+                start_ms: 2_000 + i * 4_000,
+                end_ms: 5_500 + i * 4_000,
+                text: format!("Line {i} of the song, long enough for a second row"),
+                translation: Some("What it means".into()),
+                ..Default::default()
+            });
+            let lyrics = Lyrics {
+                synced: true,
+                lines: lines.collect(),
+                ..Default::default()
+            };
+            s.lyrics
+                .insert("t1".into(), crate::app::Load::Ready(lyrics));
+            s.fullscreen = !mini;
+            s.fs_panel = Panel::Lyrics;
+            s.mini.active = mini;
+            s.mini.style = MiniStyle::Square;
+            s.mini.panel = Panel::Lyrics;
+            let mut rt = Runtime::new(s, crate::ui::view, size, Env::default());
+            rt.frame(0.0);
+            let view = rt.presented(FS_SCROLL).unwrap().0;
+            for i in [0, 20, 39] {
+                rt.update(|s, tx| {
+                    s.seek_ms(4_000.0 + i as f64 * 4_000.0);
+                    s.follow_lyrics(tx);
+                });
+                for _ in 0..120 {
+                    rt.frame(1.0 / 60.0);
+                }
+                let line = rt.presented(&format!("L{i}")).unwrap().0;
+                let middle = (line[1] + line[3] * 0.5 - view[1]) / view[3];
+                assert!(
+                    (0.30..0.50).contains(&middle),
+                    "{middle} for {i} in {size:?}"
+                );
+                assert!(line[0] >= view[0] - 0.5 && line[0] + line[2] <= view[0] + view[2] + 0.5);
+            }
+            // Before the first line they go back to the top.
+            rt.update(|s, tx| {
+                s.seek_ms(0.0);
+                s.follow_lyrics(tx);
+            });
+            for _ in 0..120 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(rt.scroll_offset_f64(FS_SCROLL).unwrap().1 < 1.0);
+        }
     }
 
     #[test]

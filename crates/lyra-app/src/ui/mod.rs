@@ -129,10 +129,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
         breeze.then(|| {
             let t = if place == caption::Place::NowPlaying {
                 // Full-screen Now Playing's chrome is always the dark glass (`fs_top_bar`).
-                let mut g = Theme::resolve(true, 1.0, s.accent);
-                g.hair = t.hair;
-                g.glass.solid = t.glass.solid;
-                g
+                kit::over_art(s, t)
             } else {
                 t
             };

@@ -88,6 +88,19 @@ pub static SCENES: &[Scene] = &[
     }),
     ("now-playing", np13),
     ("now-playing-break", |s| now_playing(s, 8_500.0, None)),
+    ("now-playing-scripts", |s| {
+        scripts(s);
+        s.fullscreen = true;
+    }),
+    ("lyrics-drawer-scripts", |s| {
+        scripts(s);
+        s.panel = Panel::Lyrics;
+    }),
+    ("miniplayer-scripts", |s| {
+        scripts(s);
+        s.mini.active = true;
+        s.mini.panel = Panel::Lyrics;
+    }),
     ("now-playing-queue", |s| {
         now_playing(s, 8_500.0, Some(Panel::Queue))
     }),
@@ -513,6 +526,86 @@ fn now_playing(s: &mut Lyra, at_ms: f64, panel: Option<Panel>) {
     if let Some(p) = panel {
         s.fs_panel = p;
     }
+}
+
+/// A duet in several scripts with pronunciations, translations and a backing vocal, over a light
+/// cover.
+fn scripts(s: &mut Lyra) {
+    let sung = |start: u64, text: &str| -> (String, Vec<lyra_core::LyricWord>) {
+        let words = text.split_inclusive(' ').enumerate();
+        let words = words.map(|(i, word)| lyra_core::LyricWord {
+            start_ms: start + i as u64 * 400,
+            end_ms: start + (i as u64 + 1) * 400,
+            text: word.into(),
+        });
+        (text.into(), words.collect())
+    };
+    let line = |i: u64, text: &str, said: Option<&str>, means: Option<&str>| {
+        let start_ms = 1_000 + i * 4_000;
+        let (text, words) = sung(start_ms, text);
+        lyra_core::LyricLine {
+            start_ms,
+            end_ms: start_ms + 4_200,
+            text,
+            words,
+            agent: Some(format!("v{}", 1 + i % 2)),
+            pronunciation: said.map(|said| {
+                let (text, words) = sung(start_ms, said);
+                lyra_core::LyricText { text, words }
+            }),
+            translation: means.map(Into::into),
+            ..Default::default()
+        }
+    };
+    let hindi = "हर खिड़की में एक रोशनी है और हर रोशनी का एक नाम है";
+    let mut backing = line(2, "(every light a name)", None, None);
+    (backing.start_ms, backing.background) = (10_500, true);
+    let lines = vec![
+        line(
+            0,
+            "كل نافذة فيها ضوء وكل ضوء له اسم",
+            None,
+            Some("Every light has a name"),
+        ),
+        line(
+            1,
+            "窓ごとに灯りがともる夜の海辺を歩いていく",
+            None,
+            Some("Walking by the sea at night"),
+        ),
+        line(
+            2,
+            hindi,
+            None,
+            Some("Every window holds a light, every light a name"),
+        ),
+        backing,
+        line(
+            3,
+            hindi,
+            Some("Har khidki mein ek roshni hai aur har roshni ka ek naam hai"),
+            None,
+        ),
+        line(
+            4,
+            "Slowly comes the tide that takes the harbour lights away",
+            None,
+            None,
+        ),
+    ];
+    s.boot();
+    s.load_album("album-1");
+    s.play_album("album-1", Start::Track(1));
+    if let Some(id) = s.now.as_ref().map(|tr| tr.id.clone()) {
+        let lyrics = lyra_core::Lyrics {
+            synced: true,
+            lines,
+            ..Default::default()
+        };
+        s.lyrics.insert(id, Load::Ready(lyrics));
+    }
+    s.lyrics_translation = true;
+    s.seek_ms(11_300.0);
 }
 
 fn drawer(s: &mut Lyra, at_ms: f64, page: Option<Page>, panel: Panel) {
