@@ -427,6 +427,13 @@ pub struct AutoplayContainer {
     pub kind: Option<&'static str>,
 }
 
+impl Artist {
+    /// Whether this is the catalog artist `id`. A library artist has an id of its own.
+    pub fn is_catalog(&self, id: &str) -> bool {
+        self.id == id || self.catalog_id.as_deref() == Some(id)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Artist {
     pub id: String,

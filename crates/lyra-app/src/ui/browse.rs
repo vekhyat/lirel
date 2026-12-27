@@ -296,7 +296,7 @@ fn item_in_library(s: &Lyra, item: &Item) -> bool {
         Item::Artist(artist) => s
             .lib_artists
             .ready()
-            .is_some_and(|list| list.iter().any(|entry| entry.id == artist.id)),
+            .is_some_and(|list| list.iter().any(|entry| entry.is_catalog(&artist.id))),
         Item::Station(_) => false,
     }
 }

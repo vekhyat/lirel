@@ -130,6 +130,14 @@ impl Backend {
         false
     }
 
+    /// Makes the next requests ask Apple again instead of using recent answers.
+    pub fn forget_catalog_cache(&self) {
+        #[cfg(feature = "real")]
+        if let Some(apple) = &self.apple {
+            apple.clear_cache();
+        }
+    }
+
     /// Signed-out catalog access needs only the developer token Apple's web player uses.
     /// Blocking.
     pub fn developer_token(&self) -> lyra_core::Result<String> {
