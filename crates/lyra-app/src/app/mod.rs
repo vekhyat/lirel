@@ -516,6 +516,7 @@ pub struct Lyra {
     pub limit_ambient_fps: bool,
     pub reduce_transparency: bool,
     pub appearance: Appearance,
+    pub language: Option<String>,
     pub custom_theme: Option<String>,
     pub available_themes: Vec<crate::custom_theme::CustomTheme>,
     pub accent: crate::theme::Accent,
@@ -835,6 +836,7 @@ impl Lyra {
             limit_ambient_fps: saved.limit_ambient_fps,
             reduce_transparency: saved.reduce_transparency,
             appearance: saved.appearance,
+            language: saved.language.clone(),
             custom_theme: saved.custom_theme.clone(),
             available_themes,
             accent: saved.accent,
@@ -1026,7 +1028,7 @@ impl Lyra {
         }
         let Some(dir) = crate::custom_fonts::fonts_dir() else {
             if notify {
-                self.show_error_toast("Could not locate your config directory for custom fonts.");
+                self.show_error_toast(tr!("font.no_dir"));
             }
             return;
         };
@@ -1037,26 +1039,24 @@ impl Lyra {
         if notify {
             if loaded > 0 {
                 let suffix = if skipped > 0 {
-                    format!(" ({skipped} skipped)")
+                    tr!("font.skipped", skipped = skipped)
                 } else {
                     String::new()
                 };
-                self.show_toast(format!(
-                    "Loaded {loaded} custom font{}{} from {}.",
-                    if loaded == 1 { "" } else { "s" },
-                    suffix,
-                    settings_folder!("fonts")
+                self.show_toast(tr_count!(
+                    "font.loaded",
+                    loaded,
+                    skipped = suffix,
+                    folder = settings_folder!("fonts")
                 ));
             } else if skipped > 0 {
-                self.show_info_toast(format!(
-                    "No valid font files loaded ({skipped} skipped) from {}.",
-                    settings_folder!("fonts")
+                self.show_info_toast(tr!(
+                    "font.none_valid",
+                    skipped = skipped,
+                    folder = settings_folder!("fonts")
                 ));
             } else {
-                self.show_info_toast(format!(
-                    "No font files found — drop .ttf, .otf, or .ttc files into {}.",
-                    settings_folder!("fonts")
-                ));
+                self.show_info_toast(tr!("font.none_found", folder = settings_folder!("fonts")));
             }
         }
     }
@@ -1111,6 +1111,13 @@ impl Lyra {
         self.save_soon();
     }
 
+    /// Shows Lyra in the language `id` (`None` follows the system).
+    pub fn select_language(&mut self, id: Option<&str>) {
+        self.language = id.map(str::to_owned);
+        crate::i18n::apply(id);
+        self.save_soon();
+    }
+
     /// Selects a built-in or user custom theme (`None` returns to standard appearance).
     pub fn select_custom_theme(&mut self, id: Option<String>, tx: &mut rune::Tx) {
         let chosen = id.filter(|target| self.available_themes.iter().any(|t| t.id == *target));
@@ -1147,8 +1154,7 @@ impl Lyra {
                 self.save_soon();
             }
             None => {
-                self.accent_hex_error =
-                    Some("Enter a valid hex color like #3B82F6 or #F0A.".into());
+                self.accent_hex_error = Some(tr!("theme.bad_hex").into());
             }
         }
     }
@@ -1158,13 +1164,12 @@ impl Lyra {
         let dir = crate::custom_theme::themes_dir();
         let (user_count, problems) = self.reload_custom_themes_from(dir.as_deref());
         if let Some(problem) = problems.first() {
-            self.show_error_toast(format!("Couldn't load a theme. {problem}"));
+            self.show_error_toast(tr!("theme.toast_failed", error = problem));
             return;
         }
         let msg = match user_count {
-            0 => "Themes reloaded (no user JSON files found).".into(),
-            1 => "Reloaded 1 user theme.".into(),
-            n => format!("Reloaded {n} user themes."),
+            0 => tr!("theme.toast_none").into(),
+            n => tr_count!("theme.reloaded", n),
         };
         self.show_toast(msg);
     }
@@ -1201,7 +1206,7 @@ impl Lyra {
     /// Creates a starter JSON theme in `~/.config/lyra/themes/`, reloads themes, and shows a toast.
     pub fn create_sample_theme(&mut self) {
         let Some(dir) = crate::custom_theme::themes_dir() else {
-            self.show_error_toast("Could not locate config directory.");
+            self.show_error_toast(tr!("theme.toast_no_dir"));
             return;
         };
         self.create_sample_theme_in(&dir);
@@ -1212,11 +1217,11 @@ impl Lyra {
         match crate::custom_theme::write_sample_theme(dir) {
             Ok(path) => {
                 self.reload_custom_themes_from(Some(dir));
-                self.show_toast(format!("Created theme template: {}", path.display()));
+                self.show_toast(tr!("theme.toast_created", path = path.display()));
             }
             Err(e) => {
                 log::warn!("themes: failed to write sample theme: {e}");
-                self.show_error_toast(format!("Could not create theme template: {e}"));
+                self.show_error_toast(tr!("theme.toast_create_failed", error = e));
             }
         }
     }
@@ -1320,7 +1325,7 @@ impl Lyra {
     fn report_failure(&mut self, failed: &str, err: &lyra_core::Error) {
         log::warn!("{failed}: {err}");
         self.note_session_error(err);
-        self.show_error_toast(format!("{failed}: {err}"));
+        self.show_error_toast(format!("{failed}: {}", crate::i18n::error(err)));
     }
 
     /// A panicked worker never returns, so the apply callback cannot run. Mark every
@@ -1683,7 +1688,7 @@ impl Lyra {
         match self.resolve_library_artist_catalog_id(id) {
             ArtistCatalogResolution::Resolved(cat_id) => {
                 if self.offline_mode && self.artists.get(&cat_id).and_then(Load::ready).is_none() {
-                    self.show_error_toast("Artist page isn't available offline.");
+                    self.show_error_toast(tr!("toast.artist_offline"));
                     return;
                 }
                 self.go(Page::Artist(cat_id));
@@ -1692,16 +1697,16 @@ impl Lyra {
             ArtistCatalogResolution::Ambiguous => {
                 let label = name.trim();
                 if label.is_empty() {
-                    self.show_error_toast("Artist page isn't available.");
+                    self.show_error_toast(tr!("toast.artist_none"));
                 } else {
-                    self.show_error_toast(format!("Artist page isn't available for {label}."));
+                    self.show_error_toast(tr!("toast.artist_none_for", artist = label));
                 }
                 return;
             }
             ArtistCatalogResolution::Missing => {}
         }
         if self.offline_mode {
-            self.show_error_toast("Artist page isn't available offline.");
+            self.show_error_toast(tr!("toast.artist_offline"));
             return;
         }
         let query = name.trim();
@@ -1737,14 +1742,14 @@ impl Lyra {
                         if s.offline_mode
                             && s.artists.get(&existing_id).and_then(Load::ready).is_none()
                         {
-                            s.show_error_toast("Artist page isn't available offline.");
+                            s.show_error_toast(tr!("toast.artist_offline"));
                             return true;
                         }
                         s.go(Page::Artist(existing_id));
                         return true;
                     }
                     ArtistCatalogResolution::Ambiguous => {
-                        s.show_error_toast(format!("Artist page isn't available for {query}."));
+                        s.show_error_toast(tr!("toast.artist_none_for", artist = query));
                         return true;
                     }
                     ArtistCatalogResolution::Missing => {}
@@ -1762,18 +1767,21 @@ impl Lyra {
                             if s.offline_mode
                                 && s.artists.get(&cat_id).and_then(Load::ready).is_none()
                             {
-                                s.show_error_toast("Artist page isn't available offline.");
+                                s.show_error_toast(tr!("toast.artist_offline"));
                                 return true;
                             }
                             s.go(Page::Artist(cat_id));
                             true
                         } else {
-                            s.show_error_toast(format!("Artist page isn't available for {query}."));
+                            s.show_error_toast(tr!("toast.artist_none_for", artist = query));
                             true
                         }
                     }
                     Err(e) => {
-                        s.show_error_toast(format!("Couldn't open artist page: {e}"));
+                        s.show_error_toast(tr!(
+                            "toast.artist_failed",
+                            error = crate::i18n::error(&e)
+                        ));
                         true
                     }
                 }
@@ -1863,9 +1871,9 @@ impl Lyra {
                             });
                         } else {
                             s.show_error_toast(if want_artist {
-                                "Artist page unavailable."
+                                tr!("toast.artist_unavailable")
                             } else {
-                                "Album page unavailable."
+                                tr!("toast.album_unavailable")
                             });
                         }
                     }
@@ -1873,9 +1881,9 @@ impl Lyra {
                         s.note_session_error(&err);
                         if seq == s.nav_seq {
                             s.show_error_toast(if want_artist {
-                                "Could not open artist page."
+                                tr!("toast.artist_open_failed")
                             } else {
-                                "Could not open album page."
+                                tr!("toast.album_open_failed")
                             });
                         }
                     }

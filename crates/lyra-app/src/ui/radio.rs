@@ -15,7 +15,7 @@ pub fn page(s: &Lyra, w: f32, t: Theme) -> El {
         Load::Failed(msg) => kit::failed_state(
             "radio-failed",
             &icons::RADIO,
-            "Couldn't load Radio",
+            tr!("radio.failed"),
             msg,
             true,
             t,
@@ -29,7 +29,7 @@ fn body(s: &Lyra, home: &RadioHome, w: f32, t: Theme) -> El {
         .key("radio")
         .w_full()
         .gap(28.0)
-        .child(kit::page_header("Radio", None, t))
+        .child(kit::page_header(tr!("radio.title"), None, t))
         .child_opt(s.station_notice.as_ref().map(|notice| {
             text(notice.as_str())
                 .key("radio-notice")
@@ -45,8 +45,8 @@ fn body(s: &Lyra, home: &RadioHome, w: f32, t: Theme) -> El {
         return column.child(kit::empty_state(
             "radio-empty",
             &icons::RADIO,
-            "No stations",
-            "Radio stations will show up here.",
+            tr!("radio.empty"),
+            tr!("radio.empty_note"),
             t,
         ));
     }
@@ -58,11 +58,15 @@ fn body(s: &Lyra, home: &RadioHome, w: f32, t: Theme) -> El {
             i += 1;
         }
     };
-    push("live", "Apple Music Live", &home.live);
+    push("live", tr!("radio.live"), &home.live);
     if let Some(personal) = &home.personal {
-        push("personal", "Your Station", std::slice::from_ref(personal));
+        push(
+            "personal",
+            tr!("radio.personal"),
+            std::slice::from_ref(personal),
+        );
     }
-    push("recent", "Recently Played", &home.recent);
+    push("recent", tr!("radio.recent"), &home.recent);
     for genre in &home.genres {
         if !genre.stations.is_empty() {
             push(&format!("genre-{}", genre.id), &genre.name, &genre.stations);
@@ -108,13 +112,13 @@ fn station_card(s: &Lyra, station: &Station, w: f32, t: Theme) -> El {
         .station()
         .is_some_and(|session| session.station.id == station.id);
     let subtitle = if s.station_loading(&station.id) {
-        "Loading…"
+        tr!("label.loading")
     } else if is_live {
-        "Live radio · Not yet supported"
+        tr!("label.live_unsupported")
     } else if playing {
-        "Playing"
+        tr!("label.playing")
     } else {
-        station.tagline.as_deref().unwrap_or("Station")
+        station.tagline.as_deref().unwrap_or(tr!("label.station"))
     };
     let mut art = el()
         .key("art-box")
@@ -132,7 +136,7 @@ fn station_card(s: &Lyra, station: &Station, w: f32, t: Theme) -> El {
             .child(kit::card_hover_play(false));
     }
     let card_label = if is_live {
-        format!("{}, Live radio · Not yet supported", station.name)
+        tr!("label.live_unsupported_name", station = station.name)
     } else {
         station.name.clone()
     };

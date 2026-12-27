@@ -1,14 +1,17 @@
 //! Rule-based Smart Playlists: data model, pure track evaluator, starter presets,
 //! and the [`StateFile`] they are kept in (`~/.config/lyra/smart-playlists.json`).
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use lyra_core::Track;
 use lyra_core::files::StateFile;
+use rune_i18n::Key;
 use serde::{Deserialize, Serialize};
 
+use crate::i18n;
 use crate::play_stats::parse_iso8601_unix;
 
 const FILE_NAME: &str = "smart-playlists.json";
@@ -23,17 +26,17 @@ pub enum MatchMode {
 }
 
 impl MatchMode {
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All rules",
-            Self::Any => "Any rule",
+            Self::All => tr!("smart.all_rules"),
+            Self::Any => tr!("smart.any_rule"),
         }
     }
 
-    pub const fn summary_prefix(self) -> &'static str {
+    pub fn summary_prefix(self) -> &'static str {
         match self {
-            Self::All => "All of",
-            Self::Any => "Any of",
+            Self::All => tr!("smart.all_of"),
+            Self::Any => tr!("smart.any_of"),
         }
     }
 }
@@ -92,28 +95,28 @@ impl RuleField {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Title => "Title",
-            Self::Artist => "Artist",
-            Self::Album => "Album",
-            Self::Genre => "Genre",
-            Self::ReleaseYear => "Release Year",
-            Self::DurationSecs => "Duration (sec)",
-            Self::DateAddedDays => "Date Added (days)",
-            Self::PlayCount => "Play Count",
-            Self::Favorite => "Favorite",
-            Self::Explicit => "Explicit",
-            Self::Lossless => "Lossless",
-            Self::HiResLossless => "Hi-Res Lossless",
-            Self::DolbyAtmos => "Dolby Atmos",
+            Self::Title => tr!("label.title"),
+            Self::Artist => tr!("label.artist"),
+            Self::Album => tr!("label.album"),
+            Self::Genre => tr!("label.genre"),
+            Self::ReleaseYear => tr!("smart.field_year"),
+            Self::DurationSecs => tr!("smart.field_duration"),
+            Self::DateAddedDays => tr!("smart.field_added"),
+            Self::PlayCount => tr!("smart.field_plays"),
+            Self::Favorite => tr!("smart.field_favorite"),
+            Self::Explicit => tr!("label.explicit"),
+            Self::Lossless => tr!("label.lossless"),
+            Self::HiResLossless => tr!("label.hi_res_lossless"),
+            Self::DolbyAtmos => tr!("label.atmos"),
         }
     }
 
-    pub const fn short_label(self) -> &'static str {
+    pub fn short_label(self) -> &'static str {
         match self {
-            Self::DurationSecs => "Duration",
-            Self::DateAddedDays => "Date Added",
+            Self::DurationSecs => tr!("label.duration"),
+            Self::DateAddedDays => tr!("label.date_added"),
             other => other.label(),
         }
     }
@@ -170,21 +173,21 @@ impl RuleField {
         )
     }
 
-    pub const fn value_placeholder(self) -> &'static str {
+    pub fn value_placeholder(self) -> Cow<'static, str> {
         match self {
-            Self::Title => "e.g. Midnight",
-            Self::Artist => "e.g. Neon Tides",
-            Self::Album => "e.g. Glass Gardens",
-            Self::Genre => "e.g. Electronic",
-            Self::ReleaseYear => "e.g. 2024",
-            Self::DurationSecs => "e.g. 180",
-            Self::DateAddedDays => "e.g. 30",
-            Self::PlayCount => "e.g. 5",
+            Self::Title => tr!("smart.eg_title").into(),
+            Self::Artist => tr!("smart.eg_artist").into(),
+            Self::Album => tr!("smart.eg_album").into(),
+            Self::Genre => tr!("smart.eg_genre").into(),
+            Self::ReleaseYear => tr!("smart.eg_value", value = 2024).into(),
+            Self::DurationSecs => tr!("smart.eg_value", value = 180).into(),
+            Self::DateAddedDays => tr!("smart.eg_value", value = 30).into(),
+            Self::PlayCount => tr!("smart.eg_value", value = 5).into(),
             Self::Favorite
             | Self::Explicit
             | Self::Lossless
             | Self::HiResLossless
-            | Self::DolbyAtmos => "",
+            | Self::DolbyAtmos => "".into(),
         }
     }
 }
@@ -221,18 +224,18 @@ impl RuleOp {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Contains => "contains",
-            Self::NotContains => "does not contain",
-            Self::Equals => "equals",
-            Self::NotEquals => "does not equal",
-            Self::GreaterThan => "greater than",
-            Self::LessThan => "less than",
-            Self::WithinDays => "within days",
-            Self::OlderThanDays => "older than days",
-            Self::IsTrue => "is true",
-            Self::IsFalse => "is false",
+            Self::Contains => tr!("smart.op_contains"),
+            Self::NotContains => tr!("smart.op_not_contains"),
+            Self::Equals => tr!("smart.op_equals"),
+            Self::NotEquals => tr!("smart.op_not_equals"),
+            Self::GreaterThan => tr!("smart.op_greater"),
+            Self::LessThan => tr!("smart.op_less"),
+            Self::WithinDays => tr!("smart.op_within"),
+            Self::OlderThanDays => tr!("smart.op_older"),
+            Self::IsTrue => tr!("smart.op_true"),
+            Self::IsFalse => tr!("smart.op_false"),
         }
     }
 
@@ -267,30 +270,28 @@ impl SmartRule {
         match self.field {
             RuleField::Title | RuleField::Artist | RuleField::Album | RuleField::Genre => {
                 if self.op.needs_value() && v.is_empty() {
-                    return Some(format!("Enter a value for {}.", self.field.label()));
+                    return Some(tr!("smart.need_value", field = self.field.label()));
                 }
             }
             RuleField::ReleaseYear => {
                 let valid = parse_u64(v).is_some_and(|y| (1000..=2999).contains(&y));
                 if !valid {
-                    return Some("Release Year must be a 4-digit year (e.g. 2024).".into());
+                    return Some(tr!("smart.need_year").into());
                 }
             }
             RuleField::DurationSecs => {
                 if parse_duration_secs(v).is_none() {
-                    return Some(
-                        "Duration must be a number of seconds or M:SS (e.g. 180 or 3:00).".into(),
-                    );
+                    return Some(tr!("smart.need_duration").into());
                 }
             }
             RuleField::DateAddedDays => {
                 if parse_u64(v).is_none() {
-                    return Some("Date Added must be a whole number of days (e.g. 30).".into());
+                    return Some(tr!("smart.need_days").into());
                 }
             }
             RuleField::PlayCount => {
                 if parse_u64(v).is_none() {
-                    return Some("Play Count must be a whole number (e.g. 5).".into());
+                    return Some(tr!("smart.need_plays").into());
                 }
             }
             RuleField::Favorite
@@ -299,10 +300,7 @@ impl SmartRule {
             | RuleField::HiResLossless
             | RuleField::DolbyAtmos => {
                 if self.op.needs_value() && parse_bool(v).is_none() {
-                    return Some(format!(
-                        "{} value must be true or false.",
-                        self.field.label()
-                    ));
+                    return Some(tr!("smart.need_bool", field = self.field.label()));
                 }
             }
         }
@@ -379,42 +377,44 @@ impl SmartRule {
         if self.field.is_boolean() {
             return match self.op {
                 RuleOp::IsTrue => self.field.label().to_string(),
-                RuleOp::IsFalse => format!("Not {}", self.field.label()),
+                RuleOp::IsFalse => tr!("smart.rule_not", field = self.field.label()),
                 other => format!("{} {}", self.field.label(), other.label()),
             };
         }
         if self.field == RuleField::DateAddedDays {
-            let unit = if v == "1" { "day" } else { "days" };
+            let days = parse_u64(v).unwrap_or(0);
             return match self.op {
-                RuleOp::WithinDays => format!("Added within {v} {unit}"),
-                RuleOp::OlderThanDays => format!("Added over {v} {unit} ago"),
-                RuleOp::LessThan => format!("Date Added < {v} {unit}"),
-                RuleOp::GreaterThan => format!("Date Added > {v} {unit}"),
-                RuleOp::Equals => format!("Date Added = {v} {unit}"),
-                other => format!("Date Added {} {v}", other.label()),
+                RuleOp::WithinDays => tr_count!("smart.added_within", days, count = v),
+                RuleOp::OlderThanDays => tr_count!("smart.added_over", days, count = v),
+                RuleOp::LessThan => tr_count!("smart.added_compare", days, sign = '<', count = v),
+                RuleOp::GreaterThan => {
+                    tr_count!("smart.added_compare", days, sign = '>', count = v)
+                }
+                RuleOp::Equals => tr_count!("smart.added_compare", days, sign = '=', count = v),
+                other => tr!("smart.rule_added_other", op = other.label(), value = v),
             };
         }
         let field = self.field.short_label();
-        let suffix = if self.field == RuleField::DurationSecs && !v.contains(':') && !v.is_empty() {
-            "s"
+        let amount = if self.field == RuleField::DurationSecs && !v.contains(':') && !v.is_empty() {
+            Cow::Owned(tr!("smart.seconds", seconds = v))
         } else {
-            ""
+            Cow::Borrowed(v)
         };
         match self.op {
-            RuleOp::Contains => format!("{field} contains \u{201c}{v}\u{201d}"),
-            RuleOp::NotContains => format!("{field} doesn't contain \u{201c}{v}\u{201d}"),
+            RuleOp::Contains => tr!("smart.rule_contains", field = field, value = v),
+            RuleOp::NotContains => tr!("smart.rule_not_contains", field = field, value = v),
             RuleOp::Equals
                 if matches!(
                     self.field,
                     RuleField::Title | RuleField::Artist | RuleField::Album | RuleField::Genre
                 ) =>
             {
-                format!("{field} is \u{201c}{v}\u{201d}")
+                tr!("smart.rule_is", field = field, value = v)
             }
-            RuleOp::NotEquals => format!("{field} isn't \u{201c}{v}\u{201d}"),
-            RuleOp::GreaterThan => format!("{field} > {v}{suffix}"),
-            RuleOp::LessThan => format!("{field} < {v}{suffix}"),
-            RuleOp::Equals => format!("{field} = {v}{suffix}"),
+            RuleOp::NotEquals => tr!("smart.rule_is_not", field = field, value = v),
+            RuleOp::GreaterThan => format!("{field} > {amount}"),
+            RuleOp::LessThan => format!("{field} < {amount}"),
+            RuleOp::Equals => format!("{field} = {amount}"),
             other => format!("{field} {} {v}", other.label()),
         }
     }
@@ -456,15 +456,15 @@ impl SmartSort {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::DateAdded => "Date Added",
-            Self::Title => "Title",
-            Self::Artist => "Artist",
-            Self::Album => "Album",
-            Self::ReleaseYear => "Release Year",
-            Self::Duration => "Duration",
-            Self::PlayCount => "Play Count",
+            Self::DateAdded => tr!("label.date_added"),
+            Self::Title => tr!("label.title"),
+            Self::Artist => tr!("label.artist"),
+            Self::Album => tr!("label.album"),
+            Self::ReleaseYear => tr!("smart.field_year"),
+            Self::Duration => tr!("label.duration"),
+            Self::PlayCount => tr!("smart.field_plays"),
         }
     }
 }
@@ -538,10 +538,26 @@ impl SmartPlaylist {
         matched
     }
 
+    /// The name in the interface's language, for a starter playlist the user hasn't renamed.
+    pub fn shown_name(&self) -> &str {
+        match starter_text(&self.id) {
+            Some([name, _]) if self.name == i18n::source(name) => i18n::text(name),
+            _ => &self.name,
+        }
+    }
+
+    /// The description, as [`Self::shown_name`].
+    pub fn shown_description(&self) -> &str {
+        match starter_text(&self.id) {
+            Some([_, note]) if self.description == i18n::source(note) => i18n::text(note),
+            _ => &self.description,
+        }
+    }
+
     /// Human-readable one-line summary of the active rules and optional limit.
     fn format_rules(&self, include_single_prefix: bool) -> String {
         if self.rules.is_empty() {
-            return "All library songs".to_string();
+            return tr!("smart.all_songs").to_string();
         }
         let parts: Vec<String> = self.rules.iter().map(SmartRule::summary).collect();
         if !include_single_prefix && parts.len() == 1 {
@@ -565,34 +581,61 @@ impl SmartPlaylist {
     pub fn limit_summary(&self) -> Option<String> {
         let limit = self.limit.as_ref()?;
         let arrow = if limit.descending { "↓" } else { "↑" };
-        Some(format!(
-            "Limit {} · {} {arrow}",
-            limit.max_tracks,
-            limit.sort_by.label()
+        Some(tr!(
+            "smart.limit",
+            count = limit.max_tracks,
+            order = limit.sort_by.label(),
+            arrow = arrow
         ))
     }
 
     pub fn summary(&self) -> String {
         let mut text = self.format_rules(true);
         if let Some(limit) = &self.limit {
-            let dir = if limit.descending { "desc" } else { "asc" };
-            text.push_str(&format!(
-                " · Limit {} ({} {dir})",
-                limit.max_tracks,
-                limit.sort_by.label()
+            let dir = if limit.descending {
+                tr!("smart.desc")
+            } else {
+                tr!("smart.asc")
+            };
+            text.push_str(&tr!(
+                "smart.limit_long",
+                count = limit.max_tracks,
+                order = limit.sort_by.label(),
+                direction = dir
             ));
         }
         text
     }
 }
 
-/// Starter smart playlists populated on first run.
+/// The name and description of a starter playlist, by its id.
+fn starter_text(id: &str) -> Option<[Key; 2]> {
+    Some(match id {
+        "smart-recent-30" => [
+            msg!("smart.default_recent"),
+            msg!("smart.default_recent_note"),
+        ],
+        "smart-lossless" => [
+            msg!("smart.default_lossless"),
+            msg!("smart.default_lossless_note"),
+        ],
+        "smart-atmos" => [msg!("label.atmos"), msg!("smart.default_atmos_note")],
+        "smart-favorites" => [
+            msg!("smart.default_favorites"),
+            msg!("smart.default_favorites_note"),
+        ],
+        _ => return None,
+    })
+}
+
+/// Starter smart playlists populated on first run. They are saved in English; see
+/// [`SmartPlaylist::shown_name`].
 pub fn default_smart_playlists() -> Vec<SmartPlaylist> {
     vec![
         SmartPlaylist {
             id: "smart-recent-30".into(),
-            name: "Recently Added (30 Days)".into(),
-            description: "Songs added to your library within the past 30 days.".into(),
+            name: i18n::source(msg!("smart.default_recent")).into(),
+            description: i18n::source(msg!("smart.default_recent_note")).into(),
             match_mode: MatchMode::All,
             rules: vec![SmartRule::new(
                 RuleField::DateAddedDays,
@@ -607,8 +650,8 @@ pub fn default_smart_playlists() -> Vec<SmartPlaylist> {
         },
         SmartPlaylist {
             id: "smart-lossless".into(),
-            name: "Hi-Res & Lossless".into(),
-            description: "Library songs available in Lossless or Hi-Res Lossless ALAC.".into(),
+            name: i18n::source(msg!("smart.default_lossless")).into(),
+            description: i18n::source(msg!("smart.default_lossless_note")).into(),
             match_mode: MatchMode::Any,
             rules: vec![
                 SmartRule::new(RuleField::Lossless, RuleOp::IsTrue, ""),
@@ -618,16 +661,16 @@ pub fn default_smart_playlists() -> Vec<SmartPlaylist> {
         },
         SmartPlaylist {
             id: "smart-atmos".into(),
-            name: "Dolby Atmos".into(),
-            description: "Spatial Audio songs mixed in Dolby Atmos.".into(),
+            name: i18n::source(msg!("label.atmos")).into(),
+            description: i18n::source(msg!("smart.default_atmos_note")).into(),
             match_mode: MatchMode::All,
             rules: vec![SmartRule::new(RuleField::DolbyAtmos, RuleOp::IsTrue, "")],
             limit: None,
         },
         SmartPlaylist {
             id: "smart-favorites".into(),
-            name: "Favorite Songs (Smart)".into(),
-            description: "Songs marked as favorites, sorted newest first.".into(),
+            name: i18n::source(msg!("smart.default_favorites")).into(),
+            description: i18n::source(msg!("smart.default_favorites_note")).into(),
             match_mode: MatchMode::All,
             rules: vec![SmartRule::new(RuleField::Favorite, RuleOp::IsTrue, "")],
             limit: None,
@@ -838,6 +881,19 @@ pub fn parse_release_year(iso: Option<&str>) -> Option<u64> {
 mod tests {
     use super::*;
     use lyra_core::AudioTraits;
+
+    #[test]
+    fn starter_names_are_translated_but_saved_in_english() {
+        let english = default_smart_playlists();
+        i18n::apply(Some("zh-Hans"));
+        assert_eq!(default_smart_playlists(), english);
+        for mut playlist in english {
+            assert_ne!(playlist.shown_name(), playlist.name);
+            assert_ne!(playlist.shown_description(), playlist.description);
+            playlist.name = "Mine".into();
+            assert_eq!(playlist.shown_name(), "Mine");
+        }
+    }
 
     fn sample_tracks() -> Vec<Track> {
         vec![

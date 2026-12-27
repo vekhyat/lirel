@@ -10,7 +10,7 @@ use lyra_core::{Station, Track};
 /// Ask for another page when this many songs (or fewer) are still waiting.
 pub const REFILL_AT: usize = 2;
 
-pub const LIVE_NOTICE: &str = "Live radio isn't playable yet.";
+pub const LIVE_NOTICE: rune_i18n::Key = msg!("toast.live_unplayable");
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StationSession {
@@ -220,10 +220,13 @@ mod tests {
         app.play_station("ra.am1");
         assert_eq!(app.now, playing_before);
         assert_eq!(app.queue.track_ids(), queue_before);
-        assert_eq!(app.station_notice.as_deref(), Some(LIVE_NOTICE));
+        assert_eq!(
+            app.station_notice.as_deref(),
+            Some(crate::i18n::text(LIVE_NOTICE))
+        );
         assert_eq!(
             app.toast.as_ref().map(|t| t.text.as_str()),
-            Some(LIVE_NOTICE)
+            Some(crate::i18n::text(LIVE_NOTICE))
         );
     }
 
@@ -286,7 +289,7 @@ mod tests {
         app.open_item(&lyra_core::Item::Station(live_station), "m".into());
         assert_eq!(
             app.toast.as_ref().map(|t| t.text.as_str()),
-            Some(LIVE_NOTICE)
+            Some(crate::i18n::text(LIVE_NOTICE))
         );
     }
 }

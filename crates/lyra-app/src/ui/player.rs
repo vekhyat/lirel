@@ -24,7 +24,7 @@ use crate::ui::{BAR_H, INSET, PANEL_R, TOP};
 
 const NP_ART: &str = "np-art";
 /// Shared label for live stream radio stations across all player chrome surfaces.
-const LIVE_STATION_LABEL: &str = "Live radio · Not yet supported";
+const LIVE_STATION_LABEL: rune_i18n::Key = msg!("label.live_unsupported");
 
 /// Outer corner radius of the bottom playback bar, matching the sidebar and inspector (`PANEL_R`).
 const BAR_R: f32 = PANEL_R;
@@ -82,13 +82,23 @@ pub(super) fn play_pause_btn(
     hover: Color,
     press: Color,
 ) -> El {
-    button_box(key, w, h, radius, if playing { "Pause" } else { "Play" })
-        .hover(hover)
-        .press(press)
-        .press_scale(0.9)
-        .motion(theme::SNAP)
-        .on_press(|s: &mut Lyra| s.toggle_play())
-        .child(play_glyph(playing, glyph_size, ink))
+    button_box(
+        key,
+        w,
+        h,
+        radius,
+        if playing {
+            tr!("action.pause")
+        } else {
+            tr!("action.play")
+        },
+    )
+    .hover(hover)
+    .press(press)
+    .press_scale(0.9)
+    .motion(theme::SNAP)
+    .on_press(|s: &mut Lyra| s.toggle_play())
+    .child(play_glyph(playing, glyph_size, ink))
 }
 
 pub(super) fn scrub_drag(s: &mut Lyra, d: &mut rune::Drag, tx: &mut rune::Tx, dur: f64) {
@@ -136,7 +146,7 @@ pub(super) fn scrubber_track(
         .center_y()
         .hover_group()
         .role("slider")
-        .label("Song position")
+        .label(tr!("label.song_position"))
         .range_value(0.0, 0.0, 1.0)
         .live_range_value(s.progress.bar())
         .focusable(true)
@@ -201,11 +211,11 @@ pub(super) fn drawer_body(
 ) -> (&'static str, El) {
     let (title, body) = match panel {
         Panel::Lyrics => (
-            "Lyrics",
+            tr!("label.lyrics"),
             super::lyrics::drawer(s, (w - 2.0 * super::lyrics::DRAWER_PAD_X).max(120.0), t),
         ),
         _ => (
-            "Playing next",
+            tr!("label.playing_next"),
             playing_next_list(s, (w - 24.0).max(160.0), t, false),
         ),
     };
@@ -315,7 +325,7 @@ fn bar_floating(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
                 .w_full()
                 .h(12.0)
                 .center()
-                .child(kit::label("Live", theme::NUM_TINY, t.text2))
+                .child(kit::label(tr!("label.live"), theme::NUM_TINY, t.text2))
         } else {
             bar_scrubber(s, transport_w < 175.0, t)
         });
@@ -369,7 +379,7 @@ fn bar_floating(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
                 &icons::LYRICS,
                 Panel::Lyrics,
                 s.panel == Panel::Lyrics,
-                "Lyrics",
+                tr!("label.lyrics"),
                 t,
             ))
             .child(bar_panel_btn(
@@ -377,13 +387,13 @@ fn bar_floating(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
                 &icons::QUEUE,
                 Panel::Queue,
                 s.panel == Panel::Queue,
-                "Playing next",
+                tr!("label.playing_next"),
                 t,
             ))
             .child_opt(show_more.then(|| {
                 menu::more_button(
                     "bar-more".into(),
-                    "Player options",
+                    tr!("player.options"),
                     28.0,
                     MenuTarget::Player,
                     t.text2,
@@ -485,7 +495,7 @@ fn bar_macos(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
                 &icons::LYRICS,
                 Panel::Lyrics,
                 s.panel == Panel::Lyrics,
-                "Lyrics",
+                tr!("label.lyrics"),
                 t,
             ))
             .child(bar_panel_btn(
@@ -493,7 +503,7 @@ fn bar_macos(s: &Lyra, lead: f32, width: f32, t: Theme) -> El {
                 &icons::QUEUE,
                 Panel::Queue,
                 s.panel == Panel::Queue,
-                "Playing next",
+                tr!("label.playing_next"),
                 t,
             ));
     }
@@ -571,13 +581,19 @@ fn macos_transport(s: &Lyra, show_secondary: bool, compact: bool, t: Theme) -> E
         .h(34.0)
         .center_y()
         .child_opt(show_secondary.then(|| {
-            transport_toggle("shuffle", &icons::SHUFFLE, s.queue.shuffle(), "Shuffle", t)
-                .disabled(in_station)
-                .opacity(if in_station { 0.4 } else { 1.0 })
-                .on_press(|s: &mut Lyra| s.toggle_shuffle())
+            transport_toggle(
+                "shuffle",
+                &icons::SHUFFLE,
+                s.queue.shuffle(),
+                tr!("action.shuffle"),
+                t,
+            )
+            .disabled(in_station)
+            .opacity(if in_station { 0.4 } else { 1.0 })
+            .on_press(|s: &mut Lyra| s.toggle_shuffle())
         }))
         .child(
-            icon_btn("prev", &icons::PREV, 15.5, ink, "Previous", t)
+            icon_btn("prev", &icons::PREV, 15.5, ink, tr!("action.previous"), t)
                 .size(28.0, 28.0)
                 .radius(14.0)
                 .hover(t.glass.hover)
@@ -585,7 +601,7 @@ fn macos_transport(s: &Lyra, show_secondary: bool, compact: bool, t: Theme) -> E
         )
         .child(play_btn)
         .child(
-            icon_btn("next", &icons::NEXT, 15.5, ink, "Next", t)
+            icon_btn("next", &icons::NEXT, 15.5, ink, tr!("action.next"), t)
                 .size(28.0, 28.0)
                 .radius(14.0)
                 .hover(t.glass.hover)
@@ -602,7 +618,7 @@ fn macos_transport(s: &Lyra, show_secondary: bool, compact: bool, t: Theme) -> E
 fn player_options(t: Theme) -> El {
     menu::more_button(
         "bar-more".into(),
-        "Player options",
+        tr!("player.options"),
         22.0,
         MenuTarget::Player,
         t.text2,
@@ -658,8 +674,12 @@ fn tahoe_now_playing(
                             t.text,
                         ))
                         .child(
-                            kit::label_trunc(LIVE_STATION_LABEL, theme::TINY, t.text2)
-                                .key("station-unplayable"),
+                            kit::label_trunc(
+                                crate::i18n::text(LIVE_STATION_LABEL),
+                                theme::TINY,
+                                t.text2,
+                            )
+                            .key("station-unplayable"),
                         ),
                 );
         }
@@ -677,7 +697,11 @@ fn tahoe_now_playing(
                         .border(t.hair, t.art_border)
                         .child(ic(&icons::NOTE, 14.0, t.text3)),
                 )
-                .child(kit::label("Not Playing", theme::SMALL, t.text3))
+                .child(kit::label(
+                    tr!("player.not_playing_title"),
+                    theme::SMALL,
+                    t.text3,
+                ))
                 .child_opt(show_more.then(|| player_options(t))),
         );
     };
@@ -691,7 +715,7 @@ fn tahoe_now_playing(
         .shadow(1.5, 5.0, t.shadow_soft)
         .hover_group()
         .role("button")
-        .label("Open Now Playing")
+        .label(tr!("player.open_now_playing"))
         .focusable(true)
         .on_press(|s: &mut Lyra| s.open_fullscreen())
         .child(
@@ -734,7 +758,7 @@ fn tahoe_now_playing(
         .min_w(0.0)
         .gap(0.5)
         .role("button")
-        .label("Open Now Playing")
+        .label(tr!("player.open_now_playing"))
         .focusable(true)
         .on_press(|s: &mut Lyra| s.open_fullscreen())
         .child(automix::handover(
@@ -773,7 +797,11 @@ fn tahoe_now_playing(
             .h(12.0)
             .gap(6.0)
             .center_y()
-            .child(kit::label("Live", theme::NUM_TINY, t.accent_text))
+            .child(kit::label(
+                tr!("label.live"),
+                theme::NUM_TINY,
+                t.accent_text,
+            ))
             .child(
                 el().grow(1.0)
                     .h(3.0)
@@ -839,7 +867,7 @@ fn bar_quality_badge(q: &StreamQuality, active: bool, compact: bool, t: Theme) -
         .fill(badge_fill)
         .border(t.hair, badge_border)
         .role("button")
-        .label(format!("Audio quality: {title}"))
+        .label(tr!("label.audio_quality_now", quality = title))
         .checked(active)
         .focusable(true)
         .cursor(Cursor::Pointer)
@@ -905,7 +933,11 @@ pub(super) fn bar_favorite_btn_sized(
         side,
         side,
         side / 2.0,
-        if fav { "Favourited" } else { "Favourite" },
+        if fav {
+            tr!("action.favourited")
+        } else {
+            tr!("action.favourite")
+        },
     )
     .checked(fav)
     .hover(t.glass.hover)
@@ -944,7 +976,7 @@ fn bar_now(s: &Lyra, show_favorite: bool, t: Theme) -> El {
                     .border(t.hair, t.art_border)
                     .child(ic(&icons::NOTE, 16.0, t.text3)),
             )
-            .child(kit::label("Not playing", theme::SMALL, t.text3));
+            .child(kit::label(tr!("player.not_playing"), theme::SMALL, t.text3));
     };
     let art = el()
         .key("np-art-btn")
@@ -954,7 +986,7 @@ fn bar_now(s: &Lyra, show_favorite: bool, t: Theme) -> El {
         .shadow(2.0, 6.0, t.shadow_soft)
         .hover_group()
         .role("button")
-        .label("Open Now Playing")
+        .label(tr!("player.open_now_playing"))
         .focusable(true)
         .on_press(|s: &mut Lyra| s.open_fullscreen())
         .child(
@@ -985,7 +1017,7 @@ fn bar_now(s: &Lyra, show_favorite: bool, t: Theme) -> El {
                 .min_w(0.0)
                 .gap(1.0)
                 .role("button")
-                .label("Open Now Playing")
+                .label(tr!("player.open_now_playing"))
                 .focusable(true)
                 .on_press(|s: &mut Lyra| s.open_fullscreen())
                 .child(automix::handover(
@@ -1016,7 +1048,7 @@ fn bar_now(s: &Lyra, show_favorite: bool, t: Theme) -> El {
 fn station_subtitle(s: &Lyra) -> Option<String> {
     s.queue
         .station()
-        .map(|session| format!("Station · {}", session.station.name))
+        .map(|session| tr!("player.station_name", station = session.station.name))
 }
 
 fn bar_subtitle(s: &Lyra, tr: &Track, t: Theme) -> El {
@@ -1196,17 +1228,21 @@ fn station_hold(s: &Lyra, station: &lyra_core::Station, side: f32, t: Theme) -> 
                     t.text,
                 ))
                 .child(
-                    kit::label_trunc(LIVE_STATION_LABEL, theme::CARD_SUB, t.text2)
-                        .key("station-unplayable"),
+                    kit::label_trunc(
+                        crate::i18n::text(LIVE_STATION_LABEL),
+                        theme::CARD_SUB,
+                        t.text2,
+                    )
+                    .key("station-unplayable"),
                 ),
         )
 }
 
 pub(super) fn repeat_meta(repeat: Repeat) -> (&'static rune::Icon, &'static str) {
     match repeat {
-        Repeat::Off => (&icons::REPEAT, "Repeat"),
-        Repeat::All => (&icons::REPEAT, "Repeat all"),
-        Repeat::One => (&icons::REPEAT_ONE, "Repeat one"),
+        Repeat::Off => (&icons::REPEAT, tr!("player.repeat")),
+        Repeat::All => (&icons::REPEAT, tr!("player.repeat_all")),
+        Repeat::One => (&icons::REPEAT_ONE, tr!("player.repeat_one")),
     }
 }
 
@@ -1266,13 +1302,19 @@ fn bar_transport(s: &Lyra, show_secondary: bool, compact: bool, t: Theme) -> El 
         .h(32.0)
         .center_y()
         .child_opt(show_secondary.then(|| {
-            transport_toggle("shuffle", &icons::SHUFFLE, s.queue.shuffle(), "Shuffle", t)
-                .disabled(in_station)
-                .opacity(if in_station { 0.4 } else { 1.0 })
-                .on_press(|s: &mut Lyra| s.toggle_shuffle())
+            transport_toggle(
+                "shuffle",
+                &icons::SHUFFLE,
+                s.queue.shuffle(),
+                tr!("action.shuffle"),
+                t,
+            )
+            .disabled(in_station)
+            .opacity(if in_station { 0.4 } else { 1.0 })
+            .on_press(|s: &mut Lyra| s.toggle_shuffle())
         }))
         .child(
-            icon_btn("prev", &icons::PREV, 16.0, ink, "Previous", t)
+            icon_btn("prev", &icons::PREV, 16.0, ink, tr!("action.previous"), t)
                 .size(30.0, 30.0)
                 .radius(15.0)
                 .hover(t.glass.hover)
@@ -1280,7 +1322,7 @@ fn bar_transport(s: &Lyra, show_secondary: bool, compact: bool, t: Theme) -> El 
         )
         .child(play_btn)
         .child(
-            icon_btn("next", &icons::NEXT, 16.0, ink, "Next", t)
+            icon_btn("next", &icons::NEXT, 16.0, ink, tr!("action.next"), t)
                 .size(30.0, 30.0)
                 .radius(15.0)
                 .hover(t.glass.hover)
@@ -1364,7 +1406,11 @@ pub(super) fn volume_slider(
                 20.0,
                 20.0,
                 6.0,
-                if v > 0.0 { "Mute" } else { "Unmute" },
+                if v > 0.0 {
+                    tr!("action.mute")
+                } else {
+                    tr!("action.unmute")
+                },
             )
             .hover(track_color)
             .on_press(|s: &mut Lyra| s.toggle_mute())
@@ -1377,7 +1423,7 @@ pub(super) fn volume_slider(
                 .center_y()
                 .hover_group()
                 .role("slider")
-                .label("Volume")
+                .label(tr!("player.volume"))
                 .range_value((v * 100.0) as f64, 0.0, 100.0)
                 .focusable(true)
                 .on_step(|s: &mut Lyra, delta: i32, _tx: &mut rune::Tx| {
@@ -1489,10 +1535,17 @@ pub fn inspector(s: &Lyra, w: f32, trail: f32, t: Theme) -> El {
                                 .hover(t.glass.hover)
                             }))
                             .child(
-                                icon_btn("close-drawer", &icons::CLOSE, 13.5, t.text2, "Close", t)
-                                    .radius(14.0)
-                                    .hover(t.glass.hover)
-                                    .on_press(|s: &mut Lyra| s.panel = Panel::None),
+                                icon_btn(
+                                    "close-drawer",
+                                    &icons::CLOSE,
+                                    13.5,
+                                    t.text2,
+                                    tr!("action.close"),
+                                    t,
+                                )
+                                .radius(14.0)
+                                .hover(t.glass.hover)
+                                .on_press(|s: &mut Lyra| s.panel = Panel::None),
                             ),
                     )
                     .child(
@@ -1536,9 +1589,9 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
         .gap(QUEUE_GAP);
     let mut header = row().w_full().center_y().pl(8.0).pb(6.0).child(
         text(if s.now.is_some() {
-            "Now playing"
+            tr!("player.now_playing")
         } else {
-            "Queue"
+            tr!("player.queue")
         })
         .font(theme::SIDEBAR_SECTION)
         .color(hdr_color)
@@ -1546,15 +1599,15 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
     );
     if s.queue.station().is_none() {
         let (ink, fill, label) = if s.autoplay {
-            (Color::WHITE, t.accent, "Turn off Autoplay")
+            (Color::WHITE, t.accent, tr!("player.autoplay_off"))
         } else if on_dark {
             (
                 Color::WHITE.alpha(0.8),
                 Color::WHITE.alpha(0.12),
-                "Turn on Autoplay",
+                tr!("player.autoplay_on"),
             )
         } else {
-            (t.text2, t.control, "Turn on Autoplay")
+            (t.text2, t.control, tr!("player.autoplay_on"))
         };
         header = header.pr(4.0).child(
             icon_btn("autoplay", &icons::INFINITY, 18.0, ink, label, t)
@@ -1578,9 +1631,9 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
     let suggestions = !is_station && s.repeat() == Repeat::Off && up.len() > explicit;
     if !is_station && (!up.is_empty() || s.recommendations.loading) {
         let title = if suggestions && explicit == 0 {
-            "Similar songs"
+            tr!("player.similar")
         } else {
-            "Playing next"
+            tr!("label.playing_next")
         };
         let (ink, fill) = if on_dark {
             (Color::WHITE.alpha(0.9), Color::WHITE.alpha(0.12))
@@ -1604,7 +1657,7 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
                 .child(
                     el().key("clear-queue")
                         .role("button")
-                        .label("Clear Queue")
+                        .label(tr!("player.clear_queue"))
                         .focusable(true)
                         .cursor(Cursor::Pointer)
                         .px(11.0)
@@ -1616,7 +1669,11 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
                         .press(t.press)
                         .press_scale(0.96)
                         .motion(theme::SNAP)
-                        .child(text("Clear Queue").font(theme::SMALL).color(ink))
+                        .child(
+                            text(tr!("player.clear_queue"))
+                                .font(theme::SMALL)
+                                .color(ink),
+                        )
                         .on_press(|s: &mut Lyra| s.clear_queue()),
                 ),
         );
@@ -1624,13 +1681,13 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
     if up.is_empty() {
         if s.now.is_some() && !is_station {
             let message = if s.recommendations.cleared && s.autoplay {
-                "Queue cleared. Autoplay resumes when you add music."
+                tr!("player.queue_cleared")
             } else if !s.autoplay {
-                "Turn on Autoplay to hear similar songs."
+                tr!("player.turn_on_autoplay_hint")
             } else if s.recommendations.loading {
-                "Finding similar songs…"
+                tr!("player.finding_similar")
             } else {
-                "No recommendations available."
+                tr!("player.no_recommendations")
             };
             return c.child(
                 text(message)
@@ -1641,19 +1698,15 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
             );
         }
         return c.child(if on_dark {
-            kit::dark_empty_state(
-                None,
-                "Nothing playing next",
-                "Play an album or playlist to build a queue.",
-            )
-            .w_full()
-            .py(48.0)
+            kit::dark_empty_state(None, tr!("player.empty"), tr!("player.empty_note"))
+                .w_full()
+                .py(48.0)
         } else {
             kit::empty_state(
                 "queue-empty",
                 &icons::QUEUE,
-                "Nothing playing next",
-                "Play an album or playlist to build a queue.",
+                tr!("player.empty"),
+                tr!("player.empty_note"),
                 t,
             )
         });
@@ -1692,7 +1745,7 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
                     .pt(9.0)
                     .pb(3.0)
                     .child(
-                        text("Playing next")
+                        text(tr!("label.playing_next"))
                             .font(theme::SIDEBAR_SECTION)
                             .color(hdr_color)
                             .grow(1.0),
@@ -1700,7 +1753,7 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
                     .child(
                         el().key("clear-queue")
                             .role("button")
-                            .label("Clear Queue")
+                            .label(tr!("player.clear_queue"))
                             .focusable(true)
                             .cursor(Cursor::Pointer)
                             .px(11.0)
@@ -1712,28 +1765,32 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
                             .press(t.press)
                             .press_scale(0.96)
                             .motion(theme::SNAP)
-                            .child(text("Clear Queue").font(theme::SMALL).color(ink))
+                            .child(
+                                text(tr!("player.clear_queue"))
+                                    .font(theme::SMALL)
+                                    .color(ink),
+                            )
                             .on_press(|s: &mut Lyra| s.clear_queue()),
                     ),
             );
         } else {
-            c = c
-                .child(section("Playing next"))
-                .child_opt((station_user_queued == 0).then(|| {
-                    text("This station plays in order.")
+            c = c.child(section(tr!("label.playing_next"))).child_opt(
+                (station_user_queued == 0).then(|| {
+                    text(tr!("player.station_order"))
                         .key("station-queue-note")
                         .font(theme::SMALL)
                         .color(hdr_color)
                         .px(8.0)
                         .pb(6.0)
-                }));
+                }),
+            );
         }
     }
     for (k, tr) in up.iter().enumerate() {
         if suggestions && explicit > 0 && k == explicit {
-            c = c.child(section("Autoplay · Similar songs"));
+            c = c.child(section(tr!("player.autoplay_similar")));
         } else if is_station && station_user_queued > 0 && k == station_user_queued {
-            c = c.child(section("Station · Up next"));
+            c = c.child(section(tr!("player.station_up_next")));
         }
         c = c.child(queue_row(s, tr, Some(k), w, false, t, on_dark));
     }
@@ -1743,8 +1800,7 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
         explicit.saturating_sub(up.len())
     };
     c.child_opt((hidden > 0).then(|| {
-        let songs = if hidden == 1 { "song" } else { "songs" };
-        text(format!("and {hidden} more {songs}"))
+        text(tr_count!("player.hidden", hidden))
             .key("queue-hidden")
             .font(theme::SMALL)
             .color(hdr_color)
@@ -1909,7 +1965,7 @@ fn queue_row(
                 }
                 r = r.child(menu::more_button(
                     format!("queue-more-{k}"),
-                    "Queue options",
+                    tr!("player.queue_options"),
                     26.0,
                     MenuTarget::Queue {
                         k,
@@ -1941,7 +1997,7 @@ fn queue_row(
             }
             r = r.child(menu::more_button(
                 format!("queue-more-{k}"),
-                "Queue options",
+                tr!("player.queue_options"),
                 26.0,
                 MenuTarget::Queue {
                     k,
@@ -2076,9 +2132,13 @@ fn fs_live(s: &Lyra, station: &lyra_core::Station, w: f32, h: f32, t: Theme) -> 
                 .w((w - 48.0).max(200.0))
                 .truncate(),
         )
-        .child(kit::label("Station", theme::BODY, Color::WHITE.alpha(0.72)))
         .child(kit::label(
-            LIVE_STATION_LABEL,
+            tr!("label.station"),
+            theme::BODY,
+            Color::WHITE.alpha(0.72),
+        ))
+        .child(kit::label(
+            crate::i18n::text(LIVE_STATION_LABEL),
             theme::SMALL,
             Color::WHITE.alpha(0.55),
         ))
@@ -2153,7 +2213,7 @@ fn fs_quality(s: &Lyra, q: &StreamQuality) -> El {
             Color::TRANSPARENT
         })
         .role("button")
-        .label(format!("Audio quality: {title}"))
+        .label(tr!("label.audio_quality_now", quality = title))
         .checked(open)
         .focusable(true)
         .cursor(Cursor::Pointer)
@@ -2452,7 +2512,7 @@ fn fs_top_bar(s: &Lyra, chrome_lead: f32, chrome_trail: f32, t: Theme) -> El {
             )
         }),
     );
-    memo("fs-top", ver, || {
+    memo("fs-top", (crate::i18n::revision(), ver), || {
         let g = kit::over_art(s, t);
         row()
             .pin(Some(0.0), Some(0.0), Some(0.0), None)
@@ -2469,7 +2529,7 @@ fn fs_top_bar(s: &Lyra, chrome_lead: f32, chrome_trail: f32, t: Theme) -> El {
                     .press_scale(0.94)
                     .motion(theme::SNAP)
                     .role("button")
-                    .label("Close Now Playing")
+                    .label(tr!("player.close_now_playing"))
                     .focusable(true)
                     .on_press(|s: &mut Lyra| s.fullscreen = false)
                     .child(ic(&icons::CHEVRON_DOWN, 18.0, Color::WHITE)),
@@ -2523,8 +2583,8 @@ fn fs_tabs(s: &Lyra) -> El {
         .gap(2.0)
         .padding(3.0)
         .center_y()
-        .child(tab("fs-tab-lyrics", "Lyrics", Panel::Lyrics))
-        .child(tab("fs-tab-queue", "Playing next", Panel::Queue))
+        .child(tab("fs-tab-lyrics", tr!("label.lyrics"), Panel::Lyrics))
+        .child(tab("fs-tab-queue", tr!("label.playing_next"), Panel::Queue))
 }
 
 /// The current song's buttons: lyrics options on the lyrics tab, and the track menu.
@@ -2557,7 +2617,7 @@ fn fs_actions(s: &Lyra, g: &Theme) -> Option<El> {
             }))
             .child(over_art(menu::more_button(
                 "fs-more".into(),
-                "Track options",
+                tr!("label.track_options"),
                 28.0,
                 target,
                 ink,
@@ -2604,13 +2664,16 @@ fn fs_transport(s: &Lyra) -> El {
                 &icons::SHUFFLE,
                 16.0,
                 Some(s.queue.shuffle()),
-                "Shuffle",
+                tr!("action.shuffle"),
             )
             .disabled(in_station)
             .opacity(if in_station { 0.4 } else { 1.0 })
             .on_press(|s: &mut Lyra| s.toggle_shuffle()),
         )
-        .child(btn("prev", &icons::PREV, 22.0, None, "Previous").on_press(|s: &mut Lyra| s.prev()))
+        .child(
+            btn("prev", &icons::PREV, 22.0, None, tr!("action.previous"))
+                .on_press(|s: &mut Lyra| s.prev()),
+        )
         .child(play_pause_btn(
             "play-pause",
             playing,
@@ -2622,7 +2685,10 @@ fn fs_transport(s: &Lyra) -> El {
             Color::WHITE.alpha(0.14),
             Color::WHITE.alpha(0.22),
         ))
-        .child(btn("next", &icons::NEXT, 22.0, None, "Next").on_press(|s: &mut Lyra| s.next()))
+        .child(
+            btn("next", &icons::NEXT, 22.0, None, tr!("action.next"))
+                .on_press(|s: &mut Lyra| s.next()),
+        )
         .child(
             btn(
                 "repeat",

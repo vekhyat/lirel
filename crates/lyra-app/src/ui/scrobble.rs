@@ -15,9 +15,9 @@ pub const LASTFM_API_ACCOUNT_URL: &str = "https://www.last.fm/api/account/create
 
 pub(super) fn card(s: &Lyra, w: f32, t: Theme) -> El {
     let base = settings_card("lastfm", t).child(card_head_badge(
-        "Last.fm Scrobbling",
+        tr!("lastfm.title"),
         Some(kit::beta_badge("lastfm-beta", t)),
-        "Scrobble songs you play in Lyra to your Last.fm profile. Plays queue offline when you lose connection.",
+        tr!("lastfm.note"),
         t,
     ));
     match &s.lastfm.status {
@@ -33,9 +33,9 @@ fn disconnected_body(s: &Lyra, w: f32, t: Theme) -> El {
         "lastfm-connect",
         Some(&icons::LOCK),
         if busy {
-            "Connecting…"
+            tr!("setup.connecting")
         } else {
-            "Connect Last.fm"
+            tr!("lastfm.connect")
         },
         t,
     );
@@ -45,16 +45,12 @@ fn disconnected_body(s: &Lyra, w: f32, t: Theme) -> El {
         .gap(10.0)
         .center_y()
         .child(
-            kit::label_wrap(
-                "Enter your Last.fm API key and shared secret. Last.fm only lets Pro subscribers create new keys, but a key you already have works without Pro.",
-                theme::SMALL,
-                t.text2,
-            )
-            .grow(1.0)
-            .shrink(),
+            kit::label_wrap(tr!("lastfm.enter_keys_note"), theme::SMALL, t.text2)
+                .grow(1.0)
+                .shrink(),
         )
         .child(
-            secondary_btn("lastfm-create-key", None, "Get API key", t).on_press(
+            secondary_btn("lastfm-create-key", None, tr!("lastfm.get_key"), t).on_press(
                 |_: &mut Lyra, tx: &mut rune::Tx| {
                     let _ = crate::share::safe_open_url(tx, LASTFM_API_ACCOUNT_URL);
                 },
@@ -65,21 +61,21 @@ fn disconnected_body(s: &Lyra, w: f32, t: Theme) -> El {
         .w_full()
         .child(field(
             "lastfm-f-key",
-            "API Key",
+            tr!("lastfm.key"),
             text_input(&s.lastfm.api_key_input, theme::BODY)
                 .key("lastfm-api-key-input")
                 .single_line()
-                .placeholder("Last.fm API key", t.text3)
+                .placeholder(tr!("lastfm.key_placeholder"), t.text3)
                 .color(t.text)
                 .on_edit(|s: &mut Lyra| &mut s.lastfm.api_key_input),
             t,
         ))
         .child(field(
             "lastfm-f-secret",
-            "API Secret",
+            tr!("lastfm.secret"),
             secret_input(&s.lastfm.api_secret_input, theme::BODY)
                 .key("lastfm-api-secret-input")
-                .placeholder("Shared secret", t.text3)
+                .placeholder(tr!("lastfm.secret_placeholder"), t.text3)
                 .color(t.text)
                 .on_secret_edit(|s: &mut Lyra| &mut s.lastfm.api_secret_input)
                 .on_submit(|s: &mut Lyra, _tx: &mut rune::Tx| s.lastfm_begin_auth()),
@@ -113,27 +109,23 @@ fn awaiting_auth_body(s: &Lyra, t: Theme) -> El {
         "lastfm-finish",
         Some(&icons::CHECK),
         if busy {
-            "Completing…"
+            tr!("lastfm.completing")
         } else {
-            "Complete Sign-In"
+            tr!("lastfm.complete")
         },
         t,
     );
-    let open = secondary_btn("lastfm-open-auth", None, "Open Authorization Page", t)
+    let open = secondary_btn("lastfm-open-auth", None, tr!("lastfm.open_auth"), t)
         .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.lastfm_open_auth_url(tx));
-    let cancel =
-        secondary_btn("lastfm-cancel", None, "Cancel", t).on_press(Lyra::lastfm_cancel_auth);
+    let cancel = secondary_btn("lastfm-cancel", None, tr!("action.cancel"), t)
+        .on_press(Lyra::lastfm_cancel_auth);
     col()
         .key("lastfm-awaiting")
         .gap(12.0)
         .w_full()
-        .child(status_line(
-            t.amber,
-            "Authorize Lyra in your browser, then click Complete Sign-In.",
-            t,
-        ))
+        .child(status_line(t.amber, tr!("lastfm.authorize"), t))
         .child(kit::label_wrap(
-            "If the Last.fm authorization page didn't open automatically, use Open Authorization Page below.",
+            tr!("lastfm.authorize_help"),
             theme::SMALL,
             t.text3,
         ))
@@ -157,20 +149,23 @@ fn awaiting_auth_body(s: &Lyra, t: Theme) -> El {
 
 fn connected_body(card: El, s: &Lyra, username: Option<&str>, t: Theme) -> El {
     let account_label = match username.map(str::trim).filter(|name| !name.is_empty()) {
-        Some(name) => format!("Connected as {name}"),
-        None => "Connected to Last.fm".to_string(),
+        Some(name) => tr!("lastfm.connected_as", name = name),
+        None => tr!("lastfm.connected").to_string(),
     };
     let (dot, msg) = if s.lastfm.halted.is_some() {
-        (t.amber, format!("{account_label} · API key refused"))
+        (t.amber, tr!("lastfm.key_refused", account = account_label))
     } else if s.lastfm.session_invalid {
-        (t.amber, format!("{account_label} · session expired"))
+        (
+            t.amber,
+            tr!("lastfm.session_expired", account = account_label),
+        )
     } else if !s.lastfm.enabled {
-        (t.text3, format!("{account_label} · paused"))
+        (t.text3, tr!("lastfm.paused", account = account_label))
     } else {
         (t.green, account_label)
     };
-    let disconnect =
-        secondary_btn("lastfm-disconnect", None, "Disconnect", t).on_press(Lyra::lastfm_sign_out);
+    let disconnect = secondary_btn("lastfm-disconnect", None, tr!("lastfm.disconnect"), t)
+        .on_press(Lyra::lastfm_sign_out);
     let mut card = card.child(status_row(dot, msg, Some(disconnect), t).key("lastfm-connected"));
 
     if s.lastfm.session_invalid {
@@ -178,13 +173,17 @@ fn connected_body(card: El, s: &Lyra, username: Option<&str>, t: Theme) -> El {
         let reauth = accent_btn(
             "lastfm-reauth",
             None,
-            if busy { "Opening…" } else { "Re-authorize" },
+            if busy {
+                tr!("lastfm.opening")
+            } else {
+                tr!("lastfm.reauthorize")
+            },
             t,
         );
         card = card.child(kit::divider_subtle(t)).child(
             status_row(
                 t.amber,
-                "Your Last.fm session was rejected. Re-authorize to resume submitting scrobbles.",
+                tr!("lastfm.rejected"),
                 Some(maybe_press(reauth, busy, Lyra::lastfm_reauthorize)),
                 t,
             )
@@ -194,15 +193,9 @@ fn connected_body(card: El, s: &Lyra, username: Option<&str>, t: Theme) -> El {
 
     if let Some(why) = &s.lastfm.halted {
         card = card.child(
-            kit::label_wrap(
-                format!(
-                    "Last.fm refuses your API key, so nothing is sent ({why}). Disconnect and connect again with a key that works. Disconnecting deletes the plays that wait."
-                ),
-                theme::SMALL,
-                t.text2,
-            )
-            .key("lastfm-halted")
-            .role("status"),
+            kit::label_wrap(tr!("lastfm.halted", error = why), theme::SMALL, t.text2)
+                .key("lastfm-halted")
+                .role("status"),
         );
     }
 
@@ -216,28 +209,26 @@ fn connected_body(card: El, s: &Lyra, username: Option<&str>, t: Theme) -> El {
 
     card = card.child(kit::divider_subtle(t)).child(toggle_row(
         "lastfm-enabled-switch",
-        "Enable scrobbling",
-        "Send now-playing updates and scrobble tracks after you listen to half a song or 4 minutes.",
+        tr!("lastfm.enable"),
+        tr!("lastfm.enable_note"),
         s.lastfm.enabled,
         t,
         Lyra::lastfm_toggle_enabled,
     ));
 
     if s.lastfm.queued_count > 0 || s.lastfm.flushing {
-        let queue_msg = if s.lastfm.queued_count == 1 {
-            "1 scrobble queued offline".to_string()
-        } else if s.lastfm.queued_count > 1 {
-            format!("{} scrobbles queued offline", s.lastfm.queued_count)
+        let queue_msg = if s.lastfm.queued_count > 0 {
+            tr_count!("lastfm.queued", s.lastfm.queued_count)
         } else {
-            "Syncing offline queue…".to_string()
+            tr!("lastfm.syncing_queue").to_string()
         };
         let sync_btn = secondary_btn(
             "lastfm-sync-now",
             None,
             if s.lastfm.flushing {
-                "Syncing…"
+                tr!("lastfm.syncing")
             } else {
-                "Sync now"
+                tr!("lastfm.sync")
             },
             t,
         );

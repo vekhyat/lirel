@@ -83,9 +83,9 @@ fn fav_item(s: &Lyra, track: &Track) -> Line {
     item_if(
         "fav",
         if s.is_favorite(track) {
-            "Favourited"
+            tr!("action.favourited")
         } else {
-            "Favourite"
+            tr!("action.favourite")
         },
         s.can_favorite(track),
     )
@@ -98,10 +98,10 @@ fn push_nav_links(s: &Lyra, v: &mut Vec<Line>, track: &Track) {
         v.push(Line::Sep);
     }
     if can_album {
-        v.push(item("album", "Go to Album"));
+        v.push(item("album", tr!("action.go_to_album")));
     }
     if can_artist {
-        v.push(item("artist", "Go to Artist"));
+        v.push(item("artist", tr!("action.go_to_artist")));
     }
 }
 
@@ -113,16 +113,20 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 let user_queued = s.queue.station_user_queued();
                 let editable = *k < user_queued;
                 return vec![
-                    item_if("move-up", "Move Up", editable && *k > 0),
-                    item_if("move-down", "Move Down", editable && k + 1 < user_queued),
-                    item_if("move-next", "Move to Next", editable && *k > 0),
+                    item_if("move-up", tr!("action.move_up"), editable && *k > 0),
+                    item_if(
+                        "move-down",
+                        tr!("action.move_down"),
+                        editable && k + 1 < user_queued,
+                    ),
+                    item_if("move-next", tr!("action.move_to_next"), editable && *k > 0),
                     item_if(
                         "move-last",
-                        "Move to End of Queue",
+                        tr!("action.move_to_end"),
                         editable && k + 1 < user_queued,
                     ),
                     Line::Sep,
-                    item_if("remove", "Remove from Queue", editable),
+                    item_if("remove", tr!("action.remove_from_queue"), editable),
                 ];
             }
             let remaining = s.queue.remaining();
@@ -132,16 +136,16 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 (remaining, remaining + s.queue.suggestion_count())
             };
             return vec![
-                item_if("move-up", "Move Up", *k > start),
-                item_if("move-down", "Move Down", k + 1 < end),
+                item_if("move-up", tr!("action.move_up"), *k > start),
+                item_if("move-down", tr!("action.move_down"), k + 1 < end),
                 item_if(
                     "move-next",
-                    "Move to Next",
+                    tr!("action.move_to_next"),
                     *k > 0 || s.queue.remaining() == 0,
                 ),
-                item_if("move-last", "Move to End of Queue", k + 1 != remaining),
+                item_if("move-last", tr!("action.move_to_end"), k + 1 != remaining),
                 Line::Sep,
-                item("remove", "Remove from Queue"),
+                item("remove", tr!("action.remove_from_queue")),
             ];
         }
         MenuTarget::Track { track, playlist } => {
@@ -149,20 +153,20 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             if track.playable() {
                 let queueable = !s.queue.is_live_station();
                 v.extend([
-                    item_if("next", "Play Next", queueable),
-                    item_if("last", "Play Last", queueable),
+                    item_if("next", tr!("action.play_next"), queueable),
+                    item_if("last", tr!("action.play_last"), queueable),
                     Line::Sep,
                 ]);
             }
             v.push(fav_item(s, track));
             if track.playable() {
-                v.push(item("station", "Create Station"));
+                v.push(item("station", tr!("action.create_station")));
             }
             push_nav_links(s, &mut v, track);
             v.extend([
                 Line::Sep,
-                item("add", "Add to Playlist"),
-                item("info", "Get Info"),
+                item("add", tr!("action.add_to_playlist")),
+                item("info", tr!("action.get_info")),
             ]);
             if let Some((pid, i)) = playlist
                 && s.can_reorder(pid)
@@ -170,8 +174,8 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 let n = playlist_len(s, pid);
                 v.extend([
                     Line::Sep,
-                    item_if("up", "Move Up", *i > 0),
-                    item_if("down", "Move Down", i + 1 < n),
+                    item_if("up", tr!("action.move_up"), *i > 0),
+                    item_if("down", tr!("action.move_down"), i + 1 < n),
                 ]);
             }
             push_library_share(
@@ -187,21 +191,21 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             let ready = s.albums.get(id).and_then(Load::ready);
             let queueable = !s.queue.is_live_station();
             let mut v = vec![
-                item("play", "Play"),
-                item("shuffle", "Shuffle"),
-                item_if("next", "Play Next", queueable),
-                item_if("last", "Play Last", queueable),
+                item("play", tr!("action.play")),
+                item("shuffle", tr!("action.shuffle")),
+                item_if("next", tr!("action.play_next"), queueable),
+                item_if("last", tr!("action.play_last"), queueable),
                 Line::Sep,
-                item("station", "Create Station"),
+                item("station", tr!("action.create_station")),
             ];
             if ready.is_some_and(|a| {
                 a.artist_id
                     .as_deref()
                     .is_some_and(|cid| s.can_open_catalog_artist_id(cid))
             }) {
-                v.extend([Line::Sep, item("artist", "Go to Artist")]);
+                v.extend([Line::Sep, item("artist", tr!("action.go_to_artist"))]);
             }
-            v.extend([Line::Sep, item("add", "Add to Playlist")]);
+            v.extend([Line::Sep, item("add", tr!("action.add_to_playlist"))]);
             push_library_share(
                 s,
                 &mut v,
@@ -214,15 +218,15 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
         MenuTarget::Playlist(id) => {
             let queueable = !s.queue.is_live_station();
             let mut v = vec![
-                item("play", "Play"),
-                item("shuffle", "Shuffle"),
-                item_if("next", "Play Next", queueable),
-                item_if("last", "Play Last", queueable),
+                item("play", tr!("action.play")),
+                item("shuffle", tr!("action.shuffle")),
+                item_if("next", tr!("action.play_next"), queueable),
+                item_if("last", tr!("action.play_last"), queueable),
                 Line::Sep,
-                item("find-duplicates", "Find Duplicates…"),
+                item("find-duplicates", tr!("action.find_duplicates_menu")),
             ];
             if s.can_add_rest(id) {
-                v.push(item("add-rest", "Add the Rest"));
+                v.push(item("add-rest", tr!("action.add_the_rest")));
             }
             // One that was never opened is known from the list of the library's playlists.
             let library = id.starts_with("p.")
@@ -236,15 +240,15 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                     item(
                         "pin",
                         if s.is_playlist_pinned(id) {
-                            "Unpin Playlist"
+                            tr!("action.unpin_playlist")
                         } else {
-                            "Pin Playlist"
+                            tr!("action.pin_playlist")
                         },
                     ),
                 ]);
             }
             if s.has_custom_order(id) {
-                v.extend([Line::Sep, item("reset", "Restore Apple Music Order")]);
+                v.extend([Line::Sep, item("reset", tr!("action.restore_order"))]);
             }
             push_library_share(
                 s,
@@ -256,7 +260,7 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             v
         }
         MenuTarget::Artist(_) => {
-            let mut v = vec![item("station", "Create Station")];
+            let mut v = vec![item("station", tr!("action.create_station"))];
             push_library_share(s, &mut v, target, true, false);
             v
         }
@@ -264,14 +268,14 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             let mut v = vec![item(
                 "miniplayer",
                 if s.mini.active {
-                    "Exit MiniPlayer"
+                    tr!("player.exit_mini")
                 } else {
-                    "Switch to MiniPlayer"
+                    tr!("player.switch_mini")
                 },
             )];
             if let Some(track) = &s.now {
                 v.extend([
-                    item("now-playing", "Full-Screen Now Playing"),
+                    item("now-playing", tr!("player.full_screen")),
                     Line::Sep,
                     fav_item(s, track),
                 ]);
@@ -308,17 +312,29 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
         if downloading.is_some() || ready || stored.is_some() {
             lines.push(Line::Sep);
             if let Some(job) = downloading {
-                lines.push(item_if("stop-download", "Stop Download", !job.stopping()));
+                lines.push(item_if(
+                    "stop-download",
+                    tr!("action.stop_download"),
+                    !job.stopping(),
+                ));
             } else if stored.is_some_and(|c| c.complete()) {
                 if ready {
                     // In the quality chosen now, and with the songs added since.
-                    lines.push(item_if("download", "Download again", !busy));
+                    lines.push(item_if("download", tr!("action.download_again"), !busy));
                 }
-                lines.push(item_if("remove-download", "Remove download", !busy));
+                lines.push(item_if(
+                    "remove-download",
+                    tr!("action.remove_download"),
+                    !busy,
+                ));
             } else {
-                lines.push(item_if("download", "Download", !busy && ready));
+                lines.push(item_if("download", tr!("action.download"), !busy && ready));
                 if stored.is_some() {
-                    lines.push(item_if("remove-download", "Remove download", !busy));
+                    lines.push(item_if(
+                        "remove-download",
+                        tr!("action.remove_download"),
+                        !busy,
+                    ));
                 }
             }
         }
@@ -337,10 +353,10 @@ fn push_library_share(
 ) {
     let mut add = Vec::new();
     if can_add && !in_library {
-        add.push(item("add-lib", "Add to Library"));
+        add.push(item("add-lib", tr!("action.add_to_library")));
     }
     if share_url(s, target).is_some() {
-        add.push(item("share", "Copy Link"));
+        add.push(item("share", tr!("action.copy_link")));
     }
     if !v.is_empty() && !add.is_empty() {
         v.push(Line::Sep);
@@ -457,7 +473,7 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
         ("share", _) => {
             if let Some(url) = share_url(s, target) {
                 tx.copy(url);
-                s.show_toast("Link copied");
+                s.show_toast(tr!("toast.link_copied"));
             }
         }
         ("album", MenuTarget::Track { track, .. }) => {
@@ -533,7 +549,7 @@ pub fn open(s: &mut Lyra, tx: &mut Tx, target: MenuTarget, anchor: String) {
         menu = match line {
             Line::Sep => menu.separator(),
             Line::Item { id: "add", .. } => {
-                menu.submenu("Add to Playlist", add_submenu(s, &target))
+                menu.submenu(tr!("action.add_to_playlist"), add_submenu(s, &target))
             }
             Line::Item { id, title, enabled } => {
                 menu.item(PopupItem::new(id, title).enabled(enabled))
@@ -665,7 +681,7 @@ pub fn grip(pid: String, i: usize, row_h: f32, t: Theme) -> El {
         .center()
         .group_opacity(0.0, 1.0)
         .role("button")
-        .label("Drag to reorder")
+        .label(tr!("action.drag_to_reorder"))
         .child(ic(&icons::GRIP, 14.0, t.text3))
         .on_drag(
             move |s: &mut Lyra, d: &mut Drag, _: &mut Tx| match d.phase {

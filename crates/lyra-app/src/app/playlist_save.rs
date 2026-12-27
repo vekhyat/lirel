@@ -86,7 +86,7 @@ fn finish(be: &Backend, mut list: Unfinished) -> Missing {
         Err(err) => return Some((list, err)),
     };
     if shown.is_empty() {
-        let err = Error::Other("It is still being saved. Try again in a moment.".into());
+        let err = Error::Other(tr!("playlist.still_saving").into());
         return Some((list, err));
     }
     let mut arrived = Copies::of(&shown);
@@ -154,11 +154,12 @@ impl Lyra {
     pub(super) fn offer_rest(&mut self, list: Unfinished, err: &Error) {
         self.note_session_error(err);
         self.toast = Some(Toast {
-            text: format!(
-                "Apple Music confirmed only {} of {} songs in \u{201c}{}\u{201d}: {err}",
-                list.confirmed.len(),
-                list.confirmed.len() + list.left.len(),
-                list.title
+            text: tr!(
+                "playlist.confirmed_only",
+                confirmed = list.confirmed.len(),
+                total = list.confirmed.len() + list.left.len(),
+                title = list.title,
+                error = crate::i18n::error(err)
             ),
             kind: ToastKind::Error,
             until: self.clock + 20.0,
@@ -180,13 +181,10 @@ impl Lyra {
         };
         let list = self.unfinished_playlists.remove(at);
         if self.offline_mode {
-            self.offer_rest(list, &Error::Other("Offline Mode is on".into()));
+            self.offer_rest(list, &Error::Other(tr!("playlist.offline_on").into()));
             return;
         }
-        self.show_info_toast(format!(
-            "Adding the rest to \u{201c}{}\u{201d}\u{2026}",
-            list.title
-        ));
+        self.show_info_toast(tr!("playlist.adding_rest", title = list.title));
         let wait = SETTLE.saturating_sub(list.failed_at.elapsed());
         if let Some(toast) = &mut self.toast {
             toast.until += wait.as_secs_f64();
@@ -196,7 +194,7 @@ impl Lyra {
             move |_| std::thread::sleep(wait),
             move |s, ()| {
                 if s.offline_mode {
-                    s.offer_rest(list, &Error::Other("Offline Mode is on".into()));
+                    s.offer_rest(list, &Error::Other(tr!("playlist.offline_on").into()));
                 } else {
                     s.finish_playlist(list);
                 }
@@ -226,7 +224,7 @@ impl Lyra {
                 s.append_tracks(&id, &added);
                 match missing {
                     Some((list, err)) => s.offer_rest(list, &err),
-                    None => s.show_toast(format!("Added the rest to \u{201c}{title}\u{201d}")),
+                    None => s.show_toast(tr!("playlist.added_rest", title = title)),
                 }
                 true
             },

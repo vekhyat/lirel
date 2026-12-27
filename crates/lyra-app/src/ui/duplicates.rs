@@ -25,15 +25,10 @@ pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, win_h: f32, t: Theme)
     let is_playlist = matches!(report.source, DuplicateSource::Playlist { .. });
     let is_library = matches!(report.source, DuplicateSource::LibrarySongs);
 
-    let tracks_word = if report.total_tracks == 1 {
-        "track"
-    } else {
-        "tracks"
-    };
-    let subtitle = format!(
-        "{}  ·  {} {tracks_word} scanned",
-        report.source.label(),
-        report.total_tracks
+    let subtitle = tr_count!(
+        "dup.scanned",
+        report.total_tracks,
+        source = report.source.label()
     );
 
     let header = row()
@@ -48,14 +43,21 @@ pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, win_h: f32, t: Theme)
                     row()
                         .gap(8.0)
                         .center_y()
-                        .child(kit::label("Duplicate Finder", theme::H3, t.text))
+                        .child(kit::label(tr!("dup.title"), theme::H3, t.text))
                         .child(kit::beta_badge("dup-modal-beta", t)),
                 )
                 .child(kit::label_trunc(subtitle, theme::SMALL, t.text2)),
         )
         .child(
-            icon_btn("dup-close", &icons::CLOSE, 13.5, t.text2, "Close", t)
-                .on_press(|s: &mut Lyra| s.close_duplicates()),
+            icon_btn(
+                "dup-close",
+                &icons::CLOSE,
+                13.5,
+                t.text2,
+                tr!("action.close"),
+                t,
+            )
+            .on_press(|s: &mut Lyra| s.close_duplicates()),
         );
 
     let restore_btn = (is_library && !s.hidden_duplicates.is_empty()).then(|| {
@@ -63,7 +65,7 @@ pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, win_h: f32, t: Theme)
         secondary_btn(
             "dup-restore-hidden",
             None,
-            &format!("Restore Hidden ({n})"),
+            &tr!("dup.restore_hidden", count = n),
             t,
         )
         .h(28.0)
@@ -72,7 +74,7 @@ pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, win_h: f32, t: Theme)
     });
 
     let reset_btn = (!report.groups.is_empty()).then(|| {
-        let mut btn = secondary_btn("dup-reset-recommended", None, "Reset to Recommended", t)
+        let mut btn = secondary_btn("dup-reset-recommended", None, tr!("dup.reset"), t)
             .h(28.0)
             .px(10.0);
         if state.busy {
@@ -119,16 +121,15 @@ pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, win_h: f32, t: Theme)
         groups_col
     };
 
-    let status_text = if report.groups.is_empty() {
-        "0 copies marked for removal".to_string()
-    } else if redundant == 1 {
-        "1 copy marked for removal".to_string()
+    let marked = if report.groups.is_empty() {
+        0
     } else {
-        format!("{redundant} copies marked for removal")
+        redundant
     };
+    let status_text = tr_count!("dup.marked", marked);
 
     let undo_btn = (is_library && s.last_hidden_duplicates.is_some()).then(|| {
-        secondary_btn("dup-undo-hidden", None, "Undo", t)
+        secondary_btn("dup-undo-hidden", None, tr!("action.undo"), t)
             .h(30.0)
             .px(12.0)
             .on_press(|s: &mut Lyra| {
@@ -138,18 +139,18 @@ pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, win_h: f32, t: Theme)
 
     let actions = if report.groups.is_empty() {
         row().gap(8.0).center_y().child_opt(undo_btn).child(
-            accent_btn("dup-done", None, "Done", t)
+            accent_btn("dup-done", None, tr!("action.done"), t)
                 .h(30.0)
                 .px(18.0)
                 .on_press(|s: &mut Lyra| s.close_duplicates()),
         )
     } else {
         let save_label = if state.busy {
-            "Saving…"
+            tr!("dup.saving")
         } else if is_playlist {
-            "Save Deduplicated Playlist"
+            tr!("dup.save_playlist")
         } else {
-            "Save Clean Playlist"
+            tr!("dup.save_clean")
         };
         let can_save = !state.busy && kept_count > 0;
         let save_btn = if is_playlist {
@@ -178,11 +179,7 @@ pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, win_h: f32, t: Theme)
         };
 
         let remove_btn = is_library.then(|| {
-            let remove_label = if redundant == 1 {
-                "Hide 1 Duplicate".to_string()
-            } else {
-                format!("Hide {redundant} Duplicates")
-            };
+            let remove_label = tr_count!("dup.hide", redundant);
             let can_remove = !state.busy && redundant > 0;
             if can_remove {
                 accent_btn("dup-remove-selected", None, &remove_label, t)
@@ -213,12 +210,7 @@ pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, win_h: f32, t: Theme)
         .min_w(0.0)
         .child(kit::label(status_text, theme::SMALL_STRONG, t.text2).key("dup-status"))
         .child_opt(is_library.then(|| {
-            kit::label(
-                "Your Apple Music library isn't changed.",
-                theme::TINY,
-                t.text3,
-            )
-            .key("dup-library-note")
+            kit::label(tr!("dup.library_note"), theme::TINY, t.text3).key("dup-library-note")
         }));
 
     let footer = row()
@@ -248,7 +240,7 @@ pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, win_h: f32, t: Theme)
         "dup-overlay",
         "dup-scrim",
         "dup-sheet",
-        "Duplicate Finder",
+        tr!("dup.title"),
         win_h,
         t,
         Lyra::close_duplicates,
@@ -256,23 +248,27 @@ pub fn sheet(s: &Lyra, state: &DuplicateState, win_w: f32, win_h: f32, t: Theme)
 }
 
 fn mode_segmented(active: DuplicateMode, disabled: bool, t: Theme) -> El {
-    const OPTIONS: [(DuplicateMode, &str, &str); 2] = [
+    let options = [
         (
             DuplicateMode::ExactAndFuzzy,
             "dup-mode-fuzzy",
-            "Exact + Fuzzy",
+            tr!("dup.mode_fuzzy"),
         ),
-        (DuplicateMode::ExactOnly, "dup-mode-exact", "Exact IDs only"),
+        (
+            DuplicateMode::ExactOnly,
+            "dup-mode-exact",
+            tr!("dup.mode_exact"),
+        ),
     ];
     let (width, seg_h, pad) = (232.0, 28.0, 2.0);
     let each = (width - pad * 2.0) / 2.0;
-    let idx = OPTIONS
+    let idx = options
         .iter()
         .position(|(mode, _, _)| *mode == active)
         .unwrap_or(0);
 
     let mut segs = row().key("dup-mode-segs");
-    for (i, (mode, key, lbl)) in OPTIONS.into_iter().enumerate() {
+    for (i, (mode, key, lbl)) in options.into_iter().enumerate() {
         let on = i == idx;
         let mut seg = el()
             .key(key)
@@ -328,9 +324,9 @@ fn mode_segmented(active: DuplicateMode, disabled: bool, t: Theme) -> El {
 fn empty_body(mode: DuplicateMode, has_hidden: bool, body_h: f32, t: Theme) -> El {
     let hint = match mode {
         DuplicateMode::ExactOnly => {
-            "No identical track IDs appear more than once. Switch to Exact + Fuzzy to also find remasters and alternate editions."
+            tr!("dup.none_exact")
         }
-        DuplicateMode::ExactAndFuzzy => "Every song in this list looks unique.",
+        DuplicateMode::ExactAndFuzzy => tr!("dup.none_fuzzy"),
     };
     col()
         .key("dup-empty")
@@ -347,10 +343,10 @@ fn empty_body(mode: DuplicateMode, has_hidden: bool, body_h: f32, t: Theme) -> E
                 .center()
                 .child(ic(&icons::CHECK, 22.0, t.green)),
         )
-        .child(kit::label("No duplicates found", theme::H3, t.text))
+        .child(kit::label(tr!("dup.none"), theme::H3, t.text))
         .child(kit::label(hint, theme::SMALL, t.text2).max_w(400.0).wrap())
         .child_opt(has_hidden.then(|| {
-            secondary_btn("dup-empty-restore", None, "Restore Hidden Songs", t)
+            secondary_btn("dup-empty-restore", None, tr!("dup.restore_songs"), t)
                 .h(30.0)
                 .px(12.0)
                 .on_press(|s: &mut Lyra| s.restore_hidden_library_duplicates())
@@ -359,8 +355,8 @@ fn empty_body(mode: DuplicateMode, has_hidden: bool, body_h: f32, t: Theme) -> E
 
 fn group_card(s: &Lyra, g: usize, group: &DuplicateGroup, busy: bool, t: Theme) -> El {
     let (badge_label, badge_fill, badge_ink) = match group.kind {
-        MatchKind::ExactId => ("Exact match", t.accent.alpha(0.15), t.accent_text),
-        MatchKind::FuzzyMetadata => ("Similar track", t.amber.alpha(0.16), t.amber),
+        MatchKind::ExactId => (tr!("dup.exact"), t.accent.alpha(0.15), t.accent_text),
+        MatchKind::FuzzyMetadata => (tr!("dup.similar"), t.amber.alpha(0.16), t.amber),
     };
     let match_badge = el()
         .key(format!("dup-kind-{g}"))
@@ -378,7 +374,7 @@ fn group_card(s: &Lyra, g: usize, group: &DuplicateGroup, busy: bool, t: Theme) 
             .radius(5.0)
             .center()
             .fill(t.amber.alpha(0.14))
-            .child(kit::label("No copy kept", theme::TINY, t.amber))
+            .child(kit::label(tr!("dup.none_kept"), theme::TINY, t.amber))
     });
 
     let group_header = row()
@@ -387,7 +383,7 @@ fn group_card(s: &Lyra, g: usize, group: &DuplicateGroup, busy: bool, t: Theme) 
         .center_y()
         .child(match_badge)
         .child(kit::label(
-            format!("{} copies", group.entries.len()),
+            tr_count!("count.copies", group.entries.len()),
             theme::TINY,
             t.text3,
         ))
@@ -428,7 +424,7 @@ fn entry_row(
         (false, false) => format!("{}  ·  {}", tr.artist.trim(), tr.album.trim()),
         (false, true) => tr.artist.trim().to_string(),
         (true, false) => tr.album.trim().to_string(),
-        (true, true) => format!("Position #{}", entry.index + 1),
+        (true, true) => tr!("dup.position", position = entry.index + 1),
     };
 
     let title_line = row()
@@ -456,7 +452,7 @@ fn entry_row(
                 .radius(4.0)
                 .center()
                 .fill(t.control)
-                .child(kit::label("Best", theme::TINY, t.text2))
+                .child(kit::label(tr!("dup.best"), theme::TINY, t.text2))
         }));
 
     let meta = flex_col()
@@ -470,7 +466,7 @@ fn entry_row(
 
     let (pill_label, pill_icon, pill_fill, pill_border, pill_ink) = if entry.keep {
         (
-            "Keeping",
+            tr!("dup.keeping"),
             &icons::CHECK,
             t.green.alpha(0.16),
             t.green.alpha(0.45),
@@ -478,7 +474,7 @@ fn entry_row(
         )
     } else {
         (
-            "Removing",
+            tr!("dup.removing"),
             &icons::CLOSE,
             t.red.alpha(0.15),
             t.red.alpha(0.42),
@@ -535,9 +531,9 @@ fn compact_quality_badges(tr: &Track, index: usize, t: Theme) -> El {
         atmos,
     } = tr.traits;
     let tier = if hi_res_lossless {
-        Some((&icons::WAVE, "Hi-Res"))
+        Some((&icons::WAVE, tr!("label.hi_res")))
     } else if lossless {
-        Some((&icons::WAVE, "Lossless"))
+        Some((&icons::WAVE, tr!("label.lossless")))
     } else {
         None
     };
@@ -572,7 +568,7 @@ fn compact_quality_badges(tr: &Track, index: usize, t: Theme) -> El {
     if atmos {
         r = r.child(small_pill(
             Some(&icons::DOLBY),
-            "Atmos",
+            tr!("label.atmos_short"),
             t.text2,
             t.badge_border,
         ));
@@ -581,10 +577,15 @@ fn compact_quality_badges(tr: &Track, index: usize, t: Theme) -> El {
         r = r.child(small_pill(None, "AAC", t.text3, t.sep));
     }
     if !tr.playable() {
-        r = r.child(small_pill(None, "Unavailable", t.red, t.red.alpha(0.45)));
+        r = r.child(small_pill(
+            None,
+            tr!("label.unavailable"),
+            t.red,
+            t.red.alpha(0.45),
+        ));
     }
     if tr.is_music_video {
-        r = r.child(small_pill(None, "Video", t.text3, t.sep));
+        r = r.child(small_pill(None, tr!("label.video"), t.text3, t.sep));
     }
     r
 }

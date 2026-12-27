@@ -128,13 +128,7 @@ pub static SCENES: &[Scene] = &[
     }),
     ("first-run", |s| first_run(s, 24_100_000, None)),
     ("first-run-failed", |s| {
-        first_run(
-            s,
-            41_800_000,
-            Some(
-                "Some files could not be downloaded or verified. Check your connection and try again.",
-            ),
-        );
+        first_run(s, 41_800_000, Some(tr!("setup.failed_files")));
     }),
     ("settings", settings_playing),
     ("settings-signed-in", |s| {
@@ -263,7 +257,7 @@ pub static SCENES: &[Scene] = &[
     }),
     ("link-copied", |s| {
         on_page(s, Page::Album("album-1".into()));
-        s.show_toast("Link copied");
+        s.show_toast(tr!("toast.link_copied"));
         if let Some(toast) = &mut s.toast {
             // Long enough that a headless settle does not expire it, and small
             // enough for `Duration::from_secs_f64`.

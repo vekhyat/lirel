@@ -21,7 +21,7 @@ use crate::ui::add_playlist::{AddPlaylistMenu, can_add};
 use crate::ui::new_playlist::NewPlaylistEditor;
 
 const PENDING_PREFIX: &str = "pending-playlist-";
-const CREATE_FAILED: &str = "Could not create playlist";
+const CREATE_FAILED: rune_i18n::Key = msg!("playlist.create_failed");
 
 impl Lyra {
     /// Opens the new-playlist sheet. `tracks` are attached on Create
@@ -51,7 +51,7 @@ impl Lyra {
         };
         if self.offline_mode {
             self.new_playlist = Some(editor);
-            self.show_error_toast("Turn off Offline Mode to create playlists.");
+            self.show_error_toast(tr!("playlist.offline_create"));
             return;
         }
         let name = editor.name.text.trim().to_string();
@@ -88,7 +88,7 @@ impl Lyra {
         let made = pending.clone();
         self.spawn_change(
             "create playlist",
-            CREATE_FAILED,
+            crate::i18n::text(CREATE_FAILED),
             move |be| {
                 be.catalog
                     .create_library_playlist(&name, desc_for_call.as_deref(), &tracks)
@@ -117,7 +117,7 @@ impl Lyra {
             return;
         }
         if self.offline_mode {
-            self.show_error_toast("Turn off Offline Mode to edit playlists.");
+            self.show_error_toast(tr!("playlist.offline_edit"));
             return;
         }
         let tracks: Vec<Track> = tracks
@@ -139,7 +139,7 @@ impl Lyra {
         let id = id.to_string();
         self.spawn_change(
             "add to playlist",
-            "Could not add to playlist",
+            tr!("playlist.add_failed"),
             {
                 let (id, tracks) = (id.clone(), tracks.clone());
                 move |be| be.catalog.add_playlist_tracks(&id, &tracks)
@@ -176,8 +176,8 @@ impl Lyra {
     fn reconcile_created(&mut self, pending: &str, mut created: Playlist) {
         if created.id.trim().is_empty() {
             self.revert_created(pending);
-            let err = lyra_core::Error::Other("the new playlist had no id".into());
-            self.report_failure(CREATE_FAILED, &err);
+            let err = lyra_core::Error::Other(tr!("playlist.no_id").into());
+            self.report_failure(crate::i18n::text(CREATE_FAILED), &err);
             return;
         }
         if let Some(opt) = self.playlists.get(pending).and_then(Load::ready).cloned() {

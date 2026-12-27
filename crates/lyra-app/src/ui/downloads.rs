@@ -25,7 +25,7 @@ pub fn page(s: &Lyra, _width: f32, t: Theme) -> El {
         .key("downloaded-page")
         .w_full()
         .gap(16.0)
-        .child(pages::page_header("Downloaded", None, t))
+        .child(pages::page_header(tr!("downloads.title"), None, t))
         .child(offline_mode_bar(s, t))
         .child_opt(s.downloads.active.as_ref().map(|job| {
             let p = job.progress;
@@ -35,15 +35,14 @@ pub fn page(s: &Lyra, _width: f32, t: Theme) -> El {
                 (p.bytes as f32 / p.total as f32).clamp(0.0, 1.0)
             };
             let overall = ((p.done as f32 + fraction) / p.songs.max(1) as f32).clamp(0.0, 1.0);
-            let songs_word = if p.songs == 1 { "song" } else { "songs" };
             let status = if job.stopping() {
-                "Stopping…".to_owned()
+                tr!("downloads.stopping").to_owned()
             } else {
-                format!(
-                    "{} of {} {songs_word} · {}%",
-                    p.done,
+                tr_count!(
+                    "downloads.progress",
                     p.songs,
-                    (overall * 100.0).floor() as u32
+                    done = p.done,
+                    percent = (overall * 100.0).floor() as u32
                 )
             };
             kit::surface_card("download-job", t)
@@ -58,14 +57,14 @@ pub fn page(s: &Lyra, _width: f32, t: Theme) -> El {
                                 .min_w(0.0)
                                 .gap(3.0)
                                 .child(kit::label_wrap(
-                                    format!("Downloading {}", job.title),
+                                    tr!("downloads.downloading", title = job.title),
                                     theme::BODY_STRONG,
                                     t.text,
                                 ))
                                 .child(kit::label(status, theme::SMALL, t.text2)),
                         )
                         .child_opt((!job.stopping()).then(|| {
-                            secondary_btn("download-stop", None, "Stop", t)
+                            secondary_btn("download-stop", None, tr!("action.stop"), t)
                                 .on_press(|s: &mut Lyra| s.stop_download())
                         })),
                 )
@@ -100,8 +99,8 @@ pub fn page(s: &Lyra, _width: f32, t: Theme) -> El {
         return body.child(kit::empty_state(
             "downloads-empty",
             &icons::DOWNLOAD,
-            "No downloads",
-            "Choose Download from a song, album, or playlist menu.",
+            tr!("downloads.empty"),
+            tr!("downloads.empty_note"),
             t,
         ));
     }
@@ -125,11 +124,15 @@ pub fn page(s: &Lyra, _width: f32, t: Theme) -> El {
 fn offline_mode_bar(s: &Lyra, t: Theme) -> El {
     let on = s.offline_mode;
     let subtitle = if on {
-        "Offline Mode is on. Uploaded library tracks play indefinitely offline; Apple Music catalog downloads require periodic online FairPlay key refresh (every ~4 hours)."
+        tr!("downloads.offline_on_note")
     } else {
-        "Turn on Offline Mode to play from downloads without network requests. Uploaded library tracks play indefinitely offline; Apple Music catalog downloads require periodic online FairPlay key refresh (every ~4 hours)."
+        tr!("downloads.offline_off_note")
     };
-    let toggle_label = if on { "On" } else { "Off" };
+    let toggle_label = if on {
+        tr!("label.on")
+    } else {
+        tr!("label.off")
+    };
     let toggle = row()
         .key("offline-mode-toggle")
         .h(30.0)
@@ -140,7 +143,7 @@ fn offline_mode_bar(s: &Lyra, t: Theme) -> El {
         .fill(if on { t.accent } else { t.control })
         .border(t.hair, if on { t.accent } else { t.sep })
         .role("switch")
-        .label("Offline Mode")
+        .label(tr!("downloads.offline_mode"))
         .checked(on)
         .focusable(true)
         .hover(if on {
@@ -177,7 +180,11 @@ fn offline_mode_bar(s: &Lyra, t: Theme) -> El {
                             .gap(6.0)
                             .center_y()
                             .flex_wrap()
-                            .child(kit::label("Offline Mode", theme::BODY_STRONG, t.text))
+                            .child(kit::label(
+                                tr!("downloads.offline_mode"),
+                                theme::BODY_STRONG,
+                                t.text,
+                            ))
                             .child(kit::beta_badge("offline-beta", t)),
                     )
                     .child(kit::label_wrap(subtitle, theme::SMALL, t.text2)),
@@ -219,27 +226,21 @@ fn collection_row(s: &Lyra, collection: &Collection, index: usize, t: Theme) -> 
     let remove = Rc::clone(&pin);
     let selected = s.downloads.selected.as_ref() == Some(&collection.pin);
     let detail = if collection.complete() {
-        let count = collection.tracks.len();
-        let songs_word = if count == 1 { "song" } else { "songs" };
+        let songs = tr_count!("count.songs", collection.tracks.len());
         match collection.pin.kind {
             Kind::Song => collection
                 .tracks
                 .first()
                 .map(|track| track.artist.clone())
                 .unwrap_or_default(),
-            Kind::Album => format!("Album · {count} {songs_word}"),
-            Kind::Playlist => format!("Playlist · {count} {songs_word}"),
+            Kind::Album => tr!("downloads.kind_album", songs = songs),
+            Kind::Playlist => tr!("downloads.kind_playlist", songs = songs),
         }
     } else {
-        let songs_word = if collection.expected == 1 {
-            "song"
-        } else {
-            "songs"
-        };
-        format!(
-            "{} of {} {songs_word} downloaded",
-            collection.tracks.len(),
-            collection.expected
+        tr_count!(
+            "downloads.partial",
+            collection.expected,
+            done = collection.tracks.len()
         )
     };
     let offline_status = s.collection_offline_status(collection);
@@ -252,14 +253,19 @@ fn collection_row(s: &Lyra, collection: &Collection, index: usize, t: Theme) -> 
         .center_y()
         .gap(8.0)
         .child(
-            secondary_btn(&format!("download-play-{index}"), None, "Play", t)
-                .on_press(move |s: &mut Lyra| s.play_download(&play, Start::Play)),
+            secondary_btn(
+                &format!("download-play-{index}"),
+                None,
+                tr!("action.play"),
+                t,
+            )
+            .on_press(move |s: &mut Lyra| s.play_download(&play, Start::Play)),
         )
         .child_opt((!s.downloads.busy()).then(|| {
             secondary_btn(
                 &format!("download-remove-{index}"),
                 None,
-                "Remove download",
+                tr!("action.remove_download"),
                 t,
             )
             .on_press(move |s: &mut Lyra| s.remove_download((*remove).clone()))
@@ -284,7 +290,7 @@ fn collection_row(s: &Lyra, collection: &Collection, index: usize, t: Theme) -> 
                 .gap(4.0)
                 .focusable(true)
                 .role("button")
-                .label(format!("Show songs from {}", collection.title))
+                .label(tr!("downloads.show_songs", title = collection.title))
                 .checked(selected)
                 .on_press(move |s: &mut Lyra| s.select_download_collection((*pin).clone()))
                 .child(
@@ -364,7 +370,11 @@ fn downloaded_track_row(
         .hover(t.hover)
         .press(t.press)
         .role("button")
-        .label(format!("{}, {}", tr.title, status.badge_label()))
+        .label(tr!(
+            "collection.length",
+            songs = tr.title,
+            length = status.badge_label()
+        ))
         .focusable(true)
         .on_press(on_play);
     if current {
@@ -406,20 +416,26 @@ fn downloaded_track_row(
 pub fn cache_settings(s: &Lyra, t: Theme) -> El {
     let usage = match &s.downloads.cache_size {
         Load::Ready(n) if *n >= 1 << 30 => {
-            format!("{:.2} GiB used", *n as f64 / (1u64 << 30) as f64)
+            tr!(
+                "downloads.used_gib",
+                size = format!("{:.2}", *n as f64 / (1u64 << 30) as f64)
+            )
         }
-        Load::Ready(n) if *n > 0 => format!("{:.1} MiB used", *n as f64 / (1u64 << 20) as f64),
-        Load::Ready(_) => "0 MiB used".into(),
+        Load::Ready(n) if *n > 0 => tr!(
+            "downloads.used_mib",
+            size = format!("{:.1}", *n as f64 / (1u64 << 20) as f64)
+        ),
+        Load::Ready(_) => tr!("downloads.used_none").into(),
         Load::Failed(message) => message.clone(),
-        _ => "Calculating cache size…".into(),
+        _ => tr!("downloads.calculating").into(),
     };
     let mut options = row()
         .w_full()
         .gap(6.0)
         .role("radiogroup")
-        .label("Media cache size limit");
+        .label(tr!("downloads.cache_limit"));
     for (cap, label) in [
-        (0, "Off"),
+        (0, tr!("label.off")),
         (1, "1 GiB"),
         (2, "2 GiB"),
         (5, "5 GiB"),
@@ -442,7 +458,7 @@ pub fn cache_settings(s: &Lyra, t: Theme) -> El {
         .key("playback-media-cache")
         .w_full()
         .gap(8.0)
-        .child(text("Media cache").font(theme::BODY).color(t.text))
+        .child(text(tr!("downloads.cache")).font(theme::BODY).color(t.text))
         .child(
             row()
                 .w_full()
@@ -456,7 +472,7 @@ pub fn cache_settings(s: &Lyra, t: Theme) -> El {
                         .truncate(),
                 )
                 .child(
-                    secondary_btn("clear-media-cache", None, "Clear cache", t)
+                    secondary_btn("clear-media-cache", None, tr!("downloads.clear_cache"), t)
                         .on_press(|s: &mut Lyra| s.clear_media_cache()),
                 ),
         )

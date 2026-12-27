@@ -78,8 +78,7 @@ impl Lyra {
     fn check_updates(&mut self, manual: bool) {
         if self.offline_mode {
             if manual {
-                self.update.ui =
-                    UpdateUi::Failed("Turn off Offline Mode to check for updates.".into());
+                self.update.ui = UpdateUi::Failed(tr!("update.offline_check").into());
             }
             return;
         }
@@ -109,10 +108,7 @@ impl Lyra {
                 if self.update.announced.as_deref() != Some(release.version.as_str()) {
                     self.update.announced = Some(release.version.clone());
                     self.toast = Some(Toast {
-                        text: format!(
-                            "Lyra {} is available. Update it in Settings.",
-                            release.version
-                        ),
+                        text: tr!("update.available_toast", version = release.version),
                         kind: super::ToastKind::Info,
                         until: self.clock + 6.0,
                         action: None,
@@ -131,7 +127,7 @@ impl Lyra {
 
     pub fn install_update(&mut self) {
         if self.offline_mode {
-            self.update.ui = UpdateUi::Failed("Turn off Offline Mode to install updates.".into());
+            self.update.ui = UpdateUi::Failed(tr!("update.offline_install").into());
             return;
         }
         let UpdateUi::Available(release) = &self.update.ui else {
