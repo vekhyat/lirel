@@ -37,6 +37,10 @@ fn merge_audio_traits(
     }
 }
 
+/// How long Apple's list may lack a song that was made a favourite here. After that it counts as
+/// taken back on another device.
+const FAVORITE_SYNC_SECS: f64 = 300.0;
+
 fn is_favorite_songs_playlist(p: &Playlist) -> bool {
     super::is_favorite_songs(p) || p.id == "p.favorites"
 }
@@ -281,7 +285,7 @@ impl Lyra {
         }
         let id = track.id.trim().to_owned();
         self.favorites.insert(id.clone());
-        self.favorited_here.insert(id.clone());
+        self.favorited_here.insert(id.clone(), self.clock);
         self.recommender.note_favorite(track, true);
         self.persist_recommender();
         self.spawn_change(
@@ -956,8 +960,10 @@ impl Lyra {
                     // The whole list, so what it lacks is no favourite any more.
                     s.favorites.clear();
                     s.seed_favorites_from_playlist(p);
-                    s.favorited_here.retain(|id| !s.favorites.contains(id));
-                    s.favorites.extend(s.favorited_here.iter().cloned());
+                    let recent = s.clock - FAVORITE_SYNC_SECS;
+                    s.favorited_here
+                        .retain(|id, at| *at > recent && !s.favorites.contains(id));
+                    s.favorites.extend(s.favorited_here.keys().cloned());
                 }
                 if s.sync || matches!(&s.page, Page::Playlist(cur) if cur == id) {
                     s.want_art(p.artwork.as_ref(), crate::art::LARGE);
@@ -2187,13 +2193,16 @@ mod tests {
         app.load_library_playlists();
         app.maybe_load_favorite_songs_playlist();
         app.favorites.insert("taken-back".into());
-        for favorites in [&mut app.favorites, &mut app.favorited_here] {
-            favorites.insert("just-chosen".into());
-        }
+        app.favorites.insert("just-chosen".into());
+        app.favorited_here.insert("just-chosen".into(), app.clock);
         app.refresh();
         app.maybe_load_favorite_songs_playlist();
         assert!(!app.favorites.contains("taken-back"));
         assert!(app.favorites.contains("just-chosen"));
+        app.clock += FAVORITE_SYNC_SECS + 1.0;
+        app.refresh();
+        app.maybe_load_favorite_songs_playlist();
+        assert!(app.favorites.is_empty(), "Apple has had time to list it");
     }
 
     #[test]

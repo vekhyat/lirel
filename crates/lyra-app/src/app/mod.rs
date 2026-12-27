@@ -485,8 +485,9 @@ pub struct Lyra {
     /// Catalog song ids marked favourite in this session. The public favorites API
     /// has no read call, so this starts empty and only tracks toggles.
     pub favorites: HashSet<String>,
-    /// Those of them that were chosen here and that Apple's playlist did not have yet.
-    favorited_here: HashSet<String>,
+    /// Those of them that were chosen here and that Apple's playlist did not have yet, with the
+    /// `clock` they were chosen at.
+    favorited_here: HashMap<String, f64>,
     /// How many times each song's favourite mark was toggled. A failed request only
     /// reverts the mark when it is still the latest toggle.
     /// Resources added this session (`album:id`, `song:id`, …). Combined with
@@ -800,7 +801,7 @@ impl Lyra {
             status_failures: 0,
             lossless_upgrade_pending: false,
             favorites: HashSet::new(),
-            favorited_here: HashSet::new(),
+            favorited_here: HashMap::new(),
             old_sound: None,
             library_added: HashSet::new(),
             library_epoch: 0,
