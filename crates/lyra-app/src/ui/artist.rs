@@ -587,6 +587,14 @@ fn videos(s: &Lyra, artist: &Artist, w: f32, t: Theme) -> El {
                 .key(format!("video-{}", track.id))
                 .w(tile)
                 .gap(7.0)
+                .hover_group()
+                .role("button")
+                .label(track.title.as_str())
+                .focusable(true)
+                .on_press({
+                    let video = track.clone();
+                    move |s: &mut Lyra| s.open_video(&video)
+                })
                 .child(
                     el().key("video-art")
                         .size(tile, h)

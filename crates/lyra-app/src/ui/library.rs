@@ -149,12 +149,7 @@ fn albums(s: &Lyra, w: f32, t: Theme) -> El {
 }
 
 fn songs(s: &Lyra, w: f32, t: Theme) -> El {
-    let c = s.library_sort.songs;
-    let indices = s.lib_songs.ready().map(|all| {
-        s.lib_view_cache
-            .borrow_mut()
-            .tracks(all, c, s.library_sort.songs_desc, &s.song_filter.text)
-    });
+    let indices = s.lib_songs.ready().map(|all| s.shown_library_songs(all));
     let filter = filter_field(
         "filter-songs",
         &s.song_filter,
@@ -194,7 +189,7 @@ fn songs(s: &Lyra, w: f32, t: Theme) -> El {
         .child(filter)
         .child(sort_menu(
             LibTab::Songs,
-            c.label(),
+            s.library_sort.songs.label(),
             s.library_sort.songs_desc,
             t,
         ))

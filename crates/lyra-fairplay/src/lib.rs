@@ -1256,6 +1256,11 @@ impl lyra_stream::SampleDecryptor for Decryptor {
                     self.key = None;
                     return Err(lyra_stream::Error::StaleKey);
                 }
+                if self.fairplay.offline_mode() {
+                    // Only downloads play now, and only Apple can replace their keys.
+                    log::warn!("the key kept for this download does not work (code {ret})");
+                    return Err(lyra_stream::Error::DownloadKey);
+                }
                 Err(lyra_stream::Error::Decrypt(format!(
                     "FairPlay decrypt failed (code {ret}, {len} bytes)"
                 )))

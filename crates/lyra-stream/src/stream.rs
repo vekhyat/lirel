@@ -26,7 +26,7 @@ use std::{
 };
 
 /// Which rendition of a song to stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Want {
     /// Dolby Atmos (E-AC-3 JOC, typically 768 kbps / 48 kHz).
     Atmos,
@@ -1354,6 +1354,10 @@ impl<D: SampleDecryptor> AudioStream<D> {
                     let key = self.armed.take().ok_or(Error::StaleKey)?;
                     self.open_key(&key)?;
                     packet.copy_from_slice(&self.batch_data[range.clone()]);
+                }
+                // The new key has run out too: it is the kept one, as Apple gave no other.
+                Err(Error::StaleKey) if self.media.file_url.starts_with("file:") => {
+                    return Err(Error::DownloadKey);
                 }
                 Err(e) => return Err(e),
             }
