@@ -677,6 +677,18 @@ impl Controls {
         frames.saturating_sub((pending.as_nanos() * rate / 1_000_000_000) as u64)
     }
 
+    /// Waits for the end of the song to come out, with the changes that are still ahead of it.
+    pub(crate) fn wait_until_heard(&self) {
+        while !self.stopped.load(Ordering::Acquire) {
+            self.transition_seq();
+            let (_, pending) = self.in_flight.snapshot();
+            if pending.is_zero() {
+                return;
+            }
+            thread::park_timeout(pending.min(Duration::from_millis(20)));
+        }
+    }
+
     /// Advances active track metadata when the frames heard cross any
     /// queued [`TrackBoundary`]. Returns true if at least one transition occurred.
     pub(crate) fn advance_boundaries(&self, frames: u64) -> bool {
@@ -768,6 +780,7 @@ impl Controls {
         b_offset: Duration,
         loudness: Option<Loudness>,
     ) {
+        self.advance_boundaries(self.in_flight.submitted.load(Ordering::Acquire));
         let new_gen = {
             let mut clock = lock(&self.clock);
             self.in_flight.submitted.store(0, Ordering::Release);
@@ -968,19 +981,25 @@ impl Controls {
             .map_or(0.0, |l| l.gain_db(settings.target_lufs))
     }
 
-    /// [`Self::effective_loudness`], and the gain the RT thread has scheduled next: for a mix of
-    /// known loudness, or for the next track.
+    /// The gain for the frames that the RT thread renders now, and the one it has scheduled next:
+    /// for a mix of known loudness, or for the next track. What is rendered can be a song ahead of
+    /// what is heard.
     pub(crate) fn loudness_update(&self) -> (bool, f32, Option<f32>) {
-        let (enabled, gain_db) = self.effective_loudness();
-        let next = {
-            let clock = lock(&self.clock);
-            let mix = clock
-                .mix_change
-                .filter(|(_, loudness, _)| loudness.is_some());
-            mix.map(|(_, loudness, _)| loudness)
-                .or_else(|| clock.boundaries.front().map(|b| b.loudness))
-        };
-        (enabled, gain_db, next.map(|l| self.gain_of(l)))
+        let (enabled, mut gain_db) = self.effective_loudness();
+        let clock = lock(&self.clock);
+        let submitted = self.in_flight.submitted.load(Ordering::Acquire);
+        let mix = clock
+            .mix_change
+            .filter(|(_, loudness, _)| loudness.is_some())
+            .map(|(at_frame, loudness, _)| (at_frame, loudness));
+        let tracks = clock.boundaries.iter().map(|b| (b.at_frame, b.loudness));
+        for (at_frame, loudness) in mix.into_iter().chain(tracks) {
+            if at_frame > submitted {
+                return (enabled, gain_db, Some(self.gain_of(loudness)));
+            }
+            gain_db = self.gain_of(loudness);
+        }
+        (enabled, gain_db, None)
     }
 
     pub(crate) fn sing_along(&self) -> SingAlongSettings {

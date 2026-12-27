@@ -260,7 +260,9 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
         );
         let fed = fed?;
         if matches!(fed, Fed::End) {
-            return result;
+            result?;
+            controls.wait_until_heard();
+            return Ok(());
         }
         target = still_connected(output.clone());
         match fed {
@@ -3035,11 +3037,10 @@ mod tests {
         assert_heard(&controls, 1120);
     }
 
-    #[test]
-    fn the_next_song_takes_over_when_it_is_heard() {
-        let mut controls = one_second_on_bluetooth();
+    /// Queues song "b" right behind what was handed over.
+    fn push_song(controls: &Controls, loudness: Option<crate::Loudness>) {
         controls.push_boundary(TrackBoundary {
-            at_frame: 48_000,
+            at_frame: controls.in_flight.submitted.load(Ordering::Acquire),
             b_offset: Duration::ZERO,
             track_id: "b".into(),
             format: crate::Format {
@@ -3048,8 +3049,54 @@ mod tests {
                 channels: 2,
             },
             duration: None,
-            loudness: None,
+            loudness,
         });
+    }
+
+    #[test]
+    fn the_song_ends_when_its_end_is_heard() {
+        let controls = one_second_on_bluetooth();
+        push_song(&controls, None);
+        // Shorter than what is on its way.
+        hand_over(&controls, 100);
+        assert_eq!(controls.active_track_id(), None);
+        let start = Instant::now();
+        controls.wait_until_heard();
+        assert!(start.elapsed() >= Duration::from_millis(250));
+        assert_eq!(controls.transition_seq(), 1);
+        assert_eq!(controls.active_track_id().as_deref(), Some("b"));
+        assert_eq!(controls.played(), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn sound_check_fits_the_song_being_rendered() {
+        let controls = one_second_on_bluetooth();
+        let loudness = |integrated_lufs| {
+            Some(crate::Loudness {
+                integrated_lufs,
+                peak: None,
+            })
+        };
+        *lock(&controls.loudness) = loudness(-10.0);
+        push_song(&controls, loudness(-20.0));
+        // The old song is still heard, and the new one is being rendered.
+        hand_over(&controls, 100);
+        controls.set_loudness_norm(true, -16.0);
+        assert_eq!(controls.active_track_id(), None);
+        assert_eq!(
+            controls.loudness_update(),
+            (true, controls.gain_of(loudness(-20.0)), None)
+        );
+        assert_ne!(
+            controls.gain_of(loudness(-20.0)),
+            controls.effective_loudness().1
+        );
+    }
+
+    #[test]
+    fn the_next_song_takes_over_when_it_is_heard() {
+        let mut controls = one_second_on_bluetooth();
+        push_song(&controls, None);
         // The next song is on its way, and the end of this one is still heard.
         pass(&mut controls, 100);
         hand_over(&controls, 100);
