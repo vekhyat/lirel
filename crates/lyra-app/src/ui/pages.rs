@@ -619,6 +619,13 @@ fn search(s: &Lyra, w: f32, sidebar_docked: bool, t: Theme) -> El {
     if s.search_scope == SearchScope::Library {
         let lib = s.library_search_results(query);
         if lib.is_empty() {
+            match s.library_search_gap() {
+                Some(Load::Failed(why)) => {
+                    return c.child(failed("library-search-failed", &why, t));
+                }
+                Some(_) => return c.child(loading("library-search-loading", t)),
+                None => {}
+            }
             let mut empty = col()
                 .key("no-lib-results")
                 .w_full()
@@ -644,6 +651,22 @@ fn search(s: &Lyra, w: f32, sidebar_docked: bool, t: Theme) -> El {
                 );
             }
             return c.child(empty);
+        }
+        if matches!(s.library_search_gap(), Some(Load::Failed(_))) {
+            let missing = "Part of your library couldn't be loaded, so matches may be missing.";
+            c = c.child(
+                row()
+                    .key("library-search-partial")
+                    .w_full()
+                    .flex_wrap()
+                    .gaps(12.0, 8.0)
+                    .items_center()
+                    .child(kit::label(missing, theme::BODY, t.text2))
+                    .child(
+                        kit::secondary_btn("library-search-partial-retry", None, "Try Again", t)
+                            .on_press(|s: &mut Lyra| s.retry_load()),
+                    ),
+            );
         }
         return search_results_body(c, s, &lib.results, &lib.smart_playlists, &[], w, t);
     }
@@ -2787,6 +2810,36 @@ mod tests {
             ]
         );
         assert_eq!(more_by_title(""), "More by this artist");
+    }
+
+    #[test]
+    fn a_library_search_says_when_songs_could_not_be_loaded() {
+        use rune::{Env, Runtime, TextEdit};
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.boot();
+        app.page = Page::Search;
+        app.search_scope = SearchScope::Library;
+        app.query = TextEdit::new("zzqx nothing");
+        app.lib_songs = Load::Failed("network: unreachable".into());
+        app.lib_albums = Load::Ready(Vec::new());
+        app.lib_artists = Load::Ready(Vec::new());
+        app.lib_playlists = Load::Ready(Vec::new());
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.click("library-search-failed-retry");
+        rt.frame(0.1);
+        assert!(rt.state.lib_songs.ready().is_some(), "the songs load again");
+        assert!(rt.state.library_search_gap().is_none());
+
+        // Also above what the rest of the library matched.
+        rt.state.lib_albums = Load::Ready(vec![lyra_core::mock::album(0)]);
+        rt.state.lib_songs = Load::Failed("network: unreachable".into());
+        rt.state.query = TextEdit::new("midnight");
+        rt.frame(0.2);
+        rt.click("library-search-partial-retry");
+        rt.frame(0.3);
+        assert!(rt.state.library_search_gap().is_none());
     }
 
     #[test]

@@ -20,8 +20,8 @@ pub fn on_key_capture(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.text_focused() || e.mods.ctrl || e.mods.cmd || e.mods.alt || e.mods.shift {
         return false;
     }
-    // In the font menu, Space picks the font.
-    if s.font_menu.is_some_and(|menu| menu.is_shown(s)) {
+    // In the font menu, Space picks the font. In a dialog it presses the focused button.
+    if s.font_menu.is_some_and(|menu| menu.is_shown(s)) || s.has_open_modal() {
         return false;
     }
     if matches!(&e.key, Key::Text(t) if t == " ") {
@@ -105,7 +105,7 @@ pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     match &e.key {
-        Key::Text(t) if t == " " => s.toggle_play(),
+        Key::Text(t) if t == " " && !s.has_open_modal() => s.toggle_play(),
         Key::Text(t) if t == "/" && !s.mini.active && !s.has_open_modal() => {
             s.go(Page::Search);
             tx.focus("search-input", true);
@@ -399,6 +399,10 @@ mod tests {
         assert!(!app.fullscreen);
         assert!(!on_key(&mut app, &text_key("l"), &mut tx));
         assert_eq!(app.panel, Panel::None);
+        let playing = app.status.state;
+        assert!(!on_key_capture(&mut app, &text_key(" "), &mut tx));
+        assert!(!on_key(&mut app, &text_key(" "), &mut tx));
+        assert_eq!(app.status.state, playing, "Space is for the dialog");
         assert!(!on_button(&mut app, PointerButton::Back));
         assert_eq!(app.page, crate::app::Page::Radio);
 

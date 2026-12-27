@@ -151,11 +151,21 @@ remove_legacy_data_assets() {
     fi
 }
 
+# Lyra's launchers are links into the lib/lyra beside them. Anything else under these names
+# belongs to someone else, or to a Lyra in another prefix.
+is_lyra_launcher() {
+    [ -L "$1" ] && [[ "$(readlink -- "$1")" == ../lib/lyra/* ]]
+}
+
 do_uninstall() {
     echo "Uninstalling Lyra from $PREFIX ..."
 
     rm -rf -- "$LIB_DIR"
-    rm -f -- "$BIN_DIR/lyra" "$BIN_DIR/lyra-cli" "$BIN_DIR/lyra-desktop"
+    for name in lyra lyra-cli lyra-desktop; do
+        if is_lyra_launcher "$BIN_DIR/$name"; then
+            rm -f -- "$BIN_DIR/$name"
+        fi
+    done
     remove_data_assets "$DATA_DIR"
     remove_legacy_data_assets
 
@@ -249,6 +259,12 @@ for req in lyra libhybris-core.so NOTICE.libhybris; do
     [ -f "$PAYLOAD_DIR/$req" ] || die "missing required file '$req' in $PAYLOAD_DIR"
 done
 [ -f "$PKG_DIR/lyra.svg" ] || die "missing icon file: $PKG_DIR/lyra.svg"
+
+for name in lyra lyra-cli lyra-desktop; do
+    if { [ -e "$BIN_DIR/$name" ] || [ -L "$BIN_DIR/$name" ]; } && ! is_lyra_launcher "$BIN_DIR/$name"; then
+        die "$BIN_DIR/$name belongs to another program. Move it away, or choose another --prefix."
+    fi
+done
 
 echo "Installing Lyra into $PREFIX ..."
 

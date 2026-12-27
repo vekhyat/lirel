@@ -57,6 +57,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Sound Check follows when a song changes between Dolby Atmos and stereo with your connection. The stereo version used to keep the level meant for the Dolby Atmos one until the song ended.
 - Sound Check also learns the level of a song whose quality changed with your connection while it played.
 - Your uploaded AAC songs follow each other without a gap when they belong together. Lyra used to play the short silence that AAC files have at their start and end.
+- Searching Your Library says when a part of it couldn't be loaded, with a button to try again. It used to say there were no matches.
+- Space presses the focused button in a dialog. It used to pause the music behind it.
+- Uninstalling on Linux leaves programs alone that only share Lyra's command names, and installing no longer replaces them.
 - A song goes on when the network is away for a while, as long as enough of it has arrived. Before, a few seconds without a network could stop it a minute later.
 - Lyra can change the quality again after a long pause, when the address of the song has expired.
 - If the Apple Music session can't start, for example because another Lyra is using it, Lyra tries again when you play a song and tells you the reason. Before, it asked you to sign in until you restarted it.

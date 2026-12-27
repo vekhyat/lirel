@@ -147,6 +147,19 @@ touch "$prefix_src/lib/lyra/old-file"
 bash "$REPO/scripts/install-lyra.sh" --prefix "$prefix_src" --src "$payload" >/dev/null
 diff -r "$WORK/prefix-before" "$prefix_src" || fail "an update left old files behind"
 
+echo "==> a command of the same name from another program is left alone"
+other="$WORK/prefix-other"
+mkdir -p "$other/bin"
+printf 'not ours\n' > "$other/bin/lyra"
+ln -s "$prefix_src/lib/lyra/lyra" "$other/bin/lyra-desktop"
+if bash "$REPO/scripts/install-lyra.sh" --prefix "$other" --src "$payload" 2>/dev/null; then
+    fail "the install replaced another program's lyra"
+fi
+bash "$REPO/scripts/install-lyra.sh" --prefix "$other" --uninstall >/dev/null
+bash "$REPO/install.sh" --prefix "$other" --uninstall >/dev/null
+grep -q 'not ours' "$other/bin/lyra" || fail "the uninstall removed another program's lyra"
+[ -L "$other/bin/lyra-desktop" ] || fail "the uninstall removed another prefix's launcher"
+
 echo "==> package tarball and AppImage from fake payload"
 out="$WORK/dist"
 # Reuse already-verified AppImage tools when present. Copy only; do not write the user cache.
