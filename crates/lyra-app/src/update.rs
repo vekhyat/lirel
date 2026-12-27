@@ -150,7 +150,7 @@ fn resolve_redirect_url(current: &str, location: &str) -> Option<String> {
 /// [`is_allowed_download_url`].
 fn get_release_asset(initial_url: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
     if !is_allowed_download_url(initial_url, true) {
-        return Err("Refused untrusted release download URL.".into());
+        return Err(tr!("update.bad_url").into());
     }
     let mut url = initial_url.to_string();
     for _ in 0..=MAX_REDIRECTS {
@@ -160,7 +160,7 @@ fn get_release_asset(initial_url: &str) -> Result<ureq::http::Response<ureq::Bod
             .call()
             .map_err(|e| {
                 log::warn!("update download: {e}");
-                "The download failed. Check your connection and try again.".to_string()
+                tr!("update.download_failed").to_string()
             })?;
         let status = response.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -179,14 +179,14 @@ fn get_release_asset(initial_url: &str) -> Result<ureq::http::Response<ureq::Bod
                 .filter(|u| is_allowed_download_url(u, false))
                 .ok_or_else(|| {
                     log::warn!("update: refused redirect from {url}");
-                    "Refused untrusted release download redirect.".to_string()
+                    tr!("update.bad_redirect").to_string()
                 })?;
             url = next;
             continue;
         }
         return Ok(response);
     }
-    Err("Too many redirects while downloading update.".into())
+    Err(tr!("update.redirects").into())
 }
 
 /// How this copy of Lyra was installed, which decides how it updates.
@@ -289,21 +289,21 @@ pub fn check() -> Result<Option<Release>, String> {
         .call()
         .map_err(|e| {
             log::warn!("update check: {e}");
-            "Couldn't reach GitHub. Check your connection and try again.".to_string()
+            tr!("update.github_unreachable").to_string()
         })?;
     match response.status().as_u16() {
         200 => {}
         404 => return Ok(None),
-        403 | 429 => return Err("GitHub is busy. Try again in a little while.".into()),
-        code => return Err(format!("GitHub answered {code}. Try again later.")),
+        403 | 429 => return Err(tr!("update.github_busy").into()),
+        code => return Err(tr!("update.github_code", code = code)),
     }
     let body = response
         .body_mut()
         .with_config()
         .limit(MAX_SMALL)
         .read_to_string()
-        .map_err(|_| "GitHub's answer could not be read.".to_string())?;
-    let release = parse_release(&body).ok_or("GitHub's answer could not be read.")?;
+        .map_err(|_| tr!("update.github_unreadable").to_string())?;
+    let release = parse_release(&body).ok_or(tr!("update.github_unreadable"))?;
     Ok(newer(CURRENT, &release.version).then_some(release))
 }
 
@@ -376,57 +376,55 @@ pub fn newer(current: &str, latest: &str) -> bool {
 /// it in place. The running Lyra keeps working until it is restarted.
 pub fn apply(release: &Release, install: &Install, progress: &Progress) -> Result<(), String> {
     if !is_valid_version_tag(&release.version) {
-        return Err("Invalid release version.".into());
+        return Err(tr!("update.bad_version").into());
     }
     let name = install
         .asset(&release.version)
-        .ok_or("This copy of Lyra can't update itself.")?;
+        .ok_or(tr!("update.cant_self"))?;
     if name.contains(['/', '\\', '\0']) || name.contains("..") {
-        return Err("Invalid release package name.".into());
+        return Err(tr!("update.bad_package").into());
     }
-    let url = release
-        .asset_url(&name)
-        .ok_or("This release has no package for this install yet.")?;
+    let url = release.asset_url(&name).ok_or(tr!("update.no_package"))?;
     let sums_url = release
         .asset_url("SHA256SUMS")
-        .ok_or("This release has no checksums, so it can't be installed safely.")?;
+        .ok_or(tr!("update.no_checksums"))?;
     let sums = fetch_small(sums_url)?;
-    let expected = expected_hash(&sums, &name).ok_or("The release's checksums don't list it.")?;
+    let expected = expected_hash(&sums, &name).ok_or(tr!("update.not_listed"))?;
 
     match install {
         Install::AppImage(path) => {
-            let dir = path.parent().ok_or("Can't find the AppImage's folder.")?;
+            let dir = path.parent().ok_or(tr!("update.no_appimage_dir"))?;
             let mut part = tempfile::Builder::new()
                 .prefix(".lyra-update-")
                 .tempfile_in(dir)
-                .map_err(|_| "Can't write next to the AppImage.".to_string())?;
+                .map_err(|_| tr!("update.appimage_write").to_string())?;
             download(url, part.as_file_mut(), &expected, progress)?;
             set_executable(part.path())?;
             part.persist(path)
-                .map_err(|_| "Couldn't replace the AppImage.".to_string())?;
+                .map_err(|_| tr!("update.appimage_replace").to_string())?;
             Ok(())
         }
         Install::Prefix(prefix) => {
             let work = tempfile::Builder::new()
                 .prefix("lyra-update-")
                 .tempdir()
-                .map_err(|_| "Can't make a folder for the download.".to_string())?;
+                .map_err(|_| tr!("update.no_temp").to_string())?;
             let tarball = work.path().join(&name);
             let mut file =
-                File::create(&tarball).map_err(|_| "Can't save the download.".to_string())?;
+                File::create(&tarball).map_err(|_| tr!("update.cant_save").to_string())?;
             download(url, &mut file, &expected, progress)?;
             drop(file);
             let unpack_dir = work.path().join("unpack");
-            fs::create_dir(&unpack_dir).map_err(|_| "Couldn't unpack the update.".to_string())?;
+            fs::create_dir(&unpack_dir).map_err(|_| tr!("update.unpack").to_string())?;
             extract_tar_gz(&tarball, &unpack_dir).map_err(|why| {
                 log::warn!("update: rejected archive: {why}");
-                "Couldn't unpack the update.".to_string()
+                tr!("update.unpack").to_string()
             })?;
             let script = unpack_dir.join("lyra/install.sh");
             let script_is_regular =
                 fs::symlink_metadata(&script).is_ok_and(|meta| meta.file_type().is_file());
             if !script_is_regular {
-                return Err("The update package is missing its installer.".into());
+                return Err(tr!("update.no_installer").into());
             }
             run(
                 Command::new("bash")
@@ -434,10 +432,10 @@ pub fn apply(release: &Release, install: &Install, progress: &Progress) -> Resul
                     .arg(script)
                     .arg("--prefix")
                     .arg(prefix),
-                "Installing the update failed.",
+                tr!("update.install_failed"),
             )
         }
-        Install::Unmanaged => Err("This copy of Lyra can't update itself.".into()),
+        Install::Unmanaged => Err(tr!("update.cant_self").into()),
     }
 }
 
@@ -925,7 +923,7 @@ fn run(cmd: &mut Command, failure: &str) -> Result<(), String> {
 fn set_executable(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-        .map_err(|_| "Couldn't make the new AppImage executable.".to_string())
+        .map_err(|_| tr!("update.executable").to_string())
 }
 
 #[cfg(not(unix))]
@@ -934,17 +932,17 @@ fn set_executable(_: &Path) -> Result<(), String> {
 }
 
 fn fetch_small(url: &str) -> Result<String, String> {
-    let mut response = get_release_asset(url)
-        .map_err(|_| "Couldn't download the release's checksums.".to_string())?;
+    let mut response =
+        get_release_asset(url).map_err(|_| tr!("update.checksums_download").to_string())?;
     if response.status() != 200 {
-        return Err("Couldn't download the release's checksums.".into());
+        return Err(tr!("update.checksums_download").into());
     }
     response
         .body_mut()
         .with_config()
         .limit(MAX_SMALL)
         .read_to_string()
-        .map_err(|_| "Couldn't read the release's checksums.".to_string())
+        .map_err(|_| tr!("update.checksums_read").to_string())
 }
 
 /// The hash `sha256sum` wrote for `name` (`<hash>  <name>`, or `<hash> *<name>`).
@@ -958,7 +956,7 @@ fn expected_hash(sums: &str, name: &str) -> Option<String> {
 }
 
 fn download(url: &str, out: &mut File, expected: &str, progress: &Progress) -> Result<(), String> {
-    let failed = || "The download failed. Check your connection and try again.".to_string();
+    let failed = || tr!("update.download_failed").to_string();
     let mut response = get_release_asset(url).map_err(|_| failed())?;
     if response.status() != 200 {
         return Err(failed());
@@ -978,13 +976,11 @@ fn download(url: &str, out: &mut File, expected: &str, progress: &Progress) -> R
         &mut kept,
     )
     .map_err(|err| match err {
-        CopyError::Cancelled => "The update was cancelled.".into(),
+        CopyError::Cancelled => tr!("update.cancelled").into(),
         CopyError::Read | CopyError::Limit => failed(),
-        CopyError::Write => "Couldn't save the download. Is the disk full?".into(),
-        CopyError::Sync => "Couldn't save the download.".into(),
-        CopyError::Checksum => {
-            "The download didn't match its checksum, so it wasn't installed.".into()
-        }
+        CopyError::Write => tr!("update.save_full").into(),
+        CopyError::Sync => tr!("update.save_failed").into(),
+        CopyError::Checksum => tr!("update.checksum_wrong").into(),
     })
 }
 
@@ -994,7 +990,7 @@ pub fn start_updated(install: &Install) -> Result<(), String> {
     let program = match install {
         Install::AppImage(path) => path.clone(),
         Install::Prefix(prefix) => prefix.join("lib/lyra/lyra"),
-        Install::Unmanaged => return Err("Restart Lyra to finish updating.".into()),
+        Install::Unmanaged => return Err(tr!("update.finish").into()),
     };
     let mut cmd = Command::new(&program);
     cmd.args(std::env::args_os().skip(1))
@@ -1016,7 +1012,7 @@ pub fn start_updated(install: &Install) -> Result<(), String> {
     }
     cmd.spawn().map(drop).map_err(|e| {
         log::warn!("update restart: {e}");
-        "Couldn't start the new Lyra. Open it again from your app menu.".to_string()
+        tr!("update.restart_failed").to_string()
     })
 }
 

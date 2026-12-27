@@ -6,6 +6,7 @@ use rune::AppHandle;
 use rune::tray::{Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 
 use crate::app::Lyra;
+use crate::i18n;
 use crate::icons;
 
 /// Snapshot of the player fields reflected in the tray menu and tooltip.
@@ -24,7 +25,7 @@ impl TrayState {
         let title = self.title.trim();
         let artist = self.artist.trim();
         if !self.has_track || title.is_empty() {
-            "Not Playing".into()
+            tr!("tray.not_playing").into()
         } else if artist.is_empty() {
             title.to_string()
         } else {
@@ -46,14 +47,21 @@ pub fn build_menu(state: &TrayState) -> Vec<TrayItem> {
     vec![
         TrayItem::action("now", state.track_summary()).enabled(false),
         TrayItem::Separator,
-        TrayItem::action("play-pause", if state.playing { "Pause" } else { "Play" }),
-        TrayItem::action("next", "Next").enabled(state.can_next),
-        TrayItem::action("prev", "Previous").enabled(state.has_track),
+        TrayItem::action(
+            "play-pause",
+            if state.playing {
+                tr!("tray.pause")
+            } else {
+                tr!("tray.play")
+            },
+        ),
+        TrayItem::action("next", tr!("tray.next")).enabled(state.can_next),
+        TrayItem::action("prev", tr!("tray.previous")).enabled(state.has_track),
         TrayItem::Separator,
-        TrayItem::action("show", "Show Lyra"),
-        TrayItem::check("miniplayer", "MiniPlayer", state.miniplayer),
+        TrayItem::action("show", tr!("tray.show")),
+        TrayItem::check("miniplayer", tr!("tray.miniplayer"), state.miniplayer),
         TrayItem::Separator,
-        TrayItem::action("quit", "Quit Lyra"),
+        TrayItem::action("quit", tr!("tray.quit")),
     ]
 }
 
@@ -123,10 +131,12 @@ pub fn build_icon() -> TrayIcon {
 pub struct TrayController {
     tray: Tray,
     last: TrayState,
+    language: u64,
 }
 
 impl TrayController {
     pub fn start(handle: AppHandle<Lyra>) -> Option<Self> {
+        let language = i18n::revision();
         let initial = TrayState::default();
         let spec = TraySpec::new(lyra_core::DESKTOP_ID, "Lyra", build_icon())
             .tooltip(initial.tooltip())
@@ -166,6 +176,7 @@ impl TrayController {
         Some(Self {
             tray,
             last: initial,
+            language,
         })
     }
 
@@ -180,7 +191,9 @@ impl TrayController {
         can_next: bool,
         miniplayer: bool,
     ) {
-        if self.last.playing == playing
+        let language = i18n::revision();
+        if self.language == language
+            && self.last.playing == playing
             && self.last.has_track == has_track
             && self.last.can_next == can_next
             && self.last.miniplayer == miniplayer
@@ -189,6 +202,7 @@ impl TrayController {
         {
             return;
         }
+        self.language = language;
         self.last.title.clear();
         self.last.title.push_str(title);
         self.last.artist.clear();
@@ -244,6 +258,29 @@ mod tests {
             &items[7],
             TrayItem::Check { id, checked: true, .. } if id == "miniplayer"
         ));
+    }
+
+    #[test]
+    fn tray_menu_is_translated_and_its_ids_are_not() {
+        let entries = || -> Vec<(String, String)> {
+            build_menu(&TrayState::default())
+                .into_iter()
+                .filter_map(|item| match item {
+                    TrayItem::Action { id, label, .. } | TrayItem::Check { id, label, .. } => {
+                        Some((id, label))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let english = entries();
+        crate::i18n::apply(Some("en-XA"));
+        let translated = entries();
+        assert_eq!(english.len(), 7);
+        for ((id, label), (same_id, other)) in english.iter().zip(&translated) {
+            assert_eq!(id, same_id);
+            assert_ne!(label, other, "{id}");
+        }
     }
 
     #[test]

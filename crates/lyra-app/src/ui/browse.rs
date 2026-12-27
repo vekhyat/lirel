@@ -16,18 +16,19 @@ const TILES: [u32; 8] = [
 ];
 
 pub fn new_page(s: &Lyra, w: f32, t: Theme) -> El {
-    let mut column = col()
-        .key("browse")
-        .w_full()
-        .gap(28.0)
-        .child(page_header("New", None, t));
+    let mut column =
+        col()
+            .key("browse")
+            .w_full()
+            .gap(28.0)
+            .child(page_header(tr!("browse.title"), None, t));
     match &s.browse {
         Load::Ready(page) if page.charts.is_empty() && page.genres.is_empty() => {
             column.child(kit::empty_state(
                 "browse-empty",
                 &icons::STAR,
-                "Nothing to browse yet",
-                "Charts and genres will show here when Apple Music has them for your storefront.",
+                tr!("browse.empty"),
+                tr!("browse.empty_note"),
                 t,
             ))
         }
@@ -58,8 +59,8 @@ pub fn genre_page(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
                 return column.child(kit::empty_state(
                     "genre-empty",
                     &icons::STAR,
-                    "No charts in this genre",
-                    "Apple Music didn't return songs, albums, or playlists for it.",
+                    tr!("browse.no_charts"),
+                    tr!("browse.no_charts_note"),
                     t,
                 ));
             }
@@ -68,13 +69,11 @@ pub fn genre_page(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
             }
             column
         }
-        Some(Load::Failed(msg)) => {
-            column
-                .child(page_header("Genre", None, t))
-                .child(failed("genre-failed", msg, t))
-        }
+        Some(Load::Failed(msg)) => column
+            .child(page_header(tr!("label.genre"), None, t))
+            .child(failed("genre-failed", msg, t)),
         _ => column
-            .child(page_header("Genre", None, t))
+            .child(page_header(tr!("label.genre"), None, t))
             .child(loading("genre-loading", t)),
     }
 }
@@ -85,8 +84,8 @@ pub fn categories(s: &Lyra, w: f32, t: Theme) -> El {
         Load::Ready(genres) if genres.is_empty() => kit::empty_state(
             "genres-empty",
             &icons::SEARCH,
-            "No categories",
-            "Apple Music didn't return genres for this storefront.",
+            tr!("browse.no_categories"),
+            tr!("browse.no_categories_note"),
             t,
         ),
         Load::Ready(genres) => genre_grid(genres, w, t),
@@ -97,7 +96,7 @@ pub fn categories(s: &Lyra, w: f32, t: Theme) -> El {
         .key("categories")
         .w_full()
         .gap(12.0)
-        .child(section_title("Browse categories", t))
+        .child(section_title(tr!("browse.categories"), t))
         .child(body)
 }
 
@@ -108,7 +107,7 @@ fn floating_search_card(list: El, t: Theme) -> El {
     }
     panel
         .role("listbox")
-        .label("Search suggestions")
+        .label(tr!("browse.suggestions"))
         // Keep focus on the search field during pointer-down inside the popover so clicks on
         // suggestion rows and action buttons always reach `on_press` without dismissing first.
         .preserve_focus_on_press(true)
@@ -221,7 +220,7 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
                 .motion(theme::SNAP)
                 .cursor(Cursor::Pointer)
                 .role("button")
-                .label(format!("Play {}", item.title()))
+                .label(tr!("action.play_item", title = item.title()))
                 .focusable(false)
                 .preserve_focus_on_press(true)
                 .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| {
@@ -303,22 +302,22 @@ fn item_in_library(s: &Lyra, item: &Item) -> bool {
 
 fn hit_meta(s: &Lyra, item: &Item) -> String {
     let kind = match item {
-        Item::Track(track) if track.is_music_video => "Music Video",
-        Item::Track(_) => "Song",
-        Item::Album(_) => "Album",
-        Item::Artist(_) => "Artist",
-        Item::Playlist(_) => "Playlist",
-        Item::Station(st) if st.is_live => "Live Radio",
-        Item::Station(_) => "Station",
+        Item::Track(track) if track.is_music_video => tr!("label.music_video"),
+        Item::Track(_) => tr!("label.song"),
+        Item::Album(_) => tr!("label.album"),
+        Item::Artist(_) => tr!("label.artist"),
+        Item::Playlist(_) => tr!("label.playlist"),
+        Item::Station(st) if st.is_live => tr!("label.live_radio"),
+        Item::Station(_) => tr!("label.station"),
     };
-    let subtitle = item.subtitle();
+    let subtitle = kit::ItemRef::from(item).subtitle();
     let mut meta = if subtitle.is_empty() || subtitle.eq_ignore_ascii_case(kind) {
         kind.to_string()
     } else {
         format!("{kind} · {subtitle}")
     };
     if item_in_library(s, item) {
-        meta.push_str(" · Library");
+        meta.push_str(tr!("label.library_suffix"));
     }
     meta
 }
@@ -332,7 +331,7 @@ fn genre_row(genres: &[Genre], t: Theme) -> El {
         .key("genre-row")
         .w_full()
         .gap(10.0)
-        .child(section_title("Genres", t))
+        .child(section_title(tr!("browse.genres"), t))
         .child(kit::horizontal_strip("genre-scroll", strip, 20.0))
 }
 
@@ -401,5 +400,5 @@ fn loading(key: &str, t: Theme) -> El {
 }
 
 fn failed(key: &str, msg: &str, t: Theme) -> El {
-    kit::failed_state(key, &icons::CLOSE, "Couldn't load this page", msg, true, t)
+    kit::failed_state(key, &icons::CLOSE, tr!("page.load_failed"), msg, true, t)
 }

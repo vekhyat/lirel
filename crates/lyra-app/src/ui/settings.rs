@@ -7,6 +7,7 @@ use super::pages::page_header;
 use crate::app::{
     AccountUi, Appearance, DrmUi, FullscreenLayout, Load, Lyra, PlaybarStyle, SidebarLogo, UpdateUi,
 };
+use crate::i18n;
 use crate::icons;
 use crate::theme::{self, Theme};
 use crate::ui::font_menu::{self, FontMenu};
@@ -41,49 +42,45 @@ pub(super) fn settings_card(key: &str, t: Theme) -> El {
 /// `own_frame`: Rune drew its own frame for this window (`ui::view`).
 pub(super) fn page(s: &Lyra, w: f32, own_frame: bool, t: Theme) -> El {
     let inner_w = w.min(780.0);
-    col()
-        .key("settings-frame")
-        .w_full()
-        .items_center()
-        .child(
-            col()
-                .key("settings")
-                .w_full()
-                .max_w(780.0)
-                .gap(16.0)
-                .pb(24.0)
-                .child(page_header("Settings", None, t))
-                .child(rise(account_card(s, inner_w, t), 0))
-                .child(
-                    settings_card("listening-history", t)
-                        .child(toggle_row(
-                            "listening-history-switch",
-                            "Use listening history",
-                            "Update Recently Played and recommendations in Apple Music with what you play in Lyra.",
-                            s.listening_history,
-                            t,
-                            Lyra::toggle_listening_history,
-                        ))
-                        .child(kit::divider_subtle(t))
-                        .child(toggle_row_badge(
-                            "offline-mode-switch",
-                            "Offline Mode",
-                            Some(kit::beta_badge("offline-beta", t)),
-                            "Play from downloads without network requests. Uploaded library tracks play indefinitely offline; Apple Music catalog downloads require periodic online FairPlay key refresh (every ~4 hours).",
-                            s.offline_mode,
-                            t,
-                            Lyra::toggle_offline_mode,
-                        )),
-                )
-                .child(rise(quality_card(s, t), 1))
-                .child(rise(super::sound::playback_card(s, t), 2))
-                .child(rise(appearance_card(s, t), 3))
-                .child(rise(fonts_card(s, t), 4))
-                .child(rise(desktop_card(s, own_frame, t), 5))
-                .child(rise(search_card(s, t), 6))
-                .child(rise(super::scrobble::card(s, inner_w, t), 7))
-                .child(rise(update_card(s, t), 8)),
-        )
+    col().key("settings-frame").w_full().items_center().child(
+        col()
+            .key("settings")
+            .w_full()
+            .max_w(780.0)
+            .gap(16.0)
+            .pb(24.0)
+            .child(page_header(tr!("settings.title"), None, t))
+            .child(rise(account_card(s, inner_w, t), 0))
+            .child(
+                settings_card("listening-history", t)
+                    .child(toggle_row(
+                        "listening-history-switch",
+                        tr!("settings.history"),
+                        tr!("settings.history_note"),
+                        s.listening_history,
+                        t,
+                        Lyra::toggle_listening_history,
+                    ))
+                    .child(kit::divider_subtle(t))
+                    .child(toggle_row_badge(
+                        "offline-mode-switch",
+                        tr!("downloads.offline_mode"),
+                        Some(kit::beta_badge("offline-beta", t)),
+                        tr!("settings.offline_note"),
+                        s.offline_mode,
+                        t,
+                        Lyra::toggle_offline_mode,
+                    )),
+            )
+            .child(rise(quality_card(s, t), 1))
+            .child(rise(super::sound::playback_card(s, t), 2))
+            .child(rise(appearance_card(s, t), 3))
+            .child(rise(fonts_card(s, t), 4))
+            .child(rise(desktop_card(s, own_frame, t), 5))
+            .child(rise(search_card(s, t), 6))
+            .child(rise(super::scrobble::card(s, inner_w, t), 7))
+            .child(rise(update_card(s, t), 8)),
+    )
 }
 
 fn card_sections(
@@ -144,7 +141,7 @@ pub(super) fn status_row(dot: Color, msg: impl Into<String>, action: Option<El>,
 fn update_card(s: &Lyra, t: Theme) -> El {
     let version = crate::update::CURRENT;
     let check = || {
-        secondary_btn("update-check", None, "Check now", t)
+        secondary_btn("update-check", None, tr!("update.check"), t)
             .on_press(|s: &mut Lyra| s.check_for_updates())
     };
     let open_btn = |key: &str, lbl: &str, accent: bool, page: String| {
@@ -167,38 +164,34 @@ fn update_card(s: &Lyra, t: Theme) -> El {
         .center_y();
     let status = match &s.update.ui {
         UpdateUi::Idle => status
-            .child(status_line(
-                t.text3,
-                "Check whether a newer Lyra is out.",
-                t,
-            ))
+            .child(status_line(t.text3, tr!("update.idle"), t))
             .child(check()),
-        UpdateUi::Checking => status.child(status_line(t.amber, "Checking for updates…", t)),
+        UpdateUi::Checking => status.child(status_line(t.amber, tr!("update.checking"), t)),
         UpdateUi::UpToDate => status
-            .child(status_line(t.green, "Lyra is up to date.", t))
+            .child(status_line(t.green, tr!("update.current"), t))
             .child(check()),
         UpdateUi::Available(r) => {
             let row = status
                 .child(status_line(
                     t.accent,
-                    format!("Lyra {} is available.", r.version),
+                    tr!("update.available", version = r.version),
                     t,
                 ))
                 .child(open_btn(
                     "update-notes",
-                    "What's new",
+                    tr!("update.notes"),
                     false,
                     r.page.clone(),
                 ));
             if s.update.install.can_update() {
                 row.child(
-                    accent_btn("update-install", None, "Update", t)
+                    accent_btn("update-install", None, tr!("update.install"), t)
                         .on_press(|s: &mut Lyra| s.install_update()),
                 )
             } else {
                 row.child(open_btn(
                     "update-download",
-                    "Download",
+                    tr!("action.download"),
                     true,
                     r.page.clone(),
                 ))
@@ -206,46 +199,47 @@ fn update_card(s: &Lyra, t: Theme) -> El {
         }
         UpdateUi::Installing(r, progress) => {
             let msg = match progress.fraction() {
-                Some(f) if f >= 1.0 => format!("Installing Lyra {}…", r.version),
-                Some(f) => format!("Downloading Lyra {}… {:.0}%", r.version, f * 100.0),
-                None => format!("Downloading Lyra {}…", r.version),
+                Some(f) if f >= 1.0 => tr!("update.installing", version = r.version),
+                Some(f) => tr!(
+                    "update.downloading_percent",
+                    version = r.version,
+                    percent = format!("{:.0}", f * 100.0)
+                ),
+                None => tr!("update.downloading", version = r.version),
             };
             status.child(status_line(t.amber, msg, t))
         }
         UpdateUi::Ready(r) => status
             .child(status_line(
                 t.green,
-                format!(
-                    "Lyra {} is installed. Restart to start using it.",
-                    r.version
-                ),
+                tr!("update.ready", version = r.version),
                 t,
             ))
             .child(
-                accent_btn("update-restart", None, "Restart Lyra", t)
+                accent_btn("update-restart", None, tr!("update.restart"), t)
                     .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.restart_for_update(tx)),
             ),
         UpdateUi::Failed(msg) => status.child(status_line(t.red, msg.as_str(), t)).child(
-            secondary_btn("update-retry", None, "Try again", t)
+            secondary_btn("update-retry", None, tr!("action.try_again"), t)
                 .on_press(|s: &mut Lyra| s.check_for_updates()),
         ),
     };
-    let manual_note = (matches!(s.update.ui, UpdateUi::Available(_)) && !s.update.install.can_update()).then(|| {
-        kit::label_wrap(
-            "This copy of Lyra can't replace itself (it was built from source, installed by a package manager, or lives in a folder Lyra can't write to). Download the new release, or update it the way you installed it.",
-            theme::SMALL,
-            t.text3,
-        )
-    });
+    let manual_note = (matches!(s.update.ui, UpdateUi::Available(_))
+        && !s.update.install.can_update())
+    .then(|| kit::label_wrap(tr!("update.manual"), theme::SMALL, t.text3));
     settings_card("update", t)
-        .child(card_head("Software update", &format!("You're running Lyra {version}."), t))
+        .child(card_head(
+            tr!("update.title"),
+            &tr!("update.running", version = version),
+            t,
+        ))
         .child(status)
         .child_opt(manual_note)
         .child(kit::divider_subtle(t))
         .child(toggle_row(
             "update-auto-switch",
-            "Check for updates automatically",
-            "Lyra asks GitHub for the latest release when it opens and twice a day. Nothing about you or your library is sent.",
+            tr!("update.auto"),
+            tr!("update.auto_note"),
             s.auto_update_check,
             t,
             Lyra::toggle_auto_update_check,
@@ -272,10 +266,12 @@ pub(super) fn card_head_badge(title: &str, badge: Option<El>, body: &str, t: The
         .child(kit::label_wrap(body, theme::SMALL, t.text2))
 }
 
+/// `options` are values, ids and labels. An id is part of the element's key and stays the same in
+/// every language.
 fn segmented_choice<T: Copy + Eq + Send + Sync + 'static, const N: usize>(
     key: &str,
     value: T,
-    options: [(T, &'static str); N],
+    options: [(T, &'static str, &'static str); N],
     width: f32,
     t: Theme,
     select: fn(&mut Lyra, T, &mut rune::Tx),
@@ -284,13 +280,13 @@ fn segmented_choice<T: Copy + Eq + Send + Sync + 'static, const N: usize>(
     let each = (width - pad * 2.0) / N as f32;
     let idx = options
         .iter()
-        .position(|(a, _)| *a == value)
+        .position(|(a, _, _)| *a == value)
         .unwrap_or(N - 1);
     let mut segs = row().key(format!("{key}-segs"));
-    for (i, (a, lbl)) in options.into_iter().enumerate() {
+    for (i, (a, id, lbl)) in options.into_iter().enumerate() {
         let on = i == idx;
         segs = segs.child(
-            el().key(format!("{key}-{lbl}"))
+            el().key(format!("{key}-{id}"))
                 .size(each, seg_h - pad * 2.0)
                 .center()
                 .radius(6.0)
@@ -498,12 +494,9 @@ fn theme_palette_section(s: &Lyra, t: Theme) -> El {
         .child(
             flex_col()
                 .gap(2.0)
-                .child(kit::label("Color theme", theme::BODY, t.text))
+                .child(kit::label(tr!("settings.theme"), theme::BODY, t.text))
                 .child(kit::label_wrap(
-                    format!(
-                        "Choose Standard for System, Light, or Dark mode, or a curated or JSON palette ({}).",
-                        settings_folder!("themes")
-                    ),
+                    tr!("settings.theme_note", folder = settings_folder!("themes")),
                     theme::SMALL,
                     t.text3,
                 )),
@@ -513,11 +506,11 @@ fn theme_palette_section(s: &Lyra, t: Theme) -> El {
                 .gap(6.0)
                 .center_y()
                 .child(
-                    compact_secondary_btn("theme-new-template", "New Template", t)
+                    compact_secondary_btn("theme-new-template", tr!("settings.theme_new"), t)
                         .on_press(|s: &mut Lyra| s.create_sample_theme()),
                 )
                 .child(
-                    compact_secondary_btn("theme-reload", "Reload", t)
+                    compact_secondary_btn("theme-reload", tr!("settings.theme_reload"), t)
                         .on_press(|s: &mut Lyra| s.reload_custom_themes()),
                 ),
         );
@@ -528,10 +521,10 @@ fn theme_palette_section(s: &Lyra, t: Theme) -> El {
         .flex_wrap()
         .gap(8.0)
         .role("radiogroup")
-        .label("Color theme")
+        .label(tr!("settings.theme"))
         .child(palette_chip(
             "theme-palette-default".into(),
-            "Standard",
+            tr!("settings.theme_standard"),
             None,
             Color::srgb(0x1E1E1E),
             Color::srgb(0xF5F5F7),
@@ -546,9 +539,11 @@ fn theme_palette_section(s: &Lyra, t: Theme) -> El {
         let id = palette.id.clone();
         let accent_preview = Color::srgb(palette.default_accent.unwrap_or(palette.text));
         let tone = if palette.dark {
-            (!palette.name.to_ascii_lowercase().contains("dark")).then_some("Dark")
+            (!palette.name.to_ascii_lowercase().contains("dark"))
+                .then_some(tr!("settings.theme_dark"))
         } else {
-            (!palette.name.to_ascii_lowercase().contains("light")).then_some("Light")
+            (!palette.name.to_ascii_lowercase().contains("light"))
+                .then_some(tr!("settings.theme_light"))
         };
         chips = chips.child(palette_chip(
             format!("theme-palette-{}", palette.id),
@@ -573,7 +568,7 @@ fn theme_palette_section(s: &Lyra, t: Theme) -> El {
 
 fn accent_color_section(s: &Lyra, t: Theme) -> El {
     let mut colors = row().gap(6.0).flex_wrap().center_y();
-    for (color, name) in theme::Accent::OPTIONS {
+    for (color, id) in theme::Accent::OPTIONS {
         let on = s.accent == color;
         let dot = el()
             .size(22.0, 22.0)
@@ -582,12 +577,12 @@ fn accent_color_section(s: &Lyra, t: Theme) -> El {
             .fill(color.colors_on(t.dark, t.bg, t.surface).0)
             .child_opt(on.then(|| kit::ic(&icons::CHECK, 13.0, Color::WHITE)));
         colors = colors.child(
-            el().key(format!("accent-{name}"))
+            el().key(format!("accent-{id}"))
                 .size(32.0, 32.0)
                 .center()
                 .radius(16.0)
                 .role("radio")
-                .label(format!("{name} accent"))
+                .label(tr!("settings.accent_name", color = color.label()))
                 .checked(on)
                 .focusable(true)
                 .cursor(rune::Cursor::Pointer)
@@ -634,7 +629,7 @@ fn accent_color_section(s: &Lyra, t: Theme) -> El {
         .center()
         .radius(16.0)
         .role("radio")
-        .label("Custom accent color")
+        .label(tr!("settings.accent_custom"))
         .checked(custom_active)
         .focusable(true)
         .cursor(rune::Cursor::Pointer)
@@ -676,7 +671,7 @@ fn accent_color_section(s: &Lyra, t: Theme) -> El {
         .child(
             text_input(&s.accent_hex_input, theme::NUM)
                 .key("accent-hex-input")
-                .label("Custom accent hex")
+                .label(tr!("settings.accent_hex"))
                 .single_line()
                 .placeholder("#RRGGBB", t.text3)
                 .color(t.text)
@@ -700,9 +695,9 @@ fn accent_color_section(s: &Lyra, t: Theme) -> El {
         .child(
             flex_col()
                 .gap(2.0)
-                .child(kit::label("Accent color", theme::BODY, t.text))
+                .child(kit::label(tr!("settings.accent"), theme::BODY, t.text))
                 .child(kit::label_wrap(
-                    "Highlights buttons, active tabs, and progress bars (contrast-checked automatically).",
+                    tr!("settings.accent_note"),
                     theme::SMALL,
                     t.text3,
                 )),
@@ -721,7 +716,7 @@ fn accent_color_section(s: &Lyra, t: Theme) -> El {
                 .press(t.press)
                 .motion(theme::SNAP)
                 .role("button")
-                .label(format!("Match {theme_name} accent"))
+                .label(tr!("settings.accent_match_label", theme = theme_name))
                 .focusable(true)
                 .cursor(rune::Cursor::Pointer)
                 .on_press(Lyra::apply_theme_default_accent)
@@ -732,7 +727,7 @@ fn accent_color_section(s: &Lyra, t: Theme) -> El {
                         .a11y_hidden(),
                 )
                 .child(kit::label(
-                    format!("Match {theme_name}"),
+                    tr!("settings.accent_match", theme = theme_name),
                     theme::SMALL_STRONG,
                     t.text,
                 ))
@@ -754,7 +749,7 @@ fn accent_color_section(s: &Lyra, t: Theme) -> El {
                 .child(swatch)
                 .child(hex_field)
                 .child(
-                    compact_secondary_btn("accent-hex-apply", "Apply", t)
+                    compact_secondary_btn("accent-hex-apply", tr!("action.apply"), t)
                         .px(12.0)
                         .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.apply_custom_accent_hex(tx)),
                 ),
@@ -790,8 +785,8 @@ fn interface_font_section(s: &Lyra, t: Theme) -> El {
         .gap(10.0)
         .center_y()
         .child(font_heading(
-            "Interface font",
-            "Used everywhere except lyrics. Default is Inter, which comes with Lyra.",
+            tr!("font.interface"),
+            tr!("settings.interface_font_note"),
             t,
         ))
         .child(font_menu::button(s, FontMenu::Interface, FONT_MENU_W, t))
@@ -802,7 +797,7 @@ fn lyrics_font_section(s: &Lyra, t: Theme) -> El {
     let size = segmented_choice(
         "lyrics-size",
         s.lyrics_size,
-        LyricsSize::OPTIONS.map(|size| (size, size.label())),
+        LyricsSize::OPTIONS.map(|size| (size, size.id(), size.label())),
         264.0,
         t,
         Lyra::set_lyrics_size,
@@ -811,16 +806,16 @@ fn lyrics_font_section(s: &Lyra, t: Theme) -> El {
         "lyrics-weight",
         s.lyrics_weight,
         [
-            (LyricsWeight::Light, "Light"),
-            (LyricsWeight::Default, "Default"),
-            (LyricsWeight::Bold, "Bold"),
+            (LyricsWeight::Light, "Light", tr!("settings.weight_light")),
+            (LyricsWeight::Default, "Default", tr!("label.default")),
+            (LyricsWeight::Bold, "Bold", tr!("settings.weight_bold")),
         ],
         264.0,
         t,
         Lyra::set_lyrics_weight,
     );
     let preview_meta = if s.lyrics_font.custom_name().is_some() {
-        format!("Custom · {}", s.lyrics_font.label())
+        tr!("settings.font_custom", font = s.lyrics_font.label())
     } else {
         s.lyrics_font.description().to_string()
     };
@@ -837,7 +832,7 @@ fn lyrics_font_section(s: &Lyra, t: Theme) -> El {
         .border(t.hair, t.sep_subtle)
         .child(kit::ic(&icons::LYRICS, 15.0, t.accent_text))
         .child(
-            text("Turn the lights down low and let the music carry you.")
+            text(tr!("settings.font_preview"))
                 .font(s.lyrics_type().preview_style())
                 .color(t.text)
                 .grow(1.0)
@@ -862,14 +857,14 @@ fn lyrics_font_section(s: &Lyra, t: Theme) -> El {
                 .gap(10.0)
                 .center_y()
                 .child(font_heading(
-                    "Lyrics font",
-                    "Used in the lyrics drawer and full-screen Now Playing.",
+                    tr!("font.lyrics"),
+                    tr!("settings.lyrics_font_note"),
                     t,
                 ))
                 .child(font_menu::button(s, FontMenu::Lyrics, FONT_MENU_W, t)),
         )
-        .child(setting_row("Lyrics size", size, t))
-        .child(setting_row("Lyrics weight", weight, t))
+        .child(setting_row(tr!("settings.lyrics_size"), size, t))
+        .child(setting_row(tr!("settings.lyrics_weight"), weight, t))
         .child(preview)
 }
 
@@ -879,15 +874,12 @@ fn custom_font_section(s: &Lyra, t: Theme) -> El {
         .gap(10.0)
         .center_y()
         .child(font_heading(
-            "Your own font",
-            &format!(
-                "Type the name of an installed font, or put .ttf, .otf or .ttc files in {} and reload.",
-                settings_folder!("fonts")
-            ),
+            tr!("settings.own_font"),
+            &tr!("settings.own_font_note", folder = settings_folder!("fonts")),
             t,
         ))
         .child(
-            compact_secondary_btn("custom-font-reload", "Reload Fonts", t)
+            compact_secondary_btn("custom-font-reload", tr!("settings.reload_fonts"), t)
                 .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.load_custom_fonts(tx, true)),
         );
     let field = row()
@@ -912,9 +904,9 @@ fn custom_font_section(s: &Lyra, t: Theme) -> El {
         .child(
             text_input(&s.custom_font_input, theme::SMALL)
                 .key("custom-font-input")
-                .label("Font name")
+                .label(tr!("settings.font_name"))
                 .single_line()
-                .placeholder("Font name, such as Playfair Display", t.text3)
+                .placeholder(tr!("settings.font_name_placeholder"), t.text3)
                 .color(t.text)
                 .grow(1.0)
                 .shrink()
@@ -936,14 +928,20 @@ fn custom_font_section(s: &Lyra, t: Theme) -> El {
                 .center_y()
                 .child(field)
                 .child(
-                    compact_secondary_btn("interface-font-custom-apply", "Use for Interface", t)
-                        .on_press(|s: &mut Lyra, tx: &mut rune::Tx| {
-                            s.apply_custom_interface_font(tx)
-                        }),
+                    compact_secondary_btn(
+                        "interface-font-custom-apply",
+                        tr!("settings.font_for_interface"),
+                        t,
+                    )
+                    .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.apply_custom_interface_font(tx)),
                 )
                 .child(
-                    compact_secondary_btn("lyrics-font-custom-apply", "Use for Lyrics", t)
-                        .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.apply_custom_lyrics_font(tx)),
+                    compact_secondary_btn(
+                        "lyrics-font-custom-apply",
+                        tr!("settings.font_for_lyrics"),
+                        t,
+                    )
+                    .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.apply_custom_lyrics_font(tx)),
                 ),
         )
         .child_opt(
@@ -956,8 +954,8 @@ fn custom_font_section(s: &Lyra, t: Theme) -> El {
 fn fonts_card(s: &Lyra, t: Theme) -> El {
     card_sections(
         "fonts",
-        "Fonts",
-        "Choose typefaces for Lyra and for lyrics.",
+        tr!("settings.fonts"),
+        tr!("settings.fonts_note"),
         [
             interface_font_section(s, t),
             lyrics_font_section(s, t),
@@ -967,12 +965,57 @@ fn fonts_card(s: &Lyra, t: Theme) -> El {
     )
 }
 
+/// Nothing while there is only one language.
+fn language_section(s: &Lyra, t: Theme) -> Option<El> {
+    let languages = i18n::languages();
+    if languages.len() < 2 {
+        return None;
+    }
+    let chosen = i18n::available(s.language.as_deref());
+    let system = (None, tr!("settings.language.system"));
+    let mut choices = row()
+        .key("language-choices")
+        .flex_wrap()
+        .gap(8.0)
+        .role("radiogroup")
+        .label(tr!("settings.language.title"));
+    for (id, name) in
+        std::iter::once(system).chain(languages.iter().map(|l| (Some(l.id()), l.label())))
+    {
+        let on = chosen == id;
+        choices = choices.child(
+            compact_secondary_btn(&format!("language-{}", id.unwrap_or("system")), name, t)
+                .role("radio")
+                .checked(on)
+                .border(
+                    if on { 1.5 } else { 1.0 },
+                    if on { t.accent_text } else { t.sep },
+                )
+                .on_press(move |s: &mut Lyra| s.select_language(id)),
+        );
+    }
+    Some(
+        row()
+            .key("language-section")
+            .w_full()
+            .flex_wrap()
+            .gap(10.0)
+            .center_y()
+            .child(font_heading(
+                tr!("settings.language.title"),
+                tr!("settings.language.note"),
+                t,
+            ))
+            .child(choices),
+    )
+}
+
 fn appearance_card(s: &Lyra, t: Theme) -> El {
     let active_custom = s.active_custom_theme();
     let mode_opts = [
-        (Appearance::System, "System"),
-        (Appearance::Light, "Light"),
-        (Appearance::Dark, "Dark"),
+        (Appearance::System, tr!("settings.appearance.system")),
+        (Appearance::Light, tr!("settings.appearance.light")),
+        (Appearance::Dark, tr!("settings.appearance.dark")),
     ];
     // Visually highlight System/Light/Dark ONLY when the Standard theme is active so the
     // user never sees two contradictory themes selected at once.
@@ -986,7 +1029,7 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
             .fill(if t.dark { t.surface_alt } else { t.control })
             .border(t.hair, t.sep)
             .role("radiogroup")
-            .label("Color mode");
+            .label(tr!("settings.appearance.mode_group"));
         for (val, label) in mode_opts {
             let on = s.appearance == val;
             let fill = if on {
@@ -1025,9 +1068,9 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         }
         let theme_note = kit::label_wrap(
             match s.appearance {
-                Appearance::System => "Follows your desktop light/dark mode.",
-                Appearance::Light => "Always uses the light appearance.",
-                Appearance::Dark => "Always uses the dark appearance.",
+                Appearance::System => tr!("settings.appearance.system_note"),
+                Appearance::Light => tr!("settings.appearance.light_note"),
+                Appearance::Dark => tr!("settings.appearance.dark_note"),
             },
             theme::SMALL,
             t.text3,
@@ -1037,7 +1080,7 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
             .key("appearance-mode-row")
             .w_full()
             .gap(4.0)
-            .child(setting_row("Appearance mode", mode_seg, t))
+            .child(setting_row(tr!("settings.appearance.mode"), mode_seg, t))
             .child(el().w_full().min_h(18.0).center_y().child(theme_note))
     });
     let playbar_style = segmented_two(
@@ -1054,9 +1097,9 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
     let playbar_row = col()
         .w_full()
         .gap(4.0)
-        .child(setting_row("Playback bar", playbar_style, t))
+        .child(setting_row(tr!("settings.playbar"), playbar_style, t))
         .child(kit::label_wrap(
-            "Choose Lyra's full-width capsule or Apple Music's centered macOS Tahoe Liquid Glass pill.",
+            tr!("settings.playbar_note"),
             theme::SMALL,
             t.text3,
         ));
@@ -1064,8 +1107,16 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         "fullscreen-layout",
         s.fullscreen_layout,
         [
-            (FullscreenLayout::Immersive, "Immersive"),
-            (FullscreenLayout::Classic, "Classic"),
+            (
+                FullscreenLayout::Immersive,
+                "Immersive",
+                tr!("settings.fullscreen_immersive"),
+            ),
+            (
+                FullscreenLayout::Classic,
+                "Classic",
+                tr!("settings.fullscreen_classic"),
+            ),
         ],
         216.0,
         t,
@@ -1074,9 +1125,13 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
     let fullscreen_row = col()
         .w_full()
         .gap(4.0)
-        .child(setting_row("Fullscreen Now Playing", fullscreen_layout, t))
+        .child(setting_row(
+            tr!("settings.fullscreen"),
+            fullscreen_layout,
+            t,
+        ))
         .child(kit::label_wrap(
-            "Choose the immersive cover with on-cover controls or the classic square cover with lyrics beside it.",
+            tr!("settings.fullscreen_note"),
             theme::SMALL,
             t.text3,
         ));
@@ -1084,9 +1139,9 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         "sidebar-logo",
         s.sidebar_logo,
         [
-            (SidebarLogo::AppleMusic, "Apple Music"),
-            (SidebarLogo::Lyra, "Lyra"),
-            (SidebarLogo::None, "None"),
+            (SidebarLogo::AppleMusic, "Apple Music", "Apple Music"),
+            (SidebarLogo::Lyra, "Lyra", "Lyra"),
+            (SidebarLogo::None, "None", tr!("settings.logo_none")),
         ],
         264.0,
         t,
@@ -1095,7 +1150,12 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
     let films = segmented_choice(
         "animated-artwork-resolution",
         s.animated_artwork_px,
-        [(0, "Off"), (486, "486p"), (768, "768p"), (1080, "1080p")],
+        [
+            (0, "Off", tr!("label.off")),
+            (486, "486p", "486p"),
+            (768, "768p", "768p"),
+            (1080, "1080p", "1080p"),
+        ],
         264.0,
         t,
         |s, px, _| {
@@ -1105,18 +1165,19 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
     );
     let hint = if s.films.decoder_missing() {
         if cfg!(target_os = "linux") {
-            "Animated covers need GStreamer with an H.264 decoder. Install the base, good and libav plugins and restart Lyra."
+            tr!("settings.covers_gstreamer")
         } else {
-            "Animated covers need H.264 video support. Check your system media components and restart Lyra."
+            tr!("settings.covers_h264")
         }
     } else if s.media_cache_gib == 0 {
-        "Turn on the media cache to use animated covers."
+        tr!("settings.covers_cache")
     } else if t.reduced_motion {
-        "Reduce motion keeps covers still."
+        tr!("settings.covers_still")
     } else {
-        "Some albums have silent loops in Now Playing and on the album page. Higher resolutions use more data. Clear them with the media cache."
+        tr!("settings.covers_note")
     };
-    let mut sections = vec![theme_palette_section(s, t)];
+    let mut sections = Vec::from_iter(language_section(s, t));
+    sections.push(theme_palette_section(s, t));
     if let Some(mode_row) = theme_row {
         sections.push(mode_row);
     }
@@ -1124,16 +1185,16 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         accent_color_section(s, t),
         playbar_row,
         fullscreen_row,
-        setting_row("Sidebar logo", logos, t),
+        setting_row(tr!("settings.logo"), logos, t),
         col()
             .w_full()
             .gap(4.0)
-            .child(setting_row("Animated covers", films, t))
+            .child(setting_row(tr!("settings.covers"), films, t))
             .child(kit::label_wrap(hint, theme::SMALL, t.text3)),
         toggle_row(
             "rm-switch",
-            "Reduce motion",
-            "Use simple crossfades and hold background motion in Now Playing.",
+            tr!("settings.reduce_motion"),
+            tr!("settings.reduce_motion_note"),
             s.reduce_motion,
             t,
             |s| {
@@ -1145,8 +1206,8 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         #[cfg(target_os = "linux")]
         toggle_row(
             "ambient-frame-limit",
-            "Limit idle animations to 60 fps",
-            "Save power on high-refresh displays. Lyrics may look less smooth. Scrolling temporarily lifts the limit. Restart Lyra to apply.",
+            tr!("settings.idle_fps"),
+            tr!("settings.idle_fps_note"),
             s.limit_ambient_fps,
             t,
             |s| {
@@ -1156,8 +1217,8 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         ),
         toggle_row(
             "rt-switch",
-            "Reduce transparency",
-            "Draw the sidebar and player as solid panels instead of glass.",
+            tr!("settings.reduce_transparency"),
+            tr!("settings.reduce_transparency_note"),
             s.reduce_transparency,
             t,
             |s| {
@@ -1168,8 +1229,8 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
     ]);
     card_sections(
         "appearance",
-        "Appearance",
-        "Customize color themes, accents, and interface chrome.",
+        tr!("settings.appearance.title"),
+        tr!("settings.appearance.note"),
         sections,
         t,
     )
@@ -1179,8 +1240,8 @@ fn desktop_card(s: &Lyra, own_frame: bool, t: Theme) -> El {
     let mut items = vec![
         toggle_row(
             "notify-switch",
-            "Track change notifications",
-            "Show a desktop notification with artwork when a new song starts while Lyra is in the background.",
+            tr!("settings.notify"),
+            tr!("settings.notify_note"),
             s.notifications,
             t,
             |s| {
@@ -1190,16 +1251,16 @@ fn desktop_card(s: &Lyra, own_frame: bool, t: Theme) -> El {
         ),
         toggle_row(
             "discord-presence",
-            "Discord Rich Presence",
-            "Show the song, artist, artwork and progress on your Discord profile while playing. Requires the Discord desktop app.",
+            tr!("settings.discord"),
+            tr!("settings.discord_note"),
             s.discord_presence,
             t,
             Lyra::toggle_discord,
         ),
         toggle_row(
             "mini-ontop-switch",
-            "Keep MiniPlayer on top",
-            "Float the MiniPlayer above other windows where supported.",
+            tr!("settings.mini_top"),
+            tr!("settings.mini_top_note"),
             s.mini.on_top,
             t,
             Lyra::toggle_mini_on_top,
@@ -1208,13 +1269,13 @@ fn desktop_card(s: &Lyra, own_frame: bool, t: Theme) -> El {
     if s.frame_choice(own_frame) {
         let on = s.wants_own_frame();
         let subtitle = if on == s.frame_launch.own_frame {
-            "Put the window buttons in Lyra's top bar in place of your desktop's titlebar. Custom KDE button layouts aren't mirrored yet."
+            tr!("settings.frame_note")
         } else {
-            "Restart Lyra to apply this change. Custom KDE button layouts aren't mirrored yet."
+            tr!("settings.frame_restart")
         };
         items.push(toggle_row_badge(
             "own-frame-switch",
-            "Draw Lyra's own window frame",
+            tr!("settings.frame"),
             Some(kit::beta_badge("window-frame-beta", t)),
             subtitle,
             on,
@@ -1224,8 +1285,8 @@ fn desktop_card(s: &Lyra, own_frame: bool, t: Theme) -> El {
     }
     card_sections(
         "desktop",
-        "Desktop & MiniPlayer",
-        "Track notifications and compact floating playback.",
+        tr!("settings.desktop"),
+        tr!("settings.desktop_note"),
         items,
         t,
     )
@@ -1234,12 +1295,12 @@ fn desktop_card(s: &Lyra, own_frame: bool, t: Theme) -> El {
 fn search_card(s: &Lyra, t: Theme) -> El {
     card_sections(
         "search-settings",
-        "Search",
-        "Live results as you type and inline Tab autocomplete inside the search box.",
+        tr!("action.search"),
+        tr!("settings.search_note"),
         [toggle_row(
             "search-suggestions-popup-switch",
-            "Search suggestions dialog",
-            "Show a floating popover with query completions and matching artists, albums, and songs while typing. Inline Tab autocomplete always stays available.",
+            tr!("settings.suggestions"),
+            tr!("settings.suggestions_note"),
             s.search_suggestions_popup,
             t,
             Lyra::toggle_search_suggestions_popup,
@@ -1290,32 +1351,32 @@ pub(super) fn toggle_row_badge(
 }
 
 fn quality_card(s: &Lyra, t: Theme) -> El {
-    const OPTS: [(QualityPref, &str, &str, &str); 3] = [
+    let options = [
         (
             QualityPref::High,
-            "High quality",
+            tr!("settings.quality_high"),
             "AAC 256 kbps",
-            "Uses less bandwidth",
+            tr!("settings.quality_high_note"),
         ),
         (
             QualityPref::Lossless,
-            "Lossless",
-            "ALAC 24-bit/48 kHz",
-            "CD quality and above",
+            tr!("label.lossless"),
+            tr!("settings.quality_lossless_spec"),
+            tr!("settings.quality_lossless_note"),
         ),
         (
             QualityPref::HiResLossless,
-            "Hi-Res Lossless",
-            "ALAC 24-bit/192 kHz",
-            "External DAC recommended for full rate",
+            tr!("label.hi_res_lossless"),
+            tr!("settings.quality_hi_res_spec"),
+            tr!("settings.quality_hi_res_note"),
         ),
     ];
     let mut list = col()
         .gap(0.0)
         .w_full()
         .role("radiogroup")
-        .label("Audio quality");
-    for (idx, (q, title, spec, desc)) in OPTS.into_iter().enumerate() {
+        .label(tr!("label.audio_quality"));
+    for (idx, (q, title, spec, desc)) in options.into_iter().enumerate() {
         let on = s.pref == q;
         let row_el = row()
             .key(format!("q-{q:?}"))
@@ -1365,39 +1426,41 @@ fn quality_card(s: &Lyra, t: Theme) -> El {
     }
     let mut c = settings_card("quality", t)
         .child(card_head(
-            "Audio quality",
-            "Streaming format for playback. Changing this restarts the current track at the same position.",
+            tr!("label.audio_quality"),
+            tr!("settings.quality_note"),
             t,
         ))
         .child(list)
         .child(kit::divider_subtle(t))
         .child(toggle_row(
             "dolby-atmos-switch",
-            "Dolby Atmos",
-            "Play Dolby Atmos when available. Tracks without Atmos use the quality above, and multichannel outputs receive surround audio.",
+            tr!("label.atmos"),
+            tr!("settings.atmos_note"),
             s.dolby_atmos,
             t,
             Lyra::toggle_dolby_atmos,
         ));
     if s.dolby_atmos {
-        c = c.child(kit::divider_subtle(t).key("atmos-spatial-sep")).child(
-            toggle_row(
-                "atmos-spatial-switch",
-                "Only with surround or Spatial Audio",
-                "Play Dolby Atmos on 5.1 and 7.1 outputs, and on headphones with Headphone Spatial Audio. Stereo outputs get the quality above.",
-                s.atmos_spatial_only,
-                t,
-                Lyra::toggle_atmos_spatial_only,
-            )
-            .key("atmos-spatial-row"),
-        );
+        c = c
+            .child(kit::divider_subtle(t).key("atmos-spatial-sep"))
+            .child(
+                toggle_row(
+                    "atmos-spatial-switch",
+                    tr!("settings.atmos_only"),
+                    tr!("settings.atmos_only_note"),
+                    s.atmos_spatial_only,
+                    t,
+                    Lyra::toggle_atmos_spatial_only,
+                )
+                .key("atmos-spatial-row"),
+            );
         let spatial = segmented_choice(
             "spatial-audio",
             s.spatial_audio,
             [
-                (SpatialMode::Auto, "Auto"),
-                (SpatialMode::On, "On"),
-                (SpatialMode::Off, "Off"),
+                (SpatialMode::Auto, "Auto", tr!("settings.auto")),
+                (SpatialMode::On, "On", tr!("label.on")),
+                (SpatialMode::Off, "Off", tr!("label.off")),
             ],
             180.0,
             t,
@@ -1419,15 +1482,11 @@ fn quality_card(s: &Lyra, t: Theme) -> El {
                                     .gap(6.0)
                                     .center_y()
                                     .flex_wrap()
-                                    .child(kit::label(
-                                        "Headphone Spatial Audio",
-                                        theme::BODY,
-                                        t.text,
-                                    ))
+                                    .child(kit::label(tr!("settings.spatial"), theme::BODY, t.text))
                                     .child(kit::beta_badge("spatial-beta", t)),
                             )
                             .child(kit::label_wrap(
-                                "Virtual 7.1.4 binaural HRTF on 2-channel outputs. Auto enables it on headphones, Bluetooth, and USB DACs.",
+                                tr!("settings.spatial_note"),
                                 theme::SMALL,
                                 t.text3,
                             )),
@@ -1441,23 +1500,29 @@ fn quality_card(s: &Lyra, t: Theme) -> El {
             .gap(8.0)
             .center_y()
             .pt(2.0)
-            .child(kit::label("Now streaming:", theme::SMALL, t.text3))
+            .child(kit::label(
+                tr!("settings.now_streaming"),
+                theme::SMALL,
+                t.text3,
+            ))
             .child(kit::stream_readout("q-now", q, t.text2))
     }))
 }
 
 fn account_card(s: &Lyra, w: f32, t: Theme) -> El {
     let mut c = settings_card("account", t).child(card_head(
-        "Apple Music account",
+        tr!("account.title"),
         if s.be.mock {
-            "Offline demo. Open Lyra without --mock to use your Apple Music account."
+            tr!("account.demo_note")
         } else {
-            "Sign in with your Apple ID to play music, load your library and stream lossless. Your password goes only to Apple and is never saved."
+            tr!("account.note")
         },
         t,
     ));
-    let sign_out =
-        || secondary_btn("acct-out", None, "Sign out", t).on_press(|s: &mut Lyra| s.sign_out());
+    let sign_out = || {
+        secondary_btn("acct-out", None, tr!("account.sign_out"), t)
+            .on_press(|s: &mut Lyra| s.sign_out())
+    };
     let signed_in = match &s.settings.account {
         AccountUi::SignedIn { storefront } => Some(storefront.to_uppercase()),
         _ => None,
@@ -1470,41 +1535,30 @@ fn account_card(s: &Lyra, w: f32, t: Theme) -> El {
     }
     if let Some(sf) = &signed_in {
         let (dot, msg) = if s.be.mock {
-            (t.green, "Demo session active".to_string())
+            (t.green, tr!("account.demo_active").to_string())
         } else if s.lossless_active() || s.settings.drm == DrmUi::Done {
-            (t.green, format!("Signed in · storefront {sf}"))
+            (t.green, tr!("account.signed_in", storefront = sf))
         } else if s.drm_restoring() || matches!(s.settings.lossless, Load::Idle | Load::Loading) {
-            (
-                t.amber,
-                format!("Signed in · storefront {sf} · connecting to Apple…"),
-            )
+            (t.amber, tr!("account.connecting", storefront = sf))
         } else if !s.native_sign_in_available() {
-            (
-                t.text3,
-                format!("Signed in · storefront {sf} · playback isn't available here"),
-            )
+            (t.text3, tr!("account.no_playback", storefront = sf))
         } else {
             let msg = s.settings.expired_notice().map_or_else(
-                || format!("Signed in · storefront {sf} · sign in with your Apple ID again to play music"),
+                || tr!("account.sign_in_again", storefront = sf),
                 str::to_owned,
             );
             return c
                 .child(status_row(t.amber, msg, Some(sign_out()), t))
-                .child(sign_in_form(s, "Sign in", w, t));
+                .child(sign_in_form(s, tr!("account.sign_in"), w, t));
         };
         return c.child(status_row(dot, msg, Some(sign_out()), t));
     }
     match &s.settings.account {
         AccountUi::Linking => {
-            return c.child(status_row(
-                t.amber,
-                "Signed in. Loading your library…",
-                None,
-                t,
-            ));
+            return c.child(status_row(t.amber, tr!("account.loading_library"), None, t));
         }
         AccountUi::LinkFailed { message } if s.settings.expired_notice().is_none() => {
-            let retry = secondary_btn("acct-retry", None, "Try again", t)
+            let retry = secondary_btn("acct-retry", None, tr!("action.try_again"), t)
                 .on_press(|s: &mut Lyra| s.link_drm_account());
             return c
                 .child(status_row(t.amber, message.as_str(), None, t))
@@ -1520,18 +1574,13 @@ fn account_card(s: &Lyra, w: f32, t: Theme) -> El {
         _ => {}
     }
     if !s.be.mock && (!s.settings.restored || s.drm_restoring()) {
-        return c.child(status_row(
-            t.amber,
-            "Restoring your Apple Music account…",
-            None,
-            t,
-        ));
+        return c.child(status_row(t.amber, tr!("account.restoring"), None, t));
     }
     if !s.native_sign_in_available() {
         let (dot, msg) = match &s.settings.lossless {
-            Load::Ready(l) => (t.text3, format!("Sign-in isn't available · {}", l.detail)),
+            Load::Ready(l) => (t.text3, tr!("account.unavailable", detail = l.detail)),
             Load::Failed(e) => (t.red, e.clone()),
-            _ => (t.text3, "Checking Apple Music…".to_string()),
+            _ => (t.text3, tr!("account.checking").to_string()),
         };
         return c.child(status_row(dot, msg, None, t));
     }
@@ -1540,7 +1589,7 @@ fn account_card(s: &Lyra, w: f32, t: Theme) -> El {
     } else if let Some(notice) = &s.settings.session_notice {
         c = c.child(status_row(t.amber, notice.as_str(), None, t));
     }
-    c.child(sign_in_form(s, "Sign in", w, t))
+    c.child(sign_in_form(s, tr!("account.sign_in"), w, t))
 }
 
 fn setup_block(s: &Lyra, t: Theme) -> El {
@@ -1556,20 +1605,25 @@ fn setup_block(s: &Lyra, t: Theme) -> El {
             .and_then(|p| p.fraction())
             .map_or(0.0, |f| f * 100.0);
         kit::label(
-            format!("Downloading and verifying… {pct:.0}%"),
+            tr!("account.downloading", percent = format!("{:.0}", pct)),
             theme::BODY,
             t.text2,
         )
     } else {
-        accent_btn("runtime-install", None, "Download libraries", t)
-            .on_press(|s: &mut Lyra| s.install_runtime())
+        accent_btn(
+            "runtime-install",
+            None,
+            tr!("account.download_libraries"),
+            t,
+        )
+        .on_press(|s: &mut Lyra| s.install_runtime())
     };
     col()
         .key("runtime-setup")
         .gap(12.0)
         .w_full()
         .child(kit::label_wrap(
-            "Lyra needs Apple’s FairPlay libraries before you can sign in. They download once, about 65 MB, and each file is verified.",
+            tr!("account.needs_libraries"),
             theme::BODY,
             t.text2,
         ))
@@ -1592,9 +1646,9 @@ fn sign_in_code(s: &Lyra, w: f32, t: Theme) -> El {
         "drm-verify",
         Some(&icons::CHECK),
         if busy && !sending {
-            "Verifying…"
+            tr!("setup.verifying")
         } else {
-            "Verify"
+            tr!("account.verify")
         },
         t,
     );
@@ -1602,9 +1656,9 @@ fn sign_in_code(s: &Lyra, w: f32, t: Theme) -> El {
         "drm-resend",
         None,
         if sending {
-            "Sending…"
+            tr!("account.sending")
         } else {
-            "Send a new code"
+            tr!("account.send_code")
         },
         t,
     );
@@ -1612,7 +1666,11 @@ fn sign_in_code(s: &Lyra, w: f32, t: Theme) -> El {
         .key("signin-code")
         .gap(12.0)
         .w_full()
-        .child(kit::label_wrap("Enter the 6-digit verification code sent to your trusted devices.", theme::BODY, t.text2))
+        .child(kit::label_wrap(
+            tr!("account.enter_code"),
+            theme::BODY,
+            t.text2,
+        ))
         .child(
             (if w < 420.0 { col() } else { row() })
                 .gap(10.0)
@@ -1620,31 +1678,42 @@ fn sign_in_code(s: &Lyra, w: f32, t: Theme) -> El {
                 .w_full()
                 .child(field(
                     "f-code",
-                    "Verification code",
-                    text_input(&s.settings.code, theme::H3.tracking(5.0).features("'tnum' 1"))
-                        .key("code-input")
-                        .single_line()
-                        .placeholder("000000", t.text3)
-                        .color(t.text)
-                        .on_edit(|s: &mut Lyra| &mut s.settings.code)
-                        .on_input_change(|s: &mut Lyra, _| s.on_code_edited())
-                        .on_submit(|s: &mut Lyra, _tx: &mut rune::Tx| s.drm_submit_code()),
+                    tr!("account.code"),
+                    text_input(
+                        &s.settings.code,
+                        theme::H3.tracking(5.0).features("'tnum' 1"),
+                    )
+                    .key("code-input")
+                    .single_line()
+                    .placeholder("000000", t.text3)
+                    .color(t.text)
+                    .on_edit(|s: &mut Lyra| &mut s.settings.code)
+                    .on_input_change(|s: &mut Lyra, _| s.on_code_edited())
+                    .on_submit(|s: &mut Lyra, _tx: &mut rune::Tx| s.drm_submit_code()),
                     t,
                 ))
                 .child(maybe_press(verify, busy, Lyra::drm_submit_code)),
         )
         .child(kit::label_wrap(
-            "The code appears on your trusted Apple devices after you tap Allow. If it doesn't, turn on Airplane Mode on your iPhone, then open Settings, tap your name, then Sign-In & Security, and tap Get Verification Code.",
+            tr!("account.code_help"),
             theme::SMALL,
             t.text3,
         ))
-        .child_opt(s.settings.code_error.as_deref().map(|err| kit::label_wrap(err, theme::SMALL, t.red)))
+        .child_opt(
+            s.settings
+                .code_error
+                .as_deref()
+                .map(|err| kit::label_wrap(err, theme::SMALL, t.red)),
+        )
         .child(
             row()
                 .gap(10.0)
                 .center_y()
                 .w_full()
-                .child(secondary_btn("drm-cancel", None, "Cancel", t).on_press(Lyra::drm_cancel_code))
+                .child(
+                    secondary_btn("drm-cancel", None, tr!("action.cancel"), t)
+                        .on_press(Lyra::drm_cancel_code),
+                )
                 .child(el().grow(1.0))
                 .child(maybe_press(resend, busy, Lyra::drm_resend_code)),
         )
@@ -1658,7 +1727,7 @@ fn sign_in_form(s: &Lyra, cta: &str, w: f32, t: Theme) -> El {
     let btn = accent_btn(
         "drm-in",
         Some(&icons::LOCK),
-        if busy { "Signing in…" } else { cta },
+        if busy { tr!("account.signing_in") } else { cta },
         t,
     );
     let foot = row()
@@ -1680,7 +1749,7 @@ fn sign_in_form(s: &Lyra, cta: &str, w: f32, t: Theme) -> El {
                 .w_full()
                 .child(field(
                     "f-id",
-                    "Apple ID",
+                    tr!("account.apple_id"),
                     text_input(&s.settings.apple_id, theme::BODY)
                         .key("appleid-input")
                         .single_line()
@@ -1691,10 +1760,10 @@ fn sign_in_form(s: &Lyra, cta: &str, w: f32, t: Theme) -> El {
                 ))
                 .child(field(
                     "f-pw",
-                    "Password",
+                    tr!("account.password"),
                     secret_input(&s.settings.password, theme::BODY)
                         .key("password-input")
-                        .placeholder("Password", t.text3)
+                        .placeholder(tr!("account.password"), t.text3)
                         .color(t.text)
                         .on_secret_edit(|s: &mut Lyra| &mut s.settings.password)
                         .on_submit(|s: &mut Lyra, _tx: &mut rune::Tx| s.sign_in()),
@@ -1776,6 +1845,44 @@ mod tests {
         assert!(rt.state.discord_presence);
         rt.click("discord-presence");
         assert!(!rt.state.discord_presence);
+    }
+
+    #[test]
+    fn a_language_change_shows_at_once_and_moves_no_element_key() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Settings);
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 3200.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.5);
+        let label = |rt: &Runtime<Lyra>, key: &str| {
+            let found = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key));
+            found.unwrap_or_else(|| panic!("no {key}")).label.unwrap()
+        };
+        let keys = |rt: &Runtime<Lyra>| -> Vec<Option<String>> {
+            rt.elements().into_iter().map(|e| e.key).collect()
+        };
+        let before = keys(&rt);
+        // The sidebar is a memo.
+        let shown = ["nav-home", "nav-settings", "theme-Dark", "language-system"];
+        let english = shown.map(|key| label(&rt, key));
+        assert_eq!(english[..3], ["Home", "Settings", "Dark"]);
+
+        rt.click("language-en-XA");
+        rt.frame(0.3);
+        assert_eq!(rt.state.language.as_deref(), Some("en-XA"));
+        for (key, english) in shown.iter().zip(&english) {
+            assert_ne!(label(&rt, key), *english, "{key}");
+        }
+        assert_eq!(keys(&rt), before);
+
+        rt.click("language-en");
+        rt.frame(0.3);
+        assert_eq!(shown.map(|key| label(&rt, key)), english);
     }
 
     #[test]

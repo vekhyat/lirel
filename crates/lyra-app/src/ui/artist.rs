@@ -26,34 +26,34 @@ const TOP_SONGS_SHELF: &str = "artist-top-songs";
 pub(crate) fn visible_sections(artist: &Artist) -> Vec<&'static str> {
     let mut sections = Vec::new();
     if !artist.top_songs.is_empty() {
-        sections.push("Top Songs");
+        sections.push(tr!("artist.top_songs"));
     }
     if artist.latest_release.is_some() {
-        sections.push("Latest Release");
+        sections.push(tr!("artist.latest_release"));
     }
     if !studio_albums(artist).is_empty() {
-        sections.push("Albums");
+        sections.push(tr!("label.albums"));
     }
     if !artist.singles.is_empty() {
-        sections.push("Singles & EPs");
+        sections.push(tr!("artist.singles"));
     }
     if !artist.compilations.is_empty() {
-        sections.push("Compilations");
+        sections.push(tr!("artist.compilations"));
     }
     if !artist.appears_on.is_empty() {
-        sections.push("Appears On");
+        sections.push(tr!("artist.appears_on"));
     }
     if !artist.playlists.is_empty() {
-        sections.push("Artist Playlists");
+        sections.push(tr!("artist.artist_playlists"));
     }
     if !artist.music_videos.is_empty() {
-        sections.push("Music Videos");
+        sections.push(tr!("label.music_videos"));
     }
     if !artist.similar_artists.is_empty() {
-        sections.push("Similar Artists");
+        sections.push(tr!("artist.similar"));
     }
     if about_text(&artist.bio).is_some() || !about_facts(artist).is_empty() {
-        sections.push("About");
+        sections.push(tr!("artist.about_section"));
     }
     sections
 }
@@ -116,7 +116,7 @@ fn ready(s: &Lyra, artist: &Artist, pad: f32, trail: f32, w: f32, t: Theme) -> E
             pages::shelf_row(
                 s,
                 "artist-albums",
-                "Albums",
+                tr!("label.albums"),
                 albums.into_iter().map(ItemRef::Album),
                 168.0,
                 w,
@@ -126,9 +126,17 @@ fn ready(s: &Lyra, artist: &Artist, pad: f32, trail: f32, w: f32, t: Theme) -> E
         );
     }
     for (key, title, list) in [
-        ("artist-singles", "Singles & EPs", &artist.singles),
-        ("artist-compilations", "Compilations", &artist.compilations),
-        ("artist-appears", "Appears On", &artist.appears_on),
+        ("artist-singles", tr!("artist.singles"), &artist.singles),
+        (
+            "artist-compilations",
+            tr!("artist.compilations"),
+            &artist.compilations,
+        ),
+        (
+            "artist-appears",
+            tr!("artist.appears_on"),
+            &artist.appears_on,
+        ),
     ] {
         if !list.is_empty() {
             push(
@@ -152,7 +160,7 @@ fn ready(s: &Lyra, artist: &Artist, pad: f32, trail: f32, w: f32, t: Theme) -> E
             pages::shelf_row(
                 s,
                 "artist-playlists",
-                "Artist Playlists",
+                tr!("artist.artist_playlists"),
                 artist.playlists.iter().map(ItemRef::Playlist),
                 168.0,
                 w,
@@ -170,7 +178,7 @@ fn ready(s: &Lyra, artist: &Artist, pad: f32, trail: f32, w: f32, t: Theme) -> E
             pages::shelf_row(
                 s,
                 "artist-similar",
-                "Similar Artists",
+                tr!("artist.similar"),
                 artist.similar_artists.iter().map(ItemRef::Artist),
                 132.0,
                 w,
@@ -240,20 +248,27 @@ fn hero(s: &Lyra, artist: &Artist, column_w: f32, pad: f32, trail: f32, w: f32, 
         );
     let artist_id: Rc<str> = Rc::from(artist.id.as_str());
     let more_id = Rc::clone(&artist_id);
-    let more_btn = kit::icon_btn("artist-more", &icons::MORE, 16.0, Color::WHITE, "More", t)
-        .size(34.0, 34.0)
-        .radius(17.0)
-        .cursor(Cursor::Pointer)
-        .hover(Color::WHITE.alpha(0.14))
-        .press(Color::WHITE.alpha(0.22))
-        .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| {
-            crate::ui::menu::open(
-                s,
-                tx,
-                crate::ui::menu::MenuTarget::Artist(more_id.to_string()),
-                "artist-more".into(),
-            );
-        });
+    let more_btn = kit::icon_btn(
+        "artist-more",
+        &icons::MORE,
+        16.0,
+        Color::WHITE,
+        tr!("label.more"),
+        t,
+    )
+    .size(34.0, 34.0)
+    .radius(17.0)
+    .cursor(Cursor::Pointer)
+    .hover(Color::WHITE.alpha(0.14))
+    .press(Color::WHITE.alpha(0.22))
+    .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| {
+        crate::ui::menu::open(
+            s,
+            tx,
+            crate::ui::menu::MenuTarget::Artist(more_id.to_string()),
+            "artist-more".into(),
+        );
+    });
     let mut actions = row()
         .key("artist-actions")
         .w_full()
@@ -266,7 +281,7 @@ fn hero(s: &Lyra, artist: &Artist, column_w: f32, pad: f32, trail: f32, w: f32, 
         let shuffle_id = artist_id;
         actions = actions
             .child(
-                accent_btn("artist-play", Some(&icons::PLAY), "Play", t).on_press(
+                accent_btn("artist-play", Some(&icons::PLAY), tr!("action.play"), t).on_press(
                     move |s: &mut Lyra| s.play_artist_top_songs(&play_id, false, Start::Play),
                 ),
             )
@@ -289,7 +304,7 @@ fn hero(s: &Lyra, artist: &Artist, column_w: f32, pad: f32, trail: f32, w: f32, 
                 .max_lines(2),
         )
         .child(kit::label_trunc(
-            artist.genre.as_deref().unwrap_or("Artist"),
+            artist.genre.as_deref().unwrap_or(tr!("label.artist")),
             theme::BODY,
             Color::WHITE.alpha(0.82),
         ))
@@ -316,13 +331,17 @@ fn shuffle_btn(t: Theme) -> El {
         .fill(Color::WHITE.alpha(0.16))
         .border(t.hair, Color::WHITE.alpha(0.28))
         .role("button")
-        .label("Shuffle")
+        .label(tr!("action.shuffle"))
         .focusable(true)
         .hover(Color::WHITE.alpha(0.08))
         .press_scale(0.97)
         .motion(theme::SNAP)
         .child(ic(&icons::SHUFFLE, 14.0, Color::WHITE))
-        .child(text("Shuffle").font(theme::BODY_STRONG).color(Color::WHITE))
+        .child(
+            text(tr!("action.shuffle"))
+                .font(theme::BODY_STRONG)
+                .color(Color::WHITE),
+        )
 }
 
 fn top_block(
@@ -445,7 +464,7 @@ fn song_list(s: &Lyra, artist: &Artist, width: f32, two_col: bool, expanded: boo
         .center_y()
         .gap(8.0)
         .child(
-            section_title("Top Songs", t)
+            section_title(tr!("artist.top_songs"), t)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
@@ -453,7 +472,11 @@ fn song_list(s: &Lyra, artist: &Artist, width: f32, two_col: bool, expanded: boo
         );
     if show_toggle {
         let toggle_id = Rc::clone(&artist_id);
-        let label = if expanded { "Show Less" } else { "See All" };
+        let label = if expanded {
+            tr!("action.show_less")
+        } else {
+            tr!("action.see_all")
+        };
         let mut btn = row()
             .key("artist-top-songs-toggle")
             .gap(3.0)
@@ -500,7 +523,9 @@ fn latest_card(s: &Lyra, album: &Album, vertical: bool, t: Theme) -> El {
                 .matched(mid)
                 .matched_motion(theme::FLIGHT),
         );
-    let heading = section_title("Latest Release", t).w_full().truncate();
+    let heading = section_title(tr!("artist.latest_release"), t)
+        .w_full()
+        .truncate();
     if vertical {
         col()
             .key("latest-release")
@@ -555,7 +580,7 @@ fn latest_card(s: &Lyra, album: &Album, vertical: bool, t: Theme) -> El {
 }
 
 fn release_line(album: &Album) -> String {
-    match (album.release_label(), album.genre.as_deref()) {
+    match (crate::i18n::album_release(album), album.genre.as_deref()) {
         (Some(when), Some(genre)) => format!("{when} · {genre}"),
         (Some(when), None) => when,
         (None, Some(genre)) => genre.to_string(),
@@ -609,7 +634,7 @@ fn videos(s: &Lyra, artist: &Artist, w: f32, t: Theme) -> El {
                                 .py(2.0)
                                 .radius(4.0)
                                 .fill(Color::BLACK.alpha(0.62))
-                                .child(kit::label("Video", theme::TINY, Color::WHITE)),
+                                .child(kit::label(tr!("label.video"), theme::TINY, Color::WHITE)),
                         ),
                 )
                 .child(kit::card_meta(
@@ -625,13 +650,13 @@ fn videos(s: &Lyra, artist: &Artist, w: f32, t: Theme) -> El {
         .key("artist-videos")
         .w_full()
         .gap(10.0)
-        .child(section_title("Music Videos", t))
+        .child(section_title(tr!("label.music_videos"), t))
         .child(kit::horizontal_strip("strip-scroll", strip, 20.0))
 }
 
 fn about(artist: &Artist, facts: &[(&'static str, String)], t: Theme) -> El {
     let mut card = kit::surface_card("about", t).child(
-        text(format!("About {}", artist.name))
+        text(tr!("artist.about", artist = artist.name))
             .font(theme::SECTION)
             .color(t.text)
             .w_full()
@@ -674,14 +699,18 @@ fn about_text(value: &Option<String>) -> Option<&str> {
 fn about_facts(artist: &Artist) -> Vec<(&'static str, String)> {
     let mut facts = Vec::with_capacity(3);
     if let Some(born) = about_text(&artist.born_or_formed) {
-        let label = if artist.is_group { "Formed" } else { "Born" };
+        let label = if artist.is_group {
+            tr!("artist.formed")
+        } else {
+            tr!("artist.born")
+        };
         facts.push((label, born.to_string()));
     }
     if let Some(origin) = about_text(&artist.origin) {
-        facts.push(("From", origin.to_string()));
+        facts.push((tr!("artist.from"), origin.to_string()));
     }
     if let Some(genre) = genre_line(artist) {
-        facts.push(("Genre", genre));
+        facts.push((tr!("label.genre"), genre));
     }
     facts
 }

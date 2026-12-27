@@ -64,11 +64,9 @@ impl Lyra {
             .cloned()
         else {
             if matches!(self.playlists.get(playlist_id), Some(Load::Failed(_))) {
-                self.show_error_toast("Could not load playlist tracks.");
+                self.show_error_toast(tr!("dup.playlist_failed"));
             } else {
-                self.show_info_toast(
-                    "Loading playlist tracks — try Find Duplicates again shortly.",
-                );
+                self.show_info_toast(tr!("dup.playlist_loading"));
             }
             return;
         };
@@ -95,9 +93,9 @@ impl Lyra {
         }
         let Some(tracks) = self.lib_songs.ready() else {
             if matches!(self.lib_songs, Load::Failed(_)) {
-                self.show_error_toast("Could not load Library Songs.");
+                self.show_error_toast(tr!("dup.library_failed"));
             } else {
-                self.show_info_toast("Library Songs are still loading — try again in a moment.");
+                self.show_info_toast(tr!("dup.library_loading"));
             }
             return;
         };
@@ -149,7 +147,7 @@ impl Lyra {
             }
         }
         if blocked_last_kept {
-            self.show_info_toast("Keep at least one copy of each song.");
+            self.show_info_toast(tr!("dup.keep_one"));
         }
     }
 
@@ -173,27 +171,23 @@ impl Lyra {
             return;
         }
         if state.report.source != DuplicateSource::LibrarySongs {
-            self.show_info_toast(
-                "Apple Music playlists can't be edited in place — use Save Deduplicated Playlist.",
-            );
+            self.show_info_toast(tr!("dup.not_in_place"));
             return;
         }
         let report = state.report.clone();
         let snapshot = state.snapshot.clone();
         if report.redundant_count() == 0 {
-            self.show_info_toast("No duplicates marked to hide.");
+            self.show_info_toast(tr!("dup.none_marked"));
             return;
         }
 
         let Some(current_songs) = self.lib_songs.ready() else {
-            self.show_error_toast("Library Songs are no longer loaded.");
+            self.show_error_toast(tr!("dup.library_gone"));
             return;
         };
         if !snapshot.matches(current_songs) {
             self.rescan_duplicates(DuplicateSource::LibrarySongs, report.mode);
-            self.show_info_toast(
-                "Library Songs changed while Duplicate Finder was open — rescanned. Review and try again.",
-            );
+            self.show_info_toast(tr!("dup.library_changed"));
             return;
         }
 
@@ -238,11 +232,7 @@ impl Lyra {
 
         self.persist_hidden_duplicates();
         self.rescan_duplicates(DuplicateSource::LibrarySongs, report.mode);
-        let msg = if removed == 1 {
-            "Hid 1 duplicate in Lyra. Your Apple Music library isn't changed.".to_string()
-        } else {
-            format!("Hid {removed} duplicates in Lyra. Your Apple Music library isn't changed.")
-        };
+        let msg = tr_count!("dup.hid", removed);
         if removed > 0 {
             self.show_undo_toast(msg, super::ToastAction::UndoHideDuplicates);
         } else {
@@ -283,11 +273,7 @@ impl Lyra {
         {
             self.rescan_duplicates(DuplicateSource::LibrarySongs, mode);
         }
-        let msg = if restored_count == 1 {
-            "Restored 1 hidden duplicate.".to_string()
-        } else {
-            format!("Restored {restored_count} hidden duplicates.")
-        };
+        let msg = tr_count!("dup.restored", restored_count);
         self.show_toast(msg);
         true
     }
@@ -303,7 +289,7 @@ impl Lyra {
             return;
         }
         if self.offline_mode {
-            self.show_error_toast("Turn off Offline Mode to save a playlist to Apple Music.");
+            self.show_error_toast(tr!("dup.offline_save"));
             return;
         }
         let report = state.report.clone();
@@ -311,16 +297,14 @@ impl Lyra {
         let (name, description, kept_tracks) = match &report.source {
             DuplicateSource::Playlist { id, title, .. } => {
                 let Some(playlist) = self.playlists.get(id).and_then(Load::ready) else {
-                    self.show_error_toast("Playlist is no longer loaded.");
+                    self.show_error_toast(tr!("dup.playlist_gone"));
                     return;
                 };
                 if !snapshot.matches(&playlist.tracks) {
                     let source = report.source.clone();
                     let mode = report.mode;
                     self.rescan_duplicates(source, mode);
-                    self.show_info_toast(
-                        "Playlist changed while Duplicate Finder was open — rescanned. Review and try again.",
-                    );
+                    self.show_info_toast(tr!("dup.playlist_changed"));
                     return;
                 }
                 let kept_indices = report.kept_track_indices(playlist.tracks.len());
@@ -330,26 +314,24 @@ impl Lyra {
                     .collect();
                 let base = title.trim();
                 let name = if base.is_empty() {
-                    "Deduplicated Playlist".to_string()
-                } else if base.ends_with("(Deduplicated)") {
+                    tr!("dup.name_untitled").to_string()
+                } else if base.ends_with(tr!("dup.name_suffix")) {
                     base.to_string()
                 } else {
-                    format!("{base} (Deduplicated)")
+                    format!("{base} {}", tr!("dup.name_suffix"))
                 };
-                let desc = (!base.is_empty()).then(|| format!("Deduplicated copy of {base}"));
+                let desc = (!base.is_empty()).then(|| tr!("dup.description", title = base));
                 (name, desc, tracks)
             }
             DuplicateSource::LibrarySongs => {
                 let Some(songs) = self.lib_songs.ready() else {
-                    self.show_error_toast("Library Songs are not loaded.");
+                    self.show_error_toast(tr!("dup.library_not_loaded"));
                     return;
                 };
                 if !snapshot.matches(songs) {
                     let mode = report.mode;
                     self.rescan_duplicates(DuplicateSource::LibrarySongs, mode);
-                    self.show_info_toast(
-                        "Library Songs changed while Duplicate Finder was open — rescanned. Review and try again.",
-                    );
+                    self.show_info_toast(tr!("dup.library_changed"));
                     return;
                 }
                 let kept_indices = report.kept_track_indices(songs.len());
@@ -358,19 +340,19 @@ impl Lyra {
                     .filter_map(|i| songs.get(i).cloned())
                     .collect();
                 (
-                    "Library Songs (Clean)".to_string(),
-                    Some("Deduplicated copy of Library Songs".to_string()),
+                    tr!("dup.library_name").to_string(),
+                    Some(tr!("dup.library_description").to_string()),
                     tracks,
                 )
             }
         };
 
         if kept_tracks.is_empty() {
-            self.show_info_toast("Keep at least one song to save a clean playlist.");
+            self.show_info_toast(tr!("dup.keep_one_song"));
             return;
         }
         if !self.can_spawn() {
-            self.show_error_toast("Could not create playlist right now.");
+            self.show_error_toast(tr!("playlist.create_failed_now"));
             return;
         }
 
@@ -383,7 +365,7 @@ impl Lyra {
         let work_tracks = kept_tracks.clone();
         self.spawn_change(
             "create deduplicated playlist",
-            "Could not create playlist",
+            tr!("playlist.create_failed"),
             move |be| playlist_save::create(be, &work_name, work_desc.as_deref(), &work_tracks),
             move |s, (created, missing)| {
                 s.finish_clean_playlist_created(created, name, description, kept_tracks);
@@ -432,9 +414,8 @@ impl Lyra {
         }
 
         let msg = match restored_count {
-            0 => "Restored hidden library songs".to_string(),
-            1 => "Restored 1 hidden library song".to_string(),
-            n => format!("Restored {n} hidden library songs"),
+            0 => tr!("dup.restored_none").to_string(),
+            n => tr_count!("dup.restored_songs", n),
         };
         self.show_toast(msg);
     }
@@ -501,7 +482,7 @@ impl Lyra {
 
         self.duplicates = None;
         self.go(Page::Playlist(id));
-        self.show_toast(format!("Created \"{title}\""));
+        self.show_toast(tr!("dup.created", title = title));
     }
 
     fn reveal_clean_playlist(&mut self, id: &str) {
@@ -572,7 +553,7 @@ impl Lyra {
             |s, saved| {
                 let Err(err) = saved else { return false };
                 log::warn!("couldn't save hidden duplicates: {err}");
-                s.show_error_toast(format!("Could not save the hidden duplicates: {err}"));
+                s.show_error_toast(tr!("dup.save_failed", error = err));
                 true
             },
         );

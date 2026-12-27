@@ -12,7 +12,7 @@ use crate::app::{Load, Lyra, RulePicker, SmartPlaylistEditor, SmartRuleDraft};
 use crate::icons;
 use crate::queue::Start;
 use crate::smart_playlist::{MatchMode, RuleField, SmartPlaylist, SmartSort};
-use crate::theme::{self, Theme, fmt_total};
+use crate::theme::{self, Theme};
 
 use super::kit::{self, ChildOpt, accent_btn, ic, icon_btn, secondary_btn};
 use super::pages;
@@ -25,16 +25,17 @@ pub fn page(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
         return kit::empty_state(
             "sp-missing",
             &icons::SLIDERS,
-            "Smart playlist not found",
-            "This smart playlist may have been deleted.",
+            tr!("smart.not_found"),
+            tr!("smart.not_found_note"),
             t,
         )
         .child_opt(s.last_deleted_smart_playlist.is_some().then(|| {
             el().pt(6.0).child(
-                secondary_btn("sp-missing-undo", None, "Restore Deleted Smart Playlist", t)
-                    .on_press(|s: &mut Lyra| {
+                secondary_btn("sp-missing-undo", None, tr!("smart.restore"), t).on_press(
+                    |s: &mut Lyra| {
                         s.undo_delete_smart_playlist();
-                    }),
+                    },
+                ),
             )
         }));
     };
@@ -63,18 +64,24 @@ pub fn page(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
             kit::empty_state(
                 "sp-empty",
                 &icons::SLIDERS,
-                "No library songs match these rules",
-                "Try loosening your rules or switching from All rules to Any rule.",
+                tr!("smart.no_matches"),
+                tr!("smart.no_matches_note"),
                 t,
             )
-            .child(el().pt(6.0).child(
-                accent_btn("sp-empty-edit", Some(&icons::SLIDERS), "Edit Rules", t).on_press(
-                    move |s: &mut Lyra, tx: &mut Tx| {
+            .child(
+                el().pt(6.0).child(
+                    accent_btn(
+                        "sp-empty-edit",
+                        Some(&icons::SLIDERS),
+                        tr!("smart.edit_rules"),
+                        t,
+                    )
+                    .on_press(move |s: &mut Lyra, tx: &mut Tx| {
                         s.open_edit_smart_playlist_editor(&edit_id);
                         tx.focus("sp-name-input", true);
-                    },
+                    }),
                 ),
-            ))
+            )
         }
         Load::Ready(_) => track_list(s, sp, evaluated, w, t),
     };
@@ -134,7 +141,7 @@ fn smart_hero(
         .press(t.press)
         .motion(theme::SNAP)
         .role("button")
-        .label(format!("Rules: {} (click to edit)", sp.summary()))
+        .label(tr!("smart.rules_label", rules = sp.summary()))
         .focusable(true)
         .cursor(Cursor::Pointer)
         .on_press(move |s: &mut Lyra, tx: &mut Tx| {
@@ -175,13 +182,12 @@ fn smart_hero(
         .child_opt(limit_chip);
 
     let meta_text = if !ready {
-        "Loading library songs…".to_string()
+        tr!("smart.loading").to_string()
     } else {
-        let noun = if count == 1 { "song" } else { "songs" };
         if count == 0 {
-            "0 songs".to_string()
+            tr_count!("count.songs", 0)
         } else {
-            format!("{count} {noun}, {}", fmt_total(total_ms))
+            pages::collection_length(count, total_ms)
         }
     };
 
@@ -204,33 +210,42 @@ fn smart_hero(
     let has_tracks = count > 0;
 
     let play_btn = if has_tracks {
-        accent_btn("sp-play", Some(&icons::PLAY), "Play", t)
+        accent_btn("sp-play", Some(&icons::PLAY), tr!("action.play"), t)
             .on_press(move |s: &mut Lyra| s.play_smart_playlist(&play_id, Start::Play))
     } else {
-        secondary_btn("sp-play", Some(&icons::PLAY), "Play", t)
+        secondary_btn("sp-play", Some(&icons::PLAY), tr!("action.play"), t)
             .disabled(true)
             .focusable(false)
             .opacity(0.5)
     };
     let shuffle_btn = if has_tracks {
-        accent_btn("sp-shuffle", Some(&icons::SHUFFLE), "Shuffle", t)
-            .on_press(move |s: &mut Lyra| s.play_smart_playlist(&shuf_id, Start::Shuffle))
+        accent_btn(
+            "sp-shuffle",
+            Some(&icons::SHUFFLE),
+            tr!("action.shuffle"),
+            t,
+        )
+        .on_press(move |s: &mut Lyra| s.play_smart_playlist(&shuf_id, Start::Shuffle))
     } else {
-        secondary_btn("sp-shuffle", Some(&icons::SHUFFLE), "Shuffle", t)
-            .disabled(true)
-            .focusable(false)
-            .opacity(0.5)
+        secondary_btn(
+            "sp-shuffle",
+            Some(&icons::SHUFFLE),
+            tr!("action.shuffle"),
+            t,
+        )
+        .disabled(true)
+        .focusable(false)
+        .opacity(0.5)
     };
-    let edit_btn = secondary_btn("sp-edit", Some(&icons::SLIDERS), "Edit Rules", t).on_press(
-        move |s: &mut Lyra, tx: &mut Tx| {
+    let edit_btn = secondary_btn("sp-edit", Some(&icons::SLIDERS), tr!("smart.edit_rules"), t)
+        .on_press(move |s: &mut Lyra, tx: &mut Tx| {
             s.open_edit_smart_playlist_editor(&edit_id);
             tx.focus("sp-name-input", true);
-        },
-    );
+        });
     let export_label = if export_busy {
-        "Saving…"
+        tr!("dup.saving")
     } else {
-        "Save as Playlist"
+        tr!("smart.export")
     };
     let export_btn = if has_tracks && !export_busy {
         secondary_btn("sp-export", Some(&icons::PLAYLIST), export_label, t)
@@ -241,7 +256,7 @@ fn smart_hero(
             .focusable(false)
             .opacity(0.5)
     };
-    let delete_btn = secondary_btn("sp-delete", Some(&icons::CLOSE), "Delete", t)
+    let delete_btn = secondary_btn("sp-delete", Some(&icons::CLOSE), tr!("action.delete"), t)
         .on_press(move |s: &mut Lyra| s.delete_smart_playlist(&delete_id));
 
     let actions = row()
@@ -274,7 +289,7 @@ fn smart_hero(
                 .child(kit::beta_badge("sp-hero-beta", t)),
         )
         .child(
-            text(&sp.name)
+            text(sp.shown_name())
                 .font(theme::ALBUM_TITLE)
                 .color(t.text)
                 .w_full()
@@ -282,7 +297,7 @@ fn smart_hero(
                 .max_lines(2),
         )
         .child_opt((!sp.description.trim().is_empty()).then(|| {
-            text(&sp.description)
+            text(sp.shown_description())
                 .font(theme::BODY)
                 .color(t.text2)
                 .w_full()
@@ -337,9 +352,14 @@ fn track_list(s: &Lyra, sp: &SmartPlaylist, tracks: Vec<Track>, w: f32, t: Theme
                 .center()
                 .child(text("#").font(theme::SMALL).color(t.text3)),
         )
-        .child(text("Song").font(theme::SMALL).color(t.text3).grow(1.0))
+        .child(
+            text(tr!("label.song"))
+                .font(theme::SMALL)
+                .color(t.text3)
+                .grow(1.0),
+        )
         .child_opt(album_w.map(|aw| {
-            text("Album")
+            text(tr!("label.album"))
                 .key("sp-tl-head-album")
                 .font(theme::SMALL)
                 .color(t.text3)
@@ -351,7 +371,7 @@ fn track_list(s: &Lyra, sp: &SmartPlaylist, tracks: Vec<Track>, w: f32, t: Theme
                 .key("sp-tl-head-time")
                 .w(44.0)
                 .justify_end()
-                .child(text("Time").font(theme::SMALL).color(t.text3)),
+                .child(text(tr!("label.time")).font(theme::SMALL).color(t.text3)),
         );
 
     let rows = col()
@@ -385,13 +405,12 @@ fn track_list(s: &Lyra, sp: &SmartPlaylist, tracks: Vec<Track>, w: f32, t: Theme
                 )
             },
         )
-        .virtual_rows_version(version)
+        .virtual_rows_version((crate::i18n::revision(), version))
         .virtual_overscan(1.0, 0.5)
         .virtual_fill(VirtualFill::Lazy);
 
-    let noun = if count == 1 { "song" } else { "songs" };
     let footer = col().key("sp-footer").w_full().pt(20.0).child(kit::label(
-        format!("{count} {noun}, {}", fmt_total(total_ms)),
+        pages::collection_length(count, total_ms),
         theme::SMALL,
         t.text3,
     ));
@@ -438,18 +457,17 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, win_h: f32, 
     let sheet_w = (win_w - 48.0).clamp(360.0, 620.0);
     let body_max_h = (win_h - 48.0 - 134.0).clamp(150.0, 560.0);
     let title = if ed.editing_id.is_some() {
-        "Edit Smart Playlist"
+        tr!("smart.edit_title")
     } else {
-        "New Smart Playlist"
+        tr!("action.new_smart_playlist")
     };
 
     let preview_sp = ed.to_smart_playlist("preview".into());
     let matched_count = s.evaluate_smart_playlist(&preview_sp).len();
     let preview_text = if s.lib_songs.ready().is_none() {
-        "Loading library songs…".to_string()
+        tr!("smart.loading").to_string()
     } else {
-        let noun = if matched_count == 1 { "song" } else { "songs" };
-        format!("Matches {matched_count} {noun} in your library")
+        tr_count!("smart.matches", matched_count)
     };
 
     let field_fill = if t.dark {
@@ -470,11 +488,11 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, win_h: f32, 
         .child(
             text_input(&ed.name, theme::BODY)
                 .key("sp-name-input")
-                .label("Smart Playlist Name")
+                .label(tr!("smart.name"))
                 .grow(1.0)
                 .shrink()
                 .single_line()
-                .placeholder("Smart Playlist Name", t.text3)
+                .placeholder(tr!("smart.name"), t.text3)
                 .color(t.text)
                 .on_edit_opt(|s: &mut Lyra| s.smart_playlist_editor.as_mut().map(|ed| &mut ed.name))
                 .on_submit(|s: &mut Lyra, _: &mut Tx| s.save_smart_playlist_editor()),
@@ -492,11 +510,11 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, win_h: f32, 
         .child(
             text_input(&ed.description, theme::SMALL)
                 .key("sp-desc-input")
-                .label("Description")
+                .label(tr!("label.description"))
                 .grow(1.0)
                 .shrink()
                 .single_line()
-                .placeholder("Description (optional)", t.text3)
+                .placeholder(tr!("smart.description_optional"), t.text3)
                 .color(t.text)
                 .on_edit_opt(|s: &mut Lyra| {
                     s.smart_playlist_editor
@@ -510,7 +528,7 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, win_h: f32, 
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(kit::label("Match", theme::SMALL_STRONG, t.text2))
+        .child(kit::label(tr!("smart.match"), theme::SMALL_STRONG, t.text2))
         .child(segmented_choice(
             "sp-match-all",
             MatchMode::All.label(),
@@ -539,12 +557,16 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, win_h: f32, 
                 .hover(t.hover)
                 .press(t.press)
                 .role("button")
-                .label("Add Rule")
+                .label(tr!("smart.add_rule"))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .on_press(|s: &mut Lyra| s.smart_editor_add_rule())
                 .child(ic(&icons::PLUS, 12.0, t.accent_text))
-                .child(kit::label("Add Rule", theme::SMALL_STRONG, t.accent_text)),
+                .child(kit::label(
+                    tr!("smart.add_rule"),
+                    theme::SMALL_STRONG,
+                    t.accent_text,
+                )),
         );
 
     let mut rules_list = col().key("sp-rules-list").w_full().gap(8.0);
@@ -557,11 +579,7 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, win_h: f32, 
                 .radius(8.0)
                 .fill(t.surface_alt)
                 .border(t.hair, t.sep_subtle)
-                .child(kit::label(
-                    "No rules — matches every song in your library.",
-                    theme::SMALL,
-                    t.text2,
-                )),
+                .child(kit::label(tr!("smart.no_rules"), theme::SMALL, t.text2)),
         );
     } else {
         for (idx, rule) in ed.rules.iter().enumerate() {
@@ -603,12 +621,12 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, win_h: f32, 
 
     let blank = ed.name.text.trim().is_empty();
     let save_btn = if blank {
-        secondary_btn("sp-save", None, "Save Smart Playlist", t)
+        secondary_btn("sp-save", None, tr!("smart.save"), t)
             .h(32.0)
             .opacity(0.65)
             .on_press(|s: &mut Lyra| s.save_smart_playlist_editor())
     } else {
-        accent_btn("sp-save", None, "Save Smart Playlist", t)
+        accent_btn("sp-save", None, tr!("smart.save"), t)
             .h(32.0)
             .on_press(|s: &mut Lyra| s.save_smart_playlist_editor())
     };
@@ -629,8 +647,15 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, win_h: f32, 
                 .child(kit::beta_badge("sp-editor-beta", t)),
         )
         .child(
-            icon_btn("sp-editor-close", &icons::CLOSE, 13.5, t.text2, "Close", t)
-                .on_press(|s: &mut Lyra| s.close_smart_playlist_editor()),
+            icon_btn(
+                "sp-editor-close",
+                &icons::CLOSE,
+                13.5,
+                t.text2,
+                tr!("action.close"),
+                t,
+            )
+            .on_press(|s: &mut Lyra| s.close_smart_playlist_editor()),
         );
 
     let footer = row()
@@ -639,7 +664,7 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, win_h: f32, 
         .gap(8.0)
         .justify_end()
         .child(
-            secondary_btn("sp-cancel", None, "Cancel", t)
+            secondary_btn("sp-cancel", None, tr!("action.cancel"), t)
                 .h(32.0)
                 .on_press(|s: &mut Lyra| s.close_smart_playlist_editor()),
         )
@@ -727,7 +752,7 @@ fn rule_row(
             .child(
                 text_input(&rule.value, theme::SMALL)
                     .key(format!("sp-rule-{idx}-value"))
-                    .label(format!("Value for rule {}", idx + 1))
+                    .label(tr!("smart.value_label", rule = idx + 1))
                     .grow(1.0)
                     .shrink()
                     .single_line()
@@ -745,7 +770,7 @@ fn rule_row(
         &icons::CLOSE,
         11.0,
         t.text2,
-        "Remove rule",
+        tr!("smart.remove_rule"),
         t,
     )
     .on_press(move |s: &mut Lyra| s.smart_editor_remove_rule(idx));
@@ -843,7 +868,7 @@ fn limit_section(ed: &SmartPlaylistEditor, field_fill: Color, t: Theme) -> El {
         .hover(t.hover)
         .press(t.press)
         .role("checkbox")
-        .label("Limit songs")
+        .label(tr!("smart.limit_songs"))
         .checked(ed.limit_enabled)
         .focusable(true)
         .cursor(Cursor::Pointer)
@@ -853,7 +878,7 @@ fn limit_section(ed: &SmartPlaylistEditor, field_fill: Color, t: Theme) -> El {
                 .then(|| ic(&icons::CHECK, 11.5, t.accent_text)),
         )
         .child(kit::label(
-            "Limit to",
+            tr!("smart.limit_to"),
             theme::SMALL_STRONG,
             if ed.limit_enabled {
                 t.accent_text
@@ -883,7 +908,7 @@ fn limit_section(ed: &SmartPlaylistEditor, field_fill: Color, t: Theme) -> El {
             .child(
                 text_input(&ed.limit_max, theme::NUM)
                     .key("sp-limit-max")
-                    .label("Maximum songs")
+                    .label(tr!("smart.limit_max"))
                     .grow(1.0)
                     .shrink()
                     .single_line()
@@ -902,14 +927,18 @@ fn limit_section(ed: &SmartPlaylistEditor, field_fill: Color, t: Theme) -> El {
         );
         let sort_now = ed.limit_sort;
         let desc_now = ed.limit_desc;
-        let dir_label = if desc_now { "Desc ↓" } else { "Asc ↑" };
+        let dir_label = if desc_now {
+            tr!("smart.desc_button")
+        } else {
+            tr!("smart.asc_button")
+        };
         let dir_btn = chip_btn("sp-limit-dir", dir_label, false, t, move |s: &mut Lyra| {
             s.smart_editor_set_sort(sort_now, !desc_now);
         });
 
         top = top
             .child(max_input)
-            .child(kit::label("songs sorted by", theme::SMALL, t.text2))
+            .child(kit::label(tr!("smart.sorted_by"), theme::SMALL, t.text2))
             .child(sort_btn)
             .child(dir_btn);
     }

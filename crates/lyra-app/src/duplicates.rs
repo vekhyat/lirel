@@ -60,12 +60,12 @@ impl DuplicateSource {
             DuplicateSource::Playlist { title, .. } => {
                 let trimmed = title.trim();
                 if trimmed.is_empty() {
-                    "Playlist"
+                    tr!("label.playlist")
                 } else {
                     trimmed
                 }
             }
-            DuplicateSource::LibrarySongs => "Library Songs",
+            DuplicateSource::LibrarySongs => tr!("dup.library_songs"),
         }
     }
 }

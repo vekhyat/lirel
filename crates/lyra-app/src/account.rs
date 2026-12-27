@@ -47,33 +47,27 @@ pub trait AccountServices {
 /// take. If Apple refuses the token, the signed-out credentials are put back.
 pub fn link_drm_account(svc: &impl AccountServices) -> Result<Credentials, LinkError> {
     let account = svc.drm_account().map_err(|e| match e {
-        Error::Unauthorized => {
-            LinkError::Failed("the Apple ID sign-in has not finished. Try again.".into())
-        }
-        e => LinkError::Failed(e.to_string()),
+        Error::Unauthorized => LinkError::Failed(tr!("account.not_finished").into()),
+        e => LinkError::Failed(crate::i18n::error(&e)),
     })?;
-    let developer_token = svc
-        .developer_token()
-        .map_err(|e| LinkError::Failed(format!("couldn't reach Apple Music ({e})")))?;
+    let developer_token = svc.developer_token().map_err(|e| {
+        LinkError::Failed(tr!("account.unreachable", error = crate::i18n::error(&e)))
+    })?;
     let mut creds = Credentials {
         developer_token,
         media_user_token: account.media_user_token,
         storefront: String::new(),
     };
     if !creds.signed_in() {
-        return Err(LinkError::Failed(
-            "Apple Music returned an empty session.".into(),
-        ));
+        return Err(LinkError::Failed(tr!("account.empty_session").into()));
     }
     svc.apply_credentials(&creds)
-        .map_err(|e| LinkError::Failed(e.to_string()))?;
+        .map_err(|e| LinkError::Failed(crate::i18n::error(&e)))?;
     let checked = match svc.account_storefront() {
         Ok(code) if !code.trim().is_empty() => Ok(code.trim().to_ascii_lowercase()),
-        Ok(_) => Err(LinkError::Failed(
-            "Apple Music didn't report your storefront.".into(),
-        )),
+        Ok(_) => Err(LinkError::Failed(tr!("account.no_storefront").into())),
         Err(Error::Unauthorized) => Err(LinkError::Rejected),
-        Err(e) => Err(LinkError::Failed(e.to_string())),
+        Err(e) => Err(LinkError::Failed(crate::i18n::error(&e))),
     };
     match checked {
         Ok(code) => {
@@ -82,7 +76,7 @@ pub fn link_drm_account(svc: &impl AccountServices) -> Result<Credentials, LinkE
                 creds.developer_token = token;
             }
             svc.apply_credentials(&creds)
-                .map_err(|e| LinkError::Failed(e.to_string()))?;
+                .map_err(|e| LinkError::Failed(crate::i18n::error(&e)))?;
             Ok(creds)
         }
         Err(e) => {

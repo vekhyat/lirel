@@ -409,10 +409,10 @@ impl Lyra {
                         s.prefetch();
                     }
                     Err(e) => {
-                        s.output_error = Some(e.to_string());
+                        s.output_error = Some(crate::i18n::error(&e));
                         // Moving the song reopens it, so it stopped, as after a failed seek.
                         if play == s.play_seq && s.now.is_some() {
-                            s.fail_playback(Some(e.to_string()));
+                            s.fail_playback(Some(crate::i18n::error(&e)));
                         }
                     }
                 }

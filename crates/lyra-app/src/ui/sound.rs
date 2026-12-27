@@ -22,7 +22,7 @@ pub fn output_button(s: &Lyra, t: Theme) -> El {
         &icons::AIRPLAY,
         15.5,
         s.output_picker_open,
-        "Audio output",
+        tr!("sound.output"),
         t,
     )
     .on_press(|s: &mut Lyra| s.toggle_output_picker())
@@ -63,10 +63,10 @@ fn device_row(key: String, dev: &AudioOutputDevice, on_glass: bool, t: Theme) ->
         ))
         .child_opt(
             dev.system_default
-                .then(|| kit::label_trunc("System default", theme::SMALL, t.text3)),
+                .then(|| kit::label_trunc(tr!("sound.system_default"), theme::SMALL, t.text3)),
         );
     let label: Cow<'_, str> = if dev.system_default {
-        Cow::Owned(format!("{}, System default", dev.name))
+        Cow::Owned(tr!("sound.system_default_name", device = dev.name))
     } else {
         Cow::Borrowed(dev.name.as_str())
     };
@@ -109,7 +109,7 @@ pub fn output_popover(s: &Lyra, t: Theme) -> El {
         .py(8.0)
         .gap(2.0)
         .child(el().w_full().px(10.0).pb(4.0).child(kit::label(
-            "Audio Output",
+            tr!("sound.output_title"),
             theme::SMALL_STRONG,
             t.text2,
         )));
@@ -131,7 +131,7 @@ pub fn output_popover(s: &Lyra, t: Theme) -> El {
         }
         Load::Ready(_) => {
             body = body.child(el().px(10.0).py(10.0).child(kit::label(
-                "No audio outputs found.",
+                tr!("sound.no_outputs"),
                 theme::SMALL,
                 t.text3,
             )))
@@ -145,16 +145,16 @@ pub fn output_popover(s: &Lyra, t: Theme) -> El {
         }
         Load::Idle | Load::Loading => {
             body = body.child(el().px(10.0).py(10.0).child(kit::label(
-                "Looking for audio outputs…",
+                tr!("sound.finding_outputs"),
                 theme::SMALL,
                 t.text3,
             )))
         }
     }
     let (eq_val, eq_color) = if s.equalizer.enabled {
-        (s.equalizer.preset.label(), t.accent_text)
+        (preset_label(s.equalizer.preset), t.accent_text)
     } else {
-        ("Off", t.text3)
+        (tr!("label.off"), t.text3)
     };
     body = body
         .child_opt(s.output_error.as_deref().map(|err| {
@@ -173,7 +173,7 @@ pub fn output_popover(s: &Lyra, t: Theme) -> El {
                 .center_y()
                 .radius(7.0)
                 .role("menuitem")
-                .label("Equalizer")
+                .label(tr!("sound.equalizer"))
                 .focusable(true)
                 .hover(t.glass.hover)
                 .press(t.press)
@@ -183,7 +183,7 @@ pub fn output_popover(s: &Lyra, t: Theme) -> El {
                         .center()
                         .child(ic(&icons::SLIDERS, 14.0, t.text2)),
                 )
-                .child(kit::label("Equalizer…", theme::BODY, t.text).grow(1.0))
+                .child(kit::label(tr!("sound.equalizer_open"), theme::BODY, t.text).grow(1.0))
                 .child(kit::label(eq_val, theme::SMALL, eq_color)),
         );
     kit::anchored_popover(
@@ -201,19 +201,38 @@ pub fn output_popover(s: &Lyra, t: Theme) -> El {
     )
 }
 
+fn preset_label(preset: EqualizerPreset) -> &'static str {
+    match preset {
+        EqualizerPreset::Flat => tr!("eq.flat"),
+        EqualizerPreset::Acoustic => tr!("eq.acoustic"),
+        EqualizerPreset::BassBooster => tr!("eq.bass_booster"),
+        EqualizerPreset::Classical => tr!("eq.classical"),
+        EqualizerPreset::Dance => tr!("eq.dance"),
+        EqualizerPreset::Electronic => tr!("eq.electronic"),
+        EqualizerPreset::HipHop => tr!("eq.hip_hop"),
+        EqualizerPreset::Jazz => tr!("eq.jazz"),
+        EqualizerPreset::Pop => tr!("eq.pop"),
+        EqualizerPreset::RAndB => tr!("eq.r_and_b"),
+        EqualizerPreset::Rock => tr!("eq.rock"),
+        EqualizerPreset::SpokenWord => tr!("eq.spoken_word"),
+        EqualizerPreset::VocalBooster => tr!("eq.vocal_booster"),
+        EqualizerPreset::Custom => tr!("label.custom"),
+    }
+}
+
 fn quality_tier_label(q: &StreamQuality) -> Cow<'static, str> {
     if q.is_lossless() {
         if q.sample_rate.is_some_and(|r| r > 48_000) {
-            Cow::Borrowed("Hi-Res Lossless")
+            Cow::Borrowed(tr!("label.hi_res_lossless"))
         } else {
-            Cow::Borrowed("Lossless")
+            Cow::Borrowed(tr!("label.lossless"))
         }
     } else if q.is_atmos() {
-        Cow::Borrowed("Dolby Atmos")
+        Cow::Borrowed(tr!("label.atmos"))
     } else if q.codec.eq_ignore_ascii_case("aac") {
-        Cow::Borrowed("High Quality")
+        Cow::Borrowed(tr!("sound.high_quality"))
     } else if q.codec.is_empty() {
-        Cow::Borrowed("Audio Quality")
+        Cow::Borrowed(tr!("label.audio_quality_title"))
     } else {
         Cow::Owned(q.codec.to_ascii_uppercase())
     }
@@ -221,13 +240,13 @@ fn quality_tier_label(q: &StreamQuality) -> Cow<'static, str> {
 
 fn quality_codec_label(q: &StreamQuality) -> Cow<'static, str> {
     if q.is_lossless() {
-        Cow::Borrowed("ALAC (Apple Lossless)")
+        Cow::Borrowed(tr!("sound.codec_alac"))
     } else if q.is_atmos() {
         Cow::Borrowed("Dolby Digital Plus JOC")
     } else if q.codec.eq_ignore_ascii_case("aac") {
         Cow::Borrowed("AAC")
     } else if q.codec.is_empty() {
-        Cow::Borrowed("Unknown")
+        Cow::Borrowed(tr!("sound.codec_unknown"))
     } else {
         Cow::Owned(q.codec.to_ascii_uppercase())
     }
@@ -235,12 +254,12 @@ fn quality_codec_label(q: &StreamQuality) -> Cow<'static, str> {
 
 fn quality_pref_short(pref: QualityPref, atmos: bool, q: &StreamQuality) -> &'static str {
     if atmos && q.is_atmos() {
-        return "Atmos";
+        return tr!("label.atmos_short");
     }
     match pref {
-        QualityPref::HiResLossless => "Hi-Res",
-        QualityPref::Lossless => "Lossless",
-        QualityPref::High => "High",
+        QualityPref::HiResLossless => tr!("label.hi_res"),
+        QualityPref::Lossless => tr!("label.lossless"),
+        QualityPref::High => tr!("sound.high"),
     }
 }
 
@@ -318,43 +337,49 @@ pub fn quality_popover(s: &Lyra, t: Theme) -> El {
         .and_then(|devs| devs.iter().find(|d| d.active))
         .map(|d| d.name.as_str());
 
-    let specs = col()
-        .key("quality-popover-specs")
-        .w_full()
-        .px(10.0)
-        .py(8.0)
-        .gap(5.0)
-        .radius(9.0)
-        .continuous_corners()
-        .fill(if t.dark {
-            Color::WHITE.alpha(0.05)
-        } else {
-            Color::BLACK.alpha(0.035)
-        })
-        .border(t.hair, t.sep_subtle)
-        .child(quality_spec_row(
-            "qp-codec",
-            "Codec",
-            quality_codec_label(q).as_ref(),
-            t,
-        ))
-        .child_opt(
-            q.bit_depth
-                .map(|b| quality_spec_row("qp-depth", "Bit Depth", format!("{b}-bit"), t)),
-        )
-        .child_opt(
-            q.sample_rate
-                .map(|r| quality_spec_row("qp-rate", "Sample Rate", kit::format_khz(r), t)),
-        )
-        .child_opt(
-            q.bitrate_kbps
-                .map(|k| quality_spec_row("qp-bitrate", "Bitrate", format!("{k} kbps"), t)),
-        )
-        .child_opt(
-            q.channels_label()
-                .map(|ch| quality_spec_row("qp-channels", "Channels", ch, t)),
-        )
-        .child_opt(active_output.map(|name| quality_spec_row("qp-output", "Output", name, t)));
+    let specs =
+        col()
+            .key("quality-popover-specs")
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(5.0)
+            .radius(9.0)
+            .continuous_corners()
+            .fill(if t.dark {
+                Color::WHITE.alpha(0.05)
+            } else {
+                Color::BLACK.alpha(0.035)
+            })
+            .border(t.hair, t.sep_subtle)
+            .child(quality_spec_row(
+                "qp-codec",
+                tr!("label.codec"),
+                quality_codec_label(q).as_ref(),
+                t,
+            ))
+            .child_opt(q.bit_depth.map(|b| {
+                quality_spec_row(
+                    "qp-depth",
+                    tr!("label.bit_depth"),
+                    tr!("info.bits", bits = b),
+                    t,
+                )
+            }))
+            .child_opt(q.sample_rate.map(|r| {
+                quality_spec_row("qp-rate", tr!("label.sample_rate"), kit::format_khz(r), t)
+            }))
+            .child_opt(q.bitrate_kbps.map(|k| {
+                quality_spec_row("qp-bitrate", tr!("label.bitrate"), format!("{k} kbps"), t)
+            }))
+            .child_opt(
+                kit::channels_label(q)
+                    .map(|ch| quality_spec_row("qp-channels", tr!("label.channels"), ch, t)),
+            )
+            .child_opt(
+                active_output
+                    .map(|name| quality_spec_row("qp-output", tr!("sound.output_short"), name, t)),
+            );
 
     let pref_val = quality_pref_short(s.pref, s.dolby_atmos, q);
     let body = col()
@@ -376,7 +401,7 @@ pub fn quality_popover(s: &Lyra, t: Theme) -> El {
                 .center_y()
                 .radius(7.0)
                 .role("menuitem")
-                .label("Audio Quality Settings")
+                .label(tr!("sound.quality_settings"))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .hover(t.glass.hover)
@@ -387,7 +412,7 @@ pub fn quality_popover(s: &Lyra, t: Theme) -> El {
                         .center()
                         .child(ic(&icons::SETTINGS, 14.0, t.text2)),
                 )
-                .child(kit::label("Audio Quality…", theme::BODY, t.text).grow(1.0))
+                .child(kit::label(tr!("sound.quality_open"), theme::BODY, t.text).grow(1.0))
                 .child(kit::label(pref_val, theme::SMALL, t.text3)),
         );
 
@@ -400,7 +425,7 @@ pub fn quality_popover(s: &Lyra, t: Theme) -> El {
     kit::anchored_popover(
         body,
         "quality-popover",
-        Some("Audio quality"),
+        Some(tr!("label.audio_quality")),
         14.0,
         anchor,
         side,
@@ -424,10 +449,14 @@ enum TransitionChoice {
 }
 
 fn transition_segmented(s: &Lyra, t: Theme) -> El {
-    const OPTIONS: [(TransitionChoice, &str); 3] = [
-        (TransitionChoice::Gapless, "Gapless"),
-        (TransitionChoice::Crossfade, "Crossfade"),
-        (TransitionChoice::AutoMix, "AutoMix"),
+    let options = [
+        (TransitionChoice::Gapless, "Gapless", tr!("sound.gapless")),
+        (
+            TransitionChoice::Crossfade,
+            "Crossfade",
+            tr!("sound.crossfade"),
+        ),
+        (TransitionChoice::AutoMix, "AutoMix", tr!("sound.automix")),
     ];
     let active = match s.transition_mode {
         TransitionMode::Gapless => TransitionChoice::Gapless,
@@ -436,12 +465,15 @@ fn transition_segmented(s: &Lyra, t: Theme) -> El {
     };
     let (width, seg_h, pad) = (252.0, 32.0, 2.0);
     let each = (width - pad * 2.0) / 3.0;
-    let idx = OPTIONS.iter().position(|(c, _)| *c == active).unwrap_or(0);
+    let idx = options
+        .iter()
+        .position(|(c, _, _)| *c == active)
+        .unwrap_or(0);
     let mut segs = row().key("transition-mode-segs");
-    for (i, (choice, lbl)) in OPTIONS.into_iter().enumerate() {
+    for (i, (choice, id, lbl)) in options.into_iter().enumerate() {
         let on = i == idx;
         segs = segs.child(
-            el().key(format!("transition-mode-{lbl}"))
+            el().key(format!("transition-mode-{id}"))
                 .size(each, seg_h - pad * 2.0)
                 .center()
                 .radius(6.0)
@@ -499,9 +531,9 @@ fn crossfade_slider(secs: f32, t: Theme) -> El {
     let (w, thumb): (f32, f32) = (172.0, 14.0);
     let thumb_x = ((w - thumb) * frac).clamp(0.0, w - thumb);
     let value_lbl = if (clamped.fract()).abs() < 0.05 {
-        format!("{clamped:.0} s")
+        tr!("sound.seconds", seconds = format!("{:.0}", clamped))
     } else {
-        format!("{clamped:.1} s")
+        tr!("sound.seconds", seconds = format!("{:.1}", clamped))
     };
     row()
         .key("crossfade-length-row")
@@ -512,9 +544,13 @@ fn crossfade_slider(secs: f32, t: Theme) -> El {
         .child(
             flex_col()
                 .gap(1.0)
-                .child(kit::label("Crossfade length", theme::BODY, t.text))
                 .child(kit::label(
-                    "Overlap duration between tracks (1–12 s).",
+                    tr!("sound.crossfade_length"),
+                    theme::BODY,
+                    t.text,
+                ))
+                .child(kit::label(
+                    tr!("sound.crossfade_note"),
                     theme::SMALL,
                     t.text3,
                 )),
@@ -529,7 +565,7 @@ fn crossfade_slider(secs: f32, t: Theme) -> El {
                         .size(w, 22.0)
                         .center_y()
                         .role("slider")
-                        .label("Crossfade length")
+                        .label(tr!("sound.crossfade_length"))
                         .range_value(
                             f64::from(clamped),
                             f64::from(MIN_CROSSFADE_SECS),
@@ -591,21 +627,21 @@ fn crossfade_slider(secs: f32, t: Theme) -> El {
 fn transitions_section(s: &Lyra, t: Theme) -> El {
     let is_automix = matches!(s.transition_mode, TransitionMode::AutoMix);
     let subtitle = match s.transition_mode {
-        TransitionMode::Gapless => "No gap between tracks.",
+        TransitionMode::Gapless => tr!("sound.gapless_note"),
         TransitionMode::Crossfade { .. } => {
-            "Blends each song into the next, unless their sample rates differ."
+            tr!("sound.crossfade_blend")
         }
-        TransitionMode::AutoMix => "Blends songs on the beat, as Apple Music does.",
+        TransitionMode::AutoMix => tr!("sound.automix_blend"),
     };
     let title_el = if is_automix {
         row()
             .gap(6.0)
             .center_y()
             .flex_wrap()
-            .child(kit::label("Playback transitions", theme::BODY, t.text))
+            .child(kit::label(tr!("sound.transitions"), theme::BODY, t.text))
             .child(kit::beta_badge("automix-beta", t))
     } else {
-        kit::label("Playback transitions", theme::BODY, t.text)
+        kit::label(tr!("sound.transitions"), theme::BODY, t.text)
     };
     let mut section = col().key("settings-transitions").w_full().gap(10.0).child(
         row()
@@ -647,12 +683,12 @@ fn transitions_section(s: &Lyra, t: Theme) -> El {
                                 flex_col()
                                     .gap(1.0)
                                     .child(kit::label(
-                                        "Keep album transitions gapless",
+                                        tr!("sound.albums_gapless"),
                                         theme::BODY,
                                         t.text,
                                     ))
                                     .child(kit::label_wrap(
-                                        "Skip crossfading between sequential tracks from the same album.",
+                                        tr!("sound.albums_gapless_note"),
                                         theme::SMALL,
                                         t.text3,
                                     )),
@@ -660,7 +696,7 @@ fn transitions_section(s: &Lyra, t: Theme) -> El {
                             .child(
                                 switch(
                                     "transition-preserve-albums",
-                                    "Keep album transitions gapless",
+                                    tr!("sound.albums_gapless"),
                                     preserve_albums,
                                     t,
                                 )
@@ -679,7 +715,7 @@ fn transitions_section(s: &Lyra, t: Theme) -> El {
                     .fill(t.surface_alt)
                     .border(1.0, t.sep_subtle)
                     .child(kit::label_wrap(
-                        "Uses Apple Music's analysis of both songs to match their tempo and swap the bass on the beat. Songs that do not fit keep their ending. Albums play without a gap.",
+                        tr!("sound.automix_note"),
                         theme::SMALL,
                         t.text3,
                     )),
@@ -772,9 +808,12 @@ fn loudness_target_segmented(target_lufs: f32, t: Theme) -> El {
 fn loudness_section(s: &Lyra, t: Theme) -> El {
     let ln = s.loudness_norm;
     let sub: Cow<'_, str> = if ln.enabled {
-        Cow::Owned(format!("On · Target {:.0} LUFS", ln.target_lufs))
+        Cow::Owned(tr!(
+            "sound.check_on",
+            lufs = format!("{:.0}", ln.target_lufs)
+        ))
     } else {
-        Cow::Borrowed("Adjusts playback loudness so songs play at a consistent volume.")
+        Cow::Borrowed(tr!("sound.check_note"))
     };
     let mut section = col().key("settings-loudness").w_full().gap(10.0).child(
         row()
@@ -784,7 +823,7 @@ fn loudness_section(s: &Lyra, t: Theme) -> El {
             .child(
                 flex_col()
                     .gap(2.0)
-                    .child(kit::label("Sound Check", theme::BODY, t.text))
+                    .child(kit::label(tr!("sound.check"), theme::BODY, t.text))
                     .child(kit::label_wrap(
                         sub.as_ref(),
                         theme::SMALL,
@@ -792,17 +831,22 @@ fn loudness_section(s: &Lyra, t: Theme) -> El {
                     )),
             )
             .child(
-                switch("settings-loudness-switch", "Sound Check", ln.enabled, t)
-                    .on_press(Lyra::toggle_loudness_norm),
+                switch(
+                    "settings-loudness-switch",
+                    tr!("sound.check"),
+                    ln.enabled,
+                    t,
+                )
+                .on_press(Lyra::toggle_loudness_norm),
             ),
     );
     if ln.enabled {
         let preset_note = if (ln.target_lufs - (-14.0)).abs() < 0.5 {
-            "Streaming (-14 LUFS) — slightly louder playback suited for noisy environments."
+            tr!("sound.loudness_streaming")
         } else if (ln.target_lufs - (-18.0)).abs() < 0.5 {
-            "Quiet (-18 LUFS) — preserves extra dynamic headroom for relaxed listening."
+            tr!("sound.loudness_quiet")
         } else {
-            "Apple Music (-16 LUFS) — balanced loudness matching Apple Sound Check."
+            tr!("sound.loudness_apple")
         };
         section = section.child(
             col()
@@ -823,9 +867,9 @@ fn loudness_section(s: &Lyra, t: Theme) -> El {
                         .child(
                             flex_col()
                                 .gap(1.0)
-                                .child(kit::label("Target loudness", theme::BODY, t.text))
+                                .child(kit::label(tr!("sound.loudness"), theme::BODY, t.text))
                                 .child(kit::label(
-                                    "Quiet (-18) · Apple Music (-16) · Streaming (-14)",
+                                    tr!("sound.loudness_range"),
                                     theme::SMALL,
                                     t.text3,
                                 )),
@@ -848,9 +892,9 @@ fn sing_along_slider(s: &Lyra, t: Theme) -> El {
         .child(
             flex_col()
                 .gap(1.0)
-                .child(kit::label("Vocal level", theme::BODY, t.text))
+                .child(kit::label(tr!("sound.vocal_level"), theme::BODY, t.text))
                 .child(kit::label(
-                    "0% maximum reduction · 100% full vocals",
+                    tr!("sound.vocal_level_note"),
                     theme::SMALL,
                     t.text3,
                 )),
@@ -870,11 +914,11 @@ fn sing_along_section(s: &Lyra, t: Theme) -> El {
     let sa = s.sing_along;
     let bypassed = sa.enabled && s.status.sing_along_bypassed;
     let sub = if bypassed {
-        "On · Bypassed for this track (mono / unsupported)"
+        tr!("sound.sing_bypassed_on")
     } else if sa.enabled {
-        "On"
+        tr!("label.on")
     } else {
-        "Reduces center-panned vocals in stereo mixes. Results vary by track."
+        tr!("sound.sing_note")
     };
     let sub_color = if bypassed {
         t.amber
@@ -896,14 +940,19 @@ fn sing_along_section(s: &Lyra, t: Theme) -> El {
                             .gap(6.0)
                             .center_y()
                             .flex_wrap()
-                            .child(kit::label("Sing-Along", theme::BODY, t.text))
+                            .child(kit::label(tr!("sound.sing_along"), theme::BODY, t.text))
                             .child(kit::beta_badge("sing-along-beta", t)),
                     )
                     .child(kit::label_wrap(sub, theme::SMALL, sub_color)),
             )
             .child(
-                switch("settings-sing-along-switch", "Sing-Along", sa.enabled, t)
-                    .on_press(Lyra::toggle_sing_along),
+                switch(
+                    "settings-sing-along-switch",
+                    tr!("sound.sing_along"),
+                    sa.enabled,
+                    t,
+                )
+                .on_press(Lyra::toggle_sing_along),
             ),
     );
     if sa.enabled {
@@ -919,15 +968,11 @@ fn sing_along_section(s: &Lyra, t: Theme) -> El {
                 .border(1.0, t.sep_subtle)
                 .child(sing_along_slider(s, t))
                 .child_opt(bypassed.then(|| {
-                    kit::label_wrap(
-                        "Bypassed for this track (mono / unsupported).",
-                        theme::SMALL_STRONG,
-                        t.amber,
-                    )
-                    .key("settings-sing-along-bypassed")
+                    kit::label_wrap(tr!("sound.sing_bypassed"), theme::SMALL_STRONG, t.amber)
+                        .key("settings-sing-along-bypassed")
                 }))
                 .child(kit::label_wrap(
-                    "Reduces center-panned vocals in stereo mixes while keeping bass and stereo instruments intact. Results vary by track; automatically bypasses mono and surround (5.1/7.1) audio.",
+                    tr!("sound.sing_note_long"),
                     theme::SMALL,
                     t.text3,
                 )),
@@ -941,7 +986,7 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
         col()
             .w_full()
             .gap(6.0)
-            .child(kit::label("Audio output", theme::BODY, t.text));
+            .child(kit::label(tr!("sound.output"), theme::BODY, t.text));
     if let Load::Failed(msg) = &s.output_devices {
         out_col = out_col.child(kit::label_wrap(msg.as_str(), theme::SMALL, t.red));
     }
@@ -957,21 +1002,24 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
             .fill(t.surface_alt)
             .border(1.0, t.sep_subtle)
             .role("radiogroup")
-            .label("Audio output device");
+            .label(tr!("sound.output_device"));
         for (i, dev) in devices.iter().enumerate() {
             list = list.child(device_row(format!("settings-out-{i}"), dev, false, t));
         }
         out_col = out_col.child(list);
     }
     let eq_sub: Cow<'_, str> = if s.equalizer.enabled {
-        Cow::Owned(format!("On · {}", s.equalizer.preset.label()))
+        Cow::Owned(tr!(
+            "sound.eq_on",
+            preset = preset_label(s.equalizer.preset)
+        ))
     } else {
-        Cow::Borrowed("Off · 10-band graphic equalizer")
+        Cow::Borrowed(tr!("sound.eq_off"))
     };
     let card = settings_card("playback", t)
         .child(card_head(
-            "Playback",
-            "Choose where Lyra plays, how tracks transition, and shape the sound with Sound Check, Sing-Along, and the equalizer.",
+            tr!("sound.playback"),
+            tr!("sound.playback_note"),
             t,
         ))
         .child(out_col)
@@ -990,7 +1038,7 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
                 .child(
                     flex_col()
                         .gap(2.0)
-                        .child(kit::label("Equalizer", theme::BODY, t.text))
+                        .child(kit::label(tr!("sound.equalizer"), theme::BODY, t.text))
                         .child(kit::label(
                             eq_sub.as_ref(),
                             theme::SMALL,
@@ -1002,15 +1050,25 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
                         )),
                 )
                 .child(
-                    secondary_btn("settings-eq-open", Some(&icons::SLIDERS), "Equalizer…", t)
-                        .h(32.0)
-                        .px(13.0)
-                        .radius(8.0)
-                        .on_press(|s: &mut Lyra| s.open_equalizer()),
+                    secondary_btn(
+                        "settings-eq-open",
+                        Some(&icons::SLIDERS),
+                        tr!("sound.equalizer_open"),
+                        t,
+                    )
+                    .h(32.0)
+                    .px(13.0)
+                    .radius(8.0)
+                    .on_press(|s: &mut Lyra| s.open_equalizer()),
                 )
                 .child(
-                    switch("settings-eq-switch", "Equalizer", s.equalizer.enabled, t)
-                        .on_press(toggle_eq),
+                    switch(
+                        "settings-eq-switch",
+                        tr!("sound.equalizer"),
+                        s.equalizer.enabled,
+                        t,
+                    )
+                    .on_press(toggle_eq),
                 ),
         );
     if s.be.mock {
@@ -1030,21 +1088,34 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
         .center_y()
         .gap(10.0)
         .child(ic(&icons::SLIDERS, 16.0, t.accent_text))
-        .child(kit::label("Equalizer", theme::H3, t.text).grow(1.0))
+        .child(kit::label(tr!("sound.equalizer"), theme::H3, t.text).grow(1.0))
         .child(
             row()
                 .gap(8.0)
                 .center_y()
                 .child(kit::label(
-                    if eq.enabled { "On" } else { "Off" },
+                    if eq.enabled {
+                        tr!("label.on")
+                    } else {
+                        tr!("label.off")
+                    },
                     theme::SMALL_STRONG,
                     if eq.enabled { t.text } else { t.text3 },
                 ))
-                .child(switch("eq-switch", "Enable Equalizer", eq.enabled, t).on_press(toggle_eq)),
+                .child(
+                    switch("eq-switch", tr!("sound.eq_enable"), eq.enabled, t).on_press(toggle_eq),
+                ),
         )
         .child(
-            icon_btn("eq-close", &icons::CLOSE, 13.5, t.text2, "Close", t)
-                .on_press(|s: &mut Lyra| s.close_equalizer()),
+            icon_btn(
+                "eq-close",
+                &icons::CLOSE,
+                13.5,
+                t.text2,
+                tr!("action.close"),
+                t,
+            )
+            .on_press(|s: &mut Lyra| s.close_equalizer()),
         );
     let preset_btn = row()
         .key("eq-preset-btn")
@@ -1057,13 +1128,13 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
         .fill(if t.dark { t.surface_alt } else { t.bg })
         .border(1.0, t.sep)
         .role("button")
-        .label("Equalizer preset")
+        .label(tr!("sound.eq_preset"))
         .focusable(true)
         .hover(t.hover)
         .press(t.press)
         .on_press(|s: &mut Lyra| s.eq_preset_menu_open = !s.eq_preset_menu_open)
         .child(
-            kit::label(eq.preset.label(), theme::BODY_STRONG, t.text)
+            kit::label(preset_label(eq.preset), theme::BODY_STRONG, t.text)
                 .grow(1.0)
                 .truncate(),
         )
@@ -1074,11 +1145,15 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
         .h(32.0)
         .center_y()
         .gap(10.0)
-        .child(kit::label("Preset", theme::SMALL_STRONG, t.text2))
+        .child(kit::label(
+            tr!("sound.preset"),
+            theme::SMALL_STRONG,
+            t.text2,
+        ))
         .child(preset_btn)
         .child(el().grow(1.0))
         .child(
-            secondary_btn("eq-reset", None, "Reset", t)
+            secondary_btn("eq-reset", None, tr!("action.reset"), t)
                 .h(32.0)
                 .px(14.0)
                 .radius(8.0)
@@ -1110,7 +1185,7 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
         .items_start()
         .child(eq_fader(
             "eq-preamp",
-            "Pre",
+            tr!("sound.preamp_short"),
             EqTarget::Preamp,
             eq.preamp,
             eq.enabled,
@@ -1193,7 +1268,7 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
         "eq-overlay",
         "eq-scrim",
         "eq-sheet",
-        "Equalizer",
+        tr!("sound.equalizer"),
         win_h,
         t,
         |s| {
@@ -1220,7 +1295,7 @@ fn eq_preset_popover(s: &Lyra, t: Theme) -> El {
             .center_y()
             .radius(6.0)
             .role("menuitemradio")
-            .label(preset.label())
+            .label(preset_label(preset))
             .checked(on)
             .focusable(true)
             .hover(t.glass.hover)
@@ -1232,7 +1307,7 @@ fn eq_preset_popover(s: &Lyra, t: Theme) -> El {
                 el().size(12.0, 12.0)
             }))
             .child(kit::label(
-                preset.label(),
+                preset_label(preset),
                 if on {
                     theme::SMALL_STRONG
                 } else {
@@ -1301,8 +1376,8 @@ fn eq_fader(
     let knob_c = thumb_y + thumb / 2.0;
     let track_x = (col_w - 4.0) / 2.0;
     let a11y_label = match target {
-        EqTarget::Preamp => Cow::Borrowed("Preamp"),
-        EqTarget::Band(_) => Cow::Owned(format!("{lbl} Hz")),
+        EqTarget::Preamp => Cow::Borrowed(tr!("sound.preamp")),
+        EqTarget::Band(_) => Cow::Owned(tr!("sound.band", frequency = lbl)),
     };
     let slider = el()
         .key(key)

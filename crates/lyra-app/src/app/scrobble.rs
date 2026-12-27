@@ -205,11 +205,11 @@ impl Lyra {
             return;
         }
         if self.offline_mode {
-            self.lastfm.error = Some("Turn off Offline Mode to connect to Last.fm.".into());
+            self.lastfm.error = Some(tr!("lastfm.offline").into());
             return;
         }
         let Some(cfg) = self.lastfm.selected_config() else {
-            self.lastfm.error = Some("Enter your Last.fm API key and API secret.".into());
+            self.lastfm.error = Some(tr!("lastfm.enter_keys").into());
             return;
         };
         let scrobbler = Scrobbler::new(cfg, None);
@@ -222,7 +222,7 @@ impl Lyra {
             return;
         }
         if self.offline_mode {
-            self.lastfm.error = Some("Turn off Offline Mode to connect to Last.fm.".into());
+            self.lastfm.error = Some(tr!("lastfm.offline").into());
             return;
         }
         let Some(scrobbler) = self.lastfm.scrobbler.clone() else {
@@ -252,7 +252,7 @@ impl Lyra {
         }) {
             log::warn!("couldn't start Last.fm auth task: {err}");
             self.lastfm.busy = false;
-            self.lastfm.error = Some("Couldn't start Last.fm sign-in.".into());
+            self.lastfm.error = Some(tr!("lastfm.start_failed").into());
         }
     }
 
@@ -269,8 +269,7 @@ impl Lyra {
         match res {
             Ok((url, token)) => {
                 if crate::share::validate_external_url(&url).is_err() {
-                    self.lastfm.error =
-                        Some("Last.fm returned an unexpected authorization URL.".into());
+                    self.lastfm.error = Some(tr!("lastfm.bad_url").into());
                     return true;
                 }
                 if let Some(tx) = tx {
@@ -300,7 +299,7 @@ impl Lyra {
             return;
         }
         if self.offline_mode {
-            self.lastfm.error = Some("Turn off Offline Mode to connect to Last.fm.".into());
+            self.lastfm.error = Some(tr!("lastfm.offline").into());
             return;
         }
         let LastFmStatus::AwaitingAuth { token, .. } = &self.lastfm.status else {
@@ -341,7 +340,7 @@ impl Lyra {
         }) {
             log::warn!("couldn't start Last.fm session task: {err}");
             self.lastfm.busy = false;
-            self.lastfm.error = Some("Couldn't complete Last.fm sign-in.".into());
+            self.lastfm.error = Some(tr!("lastfm.finish_failed").into());
         }
     }
 
@@ -368,9 +367,9 @@ impl Lyra {
                 self.lastfm.refresh_from_scrobbler();
                 if let Some(err) = save_err {
                     log::warn!("lastfm credential save failed: {err}");
-                    self.show_error_toast("Connected to Last.fm, but couldn't save credentials.");
+                    self.show_error_toast(tr!("lastfm.save_failed"));
                 } else {
-                    self.show_toast("Connected to Last.fm");
+                    self.show_toast(tr!("lastfm.connected"));
                 }
                 if self.lastfm.is_active() {
                     if self.lastfm.queued_count > 0 {
@@ -419,9 +418,7 @@ impl Lyra {
         };
         if let Err(err) = cleared {
             log::warn!("couldn't delete the waiting scrobbles: {err}");
-            self.show_error_toast(format!(
-                "Could not delete the plays waiting for Last.fm: {err}"
-            ));
+            self.show_error_toast(tr!("lastfm.delete_failed", error = err));
         }
         self.lastfm.pending_scrobbler = None;
         self.lastfm.reauth_return = None;
@@ -548,29 +545,17 @@ impl Lyra {
 
 fn friendly_error(err: &ScrobbleError, built_in: bool) -> String {
     match err {
-        ScrobbleError::InvalidSession => {
-            "Your Last.fm session expired. Please authorize again.".into()
-        }
-        ScrobbleError::RateLimited => {
-            "Last.fm rate limit reached. Try again in a moment.".into()
-        }
-        ScrobbleError::Network(_) => {
-            "Couldn't reach Last.fm. Check your internet connection and try again.".into()
-        }
-        ScrobbleError::Api { code: 14 } => {
-            "Authorization hasn't been approved yet. Allow Lyra in your browser first, then click Complete Sign-In.".into()
-        }
-        ScrobbleError::Api { code: 4 | 10 | 13 | 26 } if built_in => {
-            "Last.fm refused the built-in key. Try your own API key instead.".into()
-        }
-        ScrobbleError::Api { code: 26 } => "Last.fm suspended this API key.".into(),
-        ScrobbleError::Api { code: 10 } => "Invalid Last.fm API key.".into(),
-        ScrobbleError::Api { code: 13 } => {
-            "Invalid Last.fm API secret. Check your shared secret and try again.".into()
-        }
-        ScrobbleError::Api { code: 4 } => {
-            "Last.fm authentication failed. Check your API key and secret.".into()
-        }
+        ScrobbleError::InvalidSession => tr!("lastfm.error_session").into(),
+        ScrobbleError::RateLimited => tr!("lastfm.error_rate").into(),
+        ScrobbleError::Network(_) => tr!("lastfm.error_network").into(),
+        ScrobbleError::Api { code: 14 } => tr!("lastfm.error_pending").into(),
+        ScrobbleError::Api {
+            code: 4 | 10 | 13 | 26,
+        } if built_in => tr!("lastfm.error_built_in").into(),
+        ScrobbleError::Api { code: 26 } => tr!("lastfm.error_suspended").into(),
+        ScrobbleError::Api { code: 10 } => tr!("lastfm.error_key").into(),
+        ScrobbleError::Api { code: 13 } => tr!("lastfm.error_secret").into(),
+        ScrobbleError::Api { code: 4 } => tr!("lastfm.error_auth").into(),
         other => other.to_string(),
     }
 }

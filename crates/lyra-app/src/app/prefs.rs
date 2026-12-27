@@ -146,6 +146,9 @@ pub struct Saved {
     /// Binaural 7.1.4 HRTF rendering for Dolby Atmos on 2-channel outputs.
     pub spatial_audio: SpatialMode,
     pub sidebar_open: bool,
+    /// The interface's language, by its id in `i18n/locales.json` (`None` = the system's). A
+    /// language this build lacks is kept, for a build that has it.
+    pub language: Option<String>,
     pub media_cache_gib: u32,
     /// Maximum side length in pixels. Zero keeps still covers.
     pub animated_artwork_px: u32,
@@ -236,6 +239,7 @@ impl Default for Saved {
             atmos_spatial_only: false,
             spatial_audio: SpatialMode::Auto,
             sidebar_open: true,
+            language: None,
             media_cache_gib: 2,
             animated_artwork_px: 0,
             offline_mode: false,
@@ -312,6 +316,7 @@ impl Lyra {
             atmos_spatial_only: self.atmos_spatial_only,
             spatial_audio: self.spatial_audio,
             sidebar_open: self.sidebar_open,
+            language: self.language.clone(),
             media_cache_gib: self.media_cache_gib,
             animated_artwork_px: self.animated_artwork_px,
             offline_mode: self.offline_mode,
@@ -442,6 +447,7 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         atmos_spatial_only: field!(atmos_spatial_only),
         spatial_audio: field!(spatial_audio),
         sidebar_open: field!(sidebar_open),
+        language: field!(language),
         media_cache_gib: field!(media_cache_gib).min(10),
         animated_artwork_px: match field!(animated_artwork_px) {
             px @ (486 | 768 | 1080) => px,
@@ -552,6 +558,24 @@ mod tests {
             restored.ambient_fps(),
             if cfg!(target_os = "linux") { 60.0 } else { 0.0 }
         );
+    }
+
+    #[test]
+    fn language_follows_the_system_until_one_is_chosen() {
+        for raw in [
+            serde_json::json!({}),
+            serde_json::json!({ "language": null }),
+            serde_json::json!({ "language": 7 }),
+        ] {
+            assert_eq!(saved_from_value(&raw).language, None);
+        }
+        // Kept through a save even when this build doesn't have the language.
+        let raw = serde_json::json!({ "language": "tlh", "volume": 0.5 });
+        let saved = saved_from_value(&raw);
+        assert_eq!(saved.volume, 0.5);
+        let mut app = Lyra::new(crate::backend::Backend::mock(), saved);
+        app.sync = true;
+        assert_eq!(app.snapshot_saved().language.as_deref(), Some("tlh"));
     }
 
     #[test]

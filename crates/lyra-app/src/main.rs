@@ -16,6 +16,9 @@ macro_rules! settings_folder {
     };
 }
 
+#[macro_use]
+mod i18n;
+
 mod account;
 mod app;
 mod art;
@@ -75,6 +78,13 @@ fn main() {
     } else {
         app::load_saved()
     };
+    let language = if headless {
+        let asked = extra.iter().find_map(|a| a.strip_prefix("--lang="));
+        Some(asked.unwrap_or(i18n::SOURCE))
+    } else {
+        saved.language.as_deref()
+    };
+    i18n::apply(language);
     let launch_mini = !headless && saved.miniplayer;
     let initial_size = if launch_mini {
         match saved.miniplayer_style {
@@ -146,8 +156,8 @@ fn main() {
         // Covers handle.quit(), tx.quit() and the last window closing before _exit.
         .on_quit(|s, _| s.close_history())
         .menu_item(
-            rune::MenuItem::new("New Playlist…", new_playlist_action)
-                .menu("File")
+            rune::MenuItem::new(tr!("action.new_playlist_menu"), new_playlist_action)
+                .menu(tr!("menu.file"))
                 .id("new-playlist")
                 .key_equivalent("mod+n".parse().expect("mod+n"))
                 .keys_first(),

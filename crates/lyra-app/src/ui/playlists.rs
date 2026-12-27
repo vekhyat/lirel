@@ -40,17 +40,21 @@ fn menu_lines(pinned: bool, index: usize, len: usize) -> [Line; 3] {
     [
         Line {
             id: "pin",
-            title: if pinned { "Unpin" } else { "Pin" },
+            title: if pinned {
+                tr!("action.unpin")
+            } else {
+                tr!("action.pin")
+            },
             enabled: true,
         },
         Line {
             id: "up",
-            title: "Move Up",
+            title: tr!("action.move_up"),
             enabled: index > 0,
         },
         Line {
             id: "down",
-            title: "Move Down",
+            title: tr!("action.move_down"),
             enabled: index + 1 < len,
         },
     ]
@@ -187,7 +191,7 @@ fn smart_playlist_row(s: &Lyra, sp: &SmartPlaylist, t: Theme) -> El {
         .radius(8.0)
         .continuous_corners()
         .role("tab")
-        .label(&sp.name)
+        .label(sp.shown_name())
         .checked(on)
         .focusable(true)
         .hover(if on {
@@ -202,7 +206,7 @@ fn smart_playlist_row(s: &Lyra, sp: &SmartPlaylist, t: Theme) -> El {
         })
         .child(el().a11y_hidden().child(badge))
         .child(
-            text(&sp.name)
+            text(sp.shown_name())
                 .key("label")
                 .font(if on {
                     theme::SIDEBAR_ITEM_ON
@@ -242,7 +246,7 @@ pub fn sections(s: &Lyra, t: Theme) -> (Option<El>, Option<El>) {
             .key("sec-pins-block")
             .w_full()
             .gap(1.0)
-            .child(section_header("sec-pins", "Pins", 12.0, t));
+            .child(section_header("sec-pins", tr!("player.pins"), 12.0, t));
         for (i, p) in pinned_rows.iter().enumerate() {
             list = list.child(playlist_row(s, p, i, pinned_rows.len(), t));
         }
@@ -276,7 +280,7 @@ fn playlists_header(s: &Lyra, t: Theme) -> El {
         .radius(6.0)
         .continuous_corners()
         .role("tab")
-        .label("Playlists")
+        .label(tr!("label.playlists"))
         .checked(on)
         .focusable(true)
         .cursor(Cursor::Pointer)
@@ -293,7 +297,7 @@ fn playlists_header(s: &Lyra, t: Theme) -> El {
             s.go(Page::Library(LibTab::Playlists));
         })
         .child(
-            text("Playlists")
+            text(tr!("label.playlists"))
                 .key("label")
                 .font(theme::SIDEBAR_SECTION)
                 .color(if on { t.accent_text } else { t.text3 })
@@ -325,7 +329,7 @@ fn playlists_header(s: &Lyra, t: Theme) -> El {
             "new-smart-playlist",
             &icons::SLIDERS,
             12.0,
-            "New Smart Playlist",
+            tr!("action.new_smart_playlist"),
             t,
             |s: &mut Lyra, tx: &mut Tx| {
                 s.sidebar_overlay = false;
@@ -337,7 +341,7 @@ fn playlists_header(s: &Lyra, t: Theme) -> El {
             "playlist-add",
             &icons::PLUS,
             12.5,
-            "New Playlist",
+            tr!("action.new_playlist"),
             t,
             |s: &mut Lyra, tx: &mut Tx| {
                 s.sidebar_overlay = false;
@@ -396,7 +400,7 @@ fn playlist_row(s: &Lyra, p: &Playlist, index: usize, len: usize, t: Theme) -> E
         .radius(11.0)
         .center()
         .role("button")
-        .label(format!("More options for {}", p.title))
+        .label(tr!("player.playlist_more", title = p.title))
         .focusable(true)
         .cursor(Cursor::Pointer)
         .hover(t.glass.hover)
@@ -540,7 +544,7 @@ pub fn menu(s: &Lyra, m: &PlaylistMenu, t: Theme) -> El {
     kit::menu_popover(
         list,
         "pl-menu",
-        Some("Playlist options"),
+        Some(tr!("label.playlist_options")),
         m.anchor.clone(),
         t,
         |s| s.playlist_menu = None,

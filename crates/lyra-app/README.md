@@ -36,3 +36,23 @@ lyra --scene home --script crates/lyra-app/scripts/open-album.json \
 
 `snaps/` is git-ignored. Render every scene with `scripts/snap-all.sh` and the mid-transition
 frames with `scripts/mid.sh` (run from the workspace root; `LYRA_BIN` overrides the binary).
+
+## Translations
+
+Lyra's own words are in `i18n/app/<id>.json`, one flat file per language, and
+`i18n/locales.json` lists the languages. English (`en.json`) is the source. A message that a
+translation lacks is shown in English, so new messages only need `en.json`.
+
+In code, `tr!("area.name")` gives a message, `tr!("area.name", title = x)` fills `{{title}}`,
+and `tr_count!("count.songs", n)` picks the plural form (`count.songs.one`, `count.songs.other`).
+A key missing from `en.json` fails the build.
+
+- A key says where a message is used, not what it reads. Give a message a new key when its
+  meaning changes, so that old translations fall back to English.
+- Never use a message as an element key or in a saved setting. Those stay the same in every
+  language.
+- To add a language, copy `en.json` to `<id>.json`, translate the values, and add the language to
+  `locales.json`. Keep the `{{placeholders}}`. `cargo test -p lyra-app i18n` finds mistakes.
+
+`--lang=zh-Hans` renders a snapshot in a language. Debug builds also have `en-XA`, English with
+accents: text without them is not translatable yet.

@@ -102,8 +102,8 @@ impl Lyra {
                 self.start_current(lyra_core::play::EndReason::SkipForward);
             }
             Some(at) if at > 0 && self.queue.station().is_none() => self.jump_upcoming(at - 1),
-            Some(_) => self.show_info_toast("A station's songs play in their order."),
-            None => self.show_info_toast("That song is no longer in the queue."),
+            Some(_) => self.show_info_toast(tr!("toast.station_order")),
+            None => self.show_info_toast(tr!("toast.not_in_queue")),
         }
     }
 
@@ -190,7 +190,7 @@ impl Lyra {
                     Ok(found) => s.play_found(found, start),
                     Err(e) => {
                         log::warn!("control PlayTracks failed: {e}");
-                        s.show_error_toast(e.to_string());
+                        s.show_error_toast(crate::i18n::error(&e));
                     }
                 }
                 true
@@ -204,9 +204,9 @@ impl Lyra {
         let tracks: Vec<Track> = found.into_iter().flatten().collect();
         if tracks.is_empty() {
             if self.offline_mode {
-                self.show_info_toast("Turn off Offline Mode to play uncached songs.");
+                self.show_info_toast(tr!("toast.offline_uncached"));
             } else {
-                self.show_error_toast("No songs are available to play.");
+                self.show_error_toast(tr!("toast.no_playable"));
             }
             return;
         }

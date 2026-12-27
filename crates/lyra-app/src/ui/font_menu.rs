@@ -45,12 +45,12 @@ pub fn button(s: &Lyra, menu: FontMenu, w: f32, t: Theme) -> El {
         FontMenu::Interface => (
             s.interface_font.label(),
             s.interface_font.menu_style(),
-            "Interface font",
+            tr!("font.interface"),
         ),
         FontMenu::Lyrics | FontMenu::LyricsOptions => (
             s.lyrics_font.label(),
             s.lyrics_font.menu_style(),
-            "Lyrics font",
+            tr!("font.lyrics"),
         ),
     };
     row()
@@ -91,7 +91,7 @@ fn custom_families(s: &Lyra, active: Option<&'static str>) -> Vec<(String, &'sta
         .map(|(i, &family)| (format!("file-{i}"), family))
         .collect();
     if let Some(name) = active.filter(|name| !s.custom_font_families.contains(name)) {
-        families.push(("Custom".into(), name));
+        families.push((tr!("label.custom").into(), name));
     }
     families
 }
@@ -143,7 +143,7 @@ fn font_row(
 pub fn popover(s: &Lyra, t: Theme) -> Option<El> {
     let menu = s.font_menu.filter(|menu| menu.is_shown(s))?;
     let (title, rows): (_, Vec<El>) = if menu == FontMenu::Interface {
-        let presets = InterfaceFont::OPTIONS.map(|font| (font.label().to_owned(), font));
+        let presets = InterfaceFont::OPTIONS.map(|font| (font.id().to_owned(), font));
         let custom = custom_families(s, s.interface_font.custom_name())
             .into_iter()
             .map(|(key, family)| (key, InterfaceFont::Custom(family)));
@@ -157,7 +157,7 @@ pub fn popover(s: &Lyra, t: Theme) -> Option<El> {
                 move |s, tx| s.set_interface_font(font, tx),
             )
         });
-        ("Interface font", rows.collect())
+        (tr!("font.interface"), rows.collect())
     } else {
         let presets = LyricsFont::OPTIONS.map(|font| (font.key_suffix().to_owned(), font));
         let custom = custom_families(s, s.last_custom_lyrics_font)
@@ -173,7 +173,7 @@ pub fn popover(s: &Lyra, t: Theme) -> Option<El> {
                 move |s, tx| s.set_lyrics_font_tx(font, tx),
             )
         });
-        ("Lyrics font", rows.collect())
+        (tr!("font.lyrics"), rows.collect())
     };
     let list = col()
         .w(204.0)
