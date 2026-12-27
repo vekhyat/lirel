@@ -551,7 +551,7 @@ impl RtState {
             s.underruns.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let frame_cursor = s.frames.load(Ordering::Relaxed);
+        let frame_cursor = s.in_flight.submitted.load(Ordering::Relaxed);
         let written_frames = render_frames(
             reader,
             rt.channels,
@@ -569,9 +569,8 @@ impl RtState {
         dst[written_frames * stride..].fill(0);
         if written_frames > 0 {
             let length = crate::frames_time(written_frames as u64, rate);
-            s.in_flight.add(length, delay);
+            s.in_flight.add(written_frames as u64, length, delay);
         }
-        s.frames.fetch_add(written_frames as u64, Ordering::Release);
         if s.sync.done.load(Ordering::Acquire)
             && reader.slots() < rt.channels
             && vocal.held_frames() == 0

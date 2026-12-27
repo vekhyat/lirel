@@ -1103,8 +1103,7 @@ fn push(
 
 /// Lock-free state shared between PipeWire's RT process thread and the control loop.
 struct RenderState {
-    /// Frames played, shared with `Controls::submitted` so the position is always current.
-    frames: Arc<AtomicU64>,
+    /// Shared with `Controls` so the position is always current.
     in_flight: Arc<InFlight>,
     last_reported: AtomicU64,
     ended: AtomicBool,
@@ -1120,12 +1119,11 @@ struct RenderState {
 
 impl RenderState {
     fn new(sync: Arc<FeedSync>, controls: &Controls) -> Self {
-        let frames = controls.submitted.clone();
-        controls.in_flight.add_silence();
+        let in_flight = controls.in_flight.clone();
+        in_flight.add_silence();
         Self {
-            last_reported: AtomicU64::new(frames.load(Ordering::Acquire)),
-            frames,
-            in_flight: controls.in_flight.clone(),
+            last_reported: AtomicU64::new(in_flight.submitted.load(Ordering::Acquire)),
+            in_flight,
             ended: AtomicBool::new(false),
             drained: AtomicBool::new(false),
             error: AtomicU8::new(ERR_NONE),
@@ -1154,7 +1152,7 @@ impl RenderState {
             );
             *underruns_seen = underruns;
         }
-        let frames = self.frames.load(Ordering::Acquire);
+        let frames = self.in_flight.submitted.load(Ordering::Acquire);
         let submitted = self.last_reported.swap(frames, Ordering::Relaxed) != frames;
         if controls.advance_boundaries(frames) && !controls.stopped.load(Ordering::Acquire) {
             (controls.notify)();
@@ -1613,7 +1611,7 @@ fn render_stream(
                 s.underruns.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            let frame_cursor = s.frames.load(Ordering::Relaxed);
+            let frame_cursor = s.in_flight.submitted.load(Ordering::Relaxed);
             let written_frames = render_frames(
                 reader,
                 rt.channels,
@@ -1633,9 +1631,9 @@ fn render_stream(
             write_chunk(data, stride, chunk_size);
             if written_frames > 0 {
                 let length = crate::frames_time(written_frames as u64, rate);
-                s.in_flight.add(length, delay + length);
+                s.in_flight
+                    .add(written_frames as u64, length, delay + length);
             }
-            s.frames.fetch_add(written_frames as u64, Ordering::Release);
             if s.sync.done.load(Ordering::Acquire)
                 && reader.slots() < rt.channels
                 && vocal.held_frames() == 0
@@ -2487,6 +2485,7 @@ mod tests {
 
         // Halfway, the second song takes over, eight seconds into it.
         controls
+            .in_flight
             .submitted
             .store(32 * u64::from(RATE), Ordering::Release);
         assert_eq!(controls.active_track_id().as_deref(), Some("b"));
@@ -2605,7 +2604,10 @@ mod tests {
                     .map(|f| i32::from_le_bytes([f[0], f[1], f[2], f[3]])),
             );
             let frames = played.len() as u64;
-            controls.submitted.store(frames, Ordering::Release);
+            controls
+                .in_flight
+                .submitted
+                .store(frames, Ordering::Release);
             controls.advance_boundaries(frames);
         }
         played
@@ -2974,7 +2976,7 @@ mod tests {
         for n in 1..=3 {
             render.underruns.store(n, Ordering::Relaxed);
             assert!(render.report_progress(&controls, &mut underruns, 48_000));
-            assert_eq!(controls.submitted.load(Ordering::Relaxed), 0);
+            assert_eq!(controls.in_flight.submitted.load(Ordering::Relaxed), 0);
         }
         assert!(!render.report_progress(&controls, &mut underruns, 48_000));
     }
@@ -2995,8 +2997,9 @@ mod tests {
 
     fn hand_over(controls: &Controls, ms: u64) {
         let delay = Duration::from_millis(300);
-        controls.in_flight.add(Duration::from_millis(ms), delay);
-        controls.submitted.fetch_add(ms * 48, Ordering::AcqRel);
+        controls
+            .in_flight
+            .add(ms * 48, Duration::from_millis(ms), delay);
     }
 
     fn pass(controls: &mut Controls, ms: u64) {
@@ -3079,15 +3082,43 @@ mod tests {
         thread::scope(|s| {
             s.spawn(|| {
                 for n in 1..=1_000_000 {
-                    in_flight.set(state(n));
+                    in_flight.write(1, state(n));
                 }
                 done.store(true, Ordering::Release);
             });
             while !done.load(Ordering::Acquire) {
-                let got = in_flight.get();
-                assert_eq!(got, state(got.lands_at.as_nanos() as u64));
+                let (submitted, pending) = in_flight.read();
+                assert_eq!(pending, state(submitted));
             }
         });
+    }
+
+    #[test]
+    fn position_only_goes_forward_while_the_quality_changes() {
+        let controls = one_second_on_bluetooth();
+        let done = AtomicBool::new(false);
+        thread::scope(|s| {
+            s.spawn(|| {
+                for n in 1..=20_000 {
+                    // 10 ms at each rate, heard at once.
+                    let rate = if n % 2 == 0 { 48_000 } else { 96_000 };
+                    controls.next_segment(rate, 2);
+                    controls.in_flight.add(
+                        u64::from(rate) / 100,
+                        Duration::from_millis(10),
+                        Duration::ZERO,
+                    );
+                }
+                done.store(true, Ordering::Release);
+            });
+            let mut last = Duration::ZERO;
+            while !done.load(Ordering::Acquire) {
+                let now = controls.played();
+                assert!(now >= last, "{now:?} after {last:?}");
+                last = now;
+            }
+        });
+        assert_eq!(controls.played(), Duration::from_secs(201));
     }
 
     #[test]
@@ -3131,7 +3162,7 @@ mod tests {
         let mut underruns = 0;
 
         // Half a second into Track A: still Track A.
-        render.frames.store(24_000, Ordering::Release);
+        render.in_flight.submitted.store(24_000, Ordering::Release);
         render.report_progress(&controls, &mut underruns, 48_000);
         assert_eq!(controls.active_track_id().as_deref(), Some("track-a"));
         assert_eq!(controls.played(), Duration::from_millis(500));
@@ -3141,7 +3172,7 @@ mod tests {
         // Cross exact boundary at frame 48_000 + 24_000 frames into Track B:
         // active track flips to B, position resets relative to B's start, loudness gain updates, notify fires once!
         controls.set_loudness_norm(true, -16.0);
-        render.frames.store(72_000, Ordering::Release);
+        render.in_flight.submitted.store(72_000, Ordering::Release);
         render.report_progress(&controls, &mut underruns, 48_000);
         assert_eq!(controls.active_track_id().as_deref(), Some("track-b"));
         assert_eq!(controls.active_duration(), Some(Duration::from_secs(20)));
@@ -3202,7 +3233,10 @@ mod tests {
         assert!((lock(&controls.measured).unwrap().integrated_lufs - (-10.0)).abs() < 0.01);
 
         // Once PipeWire crosses frame 48_000, Track B's staged measurement takes effect!
-        controls.submitted.store(48_000, Ordering::Release);
+        controls
+            .in_flight
+            .submitted
+            .store(48_000, Ordering::Release);
         assert_eq!(controls.transition_seq(), 1);
         assert_eq!(controls.active_track_id().as_deref(), Some("track-b"));
         let (_, gain_b) = controls.effective_loudness();
