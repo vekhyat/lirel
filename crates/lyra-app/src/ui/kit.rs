@@ -1372,6 +1372,18 @@ pub fn dark_empty_state(icon_: Option<&'static Icon>, title: &str, body: &str) -
         .child(label(body, theme::BODY, Color::WHITE.alpha(0.55)))
 }
 
+/// What went wrong, in words that help. An answer from Apple means that the connection works.
+fn failure_detail(msg: &str) -> String {
+    let clean = msg.trim().trim_end_matches('.');
+    match clean.strip_prefix("network: ") {
+        Some(status) if status.starts_with("HTTP ") => {
+            format!("Apple Music has a problem ({status}). Try again later.")
+        }
+        Some(_) => "Apple Music can't be reached. Check your connection and try again.".into(),
+        None => format!("{clean}."),
+    }
+}
+
 pub fn failed_state(
     key: &str,
     icon_: &'static Icon,
@@ -1380,12 +1392,7 @@ pub fn failed_state(
     with_retry: bool,
     t: Theme,
 ) -> El {
-    let clean = msg.trim().trim_end_matches('.');
-    let detail = if clean.starts_with("network: ") {
-        "Apple Music can't be reached. Check your connection and try again.".to_owned()
-    } else {
-        format!("{clean}.")
-    };
+    let detail = failure_detail(msg);
     empty_state(key, icon_, title, &detail, t).child_opt(with_retry.then(|| {
         secondary_btn(&format!("{key}-retry"), None, "Try Again", t)
             .on_press(|s: &mut Lyra| s.retry_load())
@@ -1524,6 +1531,16 @@ pub fn emit_indexed_key(prefix: &str, id: &str, index: usize, emit: &mut dyn FnM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_lost_connection_is_blamed_on_the_connection() {
+        assert!(failure_detail("network: timed out").contains("Check your connection"));
+        assert_eq!(
+            failure_detail("network: HTTP 503"),
+            "Apple Music has a problem (HTTP 503). Try again later."
+        );
+        assert_eq!(failure_detail("not signed in"), "not signed in.");
+    }
 
     #[test]
     fn format_stream_quality_handles_lossless_aac_and_atmos() {
