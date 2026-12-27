@@ -162,7 +162,7 @@ impl Lyra {
         if let Some(native) = &self.be.native {
             native.set_offline_mode(offline);
         }
-        self.configure_history();
+        self.hold_history();
         if !offline {
             self.art.clear_missing();
             self.show_info_toast("Offline Mode off — network access resumed");
@@ -898,7 +898,7 @@ mod tests {
         assert!(matches!(app.results, Load::Failed(_)));
         app.search_now(true);
 
-        // AutoPlay and Apple play-history reporting must be suppressed offline.
+        // AutoPlay must be suppressed offline.
         app.play_tracks(
             vec![Track {
                 id: "100".into(),

@@ -202,6 +202,7 @@ See [Offline playback](OFFLINE_PLAYBACK.md) for details.
 | Play or pause · Mute | `Space` · `M` |
 | Full-screen Now Playing · Lyrics | `F` · `L` |
 | Search · Open the current album | `/` or `Ctrl+F` · `Ctrl+L` |
+| Refresh, for example after a change on your phone | `Ctrl+R` |
 | Seek 10 seconds · Skip tracks | `←` / `→` · `Ctrl+←` / `Ctrl+→` |
 | Change volume · Navigate pages | `↑` / `↓` · Mouse Back / Forward |
 

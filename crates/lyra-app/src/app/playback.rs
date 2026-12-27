@@ -42,15 +42,22 @@ impl Lyra {
     }
 
     pub(super) fn configure_history(&mut self) {
+        // First, so that Offline Mode sends nothing that waits from before.
+        self.hold_history();
         #[cfg(feature = "real")]
         if let Some(history) = &mut self.history {
             if !self.lastfm.is_active() {
                 self.play_tracker = Default::default();
             }
-            history.configure(
-                !self.offline_mode && self.listening_history,
-                &self.settings.creds,
-            );
+            history.configure(self.listening_history, &self.settings.creds);
+        }
+    }
+
+    /// In Offline Mode, plays wait for Apple Music like they do without a connection.
+    pub(super) fn hold_history(&self) {
+        #[cfg(feature = "real")]
+        if let Some(history) = &self.history {
+            history.hold(self.offline_mode);
         }
     }
 
@@ -84,9 +91,7 @@ impl Lyra {
     pub(super) fn finish_history(&mut self, reason: EndReason) {
         let event = self.play_tracker.finish(reason);
         #[cfg(feature = "real")]
-        if !self.offline_mode
-            && let Some(history) = &mut self.history
-        {
+        if let Some(history) = &mut self.history {
             history.finish(event);
         }
         #[cfg(not(feature = "real"))]
@@ -94,7 +99,7 @@ impl Lyra {
     }
 
     pub(super) fn wants_history_sink(&self) -> bool {
-        !self.offline_mode && self.listening_history && self.settings.creds.signed_in()
+        self.listening_history && self.settings.creds.signed_in()
     }
 
     pub(super) fn tick_play_sinks(&mut self, st: &PlayerStatus) -> bool {

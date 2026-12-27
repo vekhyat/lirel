@@ -411,6 +411,10 @@ impl AppleMusic {
         lock(&self.inner.cache).clear();
     }
 
+    pub fn clear_cache(&self) {
+        lock(&self.inner.cache).clear();
+    }
+
     pub fn credentials(&self) -> Credentials {
         lock(&self.inner.creds).creds.clone()
     }
@@ -1262,7 +1266,7 @@ impl AppleMusic {
             Ok(mut items) => {
                 map::dedupe_items(&mut items);
                 Ok((!items.is_empty()).then(|| Shelf {
-                    id: "recently-played".into(),
+                    id: map::RECENTLY_PLAYED.into(),
                     title: "Recently Played".into(),
                     items,
                 }))
@@ -2450,10 +2454,9 @@ fn merge_home_shelves_with_top_picks(
 ) {
     shelves.retain(|sh| !sh.title.trim().eq_ignore_ascii_case("heavy rotation"));
     let Some(recent_shelf) = recent else { return };
-    if let Some(existing) = shelves
-        .iter_mut()
-        .find(|sh| sh.title.trim().eq_ignore_ascii_case("recently played"))
-    {
+    if let Some(existing) = shelves.iter_mut().find(|sh| {
+        sh.id == map::RECENTLY_PLAYED || sh.title.trim().eq_ignore_ascii_case("recently played")
+    }) {
         existing.items = recent_shelf.items;
         return;
     }
@@ -3147,6 +3150,29 @@ mod tests {
         assert!(!https_no_userinfo("http://example.test/art.jpg"));
         assert!(!https_no_userinfo("https://user@example.test/art.jpg"));
         assert!(https_no_userinfo("https://example.test/art.jpg"));
+    }
+
+    #[test]
+    fn home_shows_recently_played_once_in_every_language() {
+        let mut shelves = map::map_recommendation_list(&[serde_json::json!({
+            "id": "6-27s5hU6azhJY",
+            "type": "personal-recommendation",
+            "attributes": {
+                "kind": "recently-played",
+                "title": {"stringForDisplay": "Zuletzt gespielt"}
+            },
+            "relationships": {"contents": {"data": [
+                {"id": "1", "type": "albums", "attributes": {"name": "Old"}}
+            ]}}
+        })]);
+        let recent = Shelf {
+            id: map::RECENTLY_PLAYED.into(),
+            title: "Recently Played".into(),
+            items: Vec::new(),
+        };
+        merge_home_shelves(&mut shelves, Some(recent));
+        assert_eq!(shelves.len(), 1);
+        assert_eq!(shelves[0].title, "Zuletzt gespielt");
     }
 
     #[test]
