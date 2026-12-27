@@ -151,10 +151,10 @@ remove_legacy_data_assets() {
     fi
 }
 
-# Lyra's launchers are links into its own folder. Anything else under these names belongs to
-# someone else.
+# Lyra's launchers are links into the lib/lyra beside them. Anything else under these names
+# belongs to someone else, or to a Lyra in another prefix.
 is_lyra_launcher() {
-    [ -L "$1" ] && [[ "$(readlink -- "$1")" == */lib/lyra/* ]]
+    [ -L "$1" ] && [[ "$(readlink -- "$1")" == ../lib/lyra/* ]]
 }
 
 do_uninstall() {

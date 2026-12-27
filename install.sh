@@ -92,10 +92,10 @@ if [[ "$PREFIX" == "$HOME/.local" && ${XDG_DATA_HOME:-} == /* ]]; then
     DATA_DIR="$XDG_DATA_HOME"
 fi
 
-# Lyra's launchers are links into its own folder. Anything else under these names belongs to
-# someone else.
+# Lyra's launchers are links into the lib/lyra beside them. Anything else under these names
+# belongs to someone else, or to a Lyra in another prefix.
 is_lyra_launcher() {
-    [ -L "$1" ] && [[ "$(readlink -- "$1")" == */lib/lyra/* ]]
+    [ -L "$1" ] && [[ "$(readlink -- "$1")" == ../lib/lyra/* ]]
 }
 
 if [ "$UNINSTALL" -eq 1 ]; then

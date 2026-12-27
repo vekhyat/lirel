@@ -652,6 +652,21 @@ fn search(s: &Lyra, w: f32, sidebar_docked: bool, t: Theme) -> El {
             }
             return c.child(empty);
         }
+        if matches!(s.library_search_gap(), Some(Load::Failed(_))) {
+            let missing = "Part of your library couldn't be loaded, so matches may be missing.";
+            c = c.child(
+                row()
+                    .key("library-search-partial")
+                    .w_full()
+                    .gap(12.0)
+                    .items_center()
+                    .child(kit::label(missing, theme::BODY, t.text2))
+                    .child(
+                        kit::secondary_btn("library-search-partial-retry", None, "Try Again", t)
+                            .on_press(|s: &mut Lyra| s.retry_load()),
+                    ),
+            );
+        }
         return search_results_body(c, s, &lib.results, &lib.smart_playlists, &[], w, t);
     }
 
@@ -2820,6 +2835,15 @@ mod tests {
         rt.click("library-search-failed-retry");
         rt.frame(0.1);
         assert!(rt.state.lib_songs.ready().is_some(), "the songs load again");
+        assert!(rt.state.library_search_gap().is_none());
+
+        // Also above what the rest of the library matched.
+        rt.state.lib_albums = Load::Ready(vec![lyra_core::mock::album(0)]);
+        rt.state.lib_songs = Load::Failed("network: unreachable".into());
+        rt.state.query = TextEdit::new("midnight");
+        rt.frame(0.2);
+        rt.click("library-search-partial-retry");
+        rt.frame(0.3);
         assert!(rt.state.library_search_gap().is_none());
     }
 
