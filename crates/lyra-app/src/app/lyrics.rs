@@ -407,6 +407,7 @@ impl Lyra {
                 self.fs_lyric_h,
                 n,
                 self.lyrics_type(),
+                self.fullscreen_lyrics_layout(),
             )
         });
         self.scroll_lyrics(tx, ly::FS_SCROLL, y);

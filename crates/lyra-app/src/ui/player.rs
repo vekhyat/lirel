@@ -10,7 +10,7 @@ use rune::{
     el, memo, row, text,
 };
 
-use crate::app::{LibTab, Lyra, Page, Panel, PlaybarStyle};
+use crate::app::{FullscreenLayout, LibTab, Lyra, Page, Panel, PlaybarStyle};
 use crate::icons;
 use crate::queue::Repeat;
 use crate::theme::{self, Theme};
@@ -2264,7 +2264,9 @@ pub fn fullscreen(
     };
     let panel = s.fs_panel != Panel::None;
 
-    if panel && fs_halves(w, h) {
+    let classic = s.fullscreen_layout == FullscreenLayout::Classic;
+
+    if !classic && panel && fs_halves(w, h) {
         let half = w * 0.5;
         let clear = (half * FS_COVER_CLEAR).floor();
         let from = w * 0.53;
@@ -2289,7 +2291,7 @@ pub fn fullscreen(
     }
 
     let root = root.child(backdrop());
-    if panel || w < FS_COLUMN_W {
+    if w < FS_COLUMN_W || (!classic && panel) {
         let pad = (w * 0.05).clamp(16.0, 36.0);
         let content_w = (w - pad * 2.0).max(240.0);
         let compact_h = h < 700.0;
@@ -2331,8 +2333,23 @@ pub fn fullscreen(
         return root.child(stack).child(top);
     }
 
-    let art_side = (h - 365.0).clamp(140.0, w * 0.5);
-    let column_w = art_side.max(320.0);
+    // Classic restores the separate square cover and bounded lyrics/queue column.
+    // Both layouts use the same artwork, transport and panel components.
+    let (pad, gap, column_w, art_side, right) = if classic {
+        let pad = ((w - 640.0) * 0.12).clamp(18.0, 72.0);
+        let gap = ((w - 640.0) * 0.14).clamp(24.0, 84.0);
+        let columns = w - 2.0 * pad - gap;
+        let left_w = (columns * 0.44).clamp(260.0, 440.0);
+        let right = panel.then(|| {
+            let right_w = (columns - left_w).min(620.0);
+            let panel_h = (h - TOP - 44.0).max(240.0);
+            fs_panel_view(s, right_w, panel_h, reduced, t)
+        });
+        (pad, gap, left_w, (h - 365.0).clamp(140.0, left_w), right)
+    } else {
+        let art_side = (h - 365.0).clamp(140.0, w * 0.5);
+        (0.0, 0.0, art_side.max(320.0), art_side, None)
+    };
     let column = col()
         .key("fs-left")
         .w(column_w)
@@ -2345,8 +2362,11 @@ pub fn fullscreen(
         .child(fs_volume(s, 180.0));
     let stage = row()
         .pin(Some(0.0), Some(TOP), Some(0.0), Some(0.0))
+        .px(pad)
+        .gap(gap)
         .center()
-        .child(column);
+        .child(column)
+        .child_opt(right);
     root.child(stage).child(top)
 }
 
@@ -2710,6 +2730,31 @@ mod tests {
                         "{at}: centred on the cover"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn classic_now_playing_restores_square_art_and_separate_controls() {
+        for panel in [Panel::None, Panel::Lyrics, Panel::Queue] {
+            let mut s = fullscreen_player();
+            s.fullscreen_layout = FullscreenLayout::Classic;
+            s.fs_panel = panel;
+            let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::default());
+            for _ in 0..90 {
+                rt.frame(1.0 / 60.0);
+            }
+            let art = rt.presented("fs-art").unwrap().0;
+            let controls = rt.presented("play-pause").unwrap().0;
+            assert!((art[2] - art[3]).abs() < 1.0, "{panel:?}: {art:?}");
+            assert!(art[2] <= 440.5);
+            assert!(controls[1] >= art[1] + art[3]);
+            assert!(controls[1] + controls[3] <= 900.0);
+            if panel != Panel::None {
+                let view = rt.presented(&format!("fs-panel-{panel:?}")).unwrap().0;
+                assert!(view[0] >= art[0] + art[2]);
+                assert!(view[2] <= 620.5);
+                assert!(view[1] + view[3] <= 900.0);
             }
         }
     }
