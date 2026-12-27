@@ -7,6 +7,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-12-28
+
 ### Added
 - Settings → Appearance lets you choose Immersive or Classic for full-screen Now Playing. Classic brings back the separate square album cover, controls below it, and the original lyrics layout, while keeping the latest lyrics timing and playback improvements.
 
