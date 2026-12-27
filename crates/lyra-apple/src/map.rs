@@ -781,7 +781,13 @@ pub(crate) fn recommendation_title(rec: &Value) -> Option<String> {
         .or_else(|| display_str(&rec["attributes"]["reason"]))
 }
 
+/// The id of the shelf of recent plays, whose title Apple translates.
+pub(crate) const RECENTLY_PLAYED: &str = "recently-played";
+
 fn recommendation_id(rec: &Value, index: usize) -> String {
+    if rec["attributes"]["kind"] == RECENTLY_PLAYED {
+        return RECENTLY_PLAYED.into();
+    }
     rec.get("id")
         .and_then(json_str)
         .unwrap_or_else(|| format!("rec-{index}"))

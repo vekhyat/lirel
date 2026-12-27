@@ -46,6 +46,12 @@ pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus("search-input", true);
         return true;
     }
+    if e.is_command('r') {
+        if !tx.key_repeat() {
+            s.refresh();
+        }
+        return true;
+    }
     if e.is_command('l') {
         s.go_to_current(tx);
         return true;

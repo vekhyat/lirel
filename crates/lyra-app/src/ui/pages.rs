@@ -1227,7 +1227,7 @@ fn top_results(s: &Lyra, top: &[Item], songs: &[Track], w: f32, t: Theme) -> El 
             Item::Artist(ar) => s
                 .lib_artists
                 .ready()
-                .is_some_and(|list| list.iter().any(|entry| entry.id == ar.id)),
+                .is_some_and(|list| list.iter().any(|entry| entry.is_catalog(&ar.id))),
             Item::Station(_) => false,
         };
         let kind_meta = if in_lib {
