@@ -11,7 +11,7 @@ use rune::{Color, El, LoopSpec, col, el, row};
 
 use crate::app::Lyra;
 use crate::automix::Mix;
-use crate::theme::{self, Theme};
+use crate::theme::Theme;
 use crate::ui::kit::{self, ChildOpt, pin_fill};
 
 /// Width of the soft edge, as a fraction of the cover.
@@ -128,32 +128,6 @@ fn make_way(s: &Lyra, mix: &Mix, e: El) -> El {
         line(fade, 0.0)
     };
     mix.fade(e.inert(), at_start, at_end, s.clock)
-}
-
-/// "Mixing" on the MiniPlayer's bare cover, which shows no text of its own.
-pub fn cover_notice(s: &Lyra) -> Option<El> {
-    let mix = s.mix.as_ref().filter(|m| m.automix)?;
-    Some(
-        el().key("mix-caption")
-            .pin(Some(0.0), None, Some(0.0), Some(0.0))
-            .h(64.0)
-            .inert()
-            .linear_gradient(
-                0.0,
-                [
-                    (0.0, Color::BLACK.alpha(0.50)),
-                    (1.0, Color::BLACK.alpha(0.0)),
-                ],
-            )
-            .child(
-                notice(s, mix, theme::SMALL_STRONG, Color::WHITE.alpha(0.92)).pin(
-                    Some(14.0),
-                    None,
-                    Some(14.0),
-                    Some(12.0),
-                ),
-            ),
-    )
 }
 
 /// Fades in as the overlap starts and out as it ends.

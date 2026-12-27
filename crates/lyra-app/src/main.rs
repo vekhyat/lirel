@@ -84,7 +84,7 @@ fn main() {
         (1440.0, 900.0)
     };
     let min_size = if launch_mini {
-        ui::mini::MIN_SIZE
+        saved.miniplayer_style.min_size()
     } else {
         (560.0, 520.0)
     };
