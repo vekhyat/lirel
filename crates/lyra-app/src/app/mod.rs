@@ -241,6 +241,8 @@ pub struct Lyra {
     startup: startup::Snapshots,
     pub downloads: downloads::State,
     pub media_cache_gib: u32,
+    pub animated_artwork_px: u32,
+    pub films: crate::motion::Films,
     pub offline_mode: bool,
     pub clock: f64,
     /// When `clock` was last set.
@@ -664,6 +666,8 @@ impl Lyra {
             dirty: false,
             downloads: downloads::State::default(),
             media_cache_gib: saved.media_cache_gib,
+            animated_artwork_px: saved.animated_artwork_px,
+            films: Default::default(),
             offline_mode: saved.offline_mode,
             clock: 0.0,
             clock_at: std::time::Instant::now(),
@@ -1322,6 +1326,7 @@ impl Lyra {
     /// A panicked worker never returns, so the apply callback cannot run. Mark every
     /// slot it might have left `Loading` as `Failed` so the page can be retried.
     fn fail_inflight(&mut self, msg: &str) {
+        self.films.reset();
         fail_slot(&mut self.home, msg);
         fail_slot(&mut self.browse, msg);
         fail_slot(&mut self.genres, msg);

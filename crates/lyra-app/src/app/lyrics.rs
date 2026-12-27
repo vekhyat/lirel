@@ -8,6 +8,7 @@ use rune::Tx;
 use super::{Load, Lyra, Panel};
 use crate::theme::LyricsType;
 use crate::ui::lyrics::shown;
+use crate::ui::mini::MiniStyle;
 
 /// How long a backing vocal takes to light up, and to go out after its last word.
 const BACKING_FADE_MS: f64 = 250.0;
@@ -350,6 +351,15 @@ impl Lyra {
         self.follow_lyrics(tx);
     }
 
+    /// Whether the lyrics on screen are the large ones (`ui::lyrics::big`), not the drawer's.
+    fn large_lyrics(&self) -> bool {
+        if self.mini.active {
+            self.mini.style == MiniStyle::Square
+        } else {
+            self.fullscreen
+        }
+    }
+
     /// Follow the interpolated line anchor, including during untimed word gaps.
     /// A recent hand scroll leaves the request pending instead.
     pub fn follow_lyrics(&mut self, tx: &mut Tx) {
@@ -357,15 +367,12 @@ impl Lyra {
             self.lyric_scroll_pending = true;
             return;
         }
-        let done = if self.mini.active {
-            self.mini.panel != Panel::Lyrics || self.follow_drawer_lyrics(tx)
-        } else if self.fullscreen {
-            self.fs_panel != Panel::Lyrics || self.follow_fs_lyrics(tx)
-        } else if self.panel == Panel::Lyrics {
-            self.follow_drawer_lyrics(tx)
-        } else {
-            true
-        };
+        let done = !self.lyrics_on_screen()
+            || if self.large_lyrics() {
+                self.follow_fs_lyrics(tx)
+            } else {
+                self.follow_drawer_lyrics(tx)
+            };
         if done {
             self.lyric_scroll_pending = false;
         }

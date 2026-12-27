@@ -1215,6 +1215,10 @@ pub trait Catalog: Send + Sync {
         Ok(Vec::new())
     }
     fn lyrics(&self, track_id: &str) -> Result<Lyrics>;
+    /// The HLS list of the moving cover of the album a catalog song is on.
+    fn motion_cover(&self, _song_id: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
     fn library_playlists(&self) -> Result<Vec<Playlist>>;
     fn library_albums(&self) -> Result<Vec<Album>>;
     fn library_songs(&self, offset: usize) -> Result<Vec<Track>>;

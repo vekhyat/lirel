@@ -1,35 +1,41 @@
-//! Apple Music MiniPlayer: a compact square-artwork window (340×340) plus a compact strip
-//! mode (340×84). Artwork fills the window; controls appear on hover over a Liquid Glass scrim
-//! with play/pause, prev/next, scrubber, volume, always-on-top pin, and lyrics/up-next drawer.
-
-use std::f32::consts::PI;
+//! Apple Music MiniPlayer: a small window (360×375) whose cover fades into the light behind its
+//! controls, or (360×690) lyrics or the queue on that light; plus a compact strip mode (340×84).
 
 use rune::{Color, El, Transition, col, el, row};
 use serde::{Deserialize, Serialize};
 
 use crate::app::{Lyra, Panel};
 use crate::icons;
+use crate::queue::Repeat;
 use crate::theme::{self, Theme};
-use crate::ui::automix;
-use crate::ui::kit::{
-    self, ChildOpt, Tint, button_box, flex_col, glass, ic, icon_btn, pin_fill, toggle_btn,
-};
+use crate::ui::kit::{self, ChildOpt, Tint, button_box, flex_col, glass, ic, icon_btn, pin_fill};
+use crate::ui::menu::{self, MenuTarget};
 use crate::ui::player::{
-    clock_label, clock_sample, drawer_body, play_pause_btn, scrub_drag, scrubber_track,
-    volume_slider,
+    backdrop_over, bar_favorite_btn_sized, clock_label, clock_sample, drawer_body, play_pause_btn,
+    playing_next_list, repeat_meta, scrub_drag, scrubber_track, transport_toggle, volume_slider,
 };
+use crate::ui::{automix, lyrics, lyrics_options};
 
-pub const SQUARE_SIZE: (f32, f32) = (340.0, 340.0);
-pub const SQUARE_DRAWER_SIZE: (f32, f32) = (340.0, 580.0);
+pub const SQUARE_SIZE: (f32, f32) = (360.0, 375.0);
+pub const SQUARE_DRAWER_SIZE: (f32, f32) = (360.0, 690.0);
 pub const STRIP_SIZE: (f32, f32) = (340.0, 84.0);
 pub const STRIP_DRAWER_SIZE: (f32, f32) = (340.0, 324.0);
-pub const MIN_SIZE: (f32, f32) = (280.0, 84.0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MiniStyle {
     #[default]
     Square,
     Strip,
+}
+
+impl MiniStyle {
+    /// The smallest window that its controls fit in.
+    pub fn min_size(self) -> (f32, f32) {
+        match self {
+            Self::Square => (280.0, 280.0),
+            Self::Strip => (280.0, 84.0),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -60,6 +66,7 @@ pub fn view(s: &Lyra, w: f32, h: f32, t: Theme) -> El {
     }
 }
 
+/// The strip, with the lyrics or the queue in a drawer under it.
 fn with_docked_drawer(key: &str, stage: El, s: &Lyra, w: f32, docked: bool, t: Theme) -> El {
     col()
         .key(key)
@@ -99,160 +106,200 @@ fn mini_glyph_btn(
     if on { b.fill(t.glass.sel) } else { b }
 }
 
-// ── Square artwork mode (340×340, or 340×580 with drawer) ────────────────────
+// ── Square artwork mode (360×375, or 360×690 with lyrics or the queue) ───────
 
-fn square_view(s: &Lyra, w: f32, h: f32, drawer_open: bool, t: Theme) -> El {
-    let docked = drawer_open && h >= w + 110.0;
-    let art_h = if docked {
-        w.min((h - 140.0).max(180.0))
+/// The margin around the controls, and their height with it.
+const PAD: f32 = 14.0;
+const CONTROLS_H: f32 = 140.0;
+/// The controls stay this narrow in a window that a tiling desktop made wide.
+const CONTROLS_MAX_W: f32 = 480.0;
+/// How far above the controls the cover starts to fade.
+const COVER_FADE: f32 = 90.0;
+const TOP_BAR_H: f32 = 46.0;
+
+fn square_view(s: &Lyra, w: f32, h: f32, open: bool, t: Theme) -> El {
+    let d = kit::over_art(s, t);
+    let from = if open {
+        0.0
     } else {
-        h
+        (h - CONTROLS_H - COVER_FADE).max(0.0)
     };
-    let rest_op = if s.mini.controls_pinned { 1.0 } else { 0.0 };
-    let overlay = pin_fill(el().key("mini-overlay"))
-        .group_opacity(rest_op, 1.0)
-        .motion(theme::SNAP)
-        .child(
-            el().key("mini-top-scrim")
-                .pin(Some(0.0), Some(0.0), Some(0.0), None)
-                .h(80.0)
-                .linear_gradient(
-                    PI,
-                    [
-                        (0.0, Color::BLACK.alpha(0.58)),
-                        (0.55, Color::BLACK.alpha(0.24)),
-                        (1.0, Color::TRANSPARENT),
-                    ],
-                )
-                .a11y_hidden(),
-        )
-        .child(
-            el().key("mini-bottom-scrim")
-                .pin(Some(0.0), None, Some(0.0), Some(0.0))
-                .h(192.0)
-                .linear_gradient(
-                    0.0,
-                    [(0.0, Color::BLACK.alpha(0.60)), (1.0, Color::TRANSPARENT)],
-                )
-                .a11y_hidden(),
-        )
-        .child(square_top_bar(s, t))
-        .child(square_control_card(s, t));
-
-    let stage = el()
-        .key("mini-square-stage")
+    let fade = if open { 0.0 } else { COVER_FADE + 30.0 };
+    let backdrop = backdrop_over(s, (w, h), [0.0, from], [0.0, fade], t.reduced_motion);
+    let bar_rest = if open || s.mini.controls_pinned {
+        1.0
+    } else {
+        0.0
+    };
+    el().key("mini-square")
         .w_full()
-        .h(art_h)
+        .h_full()
         .clip_rounded(0.0)
         .hover_group()
-        .child(full_bleed_artwork(s, w, art_h, t))
-        .child_opt(automix::cover_notice(s).map(|notice| {
-            // The control card says it while it is up.
-            pin_fill(el().key("mini-mix"))
-                .inert()
-                .group_opacity(1.0 - rest_op, 0.0)
-                .motion(theme::SNAP)
-                .child(notice)
-        }))
+        .child_opt((!open).then(|| full_bleed_artwork(s, w, h, t)))
+        .child(backdrop)
         .child(pin_fill(el().key("mini-drag")).window_drag())
+        .child_opt(open.then(|| square_panel(s, w, h - TOP_BAR_H - CONTROLS_H, d)))
+        .child(square_controls(s, w, d))
         .child(
-            progress_bar(
-                s,
-                "mini-edge-progress",
-                "mini-edge-fill",
-                0.0,
-                Color::BLACK.alpha(0.32),
-                t,
-            )
-            .pin(Some(0.0), None, Some(0.0), Some(0.0))
-            .group_opacity(if rest_op > 0.5 { 0.0 } else { 1.0 }, 0.0)
-            .motion(theme::SNAP),
+            square_top_bar(s, d)
+                .group_opacity(bar_rest, 1.0)
+                .motion(theme::SNAP),
         )
-        .child(overlay)
-        .child_opt((drawer_open && !docked).then(|| {
-            glass(
-                el().key("mini-drawer-sheet")
-                    .pin(Some(8.0), Some(46.0), Some(8.0), Some(8.0))
-                    .clip_rounded(14.0)
-                    .child(mini_drawer_inner(s, w - 16.0, t)),
-                14.0,
-                Tint::Panel,
-                t,
-            )
-            .transition(Transition::offset(0.0, 14.0).combined(Transition::opacity()))
-            .motion(theme::GLIDE)
-        }));
-    with_docked_drawer("mini-square", stage, s, w, docked, t)
 }
 
+/// The lyrics or the queue, between the top bar and the controls.
+fn square_panel(s: &Lyra, w: f32, h: f32, t: Theme) -> El {
+    let h = h.max(0.0);
+    let (x, body) = if s.mini.panel == Panel::Lyrics {
+        (18.0, lyrics::big(s, w - 36.0, h, t.reduced_motion))
+    } else {
+        let list = playing_next_list(s, (w - 24.0).max(160.0), t, true);
+        let scroll = kit::scroll_col("drawer-scroll", 24.0).h_full();
+        (0.0, scroll.child(list))
+    };
+    el().key(format!("mini-panel-{:?}", s.mini.panel))
+        .absolute(x, TOP_BAR_H)
+        .size(w - 2.0 * x, h)
+        .transition(Transition::opacity())
+        .motion(theme::GLIDE)
+        .child(body)
+}
+
+/// What the player shows on the left, and how its window behaves on the right.
 fn square_top_bar(s: &Lyra, t: Theme) -> El {
-    let exit_btn = glass(
-        mini_glyph_btn(
-            "mini-exit",
-            30.0,
-            30.0,
-            0.0,
-            &icons::EXPAND,
-            13.5,
-            false,
-            t.text,
-            "Return to main window",
-            t,
-        )
-        .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.set_miniplayer(false, tx)),
-        15.0,
-        Tint::Button,
-        t,
-    );
-    let right = glass(
-        row()
-            .key("mini-top-actions")
-            .h(30.0)
-            .clip_rounded(15.0)
-            .center_y()
-            .child(
-                mini_glyph_btn(
-                    "mini-mode-strip",
-                    32.0,
-                    30.0,
-                    0.0,
-                    &icons::MINI_STRIP,
-                    14.0,
-                    false,
-                    t.text,
-                    "Switch to compact strip",
-                    t,
-                )
-                .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.set_mini_style(MiniStyle::Strip, tx)),
+    let btn = |key: &str, i: &'static rune::Icon, sz: f32, on: bool, title: &str| {
+        mini_glyph_btn(key, 28.0, 28.0, 14.0, i, sz, on, t.text, title, t)
+    };
+    let panel_btn = |key: &str, i: &'static rune::Icon, target: Panel, title: &str| {
+        btn(key, i, 14.5, s.mini.panel == target, title)
+            .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| s.toggle_mini_panel(target, tx))
+    };
+    let pill = |key: &str| row().key(key).h(30.0).px(1.0).center_y();
+    let left = pill("mini-utility")
+        .pl(6.0)
+        .child(volume_slider(s, 44.0, t.text, t.track, t.text, true))
+        .child(el().w(4.0))
+        .child(panel_btn(
+            "mini-lyrics",
+            &icons::LYRICS,
+            Panel::Lyrics,
+            "Lyrics",
+        ))
+        .child(panel_btn(
+            "mini-queue",
+            &icons::QUEUE,
+            Panel::Queue,
+            "Playing next",
+        ))
+        .child_opt((s.mini.panel == Panel::Lyrics).then(|| {
+            lyrics_options::button("mini-lyrics-options", s, t.text, t.accent_text, t)
+                .size(28.0, 28.0)
+        }));
+    let right = pill("mini-top-actions")
+        .child(
+            btn(
+                "mini-mode-strip",
+                &icons::MINI_STRIP,
+                14.0,
+                false,
+                "Switch to compact strip",
             )
-            .child(kit::v_sep(14.0, t.sep, t))
-            .child(
-                mini_glyph_btn(
-                    "mini-pin",
-                    32.0,
-                    30.0,
-                    0.0,
-                    &icons::PIN,
-                    13.5,
-                    s.mini.on_top,
-                    t.text,
-                    "Keep on top",
-                    t,
-                )
+            .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.set_mini_style(MiniStyle::Strip, tx)),
+        )
+        .child(
+            btn("mini-pin", &icons::PIN, 13.5, s.mini.on_top, "Keep on top")
                 .on_press(|s: &mut Lyra| s.toggle_mini_on_top()),
-            ),
-        15.0,
-        Tint::Button,
-        t,
-    );
+        )
+        .child(
+            btn(
+                "mini-exit",
+                &icons::EXPAND,
+                13.0,
+                false,
+                "Return to main window",
+            )
+            .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.set_miniplayer(false, tx)),
+        );
     row()
         .key("mini-top-bar")
-        .pin(Some(10.0), Some(10.0), Some(10.0), None)
+        .pin(Some(8.0), Some(8.0), Some(8.0), None)
         .h(30.0)
         .center_y()
-        .child(exit_btn)
+        .child(glass(left, 15.0, Tint::Button, t))
         .child(el().grow(1.0).h_full().window_drag())
-        .child(right)
+        .child(glass(right, 15.0, Tint::Button, t))
+}
+
+/// The song, how far it has got and the transport, along the bottom of the window.
+fn square_controls(s: &Lyra, w: f32, t: Theme) -> El {
+    let x = ((w - CONTROLS_MAX_W) * 0.5).max(PAD);
+    let song = row()
+        .key("mini-song")
+        .w_full()
+        .h(38.0)
+        .gap(4.0)
+        .center_y()
+        .child(track_meta_block(s, t).w(0.0).grow(1.0))
+        .child_opt(
+            s.now
+                .as_ref()
+                .filter(|tr| s.can_favorite(tr))
+                .map(|tr| bar_favorite_btn_sized(s, tr, 28.0, 15.0, t)),
+        )
+        .child_opt(s.now.is_some().then(|| {
+            menu::more_button(
+                "mini-more".into(),
+                "Player options",
+                28.0,
+                MenuTarget::Player,
+                t.text2,
+                t,
+            )
+        }));
+    col()
+        .key("mini-controls")
+        .pin(Some(x), None, Some(x), Some(PAD))
+        .gap(10.0)
+        .child(song)
+        .child(mini_scrubber(s, t))
+        .child(square_transport(s, t))
+}
+
+fn square_transport(s: &Lyra, t: Theme) -> El {
+    let in_station = s.queue.station().is_some();
+    let (repeat, repeat_label) = repeat_meta(s.repeat());
+    let mode = |button: El| {
+        button
+            .disabled(in_station)
+            .opacity(if in_station { 0.4 } else { 1.0 })
+    };
+    row()
+        .w_full()
+        .h(40.0)
+        .center_y()
+        .justify_between()
+        .child(
+            mode(transport_toggle(
+                "mini-shuffle",
+                &icons::SHUFFLE,
+                s.queue.shuffle(),
+                "Shuffle",
+                t,
+            ))
+            .on_press(|s: &mut Lyra| s.toggle_shuffle()),
+        )
+        .child(mini_transport(s, false, t))
+        .child(
+            mode(transport_toggle(
+                "mini-repeat",
+                repeat,
+                s.repeat() != Repeat::Off,
+                repeat_label,
+                t,
+            ))
+            .on_press(|s: &mut Lyra| s.cycle_repeat()),
+        )
 }
 
 fn mini_transport(s: &Lyra, compact: bool, t: Theme) -> El {
@@ -261,7 +308,7 @@ fn mini_transport(s: &Lyra, compact: bool, t: Theme) -> El {
     let (gap, nav_sz, nav_box, pw, ph, pr, pg) = if compact {
         (4.0, 14.0, 24.0, 28.0, 26.0, 7.0, 18.0)
     } else {
-        (18.0, 17.0, 32.0, 38.0, 34.0, 10.0, 22.0)
+        (20.0, 21.0, 38.0, 42.0, 38.0, 10.0, 26.0)
     };
     let play_btn = play_pause_btn(
         "mini-play-pause",
@@ -274,7 +321,7 @@ fn mini_transport(s: &Lyra, compact: bool, t: Theme) -> El {
         t.glass.hover,
         t.press,
     );
-    let r = row()
+    row()
         .key("mini-transport")
         .gap(gap)
         .center_y()
@@ -291,58 +338,7 @@ fn mini_transport(s: &Lyra, compact: bool, t: Theme) -> El {
                 .size(nav_box, nav_box)
                 .radius(nav_box / 2.0)
                 .on_press(|s: &mut Lyra| s.next()),
-        );
-    if compact {
-        r
-    } else {
-        r.w_full().h(38.0).justify_center()
-    }
-}
-
-fn square_control_card(s: &Lyra, t: Theme) -> El {
-    let panel_btn = |key: &str, i: &'static rune::Icon, target: Panel, title: &str| {
-        toggle_btn(key, i, 14.5, s.mini.panel == target, title, t)
-            .size(26.0, 26.0)
-            .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| s.toggle_mini_panel(target, tx))
-    };
-    let utility = row()
-        .key("mini-utility")
-        .w_full()
-        .h(26.0)
-        .gap(4.0)
-        .center_y()
-        .child(volume_slider(s, 84.0, t.text2, t.track, t.text2, t.dark))
-        .child(el().grow(1.0))
-        .child(panel_btn(
-            "mini-lyrics",
-            &icons::LYRICS,
-            Panel::Lyrics,
-            "Lyrics",
-        ))
-        .child(panel_btn(
-            "mini-queue",
-            &icons::QUEUE,
-            Panel::Queue,
-            "Playing next",
-        ));
-    let body = col()
-        .key("mini-controls")
-        .w_full()
-        .padding(14.0)
-        .gap(8.0)
-        .child(track_meta_block(s, t))
-        .child(mini_transport(s, false, t))
-        .child(mini_scrubber(s, t))
-        .child(utility);
-    glass(
-        el().key("mini-card")
-            .pin(Some(10.0), None, Some(10.0), Some(10.0))
-            .clip_rounded(16.0)
-            .child(body),
-        16.0,
-        Tint::Bar,
-        t,
-    )
+        )
 }
 
 // ── Strip mode (540×76 / 340×84, or 340×324 with drawer) ─────────────────────
@@ -667,23 +663,6 @@ fn track_meta_block(s: &Lyra, t: Theme) -> El {
         ))
 }
 
-fn progress_bar(s: &Lyra, key: &str, fill_key: &str, radius: f32, track: Color, t: Theme) -> El {
-    let fill = el()
-        .key(fill_key)
-        .w_full()
-        .h_full()
-        .radius(radius)
-        .origin(0.0, 0.5)
-        .fill(t.accent)
-        .live_w_frac(s.progress.bar());
-    el().key(key)
-        .h(3.0)
-        .radius(radius)
-        .fill(track)
-        .a11y_hidden()
-        .child(fill)
-}
-
 fn mini_scrubber(s: &Lyra, t: Theme) -> El {
     let dur = s.progress.duration_ms();
     let el_live = s.progress.elapsed.get();
@@ -725,30 +704,31 @@ fn mini_scrubber(s: &Lyra, t: Theme) -> El {
 
 fn mini_drawer_inner(s: &Lyra, w: f32, t: Theme) -> El {
     let (title, body) = drawer_body(s, s.mini.panel, w, 16.0, t);
-    let head = row()
-        .key("mini-drawer-head")
-        .h(38.0)
-        .w_full()
-        .pl(14.0)
-        .pr(8.0)
-        .center_y()
-        .border_sides([0.0, 0.0, t.hair, 0.0], t.sep_subtle)
-        .child(kit::label(title, theme::BODY_STRONG, t.text).grow(1.0))
-        .child_opt((s.mini.panel == Panel::Lyrics).then(|| {
-            crate::ui::lyrics_options::button("mini-lyrics-options", s, t.text2, t.accent_text, t)
-        }))
-        .child(
-            icon_btn(
-                "mini-close-drawer",
-                &icons::CLOSE,
-                12.5,
-                t.text2,
-                "Close",
-                t,
-            )
-            .size(24.0, 24.0)
-            .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.toggle_mini_panel(Panel::None, tx)),
-        );
+    let head =
+        row()
+            .key("mini-drawer-head")
+            .h(38.0)
+            .w_full()
+            .pl(14.0)
+            .pr(8.0)
+            .center_y()
+            .border_sides([0.0, 0.0, t.hair, 0.0], t.sep_subtle)
+            .child(kit::label(title, theme::BODY_STRONG, t.text).grow(1.0))
+            .child_opt((s.mini.panel == Panel::Lyrics).then(|| {
+                lyrics_options::button("mini-lyrics-options", s, t.text2, t.accent_text, t)
+            }))
+            .child(
+                icon_btn(
+                    "mini-close-drawer",
+                    &icons::CLOSE,
+                    12.5,
+                    t.text2,
+                    "Close",
+                    t,
+                )
+                .size(24.0, 24.0)
+                .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.toggle_mini_panel(Panel::None, tx)),
+            );
     col().w_full().h_full().min_h(0.0).child(head).child(body)
 }
 
@@ -769,6 +749,68 @@ mod tests {
         assert_eq!(st.target_size(), STRIP_DRAWER_SIZE);
         st.panel = Panel::None;
         assert_eq!(st.target_size(), STRIP_SIZE);
+    }
+
+    #[test]
+    fn square_controls_fit_and_the_top_bar_shows_for_the_keyboard() {
+        use crate::app::{Lyra, Saved};
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        for (panel, (w, h)) in [
+            (Panel::None, SQUARE_SIZE),
+            (Panel::None, MiniStyle::Square.min_size()),
+            (Panel::None, (900.0, 700.0)),
+            (Panel::Lyrics, SQUARE_DRAWER_SIZE),
+            (Panel::Queue, SQUARE_DRAWER_SIZE),
+        ] {
+            let mut s = Lyra::new(Backend::mock(), Saved::default());
+            s.sync = true;
+            s.boot();
+            s.play_album("album-0", crate::queue::Start::Play);
+            s.mini.active = true;
+            s.mini.panel = panel;
+            let mut rt = Runtime::new(s, crate::ui::view, (w, h), Env::default());
+            let settle = |rt: &mut Runtime<Lyra>| {
+                for _ in 0..60 {
+                    rt.frame(1.0 / 60.0);
+                }
+            };
+            settle(&mut rt);
+            let bar = rt.presented("mini-top-bar").unwrap();
+            assert_eq!(bar.1 > 0.99, panel != Panel::None);
+            let rect = |rt: &Runtime<Lyra>, key: &str| rt.presented(key).expect(key).0;
+            let song = rect(&rt, "mini-song");
+            for key in [
+                "mini-play-pause",
+                "mini-progress",
+                "mini-shuffle",
+                "mini-repeat",
+            ] {
+                let [x, y, bw, bh] = rect(&rt, key);
+                assert!(
+                    x >= 0.0 && x + bw <= w && y > song[1] && y + bh <= h,
+                    "{key}"
+                );
+            }
+            assert!(
+                song[1] >= bar.0[1] + bar.0[3],
+                "the song is clear of the top bar"
+            );
+            if panel == Panel::Queue {
+                let [_, y, _, qh] = rect(&rt, "drawer-scroll");
+                assert!(qh > 300.0 && y + qh <= song[1], "the queue fills the panel");
+            }
+            let (left, right) = (rect(&rt, "mini-utility"), rect(&rt, "mini-top-actions"));
+            assert!(left[0] + left[2] <= right[0]);
+            // Focus from the keyboard shows a bar that is waiting for the pointer.
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Tab,
+                mods: rune::Mods::default(),
+            });
+            settle(&mut rt);
+            assert!(rt.presented("mini-top-bar").unwrap().1 > 0.99);
+        }
     }
 
     #[test]

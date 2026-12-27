@@ -891,7 +891,13 @@ fn bar_favorite_btn(s: &Lyra, tr: &Track, t: Theme) -> El {
     bar_favorite_btn_sized(s, tr, 28.0, 14.5, t)
 }
 
-fn bar_favorite_btn_sized(s: &Lyra, tr: &Track, side: f32, icon_size: f32, t: Theme) -> El {
+pub(super) fn bar_favorite_btn_sized(
+    s: &Lyra,
+    tr: &Track,
+    side: f32,
+    icon_size: f32,
+    t: Theme,
+) -> El {
     let fav = s.is_favorite(tr);
     let track = tr.clone();
     button_box(
@@ -1196,7 +1202,7 @@ fn station_hold(s: &Lyra, station: &lyra_core::Station, side: f32, t: Theme) -> 
         )
 }
 
-fn repeat_meta(repeat: Repeat) -> (&'static rune::Icon, &'static str) {
+pub(super) fn repeat_meta(repeat: Repeat) -> (&'static rune::Icon, &'static str) {
     match repeat {
         Repeat::Off => (&icons::REPEAT, "Repeat"),
         Repeat::All => (&icons::REPEAT, "Repeat all"),
@@ -1204,7 +1210,13 @@ fn repeat_meta(repeat: Repeat) -> (&'static rune::Icon, &'static str) {
     }
 }
 
-fn transport_toggle(key: &str, icon_: &'static Icon, on: bool, label: &str, t: Theme) -> El {
+pub(super) fn transport_toggle(
+    key: &str,
+    icon_: &'static Icon,
+    on: bool,
+    label: &str,
+    t: Theme,
+) -> El {
     let mut btn = button_box(key, 28.0, 28.0, 14.0, label)
         .checked(on)
         .hover(t.glass.hover)
@@ -2033,6 +2045,26 @@ fn fullscreen_backdrop(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
     })
 }
 
+/// The backdrop from `from` on, coming in over what is under it within `fade` points. Fading the
+/// cover out instead would take a layer of its own each time the cover changes.
+pub(super) fn backdrop_over(
+    s: &Lyra,
+    (w, h): (f32, f32),
+    from: [f32; 2],
+    fade: [f32; 2],
+    reduced: bool,
+) -> El {
+    let [x, y] = from;
+    el().absolute(x, y)
+        .size(w - x, h - y)
+        .clip_fade(fade[0], fade[1], 0.0, 0.0)
+        .child(
+            el().absolute(-x, -y)
+                .size(w, h)
+                .child(fullscreen_backdrop(s, w, h, reduced)),
+        )
+}
+
 fn fs_live(s: &Lyra, station: &lyra_core::Station, w: f32, h: f32, t: Theme) -> El {
     let side = (w.min(h) * 0.42).clamp(160.0, 320.0);
     pin_fill(col().key("fs-live"))
@@ -2195,6 +2227,19 @@ fn fs_progress_block(s: &Lyra, w: f32, gap: f32) -> El {
     col().w(w).gap(gap).child(track).child(fs_times(s, w))
 }
 
+/// From this width on, there is room for more than one narrow column.
+const FS_COLUMN_W: f32 = 780.0;
+/// From this width on, the cover and the lyrics can have half of the window each.
+const FS_HALVES_W: f32 = 900.0;
+/// How much of the cover in its half is clear of the backdrop that comes in over its edge.
+const FS_COVER_CLEAR: f32 = 0.82;
+
+/// Whether the window is wide enough for the cover to fill one half of it. In a tall window that
+/// would cut off too much of the cover's sides.
+fn fs_halves(w: f32, h: f32) -> bool {
+    w >= FS_HALVES_W && w * 0.5 >= h * 0.6
+}
+
 pub fn fullscreen(
     s: &Lyra,
     w: f32,
@@ -2206,20 +2251,45 @@ pub fn fullscreen(
 ) -> El {
     let root = pin_fill(el().key("fullscreen"))
         .transition(Transition::opacity())
-        .transition_motion(theme::GLIDE, rune::Spring::new(0.24, 0.0))
-        .child(fullscreen_backdrop(s, w, h, reduced));
-
+        .transition_motion(theme::GLIDE, rune::Spring::new(0.24, 0.0));
     let top = fs_top_bar(s, chrome_lead, chrome_trail, t);
+    let backdrop = || fullscreen_backdrop(s, w, h, reduced);
     let Some(tr) = s.now.as_ref() else {
         let station = s
             .queue
             .station()
             .filter(|session| session.station.is_stream())
             .map(|session| fs_live(s, &session.station, w, h, t));
-        return root.child(top).child_opt(station);
+        return root.child(backdrop()).child(top).child_opt(station);
     };
+    let panel = s.fs_panel != Panel::None;
 
-    if w < 780.0 {
+    if panel && fs_halves(w, h) {
+        let half = w * 0.5;
+        let clear = (half * FS_COVER_CLEAR).floor();
+        let from = w * 0.53;
+        return root
+            .child(fs_cover(s, half, h, t))
+            .child(backdrop_over(
+                s,
+                (w, h),
+                [clear, 0.0],
+                [half - clear, 0.0],
+                reduced,
+            ))
+            .child(fs_card(s, tr, half, t))
+            .child(el().absolute(from, TOP + 6.0).child(fs_panel_view(
+                s,
+                w - from - FS_PAD,
+                h - TOP - 6.0,
+                reduced,
+                t,
+            )))
+            .child(top);
+    }
+
+    let root = root.child(backdrop());
+    if panel || w < FS_COLUMN_W {
         let pad = (w * 0.05).clamp(16.0, 36.0);
         let content_w = (w - pad * 2.0).max(240.0);
         let compact_h = h < 700.0;
@@ -2235,7 +2305,7 @@ pub fn fullscreen(
 
         let controls_h = if compact_h { 126.0 } else { 134.0 };
         let panel_h = (h - (TOP + 6.0) - art_side - controls_h - gap * 2.0 - 20.0).max(160.0);
-        let middle = if s.fs_panel != Panel::None {
+        let middle = if panel {
             fs_panel_view(s, content_w, panel_h, reduced, t)
         } else {
             el().grow(1.0).min_h(0.0)
@@ -2261,37 +2331,77 @@ pub fn fullscreen(
         return root.child(stack).child(top);
     }
 
-    let pad = ((w - 640.0) * 0.12).clamp(18.0, 72.0);
-    let gap = ((w - 640.0) * 0.14).clamp(24.0, 84.0);
-    let columns = w - 2.0 * pad - gap;
-    let left_w = (columns * 0.44).clamp(260.0, 440.0);
-    let art_side = (h - 365.0).clamp(140.0, left_w);
-
-    let left = col()
+    let art_side = (h - 365.0).clamp(140.0, w * 0.5);
+    let column_w = art_side.max(320.0);
+    let column = col()
         .key("fs-left")
-        .w(left_w)
+        .w(column_w)
         .gap(18.0)
         .items_center()
         .child(fs_art(s, art_side, false, reduced, t))
-        .child(fs_meta(s, tr, false, t).w(left_w))
-        .child(fs_progress_block(s, left_w, 5.0))
+        .child(fs_meta(s, tr, false, t).w(column_w))
+        .child(fs_progress_block(s, column_w, 5.0))
         .child(fs_transport(s))
         .child(fs_volume(s, 180.0));
-
-    let right = (s.fs_panel != Panel::None).then(|| {
-        let right_w = (columns - left_w).min(620.0);
-        let panel_h = (h - TOP - 44.0).clamp(240.0, (h - TOP - 24.0).max(240.0));
-        fs_panel_view(s, right_w, panel_h, reduced, t)
-    });
-
     let stage = row()
         .pin(Some(0.0), Some(TOP), Some(0.0), Some(0.0))
-        .px(pad)
-        .gap(gap)
         .center()
-        .child(left)
-        .child_opt(right);
+        .child(column);
     root.child(stage).child(top)
+}
+
+/// The cover, filling its half of the window.
+fn fs_cover(s: &Lyra, w: f32, h: f32, t: Theme) -> El {
+    el().key("fs-art")
+        .absolute(0.0, 0.0)
+        .size(w, h)
+        .child(automix::cover(s, w, h, 0.0, false, t))
+        .child(
+            // Keeps the buttons in the top bar readable on a light cover.
+            el().absolute(0.0, 0.0)
+                .size(w, (TOP + 6.0) * 2.0)
+                .linear_gradient(
+                    PI,
+                    [
+                        (0.0, Color::BLACK.alpha(0.34)),
+                        (1.0, Color::BLACK.alpha(0.0)),
+                    ],
+                )
+                .a11y_hidden(),
+        )
+}
+
+/// The margin around the card on the cover, and beside the lyrics.
+const FS_PAD: f32 = 32.0;
+
+/// The song and its controls, on glass in the middle of the cover's half.
+fn fs_card(s: &Lyra, tr: &Track, half: f32, t: Theme) -> El {
+    const PAD: f32 = 18.0;
+    let g = kit::over_art(s, t);
+    let w = (half * 0.7).clamp(320.0, 480.0);
+    let inner = w - 2.0 * PAD;
+    let song = row()
+        .w(inner)
+        .gap(8.0)
+        .center_y()
+        .child(fs_meta(s, tr, true, t).grow(1.0).shrink())
+        .child_opt(
+            s.can_favorite(tr)
+                .then(|| bar_favorite_btn_sized(s, tr, 30.0, 16.0, g)),
+        );
+    let card = col()
+        .key("fs-left")
+        .pin(Some((half - w) / 2.0), None, None, Some(FS_PAD))
+        .w(w)
+        .px(PAD)
+        .py(14.0)
+        .gap(8.0)
+        .items_center()
+        .child(song)
+        .child(fs_progress_block(s, inner, 2.0))
+        .child(fs_transport(s))
+        .child(fs_volume(s, 160.0));
+    glass(card, 22.0, Tint::Bar, g)
 }
 
 fn fs_panel_view(s: &Lyra, panel_w: f32, panel_h: f32, reduced: bool, t: Theme) -> El {
@@ -2343,9 +2453,7 @@ fn fs_top_bar(s: &Lyra, chrome_lead: f32, chrome_trail: f32, t: Theme) -> El {
         }),
     );
     memo("fs-top", ver, || {
-        let mut g = Theme::resolve(true, 1.0, s.accent);
-        g.hair = t.hair;
-        g.glass.solid = t.glass.solid;
+        let g = kit::over_art(s, t);
         row()
             .pin(Some(0.0), Some(0.0), Some(0.0), None)
             .h(TOP + 6.0)
@@ -2550,6 +2658,60 @@ mod tests {
             ..Default::default()
         });
         s
+    }
+
+    #[test]
+    fn now_playing_controls_stay_on_screen_clear_of_the_lyrics() {
+        for (w, h) in [
+            (560.0, 700.0),
+            (899.0, 700.0),
+            (900.0, 520.0),
+            (900.0, 1000.0),
+            (1440.0, 900.0),
+            (3440.0, 1440.0),
+        ] {
+            for panel in [Panel::None, Panel::Lyrics, Panel::Queue] {
+                let mut s = fullscreen_player();
+                s.fs_panel = panel;
+                let mut rt = Runtime::new(s, crate::ui::view, (w, h), Env::default());
+                // The pointer is nowhere near them.
+                rt.pointer_move(w - 4.0, h - 4.0);
+                for _ in 0..90 {
+                    rt.frame(1.0 / 60.0);
+                }
+                let at = format!("{panel:?} in {w}x{h}");
+                for key in [
+                    "play-pause",
+                    "fs-progress",
+                    "vol-hit",
+                    "fs-more",
+                    "fs-close",
+                ] {
+                    let ([x, y, bw, bh], opacity) = rt.presented(key).expect(key);
+                    assert!(opacity > 0.99, "{key} of {at} is visible");
+                    assert!(
+                        x >= 0.0 && y >= 0.0 && x + bw <= w && y + bh <= h,
+                        "{key} of {at} is inside"
+                    );
+                }
+                let Some((view, _)) = rt.presented(&format!("fs-panel-{panel:?}")) else {
+                    assert_eq!(panel, Panel::None);
+                    continue;
+                };
+                assert!(view[1] + view[3] <= h + 0.5, "{at}: {view:?}");
+                let play = rt.presented("play-pause").unwrap().0;
+                let beside = play[0] + play[2] <= view[0];
+                assert!(beside || play[1] >= view[1] + view[3], "{at}");
+                assert_eq!(beside, fs_halves(w, h), "{at}");
+                if beside {
+                    let middle = play[0] + play[2] * 0.5;
+                    assert!(
+                        (middle - w * 0.25).abs() < 1.0,
+                        "{at}: centred on the cover"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

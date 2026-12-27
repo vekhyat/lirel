@@ -116,6 +116,13 @@ pub fn glass(e: El, radius: f32, tint: Tint, t: Theme) -> El {
     )
 }
 
+/// The dark theme, for what floats over artwork whatever the app's own theme.
+pub fn over_art(s: &Lyra, t: Theme) -> Theme {
+    let mut d = Theme::resolve(true, 1.0, s.accent);
+    (d.hair, d.reduced_motion, d.glass.solid) = (t.hair, t.reduced_motion, t.glass.solid);
+    d
+}
+
 pub fn glass_btn(key: &str, i: &'static Icon, title: &str, t: Theme) -> El {
     let btn = button_box(key, 34.0, 34.0, 0.0, title)
         .hover_brightness(if t.dark { 1.25 } else { 0.96 })
@@ -947,7 +954,46 @@ pub fn crossfade_artwork_surface(
     });
     artwork_surface(s, art, w, h, radius, false, t)
         .child_opt(cover)
+        .child_opt(
+            s.now
+                .as_ref()
+                .filter(|_| w.min(h) >= 128.0)
+                .and_then(|tr| motion_cover(s, art, &tr.id, radius, t)),
+        )
         .child_opt(bordered.then(|| artwork_border(radius, t).key("rim")))
+}
+
+/// Overlay a catalog album's loop on its still artwork.
+pub fn motion_cover(
+    s: &Lyra,
+    art: Option<&Artwork>,
+    song: &str,
+    radius: f32,
+    t: Theme,
+) -> Option<El> {
+    let key = &art?.url_template;
+    if t.reduced_motion || key.is_empty() || !s.can_animate(song) {
+        return None;
+    }
+    let layer = |name| pin_fill(el().key(format!("{name}-{key}"))).a11y_hidden();
+    match s.films.get(key) {
+        Some(player) => Some(
+            layer("film")
+                .radius(radius)
+                .clip_rounded(radius)
+                .video(player?, SurfaceFit::Fill)
+                .transition(Transition::opacity()),
+        ),
+        None => {
+            let request = layer("want-film");
+            let (key, song) = (key.clone(), song.to_owned());
+            Some(request.on_visible(move |s: &mut Lyra, seen, _| {
+                if seen {
+                    s.want_film(key.clone(), song.clone());
+                }
+            }))
+        }
+    }
 }
 
 /// The selection behind the active segment of a segmented control, to add before its label. It
