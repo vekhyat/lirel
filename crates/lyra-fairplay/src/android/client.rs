@@ -39,9 +39,14 @@ const KEY_FORMAT: &CStr = c"com.apple.streamingkeydelivery";
 const KEY_VERSION: &CStr = c"1";
 /// How old a key may be to be kept for offline playback without asking for a new one.
 const RECENT_KEY: Duration = Duration::from_secs(60 * 60);
+/// How old a kept key may be to open a download without asking Apple.
+const KEPT_KEY: Duration = Duration::from_secs(lyra_stream::downloads::OFFLINE_LEASE_TTL_SECS);
 /// The shortest time between two requests for an offline slot. Short enough for the last try of
 /// [`crate::FairPlay::save_key`] to ask again: right after a sign-in the first can be too early.
 const SLOT_RETRY: Duration = Duration::from_secs(3);
+/// How long after a key request without an answer downloads are opened with their kept keys at
+/// once. Each request can wait for a dead network, and holds up decryption meanwhile.
+const AWAY: Duration = Duration::from_secs(30);
 /// What Apple's code returns for a sample whose key has run out: "lease duration has expired".
 const KEY_EXPIRED: c_int = -42_656;
 const KEY_SERVER: &CStr = c"https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps";
@@ -144,6 +149,8 @@ pub struct Client {
     prefetch: Mutex<Option<usize>>,
     /// The persistent keys Apple made lately, by [`saved_key_name`], and when.
     made_keys: Mutex<HashMap<String, (SystemTime, String)>>,
+    /// When a key request last failed and the kept key took its place.
+    away: Mutex<Option<Instant>>,
     /// When [`Self::offline_slot`] last asked Apple.
     slot_asked: Mutex<Option<Instant>>,
     /// Serializes calls into Apple's FairPlay code: key opens, decrypts, playlist requests
@@ -234,6 +241,7 @@ impl Client {
             lease_requested: AtomicBool::new(!offline_only),
             prefetch: Mutex::new(None),
             made_keys: Mutex::default(),
+            away: Mutex::default(),
             slot_asked: Mutex::default(),
             calls: Mutex::new(()),
             epoch: AtomicU32::new(0),
@@ -886,7 +894,11 @@ impl Client {
         let recent = || recent().filter(|(at, _)| is_recent(*at));
         let made = recent().or_else(|| {
             // Offline Mode may have come on while Apple answered.
-            if !self.ready("offline key") || !self.offline_slot() || self.is_offline() {
+            if self.apple_is_away()
+                || !self.ready("offline key")
+                || !self.offline_slot()
+                || self.is_offline()
+            {
                 return None;
             }
             let _calls = lock(&self.calls);
@@ -953,19 +965,41 @@ impl Client {
         .flatten()
     }
 
-    /// Opens a key context; the handle and the epoch it belongs to.
+    /// Whether [`Self::save_key`] kept a key for (adam, key URI) that still counts as good.
+    fn kept_lately(&self, adam: &CStr, uri: &CStr) -> bool {
+        let name = saved_key_name(adam, uri);
+        fs::metadata(self.base_dir.join(OFFLINE_KEYS).join(name))
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age < KEPT_KEY))
+    }
+
+    fn apple_is_away(&self) -> bool {
+        lock(&self.away).is_some_and(|at| at.elapsed() < AWAY)
+    }
+
+    /// Opens a key context; the handle and the epoch it belongs to. Without an answer from Apple,
+    /// a download plays from its kept key as it does in Offline Mode.
     pub fn open_key(&self, adam: &CStr, uri: &CStr) -> Option<(usize, u32)> {
         let offline = self.offline_mode.load(Ordering::Acquire);
-        if !offline && !self.ready("key context") {
-            return None;
-        }
+        let license = uri.to_str().ok().and_then(|uri| uri.strip_prefix(FILE_KEY));
+        let kept = license.is_some() || self.kept_lately(adam, uri);
+        let ask = !offline && !(kept && self.apple_is_away());
+        let ready = ask && self.ready("key context");
         let _calls = lock(&self.calls);
         let epoch = self.epoch.load(Ordering::SeqCst);
-        let license = uri.to_str().ok().and_then(|uri| uri.strip_prefix(FILE_KEY));
         let ctx = match license {
             Some(license) => self.file_context(license),
-            None if offline => self.saved_context(adam, uri),
-            None => self.key_context(adam, uri),
+            None if !ask => self.saved_context(adam, uri),
+            None => ready
+                .then(|| self.key_context(adam, uri))
+                .flatten()
+                .or_else(|| {
+                    let ctx = kept.then(|| self.saved_context(adam, uri)).flatten()?;
+                    log::info!("no key from Apple; playing the download with its kept key");
+                    super::dns::invalidate_reachability();
+                    *lock(&self.away) = Some(Instant::now());
+                    Some(ctx)
+                }),
         };
         if ctx.is_none() {
             if !offline {
@@ -1815,6 +1849,7 @@ mod tests {
                 lease_requested: AtomicBool::new(true),
                 prefetch: Mutex::default(),
                 made_keys: Mutex::default(),
+                away: Mutex::default(),
                 slot_asked: Mutex::default(),
                 calls: Mutex::default(),
                 epoch: AtomicU32::new(0),
@@ -1907,6 +1942,8 @@ mod tests {
 
         static LEASE_REQUESTS: AtomicUsize = AtomicUsize::new(0);
         static DECRYPT_RC: AtomicI32 = AtomicI32::new(0);
+        /// Whether key requests fail.
+        static NO_ANSWER: AtomicBool = AtomicBool::new(false);
 
         unsafe extern "sysv64" fn lease_auto(_: P, _: *const u8) {}
         unsafe extern "sysv64" fn lease_request(_: P, _: *const u8) {
@@ -1927,6 +1964,9 @@ mod tests {
             _: Str,
             _: Str,
         ) {
+            if NO_ANSWER.load(Ordering::SeqCst) {
+                return;
+            }
             let key = Box::into_raw(Box::new(StdString::new())).cast();
             // SAFETY: the caller's out slot.
             unsafe {
@@ -1936,6 +1976,7 @@ mod tests {
                 }
             };
         }
+        unsafe extern "sysv64" fn restore_key(_: P, _: Str, _: Str, _: Str, _: Str, _: Str) {}
         unsafe extern "sysv64" fn key_is_offline(_: P) -> u8 {
             0
         }
@@ -1972,11 +2013,13 @@ mod tests {
             recovery::reset();
             LEASE_REQUESTS.store(0, Ordering::SeqCst);
             DECRYPT_RC.store(0, Ordering::SeqCst);
+            NO_ANSWER.store(false, Ordering::SeqCst);
             let mut apple = Apple::fake();
             apple.lease_refresh_automatically = lease_auto;
             apple.lease_request = lease_request;
             apple.foothill_reset = foothill_reset;
             apple.foothill_persistent_key = persistent_key;
+            apple.foothill_restore_key = restore_key;
             apple.key_is_offline = key_is_offline;
             apple.foothill_decrypt_context = decrypt_context;
             apple.context_kd = context_kd;
@@ -1993,6 +2036,7 @@ mod tests {
                 lease_requested: AtomicBool::new(true),
                 prefetch: Mutex::default(),
                 made_keys: Mutex::default(),
+                away: Mutex::default(),
                 slot_asked: Mutex::default(),
                 calls: Mutex::default(),
                 epoch: AtomicU32::new(0),
@@ -2027,6 +2071,36 @@ mod tests {
         }
 
         #[test]
+        fn a_download_plays_from_its_kept_key_when_apple_does_not_answer() {
+            let _serial = serial();
+            let dir = TempDir::new("kept-key");
+            let client = playing(&dir);
+            crate::session::write_session_ready(&dir.0).unwrap();
+            let uri = c"skd://itunes.apple.com/P42/s1/e1";
+            let keep = |adam, hours: u64| {
+                let made = SystemTime::now() - Duration::from_secs(hours * 3600);
+                keep_offline_key(&dir.0, &saved_key_name(adam, uri), b"key", made).unwrap();
+            };
+            keep(c"42", 3);
+            keep(c"43", 5);
+
+            NO_ANSWER.store(true, Ordering::SeqCst);
+            // Not even a lease that has to be renewed first gets in the way.
+            recovery::lease_ended_again();
+            let opened = client.open_key(c"42", uri);
+            let (key, epoch) = opened.expect("the kept key");
+            assert_eq!(client.decrypt(key, epoch, &mut [0; 32]), Ok(()));
+            // The song's other keys do not wait for Apple again.
+            let asked = LEASE_REQUESTS.load(Ordering::SeqCst);
+            assert!(client.open_key(c"42", uri).is_some());
+            assert_eq!(LEASE_REQUESTS.load(Ordering::SeqCst), asked);
+            assert!(client.open_key(c"43", uri).is_none(), "too old");
+            assert!(client.open_key(c"44", uri).is_none(), "not downloaded");
+            NO_ANSWER.store(false, Ordering::SeqCst);
+            assert!(client.open_key(c"44", uri).is_some());
+        }
+
+        #[test]
         fn is_not_renewed_twice_when_recovery_was_faster() {
             let _serial = serial();
             let dir = TempDir::new("expired-key-recovery");
@@ -2036,6 +2110,22 @@ mod tests {
             assert_eq!(client.decrypt(key, epoch, &mut [0; 32]), Err(true));
 
             assert!(client.refresh());
+            client.open_key(c"0", PREFETCH_KEY).unwrap();
+            assert_eq!(LEASE_REQUESTS.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn a_playback_error_in_offline_mode_waits_until_it_ends() {
+            let _serial = serial();
+            let dir = TempDir::new("offline-recovery");
+            let client = playing(&dir);
+            let (key, epoch) = client.open_key(c"0", PREFETCH_KEY).unwrap();
+            client.set_offline_mode(true);
+            assert!(recovery::recover(&client), "it would be tried for ever");
+            assert_eq!(LEASE_REQUESTS.load(Ordering::SeqCst), 0);
+            assert_eq!(client.decrypt(key, epoch, &mut [0; 32]), Ok(()));
+
+            client.set_offline_mode(false);
             client.open_key(c"0", PREFETCH_KEY).unwrap();
             assert_eq!(LEASE_REQUESTS.load(Ordering::SeqCst), 1);
         }

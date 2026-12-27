@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use lyra_core::play::EndReason;
-use lyra_core::{Item, PlayerState, PlayerStatus, StreamQuality, Track};
+use lyra_core::{Failure, Item, PlayerState, PlayerStatus, StreamQuality, Track};
 use rune::Tx;
 
 use super::{LibTab, Load, Lyra, Page, Panel, PendingPlay};
@@ -12,6 +12,8 @@ use crate::ui::menu::MenuTarget;
 
 /// Status polls that fail in a row before the transport is shown as stopped.
 const STATUS_FAILURES: u8 = 3;
+/// How far a song gets, in milliseconds, before it counts as playing.
+const PROGRESS_MS: f64 = 10_000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TransitionOutcome {
@@ -167,6 +169,11 @@ impl Lyra {
     // ── Playback ────────────────────────────────────────────────────────────
 
     pub fn play_tracks(&mut self, tracks: Vec<Track>, start: Start) {
+        if let Start::Track(i) = start
+            && let Some(video) = tracks.get(i).filter(|track| track.is_music_video)
+        {
+            return self.open_video(video);
+        }
         self.pending_play = None;
         let prev = (self.status.state != PlayerState::Ended)
             .then(|| {
@@ -190,6 +197,17 @@ impl Lyra {
         self.start_current(EndReason::SkipForward);
     }
 
+    /// Opens a music video in the browser: Lyra has no player for them. What plays goes on.
+    pub fn open_video(&mut self, video: &Track) {
+        let storefront = self.settings.creds.storefront.as_str();
+        self.open_link = crate::ui::menu::song_share_url(storefront, video);
+        self.show_info_toast(if self.open_link.is_some() {
+            "Opening the music video in your browser."
+        } else {
+            "Lyra can't play music videos."
+        });
+    }
+
     /// Plays an album, loading it first when its tracks are not here yet (a card's play
     /// button or context menu on a shelf the user has not opened).
     pub fn play_album(&mut self, id: &str, start: Start) {
@@ -204,6 +222,7 @@ impl Lyra {
             start,
         });
         self.load_album(id);
+        self.resume_pending_play();
     }
 
     /// Plays a playlist, loading it first when its tracks are not here yet.
@@ -219,6 +238,7 @@ impl Lyra {
             start,
         });
         self.load_playlist(id);
+        self.resume_pending_play();
     }
 
     /// Plays an artist's top songs directly from cached state so UI buttons avoid per-frame clones.
@@ -272,27 +292,29 @@ impl Lyra {
     }
 
     /// Starts a waiting play request once its album or playlist has finished loading.
-    /// A failed load drops the request. What else waits for a load runs after it, so songs
+    /// A failed load drops the request and says why. What else waits for a load runs after it, so songs
     /// queued behind the request stay behind it.
     pub(crate) fn resume_pending_play(&mut self) {
         let ready = match &self.pending_play {
             Some(PendingPlay::Album { id, start }) => match self.albums.get(id) {
                 Some(Load::Loading) => return,
-                Some(Load::Ready(album)) => Some((album.tracks.clone(), *start)),
-                _ => None,
+                Some(Load::Ready(album)) => Ok((album.tracks.clone(), *start)),
+                other => Err(load_state(other).1),
             },
             Some(PendingPlay::Playlist { id, start }) => match self.playlists.get(id) {
                 Some(Load::Loading) => return,
-                Some(Load::Ready(playlist)) => Some((playlist.tracks.clone(), *start)),
-                _ => None,
+                Some(Load::Ready(playlist)) => Ok((playlist.tracks.clone(), *start)),
+                other => Err(load_state(other).1),
             },
             Some(PendingPlay::Station { .. } | PendingPlay::Remote(_)) | None => {
                 return self.run_after_load();
             }
         };
         self.pending_play = None;
-        if let Some((tracks, start)) = ready {
-            self.play_tracks(tracks, start);
+        match ready {
+            Ok((tracks, start)) => self.play_tracks(tracks, start),
+            Err(Some(why)) => self.show_error_toast(why),
+            Err(None) => {}
         }
         self.run_after_load();
     }
@@ -311,7 +333,7 @@ impl Lyra {
         if self.queue.is_live_station() {
             return;
         }
-        let Some(first) = tracks.iter().position(Track::playable) else {
+        let Some(first) = tracks.iter().position(Track::is_playable_song) else {
             self.show_error_toast("No songs are available to play.");
             return;
         };
@@ -745,13 +767,34 @@ impl Lyra {
     /// Opens a song whose stream died again, where it stopped: its address expires during a long
     /// pause, and an outage can outlast the download's retries. False if it just did that.
     fn reopen_failed(&mut self, pos: f64) -> bool {
-        const PROGRESS_MS: f64 = 10_000.0;
         if self.reopened_at.is_some_and(|at| pos < at + PROGRESS_MS) {
             return false;
         }
         self.open_current_at(pos as u64);
         self.reopened_at = Some(pos);
         true
+    }
+
+    /// Says why the song stopped, and goes on with the next one. Not without a connection, which
+    /// that one needs too, nor when no song played since the last time.
+    fn give_up(&mut self, failure: Option<Failure>) -> bool {
+        let title = self.now.as_ref().map_or("", |track| &track.title);
+        let message = match failure {
+            Some(Failure::Connection) => {
+                let message = "The connection was lost. Press Play to go on from here.";
+                return self.fail_playback(Some(message.into()));
+            }
+            Some(Failure::Other(why)) => format!("Could not play \"{title}\": {why}"),
+            None => format!("Could not play \"{title}\""),
+        };
+        let stuck = std::mem::replace(&mut self.gave_up, true) || self.stream_hold();
+        if !stuck && self.queue.next().is_some() {
+            self.start_current(EndReason::Other);
+            self.maybe_refill_station();
+            self.show_error_toast(message);
+            return true;
+        }
+        self.fail_playback(Some(message))
     }
 
     pub fn seek_by(&mut self, delta_ms: f64) {
@@ -794,6 +837,9 @@ impl Lyra {
     /// Otherwise opens the track's album. The row scroll waits until that
     /// album's tracks are loaded.
     pub fn go_to_current(&mut self, tx: &mut Tx) {
+        if self.mini.active {
+            self.set_miniplayer(false, tx);
+        }
         self.open_current();
         self.follow_current_row(tx);
     }
@@ -814,18 +860,24 @@ impl Lyra {
     /// Virtual-row key (`id-index`) or the library row key for the playing song.
     fn current_row_key(&self) -> Option<String> {
         let track = self.now.as_ref()?;
-        let at = |tracks: &[lyra_core::Track]| tracks.iter().position(|t| t.id == track.id);
+        let at = |tracks: &[Track]| tracks.iter().position(|t| t.id == track.id);
+        // Rows are numbered as shown, sorted and filtered.
+        let shown = |tracks: &[Track], order: &[usize]| {
+            order.iter().position(|&i| tracks[i].id == track.id)
+        };
         match &self.page {
             Page::Album(id) => {
                 let i = at(&self.albums.get(id)?.ready()?.tracks)?;
                 Some(format!("{}-{i}", track.id))
             }
             Page::Playlist(id) => {
-                let i = at(&self.playlists.get(id)?.ready()?.tracks)?;
+                let tracks = &self.playlists.get(id)?.ready()?.tracks;
+                let i = shown(tracks, &self.shown_playlist_tracks(id, tracks))?;
                 Some(format!("{}-{i}", track.id))
             }
             Page::Library(LibTab::Songs) => {
-                let i = at(self.lib_songs.ready()?)?;
+                let tracks = self.lib_songs.ready()?;
+                let i = shown(tracks, &self.shown_library_songs(tracks))?;
                 Some(format!("row-{}-{i}", track.id))
             }
             _ => None,
@@ -1365,16 +1417,11 @@ impl Lyra {
         let failed = st.state == PlayerState::Error && self.status.state != PlayerState::Error;
         // A paused song stays silent: Play opens it again.
         let paused = self.status.state == PlayerState::Paused;
-        if failed && !paused && self.reopen_failed(pos) {
-            return true;
+        if failed && !paused {
+            return self.reopen_failed(pos) || self.give_up(st.failure);
         }
-        if failed
-            && self
-                .now
-                .as_ref()
-                .is_some_and(|track| lyra_core::is_library_song_id(&track.id))
-        {
-            self.show_error_toast("Could not play this uploaded song");
+        if st.state == PlayerState::Playing && pos >= PROGRESS_MS {
+            self.gave_up = false;
         }
         self.status = st;
         if changed || ended {
@@ -1388,10 +1435,10 @@ impl Lyra {
             }
             if self.queue.on_ended().is_some() {
                 self.start_current(EndReason::Natural);
-                self.maybe_refill_station();
             } else {
                 self.wait_for_recommendations();
             }
+            self.maybe_refill_station();
             return true;
         }
         changed
@@ -2079,6 +2126,57 @@ mod tests {
         app.toggle_play();
         assert_eq!(app.status.state, PlayerState::Playing);
         assert_eq!(app.status.position, Duration::from_secs(91));
+    }
+
+    fn failed(why: Failure, position_ms: u64) -> PlayerStatus {
+        PlayerStatus {
+            failure: Some(why),
+            ..polled(PlayerState::Error, position_ms)
+        }
+    }
+
+    #[test]
+    fn a_song_that_keeps_failing_is_reported_and_the_queue_goes_on() {
+        let mut app = player();
+        app.autoplay = false;
+        let songs = ["a", "b", "c", "d"].map(|id| song(id, 180_000));
+        app.play_tracks(songs.to_vec(), Start::Track(0));
+        let broken = || Failure::Other("the song is damaged".into());
+        let fail_twice = |app: &mut Lyra, ms| {
+            app.on_status(app.play_seq, Ok(failed(broken(), ms)));
+            assert!(app.toast.is_none(), "the second chance is silent");
+            app.on_status(app.play_seq, Ok(failed(broken(), ms)));
+        };
+        fail_twice(&mut app, 90_000);
+        assert_eq!(app.now.as_ref().unwrap().id, "b");
+        assert!(app.is_playing());
+        assert_eq!(
+            app.toast.take().unwrap().text,
+            "Could not play \"a\": the song is damaged"
+        );
+        app.on_status(app.play_seq, Ok(polled(PlayerState::Playing, 20_000)));
+        fail_twice(&mut app, 20_000);
+        assert_eq!(app.now.as_ref().unwrap().id, "c");
+        app.toast = None;
+        // When the next one fails at once too, it is not about the song.
+        fail_twice(&mut app, 0);
+        assert_eq!(app.now.as_ref().unwrap().id, "c");
+        assert_eq!(app.status.state, PlayerState::Error);
+        assert!(app.toast.is_some());
+    }
+
+    #[test]
+    fn a_lost_connection_is_reported_and_keeps_the_place() {
+        let mut app = player();
+        let songs = ["a", "b"].map(|id| song(id, 180_000));
+        app.play_tracks(songs.to_vec(), Start::Track(0));
+        app.on_status(app.play_seq, Ok(failed(Failure::Connection, 90_000)));
+        app.on_status(app.play_seq, Ok(failed(Failure::Connection, 90_000)));
+        assert_eq!(app.now.as_ref().unwrap().id, "a");
+        assert_eq!(app.status.state, PlayerState::Error);
+        assert!(app.toast.take().unwrap().text.contains("connection"));
+        app.toggle_play();
+        assert_eq!(app.status.position, Duration::from_secs(90));
     }
 
     #[test]
@@ -2833,5 +2931,62 @@ mod tests {
             spy.stop_calls.load(std::sync::atomic::Ordering::SeqCst),
             stops_before + 1
         );
+    }
+
+    #[test]
+    fn a_play_button_says_why_nothing_plays() {
+        for offline in [false, true] {
+            let mut app = player();
+            app.offline_mode = offline;
+            app.play_album(
+                if offline { "album-0" } else { "no-such-album" },
+                Start::Play,
+            );
+            assert!(app.toast.is_some() && app.pending_play.is_none());
+        }
+    }
+
+    #[test]
+    fn a_music_video_opens_in_the_browser_and_leaves_the_music_playing() {
+        let mut app = player();
+        app.play_album("album-0", Start::Play);
+        let playing = app.queue.current().unwrap().id.clone();
+        let video = Track {
+            id: "77".into(),
+            title: "A video".into(),
+            is_music_video: true,
+            ..Default::default()
+        };
+        app.open_item(&lyra_core::Item::Track(video), String::new());
+        assert_eq!(app.queue.current().unwrap().id, playing);
+        assert!(app.open_link.as_deref().unwrap().contains("77"));
+    }
+
+    #[test]
+    fn play_on_a_playlist_follows_what_the_page_shows() {
+        let mut app = player();
+        let tracks = ["c", "a", "b"].map(|id| Track {
+            id: id.into(),
+            title: id.into(),
+            ..Default::default()
+        });
+        let playlist = lyra_core::Playlist {
+            id: "p.x".into(),
+            title: "X".into(),
+            is_library: true,
+            tracks: tracks.to_vec(),
+            ..Default::default()
+        };
+        app.playlists.insert("p.x".into(), Load::Ready(playlist));
+        app.go(Page::Playlist("p.x".into()));
+        app.playlist_filter = rune::TextEdit::new("a");
+        let view = crate::ui::view;
+        let mut rt = rune::Runtime::new(app, view, (1280.0, 800.0), rune::Env::default());
+        rt.frame(0.0);
+        rt.frame(0.3);
+        rt.click("hero-play");
+        rt.frame(0.1);
+        assert_eq!(rt.state.queue.track_ids(), ["a"]);
+        assert_eq!(rt.state.current_row_key().as_deref(), Some("a-0"));
     }
 }

@@ -466,6 +466,8 @@ pub struct Lyra {
     seek_seq: u64,
     /// Where the current song was last reopened after its stream died, in milliseconds.
     reopened_at: Option<f64>,
+    /// The last song was given up on, and none has played since.
+    gave_up: bool,
     play_seq: u64,
     /// Baseline engine `PlayerStatus::transition_seq` observed for the active play
     /// (`None` until the first `Playing`/`Paused` poll establishes the engine's monotonic counter).
@@ -477,6 +479,9 @@ pub struct Lyra {
     catalog_gen: u64,
     /// Session expiry is applied once. A following 401 must not sign out again.
     session_expired: bool,
+    /// A web page to open in the browser at the next frame.
+    pub open_link: Option<String>,
+    station_retry: station::Retry,
     /// Consecutive `status()` failures for the current `play_seq`.
     status_failures: u8,
     /// Only retry AAC that opened before the saved lossless session was ready.
@@ -790,11 +795,14 @@ impl Lyra {
             ended_handled: false,
             seek_seq: 0,
             reopened_at: None,
+            gave_up: false,
             play_seq: 0,
             last_transition_seq: None,
             last_prefetched_ids: Vec::new(),
             catalog_gen: 0,
             session_expired: false,
+            open_link: None,
+            station_retry: Default::default(),
             status_failures: 0,
             lossless_upgrade_pending: false,
             favorites: HashSet::new(),

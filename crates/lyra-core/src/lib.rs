@@ -171,6 +171,11 @@ impl Track {
     pub fn playable(&self) -> bool {
         self.availability == Availability::Available
     }
+
+    /// Whether Lyra can play it. It has no player for music videos.
+    pub fn is_playable_song(&self) -> bool {
+        self.playable() && !self.is_music_video
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1054,6 +1059,16 @@ pub struct PlayerStatus {
     /// True when Sing-Along vocal reduction is enabled by the user but bypassed by the audio
     /// engine for the active track (e.g. mono or unsupported channel layout).
     pub sing_along_bypassed: bool,
+    /// Why the song stopped, with [`PlayerState::Error`].
+    pub failure: Option<Failure>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The song did not arrive any further.
+    Connection,
+    /// Anything else, as a text for the user.
+    Other(String),
 }
 
 /// FairPlay/lossless readiness, from the native playback stack's DRM status.

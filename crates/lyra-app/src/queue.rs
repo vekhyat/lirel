@@ -168,6 +168,10 @@ impl Queue {
                 }
                 let entry = self.order.remove(at);
                 self.order.insert(first + to, entry);
+                let was_requested = at < self.manual_end;
+                let is_requested = first + to < self.manual_end;
+                self.manual_end += usize::from(is_requested && !was_requested);
+                self.manual_end -= usize::from(was_requested && !is_requested);
                 return true;
             }
             if at < self.manual_end {
@@ -191,18 +195,20 @@ impl Queue {
             if matches!(edit, QueueEdit::Remove) {
                 return true;
             }
-            self.tracks.push(song);
-            self.user_queued.push(false);
-            self.tracks.len() - 1
+            if matches!(edit, QueueEdit::Next) {
+                self.manual_end = self.manual_end.max(first) + 1;
+                self.insert_at(first, vec![song], false);
+            } else {
+                self.append(vec![song]);
+            }
+            return true;
         };
         match edit {
             QueueEdit::Up | QueueEdit::Down | QueueEdit::MoveTo(_) => unreachable!(),
             QueueEdit::Remove => self.compact(),
             QueueEdit::Next => {
                 self.order.insert(first, index);
-                if self.shuffle() {
-                    self.manual_end = self.manual_end.max(first) + 1;
-                }
+                self.manual_end = self.manual_end.max(first) + 1;
             }
             QueueEdit::Last => self.order.push(index),
         }
@@ -345,8 +351,8 @@ impl Queue {
     /// Reject a disabled row or an empty selection before disturbing the current session.
     pub fn set(&mut self, tracks: Vec<Track>, start: Start) -> bool {
         let playable = match start {
-            Start::Track(i) => tracks.get(i).is_some_and(Track::playable),
-            Start::Play | Start::Shuffle => tracks.iter().any(Track::playable),
+            Start::Track(i) => tracks.get(i).is_some_and(Track::is_playable_song),
+            Start::Play | Start::Shuffle => tracks.iter().any(Track::is_playable_song),
         };
         if !playable {
             return false;
@@ -385,7 +391,7 @@ impl Queue {
         self.tracks
             .iter()
             .enumerate()
-            .filter_map(|(i, t)| t.playable().then_some(i))
+            .filter_map(|(i, t)| t.is_playable_song().then_some(i))
     }
 
     fn reset_order(&mut self, start: Option<usize>) {
@@ -453,7 +459,7 @@ impl Queue {
         self.suggested.extend(
             tracks
                 .into_iter()
-                .filter(|t| t.playable() && !t.id.trim().is_empty() && !t.is_music_video),
+                .filter(|t| t.is_playable_song() && !t.id.trim().is_empty()),
         );
         self.suggested.len() - before
     }
@@ -476,10 +482,11 @@ impl Queue {
                 self.reshuffle_after_current()?;
             } else {
                 self.pos = Some(0);
+                self.manual_end = 0;
             }
         } else {
             let track = self.suggested.pop_front()?;
-            self.insert_at(self.order.len(), vec![track], false);
+            self.append(vec![track]);
             self.pos = Some(next);
         }
         self.current()
@@ -498,12 +505,12 @@ impl Queue {
         let kept = |end| {
             self.order[..end]
                 .iter()
-                .filter(|&&i| self.tracks[i].playable())
+                .filter(|&&i| self.tracks[i].is_playable_song())
                 .count()
         };
         let next = kept(p);
         self.manual_end = kept(self.manual_end);
-        self.order.retain(|&i| self.tracks[i].playable());
+        self.order.retain(|&i| self.tracks[i].is_playable_song());
         self.pos = next.checked_sub(1);
         self.next()
     }
@@ -567,7 +574,11 @@ impl Queue {
             && let Some(idx) = self.suggested.iter().position(|t| t.id == id)
         {
             let track = self.suggested.remove(idx)?;
-            self.insert_at(first, vec![track], false);
+            if first == self.order.len() {
+                self.append(vec![track]);
+            } else {
+                self.insert_at(first, vec![track], false);
+            }
             if self.manual_end > first {
                 self.manual_end += 1;
             }
@@ -675,7 +686,7 @@ impl Queue {
                     return None;
                 }
                 let reached = self.suggested.drain(..=into).collect();
-                self.insert_at(self.order.len(), reached, false);
+                self.append(reached);
                 self.pos = Some(p + 1 + k);
                 self.current()
             }
@@ -704,6 +715,7 @@ impl Queue {
             Repeat::All => {
                 if into < len {
                     self.pos = Some(into);
+                    self.manual_end = 0;
                     self.current()
                 } else {
                     None
@@ -720,7 +732,7 @@ impl Queue {
     /// Puts `tracks` right after the current one, in the order given. The same song may already
     /// be queued: each copy is its own entry.
     pub fn play_next(&mut self, mut tracks: Vec<Track>) {
-        tracks.retain(Track::playable);
+        tracks.retain(Track::is_playable_song);
         if tracks.is_empty() || self.is_live_station() {
             return;
         }
@@ -730,7 +742,8 @@ impl Queue {
         } else {
             self.pos.map_or(self.order.len(), |p| p + 1)
         };
-        if self.shuffle() {
+        // A station keeps count of the songs added to it by itself.
+        if !is_track_station {
             self.manual_end = self.manual_end.max(at) + tracks.len();
         }
         self.insert_at(at, tracks, is_track_station);
@@ -743,21 +756,19 @@ impl Queue {
     /// Append to the manual queue before resuming the shuffled collection or a track station's
     /// own upcoming songs.
     pub fn play_last(&mut self, mut tracks: Vec<Track>) {
-        tracks.retain(Track::playable);
+        tracks.retain(Track::is_playable_song);
         if tracks.is_empty() || self.is_live_station() {
             return;
         }
-        let is_track_station = self.is_track_station();
-        let at = if is_track_station {
-            self.station_user_queued_insert_at()
+        if self.is_track_station() {
+            self.insert_at(self.station_user_queued_insert_at(), tracks, true);
         } else if self.shuffle() {
             let end = self.manual_end.max(self.pos.map_or(0, |p| p + 1));
             self.manual_end = end + tracks.len();
-            end
+            self.insert_at(end, tracks, false);
         } else {
-            self.order.len()
-        };
-        self.insert_at(at, tracks, is_track_station);
+            self.append(tracks);
+        }
     }
 
     /// Appends refilled station tracks to the tail of a track station queue, skipping IDs already
@@ -769,28 +780,60 @@ impl Queue {
         let fresh = crate::station::unseen(&self.track_ids(), tracks);
         let added = fresh.len();
         if added > 0 {
-            self.insert_at(self.order.len(), fresh, false);
+            self.append(fresh);
         }
         added
     }
 
-    fn insert_at(&mut self, at: usize, tracks: Vec<Track>, user_queued: bool) {
+    /// Adds `tracks` at the end of the play order and of the list.
+    fn append(&mut self, tracks: Vec<Track>) {
         self.remove_promoted(&tracks);
         let start = self.tracks.len();
-        let added = tracks.len();
         self.tracks.extend(tracks);
-        self.user_queued.resize(start + added, user_queued);
-        self.order.splice(at..at, start..self.tracks.len());
+        self.user_queued.resize(self.tracks.len(), false);
+        self.order.extend(start..self.tracks.len());
     }
 
-    /// Turns shuffle on or off, keeping the current track playing.
+    /// Puts `tracks` at `at` in the play order. In the list they follow the song that plays before
+    /// them, so that turning shuffle off goes on from there.
+    fn insert_at(&mut self, at: usize, tracks: Vec<Track>, user_queued: bool) {
+        self.remove_promoted(&tracks);
+        let start = at.checked_sub(1).map_or(0, |before| self.order[before] + 1);
+        let added = tracks.len();
+        for index in self.order.iter_mut().filter(|index| **index >= start) {
+            *index += added;
+        }
+        self.tracks.splice(start..start, tracks);
+        self.user_queued
+            .splice(start..start, std::iter::repeat_n(user_queued, added));
+        self.order.splice(at..at, start..start + added);
+    }
+
+    /// Turns shuffle on or off, keeping the current track playing and the songs requested after
+    /// it next.
     pub fn set_shuffle(&mut self, on: bool) {
         if self.station.is_some() || on == self.shuffle {
             return;
         }
         self.shuffle = on;
         let Some(p) = self.pos else { return };
+        // A reshuffled cycle can hold the current song again.
+        let mut requested = self
+            .order
+            .get(p + 1..self.manual_end)
+            .unwrap_or_default()
+            .to_vec();
+        requested.retain(|&index| index != self.order[p]);
         self.reset_order(Some(self.order[p]));
+        if !requested.is_empty() {
+            let current = self.pos.map(|p| self.order[p]);
+            self.order.retain(|index| !requested.contains(index));
+            let at = self.order.iter().position(|&i| Some(i) == current);
+            let next = at.map_or(0, |p| p + 1);
+            self.pos = at;
+            self.manual_end = next + requested.len();
+            self.order.splice(next..next, requested);
+        }
     }
 
     /// New shuffle cycle after `current` finishes. The song that just ended sits at index 0 so
@@ -1078,6 +1121,85 @@ mod tests {
         assert_eq!(seen, (0..8).map(|i| format!("t{i}")).collect::<Vec<_>>());
         q.set_shuffle(false);
         assert_eq!(id(&q), last, "turning shuffle off keeps the playing track");
+    }
+
+    #[test]
+    fn turning_shuffle_off_in_a_requested_song_goes_on_with_the_album() {
+        let mut q = seeded_queue(1);
+        q.set(tracks(6), Start::Track(2));
+        q.set_shuffle(true);
+        q.play_next(vec![track("x")]);
+        assert_eq!(q.next().unwrap().id, "x");
+        q.set_shuffle(false);
+        assert_eq!(id(&q), "x");
+        assert_eq!(up_ids(&q, 10), ["t3", "t4", "t5"]);
+    }
+
+    #[test]
+    fn a_song_requested_after_the_last_shuffled_one_leads_back_into_the_album() {
+        let mut q = seeded_queue(1);
+        q.set(tracks(6), Start::Shuffle);
+        while q.remaining() > 0 {
+            q.next();
+        }
+        let last: usize = id(&q)[1..].parse().unwrap();
+        q.play_next(vec![track("x")]);
+        q.next();
+        q.set_shuffle(false);
+        assert_eq!(id(&q), "x");
+        assert_eq!(q.remaining(), 5 - last);
+    }
+
+    #[test]
+    fn a_refused_station_song_goes_on_after_a_request_was_removed() {
+        let mut q = Queue::default();
+        q.set_station(track_station_session(), vec![track("s1")]);
+        q.play_next(vec![track("x")]);
+        assert!(q.edit_upcoming(0, "x", QueueEdit::Remove));
+        assert!(q.skip_unavailable().is_none());
+    }
+
+    #[test]
+    fn turning_shuffle_off_never_loses_the_current_song() {
+        let mut q = seeded_queue(1);
+        q.set(tracks(3), Start::Shuffle);
+        q.repeat = Repeat::All;
+        while q.remaining() > 0 {
+            q.next();
+        }
+        q.next(); // a new cycle, with the song that just ended before and at the end
+        q.prev();
+        let current = id(&q).to_owned();
+        let again = q.remaining() - 1;
+        assert!(q.edit_upcoming(again, &current, QueueEdit::Next));
+        q.set_shuffle(false);
+        assert_eq!(id(&q), current);
+    }
+
+    #[test]
+    fn requested_songs_stay_next_when_shuffle_changes() {
+        let mut q = seeded_queue(1);
+        q.set(tracks(8), Start::Track(2));
+        q.play_next(vec![track("x"), track("y")]);
+        for on in [true, false, true] {
+            q.set_shuffle(on);
+            assert_eq!(id(&q), "t2");
+            assert_eq!(up_ids(&q, 2), ["x", "y"]);
+            assert_eq!(q.remaining(), if on { 9 } else { 7 });
+        }
+        q.set_shuffle(false);
+        assert_eq!(up_ids(&q, 10), ["x", "y", "t3", "t4", "t5", "t6", "t7"]);
+    }
+
+    #[test]
+    fn music_videos_are_skipped() {
+        let mut video = track("v");
+        video.is_music_video = true;
+        let mut q = Queue::default();
+        assert!(!q.set(vec![video.clone()], Start::Play));
+        q.set(vec![track("a"), video.clone(), track("b")], Start::Play);
+        q.play_next(vec![video]);
+        assert_eq!(up_ids(&q, 10), ["b"]);
     }
 
     #[test]
