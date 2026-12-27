@@ -1,5 +1,5 @@
 use crate::{
-    Error, Result,
+    Error, Loudness, Result,
     eac3::{ChannelLayout, Eac3Decoder},
 };
 use std::{
@@ -105,6 +105,8 @@ pub struct Decoder {
     base: Elapsed,
     handoff: Option<Handoff>,
     damage: FileDamage,
+    /// Set when it takes over in the middle of a song (see [`Self::with_loudness`]).
+    pub(crate) loudness: Option<Loudness>,
 }
 
 /// One block of decoded audio.
@@ -116,6 +118,7 @@ pub struct Block<'a> {
     pub channels: u8,
     /// Whether they come from the song's Dolby Atmos mix.
     pub atmos: bool,
+    pub(crate) loudness: Option<Loudness>,
     /// Interleaved full-scale signed 32-bit PCM.
     pub samples: &'a [i32],
 }
@@ -335,6 +338,7 @@ impl Decoder {
             base: Elapsed::ZERO,
             handoff: None,
             damage: FileDamage::default(),
+            loudness: None,
         })
     }
 
@@ -363,7 +367,13 @@ impl Decoder {
             base: Elapsed::ZERO,
             handoff: None,
             damage: FileDamage::default(),
+            loudness: None,
         })
+    }
+
+    /// Says how loud this mix of the song is, before it is offered to a [`Handoff`].
+    pub fn with_loudness(self, loudness: Option<Loudness>) -> Self {
+        Self { loudness, ..self }
     }
 
     /// The format of the source playing now (see [`Handoff`]).
@@ -431,6 +441,7 @@ impl Decoder {
         self.packets = next.packets;
         self.decoder = next.decoder;
         self.damage = next.damage;
+        self.loudness = next.loudness;
         self.discard = None;
         self.left = next.left;
         handoff.0.switches.fetch_add(1, Ordering::AcqRel);
@@ -564,6 +575,7 @@ impl Decoder {
                 rate: self.format.rate,
                 channels: self.format.channels,
                 atmos: self.format.is_atmos(),
+                loudness: self.loudness,
                 samples: &self.samples[drop * channels..end * channels],
             }));
         }

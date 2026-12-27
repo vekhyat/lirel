@@ -370,8 +370,22 @@ struct TrackClock {
     segment_start_frame: u64,
     /// Pending audible track boundaries in monotonic `at_frame` order.
     boundaries: VecDeque<TrackBoundary>,
+    /// Segment frame at which the song goes on in its other mix (Dolby Atmos or stereo), with
+    /// what [`Controls::change_mix`] takes. The next song is only queued behind it.
+    mix_change: Option<(u64, Option<Loudness>, bool)>,
     /// Mixed overlaps in this segment that have not finished playing.
     overlaps: Overlaps,
+}
+
+impl TrackClock {
+    /// The segment frame of the next change of mix or track, `u64::MAX` without one.
+    fn next_change(&self) -> u64 {
+        let track = self.boundaries.front().map(|b| b.at_frame);
+        self.mix_change
+            .map(|(at_frame, ..)| at_frame)
+            .or(track)
+            .unwrap_or(u64::MAX)
+    }
 }
 
 /// Shared between the handle, the PipeWire thread and the decode thread.
@@ -469,6 +483,7 @@ impl Controls {
                 played_before: Duration::ZERO,
                 segment_start_frame: 0,
                 boundaries: VecDeque::new(),
+                mix_change: None,
                 overlaps: Overlaps::default(),
             }),
             overlap_edge: AtomicU64::new(u64::MAX),
@@ -494,8 +509,20 @@ impl Controls {
     pub(crate) fn push_boundary(&self, boundary: TrackBoundary) {
         let mut clock = lock(&self.clock);
         clock.boundaries.push_back(boundary);
-        let next = clock.boundaries.front().map_or(u64::MAX, |b| b.at_frame);
+        let next = clock.next_change();
         self.next_boundary_frame.store(next, Ordering::Release);
+    }
+
+    /// Queues a switch to the song's other mix.
+    pub(crate) fn push_mix_change(&self, at_frame: u64, loudness: Option<Loudness>, atmos: bool) {
+        lock(&self.clock).mix_change = Some((at_frame, loudness, atmos));
+        self.next_boundary_frame.store(at_frame, Ordering::Release);
+    }
+
+    /// Goes on with the level of the song's other mix, known or as measured since the switch.
+    pub(crate) fn change_mix(&self, loudness: Option<Loudness>, atmos: bool) {
+        let measured = lock(&self.measured).filter(|m| m.atmos == atmos);
+        self.use_loudness(loudness, measured);
     }
 
     /// Registers a mixed overlap the decode thread is about to queue in this segment.
@@ -545,6 +572,12 @@ impl Controls {
         }
         let mut flipped = false;
         let mut last_boundary: Option<(u64, Option<Loudness>)> = None;
+        let mix = lock(&self.clock)
+            .mix_change
+            .take_if(|(at_frame, ..)| frames >= *at_frame);
+        if let Some((_, loudness, atmos)) = mix {
+            self.change_mix(loudness, atmos);
+        }
         {
             let mut clock = lock(&self.clock);
             while clock
@@ -562,7 +595,7 @@ impl Controls {
                 last_boundary = Some((new_gen, b.loudness));
                 flipped = true;
             }
-            let next = clock.boundaries.front().map_or(u64::MAX, |b| b.at_frame);
+            let next = clock.next_change();
             self.next_boundary_frame.store(next, Ordering::Release);
         }
         if let Some((new_gen, loudness)) = last_boundary {
@@ -627,6 +660,7 @@ impl Controls {
             self.submitted.store(0, Ordering::Release);
             self.rate.store(format.rate, Ordering::Release);
             clock.boundaries.clear();
+            clock.mix_change = None;
             self.next_boundary_frame.store(u64::MAX, Ordering::Release);
             clock.overlaps.clear();
             self.overlap_edge.store(u64::MAX, Ordering::Release);
@@ -667,11 +701,15 @@ impl Controls {
             map.retain(|&g, _| g >= new_gen);
             map.remove(&new_gen)
         };
-        *lock(&self.measured) = staged;
+        self.use_loudness(loudness, staged);
+    }
+
+    fn use_loudness(&self, loudness: Option<Loudness>, measured: Option<LiveMeasurement>) {
+        *lock(&self.measured) = measured;
         *lock(&self.loudness) = loudness;
         let adaptive = if loudness.is_some() {
             0.0
-        } else if let Some(m) = staged {
+        } else if let Some(m) = measured {
             let settings = *lock(&self.loudness_norm);
             Self::adaptive_gain(
                 m.integrated_lufs,
@@ -819,11 +857,27 @@ impl Controls {
             .map_or(0.0, |l| l.gain_db(settings.target_lufs))
     }
 
-    /// [`Self::effective_loudness`], and the gain of the track behind the next boundary.
+    /// The gain the song goes on with in its other mix. One of unknown loudness is left alone
+    /// until it is heard.
+    pub(crate) fn gain_of_mix(&self, loudness: Option<Loudness>) -> f32 {
+        match loudness {
+            Some(_) => self.gain_of(loudness),
+            None => self.effective_loudness().1,
+        }
+    }
+
+    /// [`Self::effective_loudness`], and the gain behind the next change of mix or track.
     pub(crate) fn loudness_update(&self) -> (bool, f32, Option<f32>) {
         let (enabled, gain_db) = self.effective_loudness();
-        let next = lock(&self.clock).boundaries.front().map(|b| b.loudness);
-        (enabled, gain_db, next.map(|l| self.gain_of(l)))
+        let (mix, next) = {
+            let clock = lock(&self.clock);
+            let next = clock.boundaries.front().map(|b| b.loudness);
+            (clock.mix_change.map(|(_, loudness, _)| loudness), next)
+        };
+        let next_db = mix
+            .map(|l| self.gain_of_mix(l))
+            .or_else(|| next.map(|l| self.gain_of(l)));
+        (enabled, gain_db, next_db)
     }
 
     pub(crate) fn sing_along(&self) -> SingAlongSettings {
@@ -910,7 +964,9 @@ impl Controls {
             return;
         }
         *lock(&self.measured) = Some(reading);
-        if lock(&self.loudness).is_none() {
+        // The other mix is measured before it is heard.
+        let queued = lock(&self.clock).mix_change.is_some();
+        if !queued && lock(&self.loudness).is_none() {
             let settings = *lock(&self.loudness_norm);
             let adaptive =
                 Self::adaptive_gain(integrated_lufs, peak, measured_secs, settings.target_lufs);

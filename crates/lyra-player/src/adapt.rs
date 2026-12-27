@@ -8,7 +8,10 @@
 //! (88.2–192 kHz) and AAC (44.1 kHz) differ, so those switches reopen the output: a
 //! short gap.
 
-use crate::{Cancel, Resolver, lock, open_with_refresh, prebuffer::Prebuffer, stream_quality};
+use crate::{
+    Cancel, Resolver, lock, open_with_refresh, prebuffer::Prebuffer, resolve_known_loudness,
+    stream_quality,
+};
 use lyra_audio::{ChannelLayout, Decoder};
 use lyra_core::{PlaybackPref, StreamQuality};
 use lyra_stream::{
@@ -423,6 +426,7 @@ impl Supervisor {
             download: Some(download.downgrade()),
         });
         let quality = stream_quality(&track, &stream, self.layout);
+        let sound_check = stream.init().sound_check;
         if !self.wait_ahead(ctx, &download, &track, starts_at, up) {
             return false;
         }
@@ -433,8 +437,15 @@ impl Supervisor {
                 return false;
             }
         };
+        let loudness = resolve_known_loudness(
+            &ctx.loudness_cache,
+            &ctx.current_meta.id,
+            decoder.format().is_atmos(),
+            sound_check,
+        );
         let before = ctx.decoded.switches();
-        ctx.decoded.offer(decoder, starts_at);
+        ctx.decoded
+            .offer(decoder.with_loudness(loudness), starts_at);
         let offered = Instant::now();
         while ctx.decoded.switches() == before {
             if ctx.cancels.is_stopped() || offered.elapsed() > TAKE_WAIT {

@@ -290,6 +290,9 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
                     format.channels
                 );
                 controls.next_segment(next_format.rate, next_format.channels);
+                if measured.is_none() {
+                    controls.change_mix(next.loudness, next_format.is_atmos());
+                }
                 decoder = next;
                 carry = samples;
                 track_frames_so_far = rescale_frames(track_frames, format.rate, next_format.rate);
@@ -633,6 +636,13 @@ fn feed(
                 atmos = block.atmos;
                 meter = LoudnessMeter::new(rate, channels);
                 next_meter_publish = meter_publish_step;
+                let at_frame = segment_produced + (tail_a.len() / ch) as u64;
+                let _ = gain_sched_tx.push(ScheduledGain {
+                    at_frame,
+                    mix_db: 0.0,
+                    song_db: Some(controls.gain_of_mix(block.loudness)),
+                });
+                controls.push_mix_change(at_frame, block.loudness, atmos);
             }
             meter.add_frames(block.samples);
             if meter.measured_frames() >= next_meter_publish {
@@ -2531,6 +2541,54 @@ mod tests {
         (fed.unwrap(), reader, gain_rx)
     }
 
+    /// What is heard of the left channel: the output loop and its RT callback, one after the
+    /// other. `before` runs ahead of each buffer, with the frames played.
+    fn hear(
+        controls: &Controls,
+        mut reader: Consumer<i32>,
+        mut gain_rx: Consumer<ScheduledGain>,
+        mut before: impl FnMut(usize),
+    ) -> Vec<i32> {
+        let rate = controls.rate.load(Ordering::Acquire);
+        let (enabled, gain) = controls.effective_loudness();
+        let mut normalizer = GainNormalizer::new(rate, enabled, gain);
+        let (mut norm_tx, mut norm_rx) = RingBuffer::new(16);
+        let mut pending = PendingGains::default();
+        let mut vocal = VocalReducer::new(rate, SingAlongSettings::default());
+        let mut seen = controls.loudness_version.load(Ordering::Acquire);
+        let mut played = Vec::new();
+        while reader.slots() > 0 {
+            before(played.len());
+            let version = controls.loudness_version.load(Ordering::Acquire);
+            if version != seen {
+                norm_tx.push(controls.loudness_update()).unwrap();
+                seen = version;
+            }
+            update_gains(&mut norm_rx, &mut gain_rx, &mut pending, &mut normalizer);
+            let mut dst = [0u8; QUANTUM * 8];
+            let n = render_pcm_scheduled(
+                &mut reader,
+                2,
+                played.len() as u64,
+                &mut pending,
+                &mut normalizer,
+                &mut vocal,
+                &mut dst,
+            );
+            played.extend(
+                dst[..n * 8]
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|f| i32::from_le_bytes([f[0], f[1], f[2], f[3]])),
+            );
+            let frames = played.len() as u64;
+            controls.submitted.store(frames, Ordering::Release);
+            controls.advance_boundaries(frames);
+        }
+        played
+    }
+
     #[test]
     fn a_switch_to_another_quality_goes_on_with_the_measurement() {
         let mut low = tone(44_100, 6);
@@ -2582,8 +2640,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_switch_to_the_atmos_mix_starts_its_measurement_anew() {
+    /// Half a second of a Dolby Atmos stream in stereo at 48 kHz.
+    fn atmos() -> Decoder {
         struct Eac3(std::slice::Chunks<'static, u8>);
         impl crate::PacketSource for Eac3 {
             fn next_packet(
@@ -2594,14 +2652,82 @@ mod tests {
             }
         }
         const FRAMES: &[u8] = include_bytes!("../tests/fixtures/eac3-51-48000.eac3");
-        let mut stereo = tone(48_000, 8);
-        let atmos = Decoder::eac3(
+        Decoder::eac3(
             &[0x0e, 0x00, 0x20, 0x0f, 0x00],
             crate::ChannelLayout::Stereo,
             Box::new(Eac3(FRAMES.chunks(FRAMES.len() / 16))),
         )
-        .unwrap();
-        stereo.handoff().offer(atmos, Duration::from_secs(1));
+        .unwrap()
+    }
+
+    #[test]
+    fn a_switch_to_the_stereo_mix_takes_its_level_along() {
+        let loudness = |integrated_lufs| crate::Loudness {
+            integrated_lufs,
+            peak: None,
+        };
+        // The Atmos mix is turned up by 2 dB. The stereo one has a level of its own, or is
+        // measured: a sine of -12.7 LUFS.
+        for (known, gain_db) in [(Some(loudness(-8.0)), -8.0), (None, -3.3)] {
+            for rate in [48_000, 44_100] {
+                let output = Output {
+                    loudness_norm: crate::LoudnessSettings {
+                        enabled: true,
+                        target_lufs: -16.0,
+                    },
+                    loudness: Some(loudness(-18.0)),
+                    ..Output::default()
+                };
+                let mut song = atmos();
+                let stereo = tone(rate, 8).with_loudness(known);
+                song.handoff().offer(stereo, Duration::from_millis(320));
+                let controls = Controls::new(&output, song.format(), None, None);
+                let gain = |want: f32| {
+                    let (_, gain) = controls.effective_loudness();
+                    assert!(
+                        (gain - want).abs() < 0.2,
+                        "{gain} dB, not {want}, at {rate} Hz"
+                    );
+                };
+                let (fed, reader, gain_rx) = feed_short(song, &controls);
+                let switch = 320 * 48;
+                let heard = hear(&controls, reader, gain_rx, |frames| {
+                    if frames < switch {
+                        gain(2.0);
+                    }
+                });
+                if rate == 48_000 {
+                    // Once the gain has glided there, 0.15 s after the frame it is heard from.
+                    let settled = &heard[switch + 7_200..];
+                    let peak = |part: &[i32]| part.iter().copied().max().unwrap();
+                    let want = 5e8 * 10.0_f64.powf(gain_db / 20.0);
+                    for part in [&settled[..480], &settled[settled.len() - 480..]] {
+                        let off = f64::from(peak(part)) / want;
+                        assert!((0.97..1.03).contains(&off), "{known:?}: {off} of the level");
+                    }
+                } else {
+                    let Fed::Format { decoder, meter, .. } = fed else {
+                        panic!("expected another format");
+                    };
+                    assert!(meter.is_none());
+                    controls.next_segment(rate, 2);
+                    controls.change_mix(decoder.loudness, false);
+                    if known.is_none() {
+                        // Not measured yet.
+                        gain(0.0);
+                        controls.update_measurement(0, -12.7, 0.23, 1.0, false);
+                    }
+                }
+                gain(gain_db as f32);
+                assert_eq!(controls.transition_seq(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_switch_to_the_atmos_mix_starts_its_measurement_anew() {
+        let mut stereo = tone(48_000, 8);
+        stereo.handoff().offer(atmos(), Duration::from_secs(1));
         let controls = Controls::new(&Output::default(), stereo.format(), None, None);
         assert!(matches!(feed_short(stereo, &controls).0, Fed::End));
         let measured = controls.take_completed_measurements();
@@ -2657,46 +2783,19 @@ mod tests {
                     loudness: loudness(-14.0),
                     analyses: None,
                 });
-                let (_, mut reader, mut gain_rx) = feed_short(a, &controls);
+                let (_, reader, gain_rx) = feed_short(a, &controls);
 
-                // The output loop and its RT callback, one after the other.
-                let (enabled, gain) = controls.effective_loudness();
-                let mut normalizer = GainNormalizer::new(RATE, enabled, gain);
-                let (mut norm_tx, mut norm_rx) = RingBuffer::new(16);
-                let mut pending = PendingGains::default();
-                let mut vocal = VocalReducer::new(RATE, SingAlongSettings::default());
-                let mut seen = controls.loudness_version.load(Ordering::Acquire);
-                let mut played: Vec<f64> = Vec::new();
                 let mut changed = false;
-                while reader.slots() > 0 {
-                    if !changed && played.len() as f64 >= change_at * f64::from(RATE) {
+                let played = hear(&controls, reader, gain_rx, |frames| {
+                    if !changed && frames as f64 >= change_at * f64::from(RATE) {
                         controls.set_loudness_norm(after.0, after.1);
                         changed = true;
                     }
-                    let version = controls.loudness_version.load(Ordering::Acquire);
-                    if version != seen {
-                        norm_tx.push(controls.loudness_update()).unwrap();
-                        seen = version;
-                    }
-                    update_gains(&mut norm_rx, &mut gain_rx, &mut pending, &mut normalizer);
-                    let mut dst = [0u8; QUANTUM * 8];
-                    let n = render_pcm_scheduled(
-                        &mut reader,
-                        2,
-                        played.len() as u64,
-                        &mut pending,
-                        &mut normalizer,
-                        &mut vocal,
-                        &mut dst,
-                    );
-                    played.extend(dst[..n * 8].as_chunks::<8>().0.iter().map(|frame| {
-                        let left = i32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
-                        f64::from(left) / f64::from(LEVEL)
-                    }));
-                    let frames = played.len() as u64;
-                    controls.submitted.store(frames, Ordering::Release);
-                    controls.advance_boundaries(frames);
-                }
+                });
+                let played: Vec<f64> = played
+                    .iter()
+                    .map(|&left| f64::from(left) / f64::from(LEVEL))
+                    .collect();
 
                 let case = format!("{mode:?}, {before:?} to {after:?} at {change_at} s");
                 assert_eq!(controls.active_track_id().as_deref(), Some("b"), "{case}");
