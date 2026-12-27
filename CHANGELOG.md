@@ -7,6 +7,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- On Linux, Settings → Appearance can limit animations to 60 fps when you leave Lyra alone. This can save power on high-refresh displays. The limit is off by default and takes effect after you restart Lyra.
+
 ### Changed
 - Builds configured with a Last.fm API key offer a choice between that key and your own. Existing connections keep their original key.
 
