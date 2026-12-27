@@ -497,7 +497,9 @@ mod unix {
     }
 }
 
-pub use unix::{KeyReader, TerminalGuard, restore_terminal, terminal_size, termination_signal};
+pub use unix::{
+    KeyReader, READS_KEYS, TerminalGuard, restore_terminal, terminal_size, termination_signal,
+};
 
 /// Writes a full rendered frame to stdout atomically.
 pub fn write_frame(frame: &str) -> io::Result<()> {
