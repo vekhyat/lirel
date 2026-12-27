@@ -3065,6 +3065,32 @@ mod tests {
     }
 
     #[test]
+    fn sound_in_flight_is_never_read_half_written() {
+        let in_flight = crate::InFlight::default();
+        let state = |n: u64| {
+            let time = Duration::from_nanos(n);
+            crate::Pending {
+                lands_at: time,
+                silent_from: time,
+                since_silence: time,
+            }
+        };
+        let done = AtomicBool::new(false);
+        thread::scope(|s| {
+            s.spawn(|| {
+                for n in 1..=1_000_000 {
+                    in_flight.set(state(n));
+                }
+                done.store(true, Ordering::Release);
+            });
+            while !done.load(Ordering::Acquire) {
+                let got = in_flight.get();
+                assert_eq!(got, state(got.lands_at.as_nanos() as u64));
+            }
+        });
+    }
+
+    #[test]
     fn crossing_track_boundary_flips_active_track_and_resets_position_atomically() {
         let fmt_a = crate::Format {
             codec: "alac",

@@ -137,7 +137,7 @@ use lyra_core::SongAnalysis;
 use overlap::{Overlap, Overlaps};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -449,21 +449,28 @@ struct Controls {
 /// few hundred milliseconds.
 struct InFlight {
     start: Instant,
-    /// When the newest sound comes out, in nanoseconds since `start`.
-    lands_at: AtomicU64,
+    /// Odd while `sound` is being written, so that nobody reads half of it.
+    version: AtomicU64,
+    /// The nanoseconds of a [`Pending`].
+    sound: [AtomicU64; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pending {
+    /// When the newest sound comes out, since `InFlight::start`.
+    lands_at: Duration,
     /// When the last sound before the latest silence comes out.
-    silent_from: AtomicU64,
-    /// Nanoseconds of sound handed over since that silence.
-    since_silence: AtomicU64,
+    silent_from: Duration,
+    /// Sound handed over since that silence.
+    since_silence: Duration,
 }
 
 impl Default for InFlight {
     fn default() -> Self {
         Self {
             start: Instant::now(),
-            lands_at: AtomicU64::new(0),
-            silent_from: AtomicU64::new(0),
-            since_silence: AtomicU64::new(0),
+            version: AtomicU64::new(0),
+            sound: Default::default(),
         }
     }
 }
@@ -471,32 +478,67 @@ impl Default for InFlight {
 impl InFlight {
     /// Hands over sound of this `length`, whose end comes out in `delay`.
     fn add(&self, length: Duration, delay: Duration) {
-        let lands_at = self.start.elapsed() + delay;
-        self.since_silence
-            .fetch_add(length.as_nanos() as u64, Ordering::Relaxed);
-        self.lands_at
-            .store(lands_at.as_nanos() as u64, Ordering::Relaxed);
+        let old = self.get();
+        self.set(Pending {
+            lands_at: self.start.elapsed() + delay,
+            since_silence: old.since_silence + length,
+            ..old
+        });
     }
 
     /// Silence follows what was handed over so far. An earlier silence that is still on its way
     /// is left out, so that the position never goes back.
     fn add_silence(&self) {
-        let silent_from = self.start.elapsed() + self.length();
-        self.silent_from
-            .store(silent_from.as_nanos() as u64, Ordering::Relaxed);
-        // Last, so that whoever sees it also sees the new `silent_from`.
-        self.since_silence.store(0, Ordering::Release);
+        self.set(Pending {
+            silent_from: self.start.elapsed() + self.length(),
+            since_silence: Duration::ZERO,
+            ..self.get()
+        });
     }
 
     /// How much sound has not come out yet, without the silence in it.
     fn length(&self) -> Duration {
-        let since_silence = Duration::from_nanos(self.since_silence.load(Ordering::Acquire));
+        let sound = self.get();
         let now = self.start.elapsed();
-        let nanos = |n: &AtomicU64| Duration::from_nanos(n.load(Ordering::Relaxed));
-        let before_silence = nanos(&self.silent_from).saturating_sub(now);
-        nanos(&self.lands_at)
+        let before_silence = sound.silent_from.saturating_sub(now);
+        sound
+            .lands_at
             .saturating_sub(now)
-            .min(before_silence + since_silence)
+            .min(before_silence + sound.since_silence)
+    }
+
+    /// Only one thread hands over audio at a time, so this needs no lock and never waits.
+    fn set(&self, to: Pending) {
+        let version = self.version.load(Ordering::Relaxed);
+        self.version.store(version + 1, Ordering::Relaxed);
+        fence(Ordering::Release);
+        for (n, time) in self
+            .sound
+            .iter()
+            .zip([to.lands_at, to.silent_from, to.since_silence])
+        {
+            n.store(time.as_nanos() as u64, Ordering::Relaxed);
+        }
+        self.version.store(version + 2, Ordering::Release);
+    }
+
+    fn get(&self) -> Pending {
+        loop {
+            let version = self.version.load(Ordering::Acquire);
+            let [lands_at, silent_from, since_silence] = self
+                .sound
+                .each_ref()
+                .map(|n| Duration::from_nanos(n.load(Ordering::Relaxed)));
+            fence(Ordering::Acquire);
+            if version % 2 == 0 && version == self.version.load(Ordering::Relaxed) {
+                return Pending {
+                    lands_at,
+                    silent_from,
+                    since_silence,
+                };
+            }
+            std::hint::spin_loop();
+        }
     }
 }
 
