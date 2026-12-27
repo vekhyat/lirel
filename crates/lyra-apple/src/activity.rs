@@ -241,6 +241,11 @@ impl History {
         self.delivery.configure(self.enabled.then_some(creds));
     }
 
+    /// Keeps plays for later instead of sending them, for Offline Mode.
+    pub fn hold(&self, on: bool) {
+        self.delivery.hold(on);
+    }
+
     /// Deletes the file of plays that wait for Apple Music, also one that couldn't be read, for a
     /// user who turns the history off. Being offline or signed out is no reason to.
     pub fn forget(&self) {
