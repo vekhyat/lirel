@@ -1121,6 +1121,9 @@ struct RenderState {
 impl RenderState {
     fn new(sync: Arc<FeedSync>, controls: &Controls) -> Self {
         let frames = controls.submitted.clone();
+        controls
+            .in_flight
+            .add_silence(frames.load(Ordering::Acquire));
         Self {
             last_reported: AtomicU64::new(frames.load(Ordering::Acquire)),
             frames,
@@ -1185,8 +1188,6 @@ struct RtState {
     sing_along_bypassed: Arc<AtomicBool>,
     eq_rx: Consumer<Option<Equalizer>>,
     eq: Option<EqFilter>,
-    /// Whether the last buffer was silence, or there was none yet.
-    silent: bool,
     shared: Arc<RenderState>,
 }
 
@@ -1515,7 +1516,6 @@ fn render_stream(
         sing_along_bypassed: controls.sing_along_bypassed.clone(),
         eq_rx,
         eq: Some(eq),
-        silent: true,
         shared: shared.clone(),
     };
     let _rt_listener = stream
@@ -1530,9 +1530,10 @@ fn render_stream(
                 let clock = time.rate();
                 if clock.denom > 0 {
                     let ticks = time.delay().max(0) as f64;
-                    delay = Duration::from_secs_f64(
+                    delay = Duration::try_from_secs_f64(
                         ticks * f64::from(clock.num) / f64::from(clock.denom),
-                    );
+                    )
+                    .unwrap_or_default();
                 }
                 // The negotiated stream format alone does not tell us the graph clock.
                 if strict_rate
@@ -1598,7 +1599,7 @@ fn render_stream(
                 // stream goes inactive, so let those be silence.
                 dst[..n * stride].fill(0);
                 write_chunk(data, stride, chunk_size);
-                rt.silent = true;
+                s.in_flight.add_silence(s.frames.load(Ordering::Relaxed));
                 s.held.fetch_add(1, Ordering::Release);
                 return;
             }
@@ -1610,7 +1611,7 @@ fn render_stream(
                 // a partial quantum so we do not glitch mid-buffer or abort the track.
                 dst[..n * stride].fill(0);
                 write_chunk(data, stride, chunk_size);
-                rt.silent = true;
+                s.in_flight.add_silence(s.frames.load(Ordering::Relaxed));
                 s.underruns.fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -1633,9 +1634,8 @@ fn render_stream(
             dst[written_frames * stride..n * stride].fill(0);
             write_chunk(data, stride, chunk_size);
             if written_frames > 0 {
-                let after_silence = std::mem::take(&mut rt.silent).then_some(frame_cursor);
                 let length = crate::frames_time(written_frames as u64, rate);
-                s.in_flight.add(delay + length, after_silence);
+                s.in_flight.add(delay + length);
             }
             s.frames.fetch_add(written_frames as u64, Ordering::Release);
             if s.sync.done.load(Ordering::Acquire)
@@ -2994,18 +2994,26 @@ mod tests {
         let delay = Duration::from_secs(3600);
 
         // Nothing has come out yet, however long the delay is.
-        controls.in_flight.add(delay, Some(0));
+        controls.in_flight.add(delay);
         controls.submitted.store(48_000, Ordering::Release);
         assert_eq!(ms(controls.played()), 0);
 
         // All of it is out by now.
-        controls.in_flight.add(Duration::ZERO, None);
+        controls.in_flight.add(Duration::ZERO);
         assert_eq!(ms(controls.played()), 1000);
 
         // After a pause the position stays where it was until the sound is back.
-        controls.in_flight.add(delay, Some(48_000));
+        controls.in_flight.add_silence(48_000);
+        controls.in_flight.add(delay);
         controls.submitted.store(72_000, Ordering::Release);
         assert_eq!(ms(controls.played()), 1000);
+
+        // A gap shorter than the delay: the end of what came before it is still on its way.
+        controls.in_flight.add(Duration::from_millis(1250));
+        controls.in_flight.add_silence(72_000);
+        controls.in_flight.add(delay);
+        controls.submitted.store(96_000, Ordering::Release);
+        assert!((250..750).contains(&ms(controls.played())));
     }
 
     #[test]

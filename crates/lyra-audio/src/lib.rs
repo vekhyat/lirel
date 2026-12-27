@@ -451,9 +451,10 @@ struct InFlight {
     start: Instant,
     /// When the newest frame comes out, in nanoseconds since `start`.
     lands_at: AtomicU64,
-    /// The first frame after the last silence. Everything before it has come out by the time this
-    /// one does.
-    first: AtomicU64,
+    /// The first frame after the last silence.
+    resumes: AtomicU64,
+    /// When the frame before that silence comes out.
+    silent_from: AtomicU64,
 }
 
 impl Default for InFlight {
@@ -461,30 +462,35 @@ impl Default for InFlight {
         Self {
             start: Instant::now(),
             lands_at: AtomicU64::new(0),
-            first: AtomicU64::new(0),
+            resumes: AtomicU64::new(0),
+            silent_from: AtomicU64::new(0),
         }
     }
 }
 
 impl InFlight {
-    /// The newest frame comes out in `delay`. `after_silence` is the first new frame, if there was
-    /// silence before it.
-    fn add(&self, delay: Duration, after_silence: Option<u64>) {
-        if let Some(frame) = after_silence {
-            self.first.store(frame, Ordering::Relaxed);
-        }
+    /// The newest frame comes out in `delay`.
+    fn add(&self, delay: Duration) {
         let lands_at = self.start.elapsed() + delay;
         self.lands_at
             .store(lands_at.as_nanos() as u64, Ordering::Relaxed);
     }
 
+    /// Silence follows the first `submitted` frames.
+    fn add_silence(&self, submitted: u64) {
+        self.resumes.store(submitted, Ordering::Relaxed);
+        self.silent_from
+            .store(self.lands_at.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
     /// How much of the `submitted` frames has not come out yet.
     fn length(&self, submitted: u64, rate: u32) -> Duration {
-        let lands_at = Duration::from_nanos(self.lands_at.load(Ordering::Relaxed));
-        let since_silence = submitted.saturating_sub(self.first.load(Ordering::Relaxed));
-        lands_at
-            .saturating_sub(self.start.elapsed())
-            .min(frames_time(since_silence, rate))
+        let now = self.start.elapsed();
+        let left =
+            |at: &AtomicU64| Duration::from_nanos(at.load(Ordering::Relaxed)).saturating_sub(now);
+        // While the silence comes out, only what is before and after it counts.
+        let since_silence = submitted.saturating_sub(self.resumes.load(Ordering::Relaxed));
+        left(&self.lands_at).min(left(&self.silent_from) + frames_time(since_silence, rate))
     }
 }
 

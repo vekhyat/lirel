@@ -482,7 +482,6 @@ impl RtState {
             sing_along_bypassed: controls.sing_along_bypassed.clone(),
             eq_rx,
             eq: Some(eq),
-            silent: true,
             shared: Arc::new(RenderState::new(sync, controls)),
         };
         let settings = Settings {
@@ -535,7 +534,7 @@ impl RtState {
             // Pausing: buffers still queued are dropped when the stream goes inactive, so let
             // those be silence.
             dst.fill(0);
-            rt.silent = true;
+            s.in_flight.add_silence(s.frames.load(Ordering::Relaxed));
             s.held.fetch_add(1, Ordering::Release);
             return;
         }
@@ -546,7 +545,7 @@ impl RtState {
             // Transient decoder/network stall: output silence without consuming
             // a partial quantum so we do not glitch mid-buffer or abort the track.
             dst.fill(0);
-            rt.silent = true;
+            s.in_flight.add_silence(s.frames.load(Ordering::Relaxed));
             s.underruns.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -567,8 +566,7 @@ impl RtState {
         // Complete the last buffer with silence, outside the source frames.
         dst[written_frames * stride..].fill(0);
         if written_frames > 0 {
-            let after_silence = std::mem::take(&mut rt.silent).then_some(frame_cursor);
-            s.in_flight.add(delay, after_silence);
+            s.in_flight.add(delay);
         }
         s.frames.fetch_add(written_frames as u64, Ordering::Release);
         if s.sync.done.load(Ordering::Acquire)
