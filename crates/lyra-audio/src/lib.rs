@@ -137,10 +137,10 @@ use lyra_core::SongAnalysis;
 use overlap::{Overlap, Overlaps};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -397,7 +397,7 @@ struct Controls {
     stopped: AtomicBool,
     waiting: AtomicBool,
     /// Written by the realtime callback as it plays.
-    submitted: Arc<AtomicU64>,
+    in_flight: Arc<InFlight>,
     /// f32 bits of the volume slider.
     volume: AtomicU32,
     equalizer: Mutex<Option<Equalizer>>,
@@ -444,6 +444,115 @@ struct Controls {
     decode_thread: Mutex<Option<thread::Thread>>,
 }
 
+/// What the output was given to play, and how much of that is still on its way to the speakers.
+/// Bluetooth takes a few hundred milliseconds.
+struct InFlight {
+    start: Instant,
+    /// Odd while the fields below are being written, so that nobody reads half of it.
+    version: AtomicU64,
+    /// Source frames handed over since the output opened at its rate.
+    submitted: AtomicU64,
+    /// The nanoseconds of a [`Pending`].
+    pending: [AtomicU64; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pending {
+    /// When the newest sound comes out, since `InFlight::start`.
+    lands_at: Duration,
+    /// When the last sound before the latest silence comes out.
+    silent_from: Duration,
+    /// Sound handed over since that silence.
+    since_silence: Duration,
+}
+
+impl Pending {
+    /// How much sound has not come out by `now`, without the silence in it.
+    fn length(self, now: Duration) -> Duration {
+        let before_silence = self.silent_from.saturating_sub(now);
+        self.lands_at
+            .saturating_sub(now)
+            .min(before_silence + self.since_silence)
+    }
+}
+
+impl Default for InFlight {
+    fn default() -> Self {
+        Self {
+            start: Instant::now(),
+            version: AtomicU64::new(0),
+            submitted: AtomicU64::new(0),
+            pending: Default::default(),
+        }
+    }
+}
+
+impl InFlight {
+    /// Hands over `frames` of this `length`. The last of them comes out in `delay`.
+    fn add(&self, frames: u64, length: Duration, delay: Duration) {
+        let (_, old) = self.read();
+        let new = Pending {
+            lands_at: self.start.elapsed() + delay,
+            since_silence: old.since_silence + length,
+            ..old
+        };
+        self.write(frames, new);
+    }
+
+    /// Silence follows what was handed over so far. An earlier silence that is still on its way
+    /// is left out, so that the position never goes back.
+    fn add_silence(&self) {
+        let (_, old) = self.read();
+        let now = self.start.elapsed();
+        let new = Pending {
+            silent_from: now + old.length(now),
+            since_silence: Duration::ZERO,
+            ..old
+        };
+        self.write(0, new);
+    }
+
+    /// The frames handed over, and how much sound has not come out yet.
+    fn snapshot(&self) -> (u64, Duration) {
+        let (submitted, pending) = self.read();
+        (submitted, pending.length(self.start.elapsed()))
+    }
+
+    /// Only one thread hands over audio at a time, so this needs no lock and never waits.
+    fn write(&self, frames: u64, pending: Pending) {
+        let version = self.version.load(Ordering::Relaxed);
+        self.version.store(version + 1, Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.submitted.fetch_add(frames, Ordering::Release);
+        let times = [pending.lands_at, pending.silent_from, pending.since_silence];
+        for (nanos, time) in self.pending.iter().zip(times) {
+            nanos.store(time.as_nanos() as u64, Ordering::Relaxed);
+        }
+        self.version.store(version + 2, Ordering::Release);
+    }
+
+    fn read(&self) -> (u64, Pending) {
+        loop {
+            let version = self.version.load(Ordering::Acquire);
+            let submitted = self.submitted.load(Ordering::Relaxed);
+            let [lands_at, silent_from, since_silence] = self
+                .pending
+                .each_ref()
+                .map(|n| Duration::from_nanos(n.load(Ordering::Relaxed)));
+            fence(Ordering::Acquire);
+            if version.is_multiple_of(2) && version == self.version.load(Ordering::Relaxed) {
+                let pending = Pending {
+                    lands_at,
+                    silent_from,
+                    since_silence,
+                };
+                return (submitted, pending);
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
 impl Controls {
     fn new(
         output: &Output,
@@ -457,7 +566,7 @@ impl Controls {
             notify: Box::new(|| {}),
             stopped: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
-            submitted: Arc::new(AtomicU64::new(0)),
+            in_flight: Arc::default(),
             volume: AtomicU32::new(volume::slider(output.volume).unwrap_or(1.0).to_bits()),
             equalizer: Mutex::new(output.equalizer),
             equalizer_version: AtomicU64::new(0),
@@ -529,13 +638,11 @@ impl Controls {
     pub(crate) fn push_overlap(&self, overlap: Overlap) {
         let mut clock = lock(&self.clock);
         clock.overlaps.push(overlap);
-        let edge = clock
-            .overlaps
-            .next_edge(self.submitted.load(Ordering::Acquire));
+        let edge = clock.overlaps.next_edge(self.heard());
         self.overlap_edge.store(edge, Ordering::Release);
     }
 
-    /// Called by the output loop with the frames played. Notifies when an overlap starts or
+    /// Called by the output loop with the frames heard. Notifies when an overlap starts or
     /// ends, so the app does not wait for its next poll.
     pub(crate) fn announce_overlap(&self, frames: u64) {
         if frames < self.overlap_edge.load(Ordering::Acquire) {
@@ -551,20 +658,26 @@ impl Controls {
         }
     }
 
-    /// The overlap being heard at the frames PipeWire has played.
+    /// The overlap being heard.
     pub(crate) fn blend(&self) -> Option<Blend> {
         if self.stopped.load(Ordering::Acquire) {
             return None;
         }
         // Read under the lock: a new segment restarts the frame count while holding it.
         let clock = lock(&self.clock);
-        clock.overlaps.heard(
-            self.submitted.load(Ordering::Acquire),
-            self.rate.load(Ordering::Acquire),
-        )
+        clock
+            .overlaps
+            .heard(self.heard(), self.rate.load(Ordering::Acquire))
     }
 
-    /// Advances active track metadata when PipeWire's consumed frame count crosses any
+    /// The frames of this segment that have come out of the speakers.
+    pub(crate) fn heard(&self) -> u64 {
+        let (frames, pending) = self.in_flight.snapshot();
+        let rate = u128::from(self.rate.load(Ordering::Acquire));
+        frames.saturating_sub((pending.as_nanos() * rate / 1_000_000_000) as u64)
+    }
+
+    /// Advances active track metadata when the frames heard cross any
     /// queued [`TrackBoundary`]. Returns true if at least one transition occurred.
     pub(crate) fn advance_boundaries(&self, frames: u64) -> bool {
         if frames < self.next_boundary_frame.load(Ordering::Acquire) {
@@ -607,11 +720,11 @@ impl Controls {
     /// Folds the frames played so far into the earlier audio before the output reopens
     /// at `(rate, channels)` for the same active track (quality handoff).
     pub(crate) fn next_segment(&self, rate: u32, channels: u8) {
-        let mut flipped = self.advance_boundaries(self.submitted.load(Ordering::Acquire));
+        let mut flipped = self.advance_boundaries(self.in_flight.submitted.load(Ordering::Acquire));
         let mut last_boundary: Option<(u64, Option<Loudness>)> = None;
         {
             let mut clock = lock(&self.clock);
-            let frames = self.submitted.swap(0, Ordering::AcqRel);
+            let frames = self.in_flight.submitted.swap(0, Ordering::AcqRel);
             let old = self.rate.swap(rate, Ordering::AcqRel);
             if let Some(last) = clock.boundaries.pop_back() {
                 // Segment drained completely: apply any boundary sitting right on the end.
@@ -655,9 +768,10 @@ impl Controls {
         b_offset: Duration,
         loudness: Option<Loudness>,
     ) {
+        self.advance_boundaries(self.in_flight.submitted.load(Ordering::Acquire));
         let new_gen = {
             let mut clock = lock(&self.clock);
-            self.submitted.store(0, Ordering::Release);
+            self.in_flight.submitted.store(0, Ordering::Release);
             self.rate.store(format.rate, Ordering::Release);
             clock.boundaries.clear();
             clock.mix_change = None;
@@ -685,10 +799,9 @@ impl Controls {
             || self.overlap_edge.load(Ordering::Acquire) != u64::MAX
     }
 
-    /// Advances any crossed boundaries up to `submitted` and returns the monotonic transition count.
+    /// Advances any boundaries that have been heard and returns the monotonic transition count.
     pub(crate) fn transition_seq(&self) -> u64 {
-        let frames = self.submitted.load(Ordering::Acquire);
-        if self.advance_boundaries(frames) && !self.stopped.load(Ordering::Acquire) {
+        if self.advance_boundaries(self.heard()) && !self.stopped.load(Ordering::Acquire) {
             (self.notify)();
         }
         self.transitions.load(Ordering::Acquire)
@@ -725,15 +838,16 @@ impl Controls {
         self.wake();
     }
 
-    /// Audio handed to PipeWire so far for the active track, across rates.
+    /// How much of the active track has come out of the speakers, across rates.
     fn played(&self) -> Duration {
-        let frames = self.submitted.load(Ordering::Acquire);
-        let flipped = self.advance_boundaries(frames);
+        let flipped = self.advance_boundaries(self.heard());
         let pos = {
+            // A new segment starts the frames over under this lock.
             let clock = lock(&self.clock);
             let rate = self.rate.load(Ordering::Acquire);
+            let (frames, pending) = self.in_flight.snapshot();
             let delta = frames.saturating_sub(clock.segment_start_frame);
-            clock.played_before + frames_time(delta, rate)
+            (clock.played_before + frames_time(delta, rate)).saturating_sub(pending)
         };
         if flipped && !self.stopped.load(Ordering::Acquire) {
             (self.notify)();
@@ -810,8 +924,7 @@ impl Controls {
     }
 
     fn active_track_id(&self) -> Option<String> {
-        let frames = self.submitted.load(Ordering::Acquire);
-        let flipped = self.advance_boundaries(frames);
+        let flipped = self.advance_boundaries(self.heard());
         let id = lock(&self.clock).track_id.clone();
         if flipped && !self.stopped.load(Ordering::Acquire) {
             (self.notify)();
@@ -820,8 +933,7 @@ impl Controls {
     }
 
     fn active_duration(&self) -> Option<Duration> {
-        let frames = self.submitted.load(Ordering::Acquire);
-        let flipped = self.advance_boundaries(frames);
+        let flipped = self.advance_boundaries(self.heard());
         let dur = lock(&self.clock).duration;
         if flipped && !self.stopped.load(Ordering::Acquire) {
             (self.notify)();
@@ -857,19 +969,25 @@ impl Controls {
             .map_or(0.0, |l| l.gain_db(settings.target_lufs))
     }
 
-    /// [`Self::effective_loudness`], and the gain the RT thread has scheduled next: for a mix of
-    /// known loudness, or for the next track.
+    /// The gain for the frames that the RT thread renders now, and the one it has scheduled next:
+    /// for a mix of known loudness, or for the next track. What is rendered can be a song ahead of
+    /// what is heard.
     pub(crate) fn loudness_update(&self) -> (bool, f32, Option<f32>) {
-        let (enabled, gain_db) = self.effective_loudness();
-        let next = {
-            let clock = lock(&self.clock);
-            let mix = clock
-                .mix_change
-                .filter(|(_, loudness, _)| loudness.is_some());
-            mix.map(|(_, loudness, _)| loudness)
-                .or_else(|| clock.boundaries.front().map(|b| b.loudness))
-        };
-        (enabled, gain_db, next.map(|l| self.gain_of(l)))
+        let (enabled, mut gain_db) = self.effective_loudness();
+        let clock = lock(&self.clock);
+        let submitted = self.in_flight.submitted.load(Ordering::Acquire);
+        let mix = clock
+            .mix_change
+            .filter(|(_, loudness, _)| loudness.is_some())
+            .map(|(at_frame, loudness, _)| (at_frame, loudness));
+        let tracks = clock.boundaries.iter().map(|b| (b.at_frame, b.loudness));
+        for (at_frame, loudness) in mix.into_iter().chain(tracks) {
+            if at_frame > submitted {
+                return (enabled, gain_db, Some(self.gain_of(loudness)));
+            }
+            gain_db = self.gain_of(loudness);
+        }
+        (enabled, gain_db, None)
     }
 
     pub(crate) fn sing_along(&self) -> SingAlongSettings {
@@ -1006,6 +1124,8 @@ impl Controls {
     }
 
     fn finish(&self, result: &Result<()>) {
+        // The next song opens now, whatever is still on its way.
+        self.advance_boundaries(self.in_flight.submitted.load(Ordering::Acquire));
         match result {
             Ok(()) => self.outcome.store(FINISHED, Ordering::Release),
             Err(e) => {
@@ -1282,7 +1402,7 @@ impl Player {
     /// cycle; it leads what is audible by the device latency (a quantum or two).
     /// Frozen while paused. Equals the track's frames once finished.
     pub fn position_frames(&self) -> u64 {
-        self.controls.submitted.load(Ordering::Relaxed)
+        self.controls.in_flight.submitted.load(Ordering::Relaxed)
     }
 
     /// Same as [`Player::position_frames`].
@@ -1290,9 +1410,8 @@ impl Player {
         self.position_frames()
     }
 
-    /// Audio handed to PipeWire since open, across the rates a [`Handoff`] may switch
-    /// between ([`Player::position_frames`] counts at the current rate only). Leads what is
-    /// audible by the device latency.
+    /// Audio heard since open, across the rates a [`Handoff`] may switch between. Unlike
+    /// [`Player::position_frames`], it leaves out what the device still has to play.
     pub fn position(&self) -> std::time::Duration {
         self.controls.played()
     }
@@ -1306,7 +1425,7 @@ impl Player {
             // A panicking worker never records an outcome.
             _ if exited => PlayerState::Failed(Error::Worker.to_string()),
             _ if self.is_paused() => PlayerState::Paused,
-            _ if self.position_frames() > 0 || self.track_transitions() > 0 => PlayerState::Playing,
+            _ if !self.position().is_zero() || self.track_transitions() > 0 => PlayerState::Playing,
             _ => PlayerState::Starting,
         }
     }

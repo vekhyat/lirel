@@ -120,7 +120,7 @@ mod tests {
     /// The output loop reporting `ms` of audio played.
     fn play_to(c: &Controls, ms: u64) {
         let frames = ms * RATE / 1_000;
-        c.submitted.store(frames, Ordering::Release);
+        c.in_flight.submitted.store(frames, Ordering::Release);
         if c.advance_boundaries(frames) {
             (c.notify)();
         }

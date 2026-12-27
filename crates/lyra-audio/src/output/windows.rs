@@ -179,6 +179,7 @@ struct Stream {
     client: IAudioClient,
     render: IAudioRenderClient,
     samples: Samples,
+    rate: u32,
     /// Frames the device's buffer holds.
     buffer: u32,
     /// Frames to ask the decoder for at once: what it has ready when playback starts.
@@ -231,6 +232,7 @@ impl Stream {
             client,
             render,
             samples,
+            rate,
             buffer,
             most: prefill_frames(rate) as u32,
             // An exclusive stream has two buffers: one plays while the other is filled.
@@ -275,7 +277,7 @@ impl Stream {
             };
             let count = frames as usize * rt.channels;
             scratch.resize(count * 4, 0);
-            rt.fill(scratch);
+            rt.fill(scratch, self.rate, self.drain);
             gain.apply(scratch, rt.channels);
             let out = std::slice::from_raw_parts_mut(out, count * self.samples.bytes());
             self.samples.write(scratch, out);
@@ -482,7 +484,7 @@ impl RtState {
             sing_along_bypassed: controls.sing_along_bypassed.clone(),
             eq_rx,
             eq: Some(eq),
-            shared: Arc::new(RenderState::new(sync, controls.submitted.clone())),
+            shared: Arc::new(RenderState::new(sync, controls)),
         };
         let settings = Settings {
             norm: (norm_tx, norm_seen),
@@ -494,8 +496,8 @@ impl RtState {
 
     /// What the PipeWire callback in `render_stream` does for one buffer; keep them alike. Fills
     /// `dst`, whole frames of interleaved little-endian 32-bit samples, with the next
-    /// audio, or with silence while there is none.
-    fn fill(&mut self, dst: &mut [u8]) {
+    /// audio, or with silence while there is none. The last frame comes out in `delay`.
+    fn fill(&mut self, dst: &mut [u8], rate: u32, delay: Duration) {
         let rt = self;
         let s = &rt.shared;
         let stride = rt.channels * size_of::<i32>();
@@ -534,6 +536,7 @@ impl RtState {
             // Pausing: buffers still queued are dropped when the stream goes inactive, so let
             // those be silence.
             dst.fill(0);
+            s.in_flight.add_silence();
             s.held.fetch_add(1, Ordering::Release);
             return;
         }
@@ -544,10 +547,11 @@ impl RtState {
             // Transient decoder/network stall: output silence without consuming
             // a partial quantum so we do not glitch mid-buffer or abort the track.
             dst.fill(0);
+            s.in_flight.add_silence();
             s.underruns.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let frame_cursor = s.frames.load(Ordering::Relaxed);
+        let frame_cursor = s.in_flight.submitted.load(Ordering::Relaxed);
         let written_frames = render_frames(
             reader,
             rt.channels,
@@ -563,7 +567,10 @@ impl RtState {
             .store(vocal.is_source_bypassed(rt.channels), Ordering::Relaxed);
         // Complete the last buffer with silence, outside the source frames.
         dst[written_frames * stride..].fill(0);
-        s.frames.fetch_add(written_frames as u64, Ordering::Release);
+        if written_frames > 0 {
+            let length = crate::frames_time(written_frames as u64, rate);
+            s.in_flight.add(written_frames as u64, length, delay);
+        }
         if s.sync.done.load(Ordering::Acquire)
             && reader.slots() < rt.channels
             && vocal.held_frames() == 0
