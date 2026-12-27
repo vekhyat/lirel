@@ -7,6 +7,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- Builds configured with a Last.fm API key offer a choice between that key and your own. Existing connections keep their original key.
+
 ## [0.7.3] - 2026-12-27
 
 ### Added

@@ -22,6 +22,14 @@ pub(super) fn card(s: &Lyra, w: f32, t: Theme) -> El {
     ));
     match &s.lastfm.status {
         LastFmStatus::Disconnected => base.child(disconnected_body(s, w, t)),
+        LastFmStatus::Unavailable => base.child(
+            status_row(
+                t.amber,
+                "This build lacks the Last.fm key for your saved session. Use the original build or disconnect to set up a new key. Disconnecting deletes queued plays.",
+                Some(secondary_btn("lastfm-disconnect", None, "Disconnect", t).on_press(Lyra::lastfm_sign_out)),
+                t,
+            ).key("lastfm-unavailable"),
+        ),
         LastFmStatus::AwaitingAuth { .. } => base.child(awaiting_auth_body(s, t)),
         LastFmStatus::Connected { username } => connected_body(base, s, username.as_deref(), t),
     }
@@ -39,6 +47,39 @@ fn disconnected_body(s: &Lyra, w: f32, t: Theme) -> El {
         },
         t,
     );
+    let mut body = col().key("lastfm-disconnected").gap(12.0).w_full();
+    if !s.lastfm.using_built_in() {
+        body = body.child(personal_key_fields(s, w, t));
+    }
+    body.child_opt(s.lastfm.error.as_deref().map(|err| {
+        kit::label_wrap(err, theme::SMALL, t.red)
+            .key("lastfm-error")
+            .role("status")
+    }))
+    .child(
+        row()
+            .gap(12.0)
+            .center_y()
+            .w_full()
+            .flex_wrap()
+            .child_opt(s.lastfm.built_in.as_ref().map(|_| {
+                let label = if s.lastfm.using_built_in() {
+                    "Use my own API key"
+                } else {
+                    "Use built-in key"
+                };
+                maybe_press(
+                    secondary_btn("lastfm-switch-key", None, label, t),
+                    busy,
+                    Lyra::lastfm_switch_key,
+                )
+            }))
+            .child(el().grow(1.0))
+            .child(maybe_press(connect, busy, Lyra::lastfm_begin_auth)),
+    )
+}
+
+fn personal_key_fields(s: &Lyra, w: f32, t: Theme) -> El {
     let intro = row()
         .w_full()
         .flex_wrap()
@@ -85,26 +126,7 @@ fn disconnected_body(s: &Lyra, w: f32, t: Theme) -> El {
                 .on_submit(|s: &mut Lyra, _tx: &mut rune::Tx| s.lastfm_begin_auth()),
             t,
         ));
-    let foot = row()
-        .gap(12.0)
-        .center_y()
-        .w_full()
-        .child(match &s.lastfm.error {
-            Some(err) => kit::label_wrap(err, theme::SMALL, t.red)
-                .key("lastfm-error")
-                .role("status")
-                .grow(1.0)
-                .shrink(),
-            None => el().grow(1.0),
-        })
-        .child(maybe_press(connect, busy, Lyra::lastfm_begin_auth));
-    col()
-        .key("lastfm-disconnected")
-        .gap(12.0)
-        .w_full()
-        .child(intro)
-        .child(inputs)
-        .child(foot)
+    col().gap(12.0).w_full().child(intro).child(inputs)
 }
 
 fn awaiting_auth_body(s: &Lyra, t: Theme) -> El {
@@ -193,10 +215,15 @@ fn connected_body(card: El, s: &Lyra, username: Option<&str>, t: Theme) -> El {
     }
 
     if let Some(why) = &s.lastfm.halted {
+        let key = if s.lastfm.using_built_in() {
+            "the built-in API key"
+        } else {
+            "your API key"
+        };
         card = card.child(
             kit::label_wrap(
                 format!(
-                    "Last.fm refuses your API key, so nothing is sent ({why}). Disconnect and connect again with a key that works. Disconnecting deletes the plays that wait."
+                    "Last.fm refused {key} ({why}). Disconnect to use another key. Disconnecting deletes queued plays."
                 ),
                 theme::SMALL,
                 t.text2,
@@ -286,6 +313,7 @@ mod tests {
         app.sync = true;
         app.boot();
         app.go(Page::Settings);
+        app.lastfm.built_in = None;
 
         // Tall viewport so the entire Settings page renders without scrolling in tests.
         let mut rt = settings_runtime(app, (1060.0, 3600.0));
@@ -365,11 +393,53 @@ mod tests {
     }
 
     #[test]
+    fn lastfm_built_in_connection_always_offers_a_personal_key() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Settings);
+        app.lastfm.built_in = Some(lyra_scrobble::ScrobbleConfig {
+            api_key: "dummy-key".into(),
+            api_secret: "dummy-secret".into(),
+        });
+        let mut rt = settings_runtime(app, (560.0, 3600.0));
+        assert!(rt.find("lastfm-connect").is_some());
+        assert!(rt.find("lastfm-api-key-input").is_none());
+        assert!(rt.find("lastfm-api-secret-input").is_none());
+        assert!(rt.find("lastfm-create-key").is_none());
+        rt.click("lastfm-switch-key");
+        rt.frame(0.3);
+        assert!(rt.find("lastfm-api-key-input").is_some());
+        assert!(rt.find("lastfm-api-secret-input").is_some());
+        rt.click("lastfm-connect");
+        rt.frame(0.3);
+        assert!(rt.find("lastfm-error").is_some());
+        rt.click("lastfm-switch-key");
+        rt.frame(0.3);
+        assert!(rt.find("lastfm-error").is_none());
+        assert!(rt.state.lastfm.using_built_in());
+
+        rt.update(|s, _| {
+            s.lastfm.status = LastFmStatus::Connected { username: None };
+            s.lastfm.halted = Some("error 26".into());
+            s.lastfm.queued_count = 1;
+        });
+        rt.frame(0.3);
+        assert!(rt.find("lastfm-halted").is_some());
+        assert!(rt.find("lastfm-switch-key").is_none());
+        rt.click("lastfm-disconnect");
+        rt.frame(0.3);
+        assert!(rt.state.lastfm.halted.is_none());
+        assert!(rt.find("lastfm-switch-key").is_some());
+    }
+
+    #[test]
     fn lastfm_card_lays_out_cleanly_at_narrow_width() {
         let mut app = Lyra::new(Backend::mock(), Saved::default());
         app.sync = true;
         app.boot();
         app.go(Page::Settings);
+        app.lastfm.built_in = None;
         let mut rt = settings_runtime(app, (560.0, 2800.0));
         assert!(rt.find("lastfm-disconnected").is_some());
         assert!(rt.find("lastfm-api-key-input").is_some());

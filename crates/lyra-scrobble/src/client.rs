@@ -234,16 +234,7 @@ fn collect_ignored_reason(item: &Value, reasons: &mut Vec<String>) {
     if code == 0 {
         return;
     }
-    let text = msg
-        .get("#text")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    if text.is_empty() {
-        reasons.push(format!("code {code}"));
-    } else {
-        reasons.push(format!("code {code}: {text}"));
-    }
+    reasons.push(format!("code {code}"));
 }
 
 fn parse_scrobble_report(value: &Value) -> ScrobbleReport {

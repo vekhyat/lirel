@@ -135,6 +135,10 @@ jobs:
           echo "Releasing Lyra $cargo_ver"
 
       - name: Build Lyra
+        # Opt in only after accepting that the pair is recoverable from the executable.
+        env:
+          LYRA_LASTFM_API_KEY: ${{ vars.LYRA_EMBED_LASTFM == 'true' && secrets.LASTFM_API_KEY || '' }}
+          LYRA_LASTFM_API_SECRET: ${{ vars.LYRA_EMBED_LASTFM == 'true' && secrets.LASTFM_API_SECRET || '' }}
         run: bash scripts/build-lyra.sh
 
       - name: Check glibc baseline
@@ -225,6 +229,9 @@ jobs:
     uses: ./.github/workflows/windows-installer.yml
     with:
       ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+    secrets:
+      release_lastfm_key: ${{ vars.LYRA_EMBED_LASTFM == 'true' && secrets.LASTFM_API_KEY || '' }}
+      release_lastfm_secret: ${{ vars.LYRA_EMBED_LASTFM == 'true' && secrets.LASTFM_API_SECRET || '' }}
 
   publish:
     name: Publish
