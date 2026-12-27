@@ -73,6 +73,8 @@ impl Backend {
     pub fn real(creds: Credentials, offline_mode: bool) -> Self {
         let apple = lyra_apple::AppleMusic::new(creds);
         let native = Arc::new(lyra_player::NativePlayback::new_with_offline(offline_mode));
+        let player = native.clone();
+        apple.on_token_renewed(move |token| player.renew_developer_token(token));
         Self {
             catalog: Arc::new(apple.clone()),
             playback: native.clone(),
@@ -107,6 +109,25 @@ impl Backend {
             apple.set_credentials(creds.clone());
         }
         self.playback.set_credentials(creds)
+    }
+
+    /// Replaces a web token that ran out, here and in the player. Blocking.
+    pub fn renew_web_token(&self) {
+        #[cfg(feature = "real")]
+        if let Some(apple) = &self.apple
+            && let Err(e) = apple.renew_web_token()
+        {
+            log::warn!("web token: {e}");
+        }
+    }
+
+    /// Whether Apple refused the signed-in library session since it was applied.
+    pub fn session_ended(&self) -> bool {
+        #[cfg(feature = "real")]
+        if let Some(apple) = &self.apple {
+            return apple.session_ended();
+        }
+        false
     }
 
     /// Makes the next requests ask Apple again instead of using recent answers.
@@ -152,6 +173,15 @@ impl Backend {
         ))
     }
 
+    /// The web token the library uses now.
+    pub fn token_in_use(&self) -> Option<String> {
+        #[cfg(feature = "real")]
+        if let Some(apple) = &self.apple {
+            return Some(apple.credentials().developer_token).filter(|token| !token.is_empty());
+        }
+        None
+    }
+
     /// The account's storefront once signed in. Blocking.
     pub fn account_storefront(&self) -> lyra_core::Result<String> {
         #[cfg(feature = "real")]
@@ -159,20 +189,5 @@ impl Backend {
             return apple.account_storefront();
         }
         Ok("us".into())
-    }
-}
-
-impl crate::account::AccountServices for Backend {
-    fn drm_account(&self) -> lyra_core::Result<lyra_core::DrmAccount> {
-        self.playback.drm_account()
-    }
-    fn developer_token(&self) -> lyra_core::Result<String> {
-        Backend::developer_token(self)
-    }
-    fn apply_credentials(&self, creds: &Credentials) -> lyra_core::Result<()> {
-        Backend::apply_credentials(self, creds)
-    }
-    fn account_storefront(&self) -> lyra_core::Result<String> {
-        Backend::account_storefront(self)
     }
 }
