@@ -1030,7 +1030,7 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid play json");
         assert_eq!(parsed["queue_len"], 8);
         assert_eq!(parsed["track"]["id"], "170000000000");
-        assert_eq!(parsed["quality"], "24-bit/48 kHz ALAC");
+        assert_eq!(parsed["quality"], "24-bit/192 kHz ALAC");
 
         let human = runner.play_target("170000000000", false).unwrap();
         assert!(human.contains("Playing"));

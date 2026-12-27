@@ -2230,7 +2230,7 @@ mod tests {
         assert!(app.now_playing.title.is_some());
         assert_eq!(
             app.now_playing.quality.as_ref().map(|q| q.label.as_str()),
-            Some("24-bit/48 kHz ALAC")
+            Some("24-bit/192 kHz ALAC")
         );
 
         // Space toggles pause/resume.
@@ -2309,7 +2309,7 @@ mod tests {
         assert!(lines[0].contains("LYRA (MOCK)"));
         assert!(lines[1].contains("Search: Neon"));
         assert!(plain.contains("[Song]"));
-        assert!(plain.contains("24-bit/48 kHz ALAC"));
+        assert!(plain.contains("24-bit/192 kHz ALAC"));
         assert!(plain.contains("Vol 80%"));
         assert!(lines[23].contains("[q] Quit"));
 
