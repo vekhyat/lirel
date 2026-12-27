@@ -173,6 +173,13 @@ impl Lyra {
         self.save_soon();
     }
 
+    /// Lyra started in Offline Mode, without the first check.
+    pub(super) fn start_update_checks(&mut self) {
+        if self.auto_update_check && self.update.next_check == 0.0 {
+            self.check_updates(false);
+        }
+    }
+
     /// Redraws the download progress and runs the periodic check.
     pub fn tick_updates(&mut self, tx: &mut Tx) -> bool {
         if let UpdateUi::Installing(..) = self.update.ui {
@@ -189,5 +196,23 @@ impl Lyra {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{app::Saved, backend::Backend};
+
+    #[test]
+    fn going_online_starts_the_checks_that_an_offline_start_left_out() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.be.mock = false;
+        app.offline_mode = true;
+        app.boot_updates();
+        assert_eq!(app.update.next_check, 0.0);
+        app.offline_mode = false;
+        app.start_update_checks();
+        assert!(app.update.next_check > app.clock);
     }
 }

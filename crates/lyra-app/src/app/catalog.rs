@@ -281,6 +281,7 @@ impl Lyra {
         }
         let id = track.id.trim().to_owned();
         self.favorites.insert(id.clone());
+        self.favorited_here.insert(id.clone());
         self.recommender.note_favorite(track, true);
         self.persist_recommender();
         self.spawn_change(
@@ -293,6 +294,7 @@ impl Lyra {
             |_, ()| {},
             move |s| {
                 s.favorites.remove(&id);
+                s.favorited_here.remove(&id);
             },
         );
     }
@@ -611,6 +613,11 @@ impl Lyra {
             Page::Radio => self.radio = Load::Idle,
             Page::Library(LibTab::Artists) => self.lib_artist_detail.clear(),
             _ => {}
+        }
+        // Favourites taken back on another device are found by loading their playlist again.
+        let lists = self.lib_playlists.ready().into_iter().flatten();
+        if let Some(favorites) = lists.into_iter().find(|p| is_favorite_songs_playlist(p)) {
+            self.playlists.remove(&favorites.id);
         }
         self.be.forget_catalog_cache();
         let play = self.pending_play.take();
@@ -945,7 +952,13 @@ impl Lyra {
                 if let Some(order) = s.track_order.get(id) {
                     p.tracks = apply_track_order(std::mem::take(&mut p.tracks), order);
                 }
-                s.seed_favorites_from_playlist(p);
+                if is_favorite_songs_playlist(p) {
+                    // The whole list, so what it lacks is no favourite any more.
+                    s.favorites.clear();
+                    s.seed_favorites_from_playlist(p);
+                    s.favorited_here.retain(|id| !s.favorites.contains(id));
+                    s.favorites.extend(s.favorited_here.iter().cloned());
+                }
                 if s.sync || matches!(&s.page, Page::Playlist(cur) if cur == id) {
                     s.want_art(p.artwork.as_ref(), crate::art::LARGE);
                     s.want_arts(
@@ -2166,6 +2179,24 @@ mod tests {
         let refreshed = app.home_request;
         app.load_home();
         assert_eq!(app.home_request, refreshed);
+    }
+
+    #[test]
+    fn a_favourite_taken_back_elsewhere_goes_with_the_next_refresh() {
+        let mut app = player();
+        app.load_library_playlists();
+        app.maybe_load_favorite_songs_playlist();
+        let kept = app.favorites.clone();
+        assert!(!kept.is_empty());
+        app.favorites.insert("taken-back".into());
+        for favorites in [&mut app.favorites, &mut app.favorited_here] {
+            favorites.insert("just-chosen".into());
+        }
+        app.refresh();
+        app.maybe_load_favorite_songs_playlist();
+        assert!(!app.favorites.contains("taken-back"));
+        assert!(app.favorites.contains("just-chosen"));
+        assert!(app.favorites.is_superset(&kept));
     }
 
     #[test]

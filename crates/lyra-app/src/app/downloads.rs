@@ -175,6 +175,7 @@ impl Lyra {
                 self.refresh_startup_catalog();
                 self.maybe_auto_link();
             }
+            self.start_update_checks();
             if self.lastfm.is_active() && self.lastfm.queued_count > 0 {
                 self.lastfm_flush(false);
             }

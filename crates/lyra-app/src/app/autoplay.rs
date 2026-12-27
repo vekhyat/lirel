@@ -36,6 +36,14 @@ pub struct Recommendations {
     advance_pending: bool,
 }
 
+impl Recommendations {
+    fn wait_for_retry(&mut self, now: f64) {
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = now + retry_delay_secs(self.failures);
+        self.advance_pending &= self.failures < MAX_ADVANCE_FAILURES;
+    }
+}
+
 fn retry_delay_secs(failures: u8) -> f64 {
     let doublings = i32::from(failures.saturating_sub(1).min(8));
     (RETRY_MIN_SECS * 2f64.powi(doublings)).min(RETRY_MAX_SECS)
@@ -187,20 +195,23 @@ impl Lyra {
             Err(err) => {
                 log::warn!("Autoplay unavailable: {err}");
                 self.note_session_error(&err);
-                let feed = &mut self.recommendations;
-                feed.failures = feed.failures.saturating_add(1);
-                feed.retry_at = self.clock + retry_delay_secs(feed.failures);
-                feed.advance_pending &= feed.failures < MAX_ADVANCE_FAILURES;
+                self.recommendations.wait_for_retry(self.clock);
                 return true;
             }
         };
+        self.recommendations.offset += picks.len();
+        let suggested = self.queue.suggest(picks) > 0;
         let feed = &mut self.recommendations;
+        if feed.advance_pending && !suggested {
+            // The queue has run out, so there is no track change to ask again at.
+            feed.wait_for_retry(self.clock);
+            return true;
+        }
         let advance = std::mem::take(&mut feed.advance_pending);
         feed.failures = 0;
         feed.retry_at = 0.0;
-        feed.offset += picks.len();
         // An empty answer is asked again at the next track change, as in MusicKit.
-        if self.queue.suggest(picks) > 0 {
+        if suggested {
             let upcoming: Vec<_> = self
                 .queue
                 .upcoming_refs(8)
@@ -239,9 +250,12 @@ impl Lyra {
         true
     }
 
+    /// The queue ran out. Goes on with what AutoPlay finds, also when it found nothing before.
     pub(super) fn wait_for_recommendations(&mut self) {
-        self.recommendations.advance_pending =
-            self.recommendations.loading || self.recommendations.retry_at > 0.0;
+        self.recommendations.advance_pending = true;
+        self.refill_recommendations();
+        let feed = &mut self.recommendations;
+        feed.advance_pending &= feed.loading || feed.retry_at > 0.0;
     }
 }
 
@@ -793,6 +807,23 @@ mod tests {
             container(songs[1..].to_vec(), album("99")),
             found("2", None)
         );
+    }
+
+    #[test]
+    fn an_empty_answer_to_a_queue_that_ran_out_is_asked_again() {
+        let mut app = player();
+        app.play_tracks(vec![song("seed", "Seed", "Seeder")], Start::Track(0));
+        app.queue.clear_suggestions();
+        app.status.state = PlayerState::Ended;
+        app.recommendations.advance_pending = true;
+        let generation = app.recommendations.generation;
+        assert!(app.apply_recommendations(generation, None, Ok(Vec::new())));
+        assert!(app.recommendations.advance_pending);
+        assert!(app.recommendations.retry_at > app.clock);
+
+        let more = vec![song("more", "More", "Seeder")];
+        assert!(app.apply_recommendations(generation, None, Ok(more)));
+        assert_eq!(app.now.as_ref().map(|t| t.id.as_str()), Some("more"));
     }
 
     #[test]

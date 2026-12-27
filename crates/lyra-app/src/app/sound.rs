@@ -36,11 +36,7 @@ impl Lyra {
         self.pref = q;
         self.save_soon();
         self.prefetch();
-        // Reopen the session at the same spot in the new quality.
-        if self.now.is_some() && self.is_playing() {
-            let pos = self.progress.position_ms(self.clock) as u64;
-            self.open_current_at(pos);
-        }
+        self.reopen_for_new_sound();
     }
 
     pub fn toggle_dolby_atmos(&mut self) {
@@ -56,10 +52,19 @@ impl Lyra {
     fn apply_dolby_atmos(&mut self) {
         self.save_soon();
         self.prefetch();
-        // Reopen the session at the same spot so Dolby Atmos applies right away.
-        if self.now.is_some() && self.is_playing() {
+        self.reopen_for_new_sound();
+    }
+
+    /// Opens the song at the same spot in the quality chosen now. A paused one waits for Play.
+    fn reopen_for_new_sound(&mut self) {
+        if self.now.is_none() {
+            return;
+        }
+        if self.is_playing() {
             let pos = self.progress.position_ms(self.clock) as u64;
             self.open_current_at(pos);
+        } else {
+            self.old_sound = Some(self.play_seq);
         }
     }
 
@@ -70,10 +75,8 @@ impl Lyra {
         self.spatial_audio = mode;
         self.save_soon();
         self.prefetch();
-        // Reopen the session at the same spot so binaural HRTF applies right away.
-        if self.dolby_atmos && self.now.is_some() && self.is_playing() {
-            let pos = self.progress.position_ms(self.clock) as u64;
-            self.open_current_at(pos);
+        if self.dolby_atmos {
+            self.reopen_for_new_sound();
         }
     }
 
@@ -535,6 +538,22 @@ mod tests {
     use super::*;
     use crate::app::Saved;
     use crate::backend::Backend;
+
+    #[test]
+    fn a_quality_chosen_while_paused_applies_when_the_song_goes_on() {
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        s.play_album("album-0", crate::queue::Start::Play);
+        let play = s.play_seq;
+        s.toggle_play();
+        s.set_quality(QualityPref::High);
+        assert_eq!(s.play_seq, play, "a paused song stays silent");
+        s.toggle_play();
+        assert_eq!(s.play_seq, play + 1);
+        s.toggle_play();
+        s.toggle_play();
+        assert_eq!(s.play_seq, play + 1, "only once");
+    }
 
     #[test]
     fn sound_settings_persist_and_drive_mock_playback() {

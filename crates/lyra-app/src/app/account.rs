@@ -925,6 +925,7 @@ impl Lyra {
             self.load_lyrics(&id);
         }
         self.favorites.clear();
+        self.favorited_here.clear();
         self.library_added.clear();
         self.popular_track_ids.clear();
         self.popular_track_keys.clear();

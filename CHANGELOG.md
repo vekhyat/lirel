@@ -45,6 +45,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A song whose download is damaged is streamed when you are online.
 - Songs play on networks that only have IPv6.
 - On Windows, a song goes on after the PC was asleep instead of failing with "no progress".
+- With AutoPlay, the music goes on when Apple first has no songs to suggest at the end of the queue. It used to stop for good.
+- A song you removed from your favorites on another device loses its star when you refresh.
+- After starting in Offline Mode, Lyra checks for updates again once you go online.
+- A sound quality you choose while a song is paused applies when you press Play.
 
 ## [0.7.2] - 2026-12-27
 

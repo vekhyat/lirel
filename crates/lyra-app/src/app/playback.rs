@@ -536,6 +536,10 @@ impl Lyra {
                 self.set_transport_running(false);
                 self.spawn("pause", |be| be.playback.pause(), |_, _| false);
             }
+            PlayerState::Paused if self.old_sound == Some(self.play_seq) => {
+                let pos = self.progress.position_ms(self.clock).max(0.0);
+                self.open_current_at(pos as u64);
+            }
             PlayerState::Paused => {
                 self.status.disconnected_output = None;
                 self.last_status = self.clock;
