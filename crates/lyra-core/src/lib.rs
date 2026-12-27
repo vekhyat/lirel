@@ -171,6 +171,11 @@ impl Track {
     pub fn playable(&self) -> bool {
         self.availability == Availability::Available
     }
+
+    /// Whether Lyra can play it. It has no player for music videos.
+    pub fn is_playable_song(&self) -> bool {
+        self.playable() && !self.is_music_video
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]

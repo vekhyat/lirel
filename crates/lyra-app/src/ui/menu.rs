@@ -542,7 +542,7 @@ pub fn open(s: &mut Lyra, tx: &mut Tx, target: MenuTarget, anchor: String) {
     });
 }
 
-fn song_share_url(storefront: &str, track: &Track) -> Option<String> {
+pub fn song_share_url(storefront: &str, track: &Track) -> Option<String> {
     share::song_link(
         storefront,
         &track.id,

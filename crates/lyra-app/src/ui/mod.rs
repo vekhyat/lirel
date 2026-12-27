@@ -8,7 +8,7 @@ mod browse;
 pub mod caption;
 mod downloads;
 mod duplicates;
-mod first_run;
+pub mod first_run;
 pub mod font_menu;
 mod info;
 mod kit;

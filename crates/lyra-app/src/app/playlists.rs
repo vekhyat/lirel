@@ -1,6 +1,7 @@
 //! Sidebar playlist pinning, reordering, and per-playlist custom track order.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use lyra_core::{Playlist, Track};
 use rune::TextEdit;
@@ -164,6 +165,41 @@ impl Lyra {
 
     /// Plays a playlist using the currently visible (sorted/filtered) track indices,
     /// starting at `start_pos` within `shown_indices`.
+    /// The playlist's songs as its page shows them, sorted and filtered.
+    pub fn shown_playlist_tracks(&self, id: &str, tracks: &[Track]) -> Arc<[usize]> {
+        self.lib_view_cache.borrow_mut().playlist_tracks(
+            id,
+            tracks,
+            self.library_sort.playlist_tracks,
+            self.library_sort.playlist_tracks_desc,
+            &self.playlist_filter.text,
+        )
+    }
+
+    /// The songs of the library as Library > Songs shows them.
+    pub fn shown_library_songs(&self, tracks: &[Track]) -> Arc<[usize]> {
+        self.lib_view_cache.borrow_mut().tracks(
+            tracks,
+            self.library_sort.songs,
+            self.library_sort.songs_desc,
+            &self.song_filter.text,
+        )
+    }
+
+    /// Play and Shuffle on the playlist's page: what it shows, in that order.
+    pub fn play_shown_playlist(&mut self, id: &str, start: Start) {
+        let Some(playlist) = self.playlists.get(id).and_then(Load::ready) else {
+            return;
+        };
+        let tracks = self
+            .shown_playlist_tracks(id, &playlist.tracks)
+            .iter()
+            .map(|&i| playlist.tracks[i].clone())
+            .collect();
+        self.queue_seq += 1;
+        self.play_tracks(tracks, start);
+    }
+
     pub fn play_playlist_filtered(&mut self, id: &str, shown_indices: &[usize], start_pos: usize) {
         let Some(p) = self.playlists.get(id).and_then(Load::ready) else {
             return;

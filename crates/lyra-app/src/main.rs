@@ -242,6 +242,10 @@ fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {
     changed |= s.tick(t, tx);
     changed |= s.tick_downloads(tx);
     changed |= s.tick_updates(tx);
+    s.tick_station(tx);
+    if let Some(url) = s.open_link.take() {
+        let _ = share::safe_open_url(tx, &url);
+    }
     s.tick_prefs(t, tx);
     s.sync_desktop(tx);
     s.animate_since(shown, tx);
