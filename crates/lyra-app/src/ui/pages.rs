@@ -658,7 +658,8 @@ fn search(s: &Lyra, w: f32, sidebar_docked: bool, t: Theme) -> El {
                 row()
                     .key("library-search-partial")
                     .w_full()
-                    .gap(12.0)
+                    .flex_wrap()
+                    .gaps(12.0, 8.0)
                     .items_center()
                     .child(kit::label(missing, theme::BODY, t.text2))
                     .child(
