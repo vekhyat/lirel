@@ -9,6 +9,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 - When only part of a long playlist reaches Apple Music, "Add the Rest" adds the songs that aren't in it. The button is in the message and in the playlist's "…" menu until you close Lyra. It can take half a minute, because Apple Music shows new songs with a delay and Lyra checks what arrived first.
+- Press Ctrl+R to load the open page, Home and your library again, for example after adding a song on your phone.
 - Stop a running download with the Stop button on the Downloaded page or from the menu of what you are downloading. The songs it has finished stay.
 
 ### Changed
@@ -19,6 +20,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Lyra no longer drops the listening history waiting for Apple Music when it can't read its file.
 - Signing out of Last.fm and turning off listening history delete the waiting plays even if Lyra couldn't read their file. If Last.fm plays can't be deleted, Lyra says so.
 - Lyra says so when it can't save which duplicates you hid.
+- You stay signed in when the web token that Lyra gets from Apple runs out, which happens every 70 days. Lyra gets the next one by itself. It used to end your library session and stop Apple Music songs until you signed in again.
+- When Apple does end your library session, Lyra always says so, and Apple Music songs keep playing.
+- Signing in again always renews the library session too. It used to keep the old one, also for another Apple Account.
+- Your library stays on screen while Lyra loads it again after you add something. It used to go empty, which took long in a large library. A new album's artist appears in Artists right away.
+- Songs you play in Offline Mode reach your Apple Music history when you go online. Turning Offline Mode on used to delete the plays that were still waiting.
+- Home shows Recently Played once when Lyra isn't in English.
+- Search marks artists that are in your library.
 - Media controls on Linux can show and set shuffle and repeat, bring a covered window to the front, and go back on the first song. They also follow a volume set with `lyra vol`.
 - Notifications on Linux show names with "&" or "<" in full, and always the newest song when you skip quickly.
 - When Last.fm refuses your API key, Settings says so. Scrobbling used to stop without a word.
