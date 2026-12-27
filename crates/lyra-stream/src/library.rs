@@ -307,6 +307,13 @@ impl Read for LibraryReader {
                         .and_then(|e| e.downcast_ref::<Error>())
                         .map_or(e.kind() != io::ErrorKind::InvalidData, retryable_range);
                     if refreshed || !retry || failures == ATTEMPTS {
+                        // The player tells an outage from a broken file by the error's text.
+                        if let Some(Error::Status(status)) =
+                            e.get_ref().and_then(|e| e.downcast_ref::<Error>())
+                            && retry
+                        {
+                            return Err(io::Error::other(Error::Http(format!("HTTP {status}"))));
+                        }
                         // A truncated response is a network error, not the EOF that
                         // the file demuxer should interpret as natural completion.
                         return Err(if e.kind() == io::ErrorKind::UnexpectedEof {
@@ -661,6 +668,23 @@ mod tests {
         assert_eq!(asset.trim(7).unwrap(), 0);
         assert!(asset.lookup(0).bytes.is_none());
         assert!(asset.lookup(at).bytes.is_none());
+    }
+
+    #[test]
+    fn a_server_that_stays_busy_counts_as_a_lost_connection() {
+        let next = format!("{RANGE_BYTES}-{RANGE_BYTES}");
+        let total = RANGE_BYTES + 1;
+        let first = "a".repeat(RANGE_BYTES as usize);
+        let mut answers = vec![(
+            format!("0-{}", RANGE_BYTES - 1),
+            partial(&format!("0-{}", RANGE_BYTES - 1), total, &first),
+        )];
+        answers.extend((0..ATTEMPTS).map(|_| (next.clone(), rejection(503))));
+        let (url, worker) = server(answers);
+        let mut reader = open_test(Source::new(url, 1, false).unwrap(), None).unwrap();
+        let error = reader.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(error.to_string(), "network: HTTP 503");
+        worker.join().unwrap();
     }
 
     #[test]

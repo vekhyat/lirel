@@ -554,7 +554,10 @@ impl Track {
 }
 
 const STALL: Duration = Duration::from_secs(30);
+/// Tries in a row without a byte before a download with nothing left to play is given up on.
 const ATTEMPTS: u32 = 3;
+/// How much decoded audio can wait in the output after the last of the download was read.
+const DECODED_AHEAD: Duration = Duration::from_secs(5);
 /// What a connection must deliver before its failure counts as a hiccup in a working download
 /// rather than one of [`TRICKLES`]: more than AAC needs for the time a stall takes to notice.
 const USEFUL: u64 = 512 << 10;
@@ -591,6 +594,8 @@ struct Shared {
     /// Queued `(buffer, valid_len)` chunks; pointer-moved without copying under the lock.
     chunks: VecDeque<(Vec<u8>, usize)>,
     buffered: usize,
+    /// When the reader took the last of it.
+    drained: Option<Instant>,
     /// Recycled `CHUNK`-sized buffers to avoid steady-state allocations without hoarding RAM.
     spare: Vec<Vec<u8>>,
     received: u64,
@@ -600,6 +605,13 @@ struct Shared {
     cancelled: bool,
     /// Maximum unread bytes for the selected rendition or prefetched opening.
     read_ahead: usize,
+}
+
+impl Shared {
+    /// Whether the listener has run out of audio, as far as this side can tell.
+    fn is_played_out(&self) -> bool {
+        self.buffered == 0 && self.drained.is_none_or(|at| at.elapsed() >= DECODED_AHEAD)
+    }
 }
 
 type SharedState = (Mutex<Shared>, Condvar, AtomicBool);
@@ -787,8 +799,9 @@ fn fetch(agent: &ureq::Agent, source: &Source, start: u64, shared: &SharedState)
                     log::warn!("download interrupted at byte {offset} ({e}), resuming");
                     continue;
                 }
-                failures += 1;
-                if failures >= ATTEMPTS {
+                failures = ATTEMPTS.min(failures + 1);
+                // While the listener still has audio, there is time for the network to come back.
+                if failures == ATTEMPTS && guard(lock).is_played_out() {
                     return Err(e);
                 }
                 log::warn!("no download at byte {offset} ({e}), trying again");
@@ -939,6 +952,9 @@ impl Read for Download {
             if let Some((buf, len)) = s.chunks.pop_front() {
                 let was_full = s.buffered >= s.read_ahead;
                 s.buffered -= len;
+                if s.buffered == 0 {
+                    s.drained = Some(Instant::now());
+                }
                 drop(s);
                 if was_full {
                     ready.notify_all();
@@ -1911,5 +1927,49 @@ mod tests {
         assert!(download.read_to_end(&mut got).is_err());
         worker.join().unwrap();
         assert_eq!(got.len(), 10 * TRICKLES as usize);
+    }
+
+    #[test]
+    fn a_short_outage_does_not_end_a_song_with_audio_in_hand() {
+        const TOTAL: usize = 200_000;
+        const FIRST: usize = 100_000;
+        let (url, worker) = local_server(|listener| {
+            let addr = listener.local_addr().unwrap();
+            let (mut socket, _) = listener.accept().unwrap();
+            read_request(&mut socket);
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {TOTAL}\r\n\r\n"
+            )
+            .unwrap();
+            socket.write_all(&[1; FIRST]).unwrap();
+            drop((socket, listener));
+            // Longer than all tries of a download that nobody has audio of.
+            thread::sleep(Duration::from_secs(5));
+            let listener = TcpListener::bind(addr).unwrap();
+            let (mut socket, _) = listener.accept().unwrap();
+            assert!(read_request(&mut socket).contains(&format!("range: bytes={FIRST}-\r\n")));
+            write!(
+                socket,
+                "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Length: {}\r\n\
+                 Content-Range: bytes {FIRST}-{}/{TOTAL}\r\n\r\n",
+                TOTAL - FIRST,
+                TOTAL - 1
+            )
+            .unwrap();
+            socket.write_all(&[2; TOTAL - FIRST]).unwrap();
+        });
+        let mut download = Download::start(ureq::Agent::new_with_defaults(), url, 0).unwrap();
+        let handle = download.canceller();
+        let began = Instant::now();
+        while !handle.is_complete() {
+            assert!(!handle.is_failed(), "gave up after {:?}", began.elapsed());
+            assert!(began.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(50));
+        }
+        let mut got = Vec::new();
+        download.read_to_end(&mut got).unwrap();
+        assert_eq!(got.len(), TOTAL);
+        worker.join().unwrap();
     }
 }

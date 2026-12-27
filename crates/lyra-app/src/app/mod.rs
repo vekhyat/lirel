@@ -459,6 +459,8 @@ pub struct Lyra {
     seek_seq: u64,
     /// Where the current song was last reopened after its stream died, in milliseconds.
     reopened_at: Option<f64>,
+    /// The last song was given up on, and none has played since.
+    gave_up: bool,
     play_seq: u64,
     /// Baseline engine `PlayerStatus::transition_seq` observed for the active play
     /// (`None` until the first `Playing`/`Paused` poll establishes the engine's monotonic counter).
@@ -780,6 +782,7 @@ impl Lyra {
             ended_handled: false,
             seek_seq: 0,
             reopened_at: None,
+            gave_up: false,
             play_seq: 0,
             last_transition_seq: None,
             last_prefetched_ids: Vec::new(),
@@ -1195,20 +1198,14 @@ impl Lyra {
         if self.defer_spawns {
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&be)));
             self.deferred_spawns.push(Box::new(move |s: &mut Lyra| {
-                let changed = match out {
-                    Ok(value) => apply(s, value),
-                    Err(payload) => s.handle_panic(name, payload),
-                };
+                let changed = s.apply_job(name, out, apply);
                 s.dirty |= changed;
             }));
             return;
         }
         if self.sync {
-            let changed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&be)))
-            {
-                Ok(out) => apply(self, out),
-                Err(payload) => self.handle_panic(name, payload),
-            };
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&be)));
+            let changed = self.apply_job(name, out, apply);
             self.dirty |= changed;
             return;
         }
@@ -1219,10 +1216,7 @@ impl Lyra {
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&be)));
             handle.update_if(move |s, tx| {
                 let shown = s.shown();
-                let changed = match out {
-                    Ok(value) => apply(s, value),
-                    Err(payload) => s.handle_panic(name, payload),
-                };
+                let changed = s.apply_job(name, out, apply);
                 s.animate_since(shown, tx);
                 changed
             });
@@ -1230,6 +1224,20 @@ impl Lyra {
             log::warn!("could not start {name}: {e}");
             self.fail_inflight(&format!("Could not start {name}: {e}"));
         }
+    }
+
+    fn apply_job<T>(
+        &mut self,
+        name: &'static str,
+        out: std::thread::Result<T>,
+        apply: impl FnOnce(&mut Lyra, T) -> bool,
+    ) -> bool {
+        let changed = match out {
+            Ok(value) => apply(self, value),
+            Err(payload) => self.handle_panic(name, payload),
+        };
+        // Whichever request it was that Apple refused, also one that hides its error.
+        changed | (self.be.session_ended() && self.expire_session())
     }
 
     /// Runs a change the user asked for. When it fails, `undo` takes it back on screen and a

@@ -405,8 +405,8 @@ impl Account {
 
     /// Completes a sign-out left on disk, then, if a saved session exists, starts FairPlay
     /// on a background thread (~10 s); [`Account::status`] reports restoring until then.
-    /// Idempotent while restoring or active; after a failure it tries again. Call it once at
-    /// startup.
+    /// Idempotent while restoring or active; after a failure it tries again. Call it at startup
+    /// and when the user plays a song.
     pub fn restore(self: &Arc<Self>) {
         self.inner.restore();
     }
@@ -426,7 +426,8 @@ impl Account {
 
     /// The FairPlay session, waiting on the state condvar while a saved session is still
     /// restoring (wakes immediately on completion or failure). Returns `Ok(None)` if
-    /// `cancelled()` becomes true, or `Err(Unauthorized)` if not restoring or timed out.
+    /// `cancelled()` becomes true, or an error saying why a saved session did not start, or
+    /// `Err(Unauthorized)` without one.
     pub fn wait_fairplay(
         &self,
         timeout: Duration,
@@ -445,7 +446,12 @@ impl Account {
             }
             let left = deadline.checked_duration_since(Instant::now());
             if !st.snap.restoring() || left.is_none() {
-                return Err(lyra_core::Error::Unauthorized);
+                // Signed in, but the session did not start: the user has to know why.
+                return Err(if st.snap.restoring() || st.snap.broken {
+                    lyra_core::Error::Other(st.snap.lossless_status().detail)
+                } else {
+                    lyra_core::Error::Unauthorized
+                });
             }
             let step = left.unwrap().min(Duration::from_millis(20));
             st = wait_timeout(&self.inner.changed, st, step);
@@ -1657,7 +1663,7 @@ mod tests {
         release.send(()).unwrap();
         assert!(matches!(
             waiter.join().unwrap(),
-            Err(lyra_core::Error::Unauthorized)
+            Err(lyra_core::Error::Other(why)) if why == "session restore failed: expired"
         ));
         assert!(t_fail.elapsed() < Duration::from_millis(150));
     }

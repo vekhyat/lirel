@@ -2041,6 +2041,22 @@ mod tests {
         }
 
         #[test]
+        fn a_playback_error_in_offline_mode_waits_until_it_ends() {
+            let _serial = serial();
+            let dir = TempDir::new("offline-recovery");
+            let client = playing(&dir);
+            let (key, epoch) = client.open_key(c"0", PREFETCH_KEY).unwrap();
+            client.set_offline_mode(true);
+            assert!(recovery::recover(&client), "it would be tried for ever");
+            assert_eq!(LEASE_REQUESTS.load(Ordering::SeqCst), 0);
+            assert_eq!(client.decrypt(key, epoch, &mut [0; 32]), Ok(()));
+
+            client.set_offline_mode(false);
+            client.open_key(c"0", PREFETCH_KEY).unwrap();
+            assert_eq!(LEASE_REQUESTS.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
         fn other_errors_and_offline_mode_renew_nothing() {
             let _serial = serial();
             let dir = TempDir::new("no-renewal");

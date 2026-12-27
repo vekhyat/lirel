@@ -44,21 +44,28 @@ struct JwtClaims {
 }
 
 pub(crate) fn fetch_developer_token() -> lyra_core::Result<String> {
-    fetch_developer_token_with(&SHARED_AGENT)
+    fetch_developer_token_with(&SHARED_AGENT, None)
 }
 
-pub(crate) fn fetch_developer_token_with(http: &ureq::Agent) -> lyra_core::Result<String> {
-    if let Some(token) = memory_cached(unix_now()) {
+/// The cached token, or the one Apple's web player uses now. A `refused` one is not taken from
+/// the caches.
+pub(crate) fn fetch_developer_token_with(
+    http: &ureq::Agent,
+    refused: Option<&str>,
+) -> lyra_core::Result<String> {
+    let cached = |now| memory_cached(now).filter(|token| Some(token.as_str()) != refused);
+    if let Some(token) = cached(unix_now()) {
         return Ok(token);
     }
     let _guard = crate::lock(&SCRAPE_LOCK);
     let now = unix_now();
-    if let Some(token) = memory_cached(now) {
+    if let Some(token) = cached(now) {
         return Ok(token);
     }
     if let Some(file) = read_cache()
         && token_fresh(file.exp, now)
         && contains_jwt(&file.token)
+        && Some(file.token.as_str()) != refused
     {
         remember(&file.token, file.exp);
         return Ok(file.token);

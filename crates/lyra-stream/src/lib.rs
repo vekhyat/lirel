@@ -27,6 +27,10 @@ pub mod stream;
 pub use cbcs::SampleDecryptor;
 /// The HTTP agent type [`agent`] returns, so callers need no direct ureq dependency.
 pub use ureq::Agent;
+use ureq::unversioned::{
+    resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
+    transport::NextTimeout,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -167,14 +171,8 @@ fn agent_with_proxy(outcome: lyra_core::proxy::EnvProxyOutcome<ureq::Proxy>) -> 
         }
         lyra_core::proxy::EnvProxyOutcome::None => (None, false),
     };
-    let ip_family = if proxy.as_ref().is_some_and(|p| p.host().starts_with('[')) {
-        ureq::config::IpFamily::Any
-    } else {
-        ureq::config::IpFamily::Ipv4Only
-    };
     let mut builder = ureq::Agent::config_builder()
         .proxy(proxy)
-        .ip_family(ip_family)
         .timeout_resolve(Some(Duration::from_secs(10)))
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_recv_response(Some(Duration::from_secs(15)))
@@ -189,8 +187,26 @@ fn agent_with_proxy(outcome: lyra_core::proxy::EnvProxyOutcome<ureq::Proxy>) -> 
     ureq::Agent::with_parts(
         builder.build(),
         lyra_core::net::connector(),
-        ureq::unversioned::resolver::DefaultResolver::default(),
+        Ipv4First::default(),
     )
+}
+
+/// Looks names up as ureq does, but tries IPv4 before IPv6. Networks with broken IPv6 are more
+/// common than networks without IPv4.
+#[derive(Debug, Default)]
+struct Ipv4First(DefaultResolver);
+
+impl Resolver for Ipv4First {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
+        let mut addrs = self.0.resolve(uri, config, timeout)?;
+        addrs.sort_by_key(std::net::SocketAddr::is_ipv6);
+        Ok(addrs)
+    }
 }
 
 /// Blocking HTTPS agent shared by catalog, playlist and media downloads.
@@ -203,6 +219,27 @@ pub fn agent() -> ureq::Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_with_only_an_ipv6_address_is_reached() {
+        use std::io::Read;
+
+        // Not every machine has IPv6.
+        let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else {
+            return;
+        };
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut first = [0; 1];
+            listener.accept().unwrap().0.read_exact(&mut first).unwrap();
+            first[0]
+        });
+        // Without a certificate it gets no further than the TLS greeting.
+        let agent = agent_with_proxy(lyra_core::proxy::EnvProxyOutcome::None);
+        let error = agent.get(&url).call().unwrap_err();
+        assert!(!matches!(error, ureq::Error::HostNotFound), "{error}");
+        assert_eq!(server.join().unwrap(), 0x16);
+    }
 
     #[test]
     fn invalid_explicit_proxy_fails_closed_without_direct_connection() {

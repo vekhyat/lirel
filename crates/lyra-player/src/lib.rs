@@ -23,7 +23,7 @@ use lyra_audio::{
 };
 use lyra_core::{
     AudioOutputDevice, Blend, Credentials, DrmAccount, DrmAuthStep, EqualizerSettings, Error,
-    LosslessStatus, LoudnessSettings, OutputKind, Playback, PlaybackPref, PlayerState,
+    Failure, LosslessStatus, LoudnessSettings, OutputKind, Playback, PlaybackPref, PlayerState,
     PlayerStatus, QualityPref, Result, SingAlongSettings, SpatialMode, StreamQuality, Track,
     TransitionMode,
 };
@@ -611,6 +611,7 @@ impl Opening {
             transition_seq,
             blend: None,
             sing_along_bypassed: false,
+            failure: None,
         }
     }
 }
@@ -642,6 +643,7 @@ impl PlaybackState {
             Self::Opening(o) => o.status(false, transition_seq),
             Self::Ended(o) => o.status(true, transition_seq),
             Self::Active(c) => {
+                let mut failure = None;
                 let state = if c.player.is_stopped() {
                     PlayerState::Loading
                 } else {
@@ -655,6 +657,9 @@ impl PlaybackState {
                                 return Err(Error::DownloadKey);
                             }
                             log::warn!("playback failed: {e}");
+                            let live = lock(&c.live);
+                            let download = live.download.as_ref().filter(|_| !c.downloaded);
+                            failure = Some(failure_of(download, e));
                             PlayerState::Error
                         }
                     }
@@ -684,6 +689,7 @@ impl PlaybackState {
                     transition_seq: seq,
                     blend,
                     sing_along_bypassed: c.player.sing_along_bypassed(),
+                    failure,
                 }
             }
         })
@@ -723,6 +729,18 @@ impl PlaybackState {
             Self::Opening(o) | Self::Ended(o) => o.paused,
             Self::Active(c) => c.player.is_paused(),
         }
+    }
+}
+
+/// Why the song that `download` was for stopped. The connection, if there was nothing left to play.
+fn failure_of(download: Option<&Canceller>, why: String) -> Failure {
+    match download {
+        Some(download) if !download.is_complete() && download.buffered() == 0 => {
+            Failure::Connection
+        }
+        // An upload is read without a download of its own. Its error names the network.
+        None if why.contains("network: ") => Failure::Connection,
+        _ => Failure::Other(why),
     }
 }
 
@@ -823,6 +841,8 @@ pub struct NativePlayback {
     account: Arc<Mutex<Option<Arc<Account>>>>,
     agent: lyra_stream::Agent,
     creds: Mutex<Credentials>,
+    /// The newest web token, for a [`Resolver`] that lives as long as the music goes on.
+    web_token: Arc<Mutex<Option<String>>>,
     store: Option<lyra_stream::downloads::Store>,
     offline_mode: Arc<AtomicBool>,
     state: Mutex<PlaybackState>,
@@ -858,6 +878,12 @@ pub(crate) struct OpenStamp {
 }
 
 impl NativePlayback {
+    /// Takes Apple's next web token. It belongs to no account, so songs already looked up stay.
+    pub fn renew_developer_token(&self, token: &str) {
+        lock(&self.creds).developer_token = token.to_owned();
+        *lock(&self.web_token) = Some(token.to_owned());
+    }
+
     fn is_superseded(&self, stamp: OpenStamp) -> bool {
         self.track_gen.load(Ordering::Acquire) != stamp.track
             || self.seek_gen.load(Ordering::Acquire) != stamp.seek
@@ -926,6 +952,7 @@ impl NativePlayback {
             account: Arc::new(Mutex::new(account)),
             agent: lyra_stream::agent(),
             creds: Mutex::default(),
+            web_token: Arc::default(),
             store,
             offline_mode: Arc::new(AtomicBool::new(offline_mode)),
             state: Mutex::new(PlaybackState::Idle),
@@ -961,6 +988,7 @@ impl NativePlayback {
         Resolver {
             agent: self.agent.clone(),
             creds: lock(&self.creds).clone(),
+            web_token: self.web_token.clone(),
             generation: lock(&self.recent).generation,
             recent: self.recent.clone(),
             account: self.account.clone(),
@@ -1262,7 +1290,7 @@ impl NativePlayback {
         {
             Ok(Some(fp)) => fp,
             Ok(None) => return None,
-            Err(_) if renditions.track.is_downloaded() => {
+            Err(Error::Unauthorized) if renditions.track.is_downloaded() => {
                 return Some(Err(stream_err(lyra_stream::Error::DownloadKey)));
             }
             Err(e) => return Some(Err(playback_open_error(e))),
@@ -1513,6 +1541,7 @@ impl NativePlayback {
 pub(crate) struct Resolver {
     pub(crate) agent: lyra_stream::Agent,
     creds: Credentials,
+    web_token: Arc<Mutex<Option<String>>>,
     pub(crate) account: Arc<Mutex<Option<Arc<Account>>>>,
     pub(crate) resolved: Arc<Mutex<Prefetched>>,
     recent: Arc<Mutex<Recent>>,
@@ -1524,13 +1553,21 @@ pub(crate) struct Resolver {
 }
 
 impl Resolver {
+    fn creds(&self) -> Credentials {
+        let mut creds = self.creds.clone();
+        if let Some(token) = lock(&self.web_token).clone() {
+            creds.developer_token = token;
+        }
+        creds
+    }
+
     /// Apple's analysis of a catalog song. Loads in the background, so ask again while it does.
     pub(crate) fn analysis(&self, id: &str) -> Lookup {
         let in_catalog = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
         if !in_catalog || self.offline_mode.load(Ordering::Acquire) {
             return Lookup::Missing;
         }
-        let (agent, creds) = (self.agent.clone(), self.creds.clone());
+        let (agent, creds) = (self.agent.clone(), self.creds());
         let (account, id_) = (self.account.clone(), id.to_owned());
         self.analyses
             .get_with_wake(id, Some(self.monitor_wake.clone()), move || {
@@ -1555,10 +1592,11 @@ impl Resolver {
         id: &str,
         pref: PlaybackPref,
     ) -> Result<Option<(StreamTrack, bool)>> {
-        if let Some(track) = downloads::pinned_track_in(self.store.as_ref(), id)? {
+        let offline = self.offline_mode.load(Ordering::Acquire);
+        if let Some(track) = downloads::pinned_track_in(self.store.as_ref(), id, offline)? {
             return Ok(Some((track, false)));
         }
-        if self.offline_mode.load(Ordering::Acquire) {
+        if offline {
             return Err(Error::Engine(downloads::OFFLINE_UNPINNED_MESSAGE.into()));
         }
         let key = (id.to_owned(), pref);
@@ -1604,7 +1642,7 @@ impl Resolver {
             self.recent()
                 .map_err(unauthorized)?
                 .remove(&(id.to_owned(), pref));
-            let (dev, user, _) = tokens(self.creds.clone(), &self.account).map_err(unauthorized)?;
+            let (dev, user, _) = tokens(self.creds(), &self.account).map_err(unauthorized)?;
             let url = lyra_stream::library::lookup_url(agent, &dev, &user, id)?;
             drop(self.recent().map_err(unauthorized)?);
             Ok(url)
@@ -1618,7 +1656,7 @@ impl Resolver {
         pref: PlaybackPref,
         abandoned: &AtomicBool,
     ) -> Result<StreamTrack> {
-        let (dev, mut_, storefront) = tokens(self.creds.clone(), &self.account)?;
+        let (dev, mut_, storefront) = tokens(self.creds(), &self.account)?;
         let wants = wants_for(pref);
         resolve_track_fallbacks(
             &self.agent,
@@ -2172,6 +2210,10 @@ impl NativePlayback {
             self.retire(old);
             stamp
         };
+        // The session may have failed to start, for example while another Lyra had it.
+        if let Some(account) = self.account_opt() {
+            account.restore();
+        }
         let superseded = || self.track_gen.load(Ordering::Acquire) != stamp.track;
         let desired = self.pref_for_output(pref, superseded);
         let (mut resolved, replay) = match self.find(&track.id, desired, superseded, lookup) {
@@ -2561,7 +2603,7 @@ impl Playback for NativePlayback {
         let account = self.account_opt();
         let wants = wants_for(pref);
         self.spawn_prefetch(claim, upcoming, pref, move |id, _| {
-            if let Some(track) = downloads::pinned_track_in(store.as_ref(), id)? {
+            if let Some(track) = downloads::pinned_track_in(store.as_ref(), id, offline)? {
                 return Ok(track);
             }
             if offline {
@@ -2631,6 +2673,8 @@ impl Playback for NativePlayback {
             return Ok(());
         }
         *current = creds.clone();
+        *lock(&self.web_token) =
+            (!creds.developer_token.is_empty()).then(|| creds.developer_token.clone());
         // Tracks resolved with other tokens or for another storefront must not come back.
         self.forget_resolved();
         Ok(())
@@ -3361,6 +3405,104 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_quality_switch_replaces_an_address_the_server_rejects() {
+        let pb = playback();
+        let at = |mut track: StreamTrack, url: &str| {
+            track.media.as_mut().unwrap().file_url = url.into();
+            track
+        };
+        let mut aac = at(resolved_track(), "https://cdn.test/aac");
+        aac.variant = Selected::Aac(AacVariant {
+            url: String::new(),
+            bitrate_kbps: 256,
+        });
+        let mut renditions = Renditions::new(
+            LOSSLESS_PREF,
+            LOSSLESS,
+            at(resolved_track(), "https://cdn.test/old"),
+        );
+        renditions.aac = Some(aac);
+        let ctx = Prebuffer {
+            resolver: pb.resolver(),
+            fairplay: None,
+            live: Arc::new(Mutex::new(Live {
+                want: Want::Aac,
+                quality: StreamQuality::default(),
+                renditions,
+                download: None,
+            })),
+            decoded: Decoder::open(fixture_m4a()).unwrap().handoff(),
+            cancels: Arc::default(),
+            remaining: Duration::ZERO,
+            offset: Duration::ZERO,
+            duration: Duration::ZERO,
+            current_meta: TrackMeta::default(),
+            settings: Arc::default(),
+            loudness_cache: Arc::default(),
+            loudness_saver: Arc::default(),
+            bridge: None,
+        };
+        let open = |track: &StreamTrack| match track.media.as_ref().unwrap().file_url.as_str() {
+            "https://cdn.test/new" => Ok(()),
+            _ => Err(lyra_stream::Error::Status(403)),
+        };
+        let found = Arc::new(AtomicU64::new(0));
+        let switch = |lookups: Arc<AtomicU64>| {
+            let lookup = move |_: &Resolver, _: &str, pref, _: &AtomicBool| {
+                assert_eq!(pref, LOSSLESS_PREF);
+                lookups.fetch_add(1, Ordering::SeqCst);
+                Ok(at(resolved_track(), "https://cdn.test/new"))
+            };
+            adapt::open_rendition(&ctx, true, lookup, open)
+        };
+        let (want, ..) = switch(found.clone()).expect("the stream opens again");
+        assert_eq!(want, LOSSLESS);
+        // Still AAC until the decoder takes the other one over.
+        assert_eq!(lock(&ctx.live).track().codec(), Some(Codec::Aac));
+        assert!(switch(found.clone()).is_some());
+        assert_eq!(found.load(Ordering::SeqCst), 1, "the new address was kept");
+    }
+
+    #[test]
+    fn a_failure_says_whether_the_song_did_not_arrive() {
+        let failure = |url: String| {
+            let mut track = file_track();
+            track.media.as_mut().unwrap().file_url = url;
+            let media = track.media.as_ref().unwrap();
+            let download = Download::start_media(lyra_stream::agent(), media, 0, 1 << 20).unwrap();
+            let handle = download.canceller();
+            let begun = Instant::now();
+            while !handle.is_failed() && !handle.is_complete() {
+                assert!(begun.elapsed() < Duration::from_secs(20));
+                thread::sleep(Duration::from_millis(20));
+            }
+            failure_of(Some(&handle), "decrypt".into())
+        };
+        assert_eq!(failure("https://127.0.0.1:9/".into()), Failure::Connection);
+        let song = format!("file://{}", fixture_m4a().display());
+        assert_eq!(failure(song), Failure::Other("decrypt".into()));
+        let upload = "file: network: request could not be completed";
+        assert_eq!(failure_of(None, upload.into()), Failure::Connection);
+    }
+
+    #[test]
+    fn playing_a_song_starts_a_session_that_failed_to_start_again() {
+        let (pb, dir) = signed_out_playback();
+        std::fs::write(dir.join("session-ready"), "1").unwrap();
+        let account = pb.account().unwrap();
+        account.restore();
+        wait_until("the failed start", || !account.status().restoring);
+        assert!(account.status().detail.contains("device-id is missing"));
+
+        // The next start gets further, and the user hears what it says.
+        std::fs::write(dir.join("device-id"), "wrong").unwrap();
+        let error = pb.play_resolving(&song(), HIGH_PREF, 0, ok_track);
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("does not hold"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -21,6 +21,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Lyra no longer drops the listening history waiting for Apple Music when it can't read its file.
 - Signing out of Last.fm and turning off listening history delete the waiting plays even if Lyra couldn't read their file. If Last.fm plays can't be deleted, Lyra says so.
 - Lyra says so when it can't save which duplicates you hid.
+- You stay signed in when the web token that Lyra gets from Apple runs out, which happens every 70 days. Lyra gets the next one by itself. It used to end your library session and stop Apple Music songs until you signed in again.
+- When Apple does end your library session, Lyra always says so, and Apple Music songs keep playing.
+- Signing in again always renews the library session too. It used to keep the old one, also for another Apple Account.
 - Your library stays on screen while Lyra loads it again after you add something. It used to go empty, which took long in a large library. A new album's artist appears in Artists right away.
 - Songs you play in Offline Mode reach your Apple Music history when you go online. Turning Offline Mode on used to delete the plays that were still waiting.
 - Home shows Recently Played once when Lyra isn't in English.
@@ -41,6 +44,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Turning Sound Check on or off or changing its target just before a song ends reaches the next song too. It used to jump to the old level and stay there until it ended.
 - Sound Check also learns the level of a song whose quality changed with your connection while it played.
 - Your uploaded AAC songs follow each other without a gap when they belong together. Lyra used to play the short silence that AAC files have at their start and end.
+- A song goes on when the network is away for a while, as long as enough of it has arrived. Before, a few seconds without a network could stop it a minute later.
+- Lyra can change the quality again after a long pause, when the address of the song has expired.
+- If the Apple Music session can't start, for example because another Lyra is using it, Lyra tries again when you play a song and tells you the reason. Before, it asked you to sign in until you restarted it.
+- When a song can't be played, Lyra says why and goes on with the next one. Without a connection it stays where it is.
+- A song whose download is damaged is streamed when you are online.
+- Songs play on networks that only have IPv6.
+- On Windows, a song goes on after the PC was asleep instead of failing with "no progress".
 
 ## [0.7.2] - 2026-12-27
 
