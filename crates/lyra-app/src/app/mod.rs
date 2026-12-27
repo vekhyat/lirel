@@ -401,8 +401,9 @@ pub struct Lyra {
     output_choice: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The play (`play_seq`) that is being moved to another output.
     switching_output: Option<u64>,
-    /// The play that ended because an output that was not wanted any more failed.
-    output_lost: Option<u64>,
+    /// The play that ended because an output failed, or 0. Written by the switches themselves, so
+    /// the last one to report knows about all of them.
+    output_lost: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub eq_open: bool,
     pub eq_preset_menu_open: bool,
     pub equalizer: EqualizerSettings,
@@ -747,7 +748,7 @@ impl Lyra {
             output_device: saved.output_device.clone(),
             output_error: None,
             output_choice: Default::default(),
-            output_lost: None,
+            output_lost: Default::default(),
             switching_output: None,
             eq_open: false,
             eq_preset_menu_open: false,
@@ -2677,12 +2678,16 @@ mod tests {
             }
             // A poll can see the empty player before the failed switch reports.
             app.on_status(play, Ok(PlayerStatus::default()));
-            app.output_lost = Some(play);
+            let order = std::sync::atomic::Ordering::Release;
+            app.output_lost.store(play, order);
             app.deferred_spawns.remove(0)(&mut app);
-            assert!(app.output_lost.is_none() && app.now.is_some());
-            assert_eq!(app.play_seq != play, !paused);
+            // Nor may one that was read during the switch and arrives after it.
+            app.on_status(play, Ok(PlayerStatus::default()));
+            assert!(app.switching_output.is_none() && app.now.is_some());
             if paused {
                 assert_eq!(app.status.state, lyra_core::PlayerState::Error);
+            } else {
+                assert!(app.is_playing());
             }
         }
     }
