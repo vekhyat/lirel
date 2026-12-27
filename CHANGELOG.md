@@ -28,6 +28,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The word being sung no longer has a glow around it, which looked like a box on Hindi lyrics.
 - When lyrics can't be loaded, Lyra says so and lets you try again. It used to say that the song has none.
 - Lyrics scroll back to the top when you go back to before the first line.
+- When you go on after a pause, the lyrics and the time no longer jump ahead for a moment.
 - Lyra says so when a song, album or playlist can't be added to your library. Before, the mark disappeared again without a word.
 - Lyra no longer drops the listening history waiting for Apple Music when it can't read its file.
 - Signing out of Last.fm and turning off listening history delete the waiting plays even if Lyra couldn't read their file. If Last.fm plays can't be deleted, Lyra says so.

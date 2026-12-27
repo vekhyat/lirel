@@ -243,6 +243,8 @@ pub struct Lyra {
     pub media_cache_gib: u32,
     pub offline_mode: bool,
     pub clock: f64,
+    /// When `clock` was last set.
+    clock_at: std::time::Instant,
 
     pub page: Page,
     pub expanded_shelf: Option<String>,
@@ -663,6 +665,7 @@ impl Lyra {
             media_cache_gib: saved.media_cache_gib,
             offline_mode: saved.offline_mode,
             clock: 0.0,
+            clock_at: std::time::Instant::now(),
             page: saved.page.clone(),
             expanded_shelf: None,
             back: Vec::new(),

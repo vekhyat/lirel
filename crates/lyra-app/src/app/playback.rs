@@ -550,7 +550,16 @@ impl Lyra {
         )
     }
 
+    /// Sets the clock to now. It stands still while nothing is drawn, such as when paused.
+    fn catch_up_clock(&mut self) {
+        if !self.sync {
+            self.clock += self.clock_at.elapsed().as_secs_f64();
+            self.clock_at = std::time::Instant::now();
+        }
+    }
+
     pub fn toggle_play(&mut self) {
+        self.catch_up_clock();
         match self.status.state {
             PlayerState::Playing | PlayerState::Loading => {
                 self.set_transport_running(false);
@@ -711,6 +720,7 @@ impl Lyra {
     }
 
     pub fn seek_ms(&mut self, ms: f64) {
+        self.catch_up_clock();
         // After Stop there is nothing to seek in.
         let stopped = self.now.is_none() || self.status.state == PlayerState::Idle;
         if stopped || self.stream_hold() {
@@ -821,6 +831,7 @@ impl Lyra {
     }
 
     pub fn seek_by(&mut self, delta_ms: f64) {
+        self.catch_up_clock();
         let pos = self.progress.position_ms(self.clock);
         self.seek_ms(pos + delta_ms);
     }
@@ -1066,6 +1077,7 @@ impl Lyra {
     /// Periodic drift checks, plus an immediate status check on output drain.
     pub fn tick(&mut self, t: f64, tx: &mut Tx) -> bool {
         self.clock = t;
+        self.clock_at = std::time::Instant::now();
         let mut changed = self.follow_current_row(tx);
         changed |= self.retry_recommendations(tx);
         // Redraw the setup progress bar while the libraries download.
