@@ -1281,8 +1281,9 @@ impl Lyra {
         if self.status_wake && self.now.is_some() && !self.sync {
             self.poll_status(self.clock);
         }
-        // The next output switch goes by whether the song played or was paused before it was lost.
-        if seq != self.play_seq || self.output_lost {
+        // While the output changes the player can be empty for a moment. What the song did before
+        // that decides how it goes on.
+        if seq != self.play_seq || self.switching_output == Some(seq) {
             return false;
         }
         let mut st = match r {

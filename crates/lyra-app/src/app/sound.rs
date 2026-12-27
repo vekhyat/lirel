@@ -365,6 +365,7 @@ impl Lyra {
         let play = self.play_seq;
         let latest = Arc::clone(&self.output_choice);
         let choice = latest.fetch_add(1, Ordering::AcqRel) + 1;
+        self.switching_output = Some(play);
         self.spawn(
             "set output device",
             move |be| {
@@ -381,26 +382,19 @@ impl Lyra {
                 let Some((res, list)) = switched else {
                     return false;
                 };
-                let stopped = play == s.play_seq && s.now.is_some();
                 if s.output_choice.load(Ordering::Acquire) != choice {
-                    // Moving the song reopens it, so a failure stopped it. The next switch, which
-                    // only sees that nothing plays, starts it again.
-                    s.output_lost |= res.is_err() && stopped;
-                    return false;
+                    // Moving the song reopens it, so a failure stopped it. The next switch only sees
+                    // that nothing plays.
+                    if res.is_err() {
+                        s.output_lost = Some(play);
+                    }
+                    return s.switching_output.is_none() && s.reopen_lost_song();
                 }
-                let lost = std::mem::take(&mut s.output_lost);
+                s.switching_output = None;
                 match res {
                     Ok(()) => {
                         s.output_error = None;
-                        if lost && stopped {
-                            if s.is_playing() {
-                                let pos = s.progress.position_ms(s.clock).max(0.0);
-                                s.open_current_at(pos as u64);
-                            } else {
-                                // It stays silent. Play opens it again, not a stream that is gone.
-                                s.fail_playback(None);
-                            }
-                        }
+                        s.reopen_lost_song();
                         if let Some(devices) = list {
                             s.output_devices = Load::Ready(devices);
                         }
@@ -418,6 +412,21 @@ impl Lyra {
                 true
             },
         );
+    }
+
+    /// Starts the song again that an earlier output switch stopped, once the last one is through.
+    fn reopen_lost_song(&mut self) -> bool {
+        if self.output_lost.take() != Some(self.play_seq) || self.now.is_none() {
+            return false;
+        }
+        if self.is_playing() {
+            let pos = self.progress.position_ms(self.clock).max(0.0);
+            self.open_current_at(pos as u64);
+        } else {
+            // A paused song stays silent. Play opens it again, not a stream that is gone.
+            self.fail_playback(None);
+        }
+        true
     }
 
     pub fn open_equalizer(&mut self) {
