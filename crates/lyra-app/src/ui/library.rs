@@ -24,8 +24,8 @@ pub(super) fn page(s: &Lyra, tab: LibTab, w: f32, t: Theme) -> El {
         LibTab::Downloaded => super::downloads::page(s, w, t),
         LibTab::Recent => collection(
             s,
-            "Recently added",
-            ("item", "items"),
+            tr!("label.recently_added_title"),
+            |n| tr_count!("count.items", n),
             &s.recent,
             "lib-recent",
             w,
@@ -57,15 +57,11 @@ const fn choice(
     }
 }
 
-fn count_label(n: usize, (singular, plural): (&str, &str)) -> String {
-    format!("{n} {}", if n == 1 { singular } else { plural })
-}
-
 #[allow(clippy::too_many_arguments)]
 fn filtered_page<T>(
     tab: LibTab,
     title: &str,
-    unit: (&str, &str),
+    count_label: fn(usize) -> String,
     load: &Load<Vec<T>>,
     indices: Option<Arc<[usize]>>,
     filter: El,
@@ -76,7 +72,7 @@ fn filtered_page<T>(
     ready: impl FnOnce(&[T], Arc<[usize]>) -> El,
     t: Theme,
 ) -> El {
-    let subtitle = indices.as_ref().map(|shown| count_label(shown.len(), unit));
+    let subtitle = indices.as_ref().map(|shown| count_label(shown.len()));
     let body = match (load, indices) {
         (Load::Failed(err), _) => pages::failed(keys.0, err, t),
         (Load::Ready(all), _) if all.is_empty() => empty(),
@@ -114,8 +110,8 @@ fn albums(s: &Lyra, w: f32, t: Theme) -> El {
     );
     filtered_page(
         LibTab::Albums,
-        "Albums",
-        ("album", "albums"),
+        tr!("label.albums"),
+        |n| tr_count!("count.albums", n),
         &s.lib_albums,
         indices,
         filter,
@@ -159,14 +155,14 @@ fn songs(s: &Lyra, w: f32, t: Theme) -> El {
     );
     let subtitle = indices
         .as_ref()
-        .map(|shown| count_label(shown.len(), ("song", "songs")));
+        .map(|shown| tr_count!("count.songs", shown.len()));
     let body = match (&s.lib_songs, indices) {
         (Load::Failed(err), _) => pages::failed("songs-failed", err, t),
         (Load::Ready(all), _) if all.is_empty() => kit::empty_state(
             "no-songs",
             &icons::NOTE,
-            "No songs in your library",
-            "Add songs from Apple Music and they will appear here.",
+            tr!("library.songs_empty"),
+            tr!("library.songs_empty_note"),
             t,
         ),
         (_, Some(shown)) if shown.is_empty() => empty_filter(t),
@@ -176,7 +172,7 @@ fn songs(s: &Lyra, w: f32, t: Theme) -> El {
     let find_dups = kit::toolbar_btn(
         "btn-find-library-duplicates",
         Some(&kit::DUPLICATES_ICON),
-        "Find Duplicates",
+        tr!("action.find_duplicates"),
         t,
     )
     .on_press(|s: &mut Lyra| s.open_library_duplicates());
@@ -194,7 +190,13 @@ fn songs(s: &Lyra, w: f32, t: Theme) -> El {
             t,
         ))
         .child(find_dups);
-    shell("Songs", subtitle.as_deref(), Some(tools), body, t)
+    shell(
+        tr!("label.songs"),
+        subtitle.as_deref(),
+        Some(tools),
+        body,
+        t,
+    )
 }
 
 fn song_table(s: &Lyra, all: &[Track], indices: Arc<[usize]>, w: f32, t: Theme) -> El {
@@ -259,7 +261,7 @@ fn song_table(s: &Lyra, all: &[Track], indices: Arc<[usize]>, w: f32, t: Theme) 
                 )
             },
         )
-        .virtual_rows_version(ver)
+        .virtual_rows_version((crate::i18n::revision(), ver))
         .virtual_overscan(1.0, 0.5)
         .virtual_fill(VirtualFill::Lazy);
     col()
@@ -281,7 +283,7 @@ fn songs_head(s: &Lyra, album_w: Option<f32>, t: Theme) -> El {
             .gap(4.0)
             .center_y()
             .role("button")
-            .label(format!("Sort by {lbl}"))
+            .label(tr!("sort.by", column = lbl))
             .focusable(true)
             .cursor(Cursor::Pointer)
             .hover_group()
@@ -314,9 +316,17 @@ fn songs_head(s: &Lyra, album_w: Option<f32>, t: Theme) -> El {
         .min_w(0.0)
         .center_y()
         .gap(6.0)
-        .child(col_hdr("sort-col-title", "Song", SongSort::Title))
+        .child(col_hdr(
+            "sort-col-title",
+            tr!("label.song"),
+            SongSort::Title,
+        ))
         .child(kit::label("/", theme::SMALL, t.text3.alpha(0.5)).a11y_hidden())
-        .child(col_hdr("sort-col-artist", "Artist", SongSort::Artist));
+        .child(col_hdr(
+            "sort-col-artist",
+            tr!("label.artist"),
+            SongSort::Artist,
+        ));
     // Trailing alignment: `spacer(52) + gap(12) + time(56) = 120`, matching `song_row`'s
     // `row_mark(26) + gap(12) + more(26) + gap(12) + time(44) = 120` to the pixel while
     // leaving room for `"Time ↑"` inside the right-aligned Time header.
@@ -335,10 +345,12 @@ fn songs_head(s: &Lyra, album_w: Option<f32>, t: Theme) -> El {
                 .child(kit::label("#", theme::SMALL, t.text3)),
         )
         .child(title_cell)
-        .child_opt(album_w.map(|aw| col_hdr("sort-col-album", "Album", SongSort::Album).w(aw)))
+        .child_opt(
+            album_w.map(|aw| col_hdr("sort-col-album", tr!("label.album"), SongSort::Album).w(aw)),
+        )
         .child(el().w(52.0))
         .child(
-            col_hdr("sort-col-time", "Time", SongSort::Duration)
+            col_hdr("sort-col-time", tr!("label.time"), SongSort::Duration)
                 .w(56.0)
                 .justify_end(),
         )
@@ -362,8 +374,8 @@ fn artists(s: &Lyra, w: f32, t: Theme) -> El {
     );
     filtered_page(
         LibTab::Artists,
-        "Artists",
-        ("artist", "artists"),
+        tr!("label.artists"),
+        |n| tr_count!("count.artists", n),
         &s.lib_artists,
         indices,
         filter,
@@ -374,8 +386,8 @@ fn artists(s: &Lyra, w: f32, t: Theme) -> El {
             kit::empty_state(
                 "no-artists",
                 &icons::ARTIST,
-                "No artists in your library",
-                "Artists from your library albums will appear here.",
+                tr!("library.artists_empty"),
+                tr!("library.artists_empty_note"),
                 t,
             )
         },
@@ -463,7 +475,7 @@ fn artist_rows(
             _ => ARTIST_ROW_H,
         })
         .virtual_row_heights_version(ver)
-        .virtual_rows_version(ver)
+        .virtual_rows_version((crate::i18n::revision(), ver))
         .virtual_overscan(1.0, 0.5)
         .virtual_fill(VirtualFill::Lazy)
 }
@@ -531,7 +543,7 @@ fn artist_panes(s: &Lyra, all: &[lyra_core::Artist], shown: &[usize], w: f32, t:
                 .center_y()
                 .radius(7.0)
                 .role("button")
-                .label("All Artists")
+                .label(tr!("library.all_artists"))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .hover(t.hover)
@@ -539,7 +551,11 @@ fn artist_panes(s: &Lyra, all: &[lyra_core::Artist], shown: &[usize], w: f32, t:
                 .motion(theme::SNAP)
                 .on_press(|s: &mut Lyra| s.lib_artist_detail_open = false)
                 .child(ic(&icons::BACK, 13.0, t.accent_text))
-                .child(kit::label("All Artists", theme::BODY_STRONG, t.accent_text));
+                .child(kit::label(
+                    tr!("library.all_artists"),
+                    theme::BODY_STRONG,
+                    t.accent_text,
+                ));
             col()
                 .key("artist-panes")
                 .w_full()
@@ -593,15 +609,21 @@ fn artist_detail(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
             let shuffle_id = Arc::clone(&play_id);
             r = r
                 .child(
-                    kit::accent_btn("lib-artist-play", Some(&icons::PLAY), "Play", t).on_press(
-                        move |s: &mut Lyra| s.play_artist_top_songs(&play_id, true, Start::Play),
-                    ),
+                    kit::accent_btn("lib-artist-play", Some(&icons::PLAY), tr!("action.play"), t)
+                        .on_press(move |s: &mut Lyra| {
+                            s.play_artist_top_songs(&play_id, true, Start::Play)
+                        }),
                 )
                 .child(
-                    kit::accent_btn("lib-artist-shuffle", Some(&icons::SHUFFLE), "Shuffle", t)
-                        .on_press(move |s: &mut Lyra| {
-                            s.play_artist_top_songs(&shuffle_id, true, Start::Shuffle)
-                        }),
+                    kit::accent_btn(
+                        "lib-artist-shuffle",
+                        Some(&icons::SHUFFLE),
+                        tr!("action.shuffle"),
+                        t,
+                    )
+                    .on_press(move |s: &mut Lyra| {
+                        s.play_artist_top_songs(&shuffle_id, true, Start::Shuffle)
+                    }),
                 );
         }
         if can_open_artist_page {
@@ -616,7 +638,7 @@ fn artist_detail(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
                     .center_y()
                     .radius(7.0)
                     .role("link")
-                    .label("View Artist Page")
+                    .label(tr!("library.view_artist"))
                     .focusable(true)
                     .cursor(Cursor::Pointer)
                     .hover(t.hover)
@@ -626,7 +648,7 @@ fn artist_detail(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
                         s.open_library_artist_page(&lib_id, &artist_name);
                     })
                     .child(kit::label(
-                        "View Artist Page",
+                        tr!("library.view_artist"),
                         theme::BODY_STRONG,
                         t.accent_text,
                     ))
@@ -644,7 +666,7 @@ fn artist_detail(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
             t.text,
         ))
         .child(kit::label(
-            artist.genre.as_deref().unwrap_or("Artist"),
+            artist.genre.as_deref().unwrap_or(tr!("label.artist")),
             theme::BODY,
             t.text2,
         ));
@@ -656,7 +678,7 @@ fn artist_detail(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
         .child_opt(actions);
     if !artist.albums.is_empty() {
         column = column
-            .child(kit::section_title("Albums", t))
+            .child(kit::section_title(tr!("label.albums"), t))
             .child(pages::grid_iter(
                 s,
                 "lib-artist-albums",
@@ -687,11 +709,11 @@ fn artist_detail(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
             ));
         }
         column = column
-            .child(kit::section_title("Songs", t))
+            .child(kit::section_title(tr!("label.songs"), t))
             .child(songs)
             .child_opt(
                 (artist.top_songs.len() > limit)
-                    .then(|| kit::label("Open an album to see every song.", theme::SMALL, t.text3)),
+                    .then(|| kit::label(tr!("library.open_album_hint"), theme::SMALL, t.text3)),
             );
     }
     column
@@ -701,12 +723,12 @@ fn made_for_you(s: &Lyra, w: f32, t: Theme) -> El {
     let subtitle = s
         .made_for_you
         .ready()
-        .map(|m| count_label(m.len(), ("mix", "mixes")));
+        .map(|m| tr_count!("count.mixes", m.len()));
     let heavy = (!s.heavy_rotation.is_empty()).then(|| {
         pages::shelf(
             s,
             "lib-heavy-rotation",
-            "Heavy Rotation",
+            tr!("library.heavy_rotation"),
             &s.heavy_rotation,
             176.0,
             w,
@@ -719,8 +741,8 @@ fn made_for_you(s: &Lyra, w: f32, t: Theme) -> El {
         Load::Ready(mixes) if mixes.is_empty() && heavy.is_none() => kit::empty_state(
             "no-mixes",
             &icons::MADE,
-            "Nothing made for you yet",
-            "Favourites Mix, Chill Mix and Replay show up here when Apple Music has them.",
+            tr!("library.made_empty"),
+            tr!("library.made_empty_note"),
             t,
         ),
         Load::Ready(mixes) => col()
@@ -733,7 +755,13 @@ fn made_for_you(s: &Lyra, w: f32, t: Theme) -> El {
         Load::Failed(err) => pages::failed("made-failed", err, t),
         _ => pages::loading("made-loading", t),
     };
-    shell("Made for You", subtitle.as_deref(), None, body, t)
+    shell(
+        tr!("library.made_for_you"),
+        subtitle.as_deref(),
+        None,
+        body,
+        t,
+    )
 }
 
 fn playlists(s: &Lyra, w: f32, t: Theme) -> El {
@@ -747,7 +775,7 @@ fn playlists(s: &Lyra, w: f32, t: Theme) -> El {
     });
     let subtitle = indices
         .as_ref()
-        .map(|shown| count_label(shown.len(), ("playlist", "playlists")));
+        .map(|shown| tr_count!("count.playlists", shown.len()));
     let filter = filter_field(
         "filter-playlists",
         &s.playlists_filter,
@@ -795,7 +823,13 @@ fn playlists(s: &Lyra, w: f32, t: Theme) -> El {
         },
         _ => pages::loading("lib-loading", t),
     };
-    shell("Playlists", subtitle.as_deref(), Some(tools), body, t)
+    shell(
+        tr!("label.playlists"),
+        subtitle.as_deref(),
+        Some(tools),
+        body,
+        t,
+    )
 }
 
 fn playlists_view_toggle(mode: PlaylistsViewMode, t: Theme) -> El {
@@ -846,13 +880,13 @@ fn playlists_view_toggle(mode: PlaylistsViewMode, t: Theme) -> El {
         .child(seg(
             "playlists-view-grid",
             &icons::VIEW_GRID,
-            "Grid view",
+            tr!("library.grid_view"),
             PlaylistsViewMode::Grid,
         ))
         .child(seg(
             "playlists-view-list",
             &icons::VIEW_LIST,
-            "List view",
+            tr!("library.list_view"),
             PlaylistsViewMode::List,
         ))
 }
@@ -901,7 +935,7 @@ fn playlists_list(s: &Lyra, all: &[lyra_core::Playlist], indices: Arc<[usize]>, 
                 playlist_list_row(s, pl, i, t)
             },
         )
-        .virtual_rows_version(ver)
+        .virtual_rows_version((crate::i18n::revision(), ver))
         .virtual_overscan(1.0, 0.5)
         .virtual_fill(VirtualFill::Lazy)
 }
@@ -911,9 +945,9 @@ fn playlist_list_row(s: &Lyra, p: &lyra_core::Playlist, i: usize, t: Theme) -> E
     let subtitle = if !p.curator.trim().is_empty() {
         p.curator.as_str()
     } else if p.is_library {
-        "Library Playlist"
+        tr!("library.playlist")
     } else {
-        "Playlist"
+        tr!("label.playlist")
     };
     let track_count = if !p.tracks.is_empty() {
         Some(p.tracks.len())
@@ -924,13 +958,7 @@ fn playlist_list_row(s: &Lyra, p: &lyra_core::Playlist, i: usize, t: Theme) -> E
             .map(|loaded| loaded.tracks.len())
             .filter(|&n| n > 0)
     };
-    let count_label = track_count.map(|n| {
-        if n == 1 {
-            "1 song".to_string()
-        } else {
-            format!("{n} songs")
-        }
-    });
+    let count_label = track_count.map(|n| tr_count!("count.songs", n));
     let more_key = format!("more-lib-pl-{}-{i}", p.id);
     let sec_anchor = more_key.clone();
     let sec_id = p.id.clone();
@@ -988,7 +1016,7 @@ fn playlist_list_row(s: &Lyra, p: &lyra_core::Playlist, i: usize, t: Theme) -> E
         .child(
             menu::more_button(
                 more_key,
-                "Playlist options",
+                tr!("label.playlist_options"),
                 28.0,
                 MenuTarget::Playlist(p.id.clone()),
                 t.text2,
@@ -1008,14 +1036,14 @@ fn playlist_list_row(s: &Lyra, p: &lyra_core::Playlist, i: usize, t: Theme) -> E
 fn collection<T>(
     s: &Lyra,
     title: &str,
-    unit: (&str, &str),
+    count_label: fn(usize) -> String,
     load: &Load<Vec<T>>,
     key: &'static str,
     w: f32,
     t: Theme,
     item_at: impl for<'a> Fn(&'a Lyra, usize) -> Option<ItemRef<'a>> + Clone + 'static,
 ) -> El {
-    let subtitle = load.ready().map(|v| count_label(v.len(), unit));
+    let subtitle = load.ready().map(|v| count_label(v.len()));
     let body = match load {
         Load::Ready(list) if list.is_empty() => empty_library(&icons::ALBUM, t),
         Load::Ready(list) => {
@@ -1054,7 +1082,15 @@ fn filter_field(
     let input_key = format!("{key}-input");
     let clear_key = format!("{key}-clear");
     kit::toolbar_filter(
-        key, &input_key, &clear_key, "Filter", "Filter", edit, on_edit, on_clear, t,
+        key,
+        &input_key,
+        &clear_key,
+        tr!("library.filter"),
+        tr!("library.filter"),
+        edit,
+        on_edit,
+        on_clear,
+        t,
     )
     .w(220.0)
     .max_w(260.0)
@@ -1070,21 +1106,27 @@ fn sort_choices(s: &Lyra, tab: LibTab) -> Vec<Choice> {
         LibTab::Albums => {
             let c = s.library_sort.albums;
             vec![
-                choice("sort-album-title", "Title", c == AlbumSort::Title, |s| {
-                    s.set_album_sort(AlbumSort::Title)
-                }),
-                choice("sort-album-artist", "Artist", c == AlbumSort::Artist, |s| {
-                    s.set_album_sort(AlbumSort::Artist)
-                }),
+                choice(
+                    "sort-album-title",
+                    tr!("label.title"),
+                    c == AlbumSort::Title,
+                    |s| s.set_album_sort(AlbumSort::Title),
+                ),
+                choice(
+                    "sort-album-artist",
+                    tr!("label.artist"),
+                    c == AlbumSort::Artist,
+                    |s| s.set_album_sort(AlbumSort::Artist),
+                ),
                 choice(
                     "sort-album-added",
-                    "Recently Added",
+                    tr!("label.recently_added"),
                     c == AlbumSort::RecentlyAdded,
                     |s| s.set_album_sort(AlbumSort::RecentlyAdded),
                 ),
                 choice(
                     "sort-album-released",
-                    "Release Date",
+                    tr!("label.release_date"),
                     c == AlbumSort::ReleaseDate,
                     |s| s.set_album_sort(AlbumSort::ReleaseDate),
                 ),
@@ -1093,24 +1135,33 @@ fn sort_choices(s: &Lyra, tab: LibTab) -> Vec<Choice> {
         LibTab::Songs => {
             let c = s.library_sort.songs;
             vec![
-                choice("sort-song-title", "Title", c == SongSort::Title, |s| {
-                    s.set_song_sort(SongSort::Title)
-                }),
-                choice("sort-song-artist", "Artist", c == SongSort::Artist, |s| {
-                    s.set_song_sort(SongSort::Artist)
-                }),
-                choice("sort-song-album", "Album", c == SongSort::Album, |s| {
-                    s.set_song_sort(SongSort::Album)
-                }),
+                choice(
+                    "sort-song-title",
+                    tr!("label.title"),
+                    c == SongSort::Title,
+                    |s| s.set_song_sort(SongSort::Title),
+                ),
+                choice(
+                    "sort-song-artist",
+                    tr!("label.artist"),
+                    c == SongSort::Artist,
+                    |s| s.set_song_sort(SongSort::Artist),
+                ),
+                choice(
+                    "sort-song-album",
+                    tr!("label.album"),
+                    c == SongSort::Album,
+                    |s| s.set_song_sort(SongSort::Album),
+                ),
                 choice(
                     "sort-song-duration",
-                    "Duration",
+                    tr!("label.duration"),
                     c == SongSort::Duration,
                     |s| s.set_song_sort(SongSort::Duration),
                 ),
                 choice(
                     "sort-song-added",
-                    "Date Added",
+                    tr!("label.date_added"),
                     c == SongSort::DateAdded,
                     |s| s.set_song_sort(SongSort::DateAdded),
                 ),
@@ -1121,25 +1172,25 @@ fn sort_choices(s: &Lyra, tab: LibTab) -> Vec<Choice> {
             vec![
                 choice(
                     "sort-playlists-default",
-                    "Default",
+                    tr!("label.default"),
                     c == PlaylistsSort::Default,
                     |s| s.set_playlists_sort(PlaylistsSort::Default),
                 ),
                 choice(
                     "sort-playlists-title",
-                    "Title",
+                    tr!("label.title"),
                     c == PlaylistsSort::Title,
                     |s| s.set_playlists_sort(PlaylistsSort::Title),
                 ),
                 choice(
                     "sort-playlists-curator",
-                    "Curator",
+                    tr!("label.curator"),
                     c == PlaylistsSort::Curator,
                     |s| s.set_playlists_sort(PlaylistsSort::Curator),
                 ),
             ]
         }
-        LibTab::Artists => vec![choice("sort-artist-name", "Name", true, |s| {
+        LibTab::Artists => vec![choice("sort-artist-name", tr!("label.name"), true, |s| {
             s.set_artist_sort(ArtistSort::Name)
         })],
         _ => Vec::new(),
@@ -1193,7 +1244,7 @@ pub fn sort_popover(s: &Lyra, t: Theme) -> Option<El> {
     Some(kit::anchored_popover(
         menu,
         &format!("sort-menu-{tab:?}"),
-        Some("Sort options"),
+        Some(tr!("sort.options")),
         10.0,
         format!("sort-btn-{tab:?}"),
         Side::Bottom,
@@ -1209,8 +1260,8 @@ fn empty_library(icon: &'static rune::Icon, t: Theme) -> El {
     kit::empty_state(
         "lib-empty",
         icon,
-        "Nothing here yet",
-        "Browse Home or Search to add music to your library.",
+        tr!("library.empty"),
+        tr!("library.empty_note"),
         t,
     )
 }
@@ -1219,20 +1270,25 @@ fn empty_filter(t: Theme) -> El {
     kit::empty_state(
         "lib-filter-empty",
         &icons::SEARCH,
-        "No matches",
-        "Try a different filter.",
+        tr!("library.filter_empty"),
+        tr!("library.filter_empty_note"),
         t,
     )
 }
 
 pub fn hero_library(in_library: bool, t: Theme, on_add: impl Fn(&mut Lyra) + 'static) -> El {
     if in_library {
-        kit::secondary_btn("hero-library", Some(&icons::CHECK), "In Library", t)
-            .role("status")
-            .label("In Library")
+        kit::secondary_btn(
+            "hero-library",
+            Some(&icons::CHECK),
+            tr!("label.in_library"),
+            t,
+        )
+        .role("status")
+        .label(tr!("label.in_library"))
     } else {
-        kit::secondary_btn("hero-add", Some(&icons::PLUS), "Add", t)
-            .label("Add to Library")
+        kit::secondary_btn("hero-add", Some(&icons::PLUS), tr!("action.add"), t)
+            .label(tr!("action.add_to_library"))
             .on_press(on_add)
     }
 }
@@ -1248,16 +1304,22 @@ pub fn row_mark(s: &Lyra, track: &Track, t: Theme) -> El {
             .size(26.0, 26.0)
             .center()
             .role("status")
-            .label("In Library")
+            .label(tr!("label.in_library"))
             .child(ic(&icons::CHECK, 13.0, t.text3));
     }
     let track = track.clone();
-    button_box(&format!("add-lib-{id}"), 26.0, 26.0, 5.0, "Add to Library")
-        .group_opacity(0.0, 1.0)
-        .hover(t.hover)
-        .press(t.press)
-        .on_press(move |s: &mut Lyra| s.add_track_to_library(&track))
-        .child(ic(&icons::PLUS, 14.0, t.text2))
+    button_box(
+        &format!("add-lib-{id}"),
+        26.0,
+        26.0,
+        5.0,
+        tr!("action.add_to_library"),
+    )
+    .group_opacity(0.0, 1.0)
+    .hover(t.hover)
+    .press(t.press)
+    .on_press(move |s: &mut Lyra| s.add_track_to_library(&track))
+    .child(ic(&icons::PLUS, 14.0, t.text2))
 }
 
 #[cfg(test)]

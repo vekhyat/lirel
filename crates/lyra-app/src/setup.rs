@@ -261,8 +261,8 @@ pub fn install(progress: &Progress) -> Result<(), String> {
     if let Some(cfg) = dirs::config_dir() {
         let _ = lyra_core::files::private_dir(&cfg.join("lyra"));
     }
-    let dest = lib_dir().ok_or("Cannot find your config folder.")?;
-    fs::create_dir_all(&dest).map_err(|_| "Cannot create the library folder.".to_string())?;
+    let dest = lib_dir().ok_or(tr!("setup.no_config"))?;
+    fs::create_dir_all(&dest).map_err(|_| tr!("setup.no_folder").to_string())?;
     let todo: Vec<(&str, &str)> = entries()
         .filter(|(hash, name)| sha256_file(&dest.join(name)).as_deref() != Some(*hash))
         .collect();
@@ -273,7 +273,7 @@ pub fn install(progress: &Progress) -> Result<(), String> {
     if installed() {
         Ok(())
     } else {
-        Err("Setup finished, but some files are still missing. Try again.".into())
+        Err(tr!("setup.still_missing").into())
     }
 }
 
@@ -289,11 +289,11 @@ fn fetch_libraries<'a>(
         return Ok(());
     }
     if progress.cancelled.load(Ordering::Acquire) {
-        return Err("Setup was cancelled.".into());
+        return Err(tr!("setup.cancelled").into());
     }
     let probe = sizes(agent, sources, todo, progress);
     if progress.cancelled.load(Ordering::Acquire) {
-        return Err("Setup was cancelled.".into());
+        return Err(tr!("setup.cancelled").into());
     }
 
     let failed: Mutex<Vec<&'a str>> = Mutex::new(Vec::new());
@@ -336,7 +336,7 @@ fn fetch_libraries<'a>(
     }
 
     if progress.cancelled.load(Ordering::Acquire) {
-        return Err("Setup was cancelled.".into());
+        return Err(tr!("setup.cancelled").into());
     }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
     if !failed.is_empty() {
@@ -360,20 +360,15 @@ fn failure_message(
             EnvProxyOutcome::Proxy(resolved)
                 if proxy_applies_to_sources(sources, &resolved.proxy) =>
             {
-                return format!(
-                    "Could not download FairPlay libraries via {}. Check your proxy settings or connection and try again.",
-                    resolved.source_var
-                );
+                return tr!("setup.failed_proxy", proxy = resolved.source_var);
             }
             EnvProxyOutcome::Invalid { source_var } => {
-                return format!(
-                    "Could not download FairPlay libraries. {source_var} has an invalid or unsupported proxy URL."
-                );
+                return tr!("setup.bad_proxy", proxy = source_var);
             }
             EnvProxyOutcome::Proxy(_) | EnvProxyOutcome::None => {}
         }
     }
-    "Some files could not be downloaded or verified. Check your connection and try again.".into()
+    tr!("setup.failed_files").into()
 }
 
 fn proxy_applies_to_sources(sources: &[&str], proxy: &ureq::Proxy) -> bool {
@@ -564,13 +559,13 @@ fn download(
 /// them (or builds them with a C compiler). Every library is already current by now,
 /// so the script downloads nothing.
 fn install_stubs() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|_| "Cannot find Lyra.".to_string())?;
+    let exe = std::env::current_exe().map_err(|_| tr!("setup.no_lyra").to_string())?;
     let mut helper = exe.with_file_name("fetch-fairplay-libs.sh");
     if cfg!(debug_assertions) && !helper.is_file() {
         helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fetch-fairplay-libs.sh");
     }
     if !helper.is_file() {
-        return Err("Setup helper missing. Reinstall the full Lyra package.".into());
+        return Err(tr!("setup.no_helper").into());
     }
     let result = Command::new("/bin/sh")
         .arg(helper)
@@ -582,7 +577,7 @@ fn install_stubs() -> Result<(), String> {
     if result.is_ok_and(|status| status.success()) {
         Ok(())
     } else {
-        Err("The last setup step failed. Try again.".into())
+        Err(tr!("setup.last_step").into())
     }
 }
 

@@ -32,6 +32,7 @@ use std::hash::{Hash, Hasher};
 use rune::{Align, Color, Cursor, Cx, El, Side, Transition, col, el, memo, row, text};
 
 use crate::app::{LibTab, Lyra, Page, Panel, SidebarLogo};
+use crate::i18n;
 use crate::icons;
 use crate::theme::{self, Theme};
 use kit::{ChildOpt, Tint, button_box, glass, glass_btn, ic, icon_btn, pin_fill};
@@ -318,6 +319,7 @@ fn sidebar_version(
     t: Theme,
 ) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    i18n::revision().hash(&mut h);
     (
         leading.to_bits(),
         width.to_bits(),
@@ -530,13 +532,18 @@ fn top_controls(
             .clip_rounded(17.0)
             .center_y()
             .child(
-                nav_btn("back", &icons::BACK, "Back", !s.back.is_empty())
+                nav_btn("back", &icons::BACK, tr!("action.back"), !s.back.is_empty())
                     .on_press(|s: &mut Lyra| s.go_back()),
             )
             .child(kit::v_sep(16.0, t.sep, t))
             .child(
-                nav_btn("forward", &icons::FORWARD, "Forward", !s.fwd.is_empty())
-                    .on_press(|s: &mut Lyra| s.go_forward()),
+                nav_btn(
+                    "forward",
+                    &icons::FORWARD,
+                    tr!("action.forward"),
+                    !s.fwd.is_empty(),
+                )
+                .on_press(|s: &mut Lyra| s.go_forward()),
             ),
         17.0,
         Tint::Button,
@@ -546,20 +553,24 @@ fn top_controls(
     if !docked {
         left = left
             .child(
-                glass_btn("toggle-sidebar", &icons::SIDEBAR, "Show sidebar", t).on_press(
-                    move |s: &mut Lyra| {
-                        if overlay {
-                            s.sidebar_overlay = true;
-                            s.panel = Panel::None;
-                        } else {
-                            s.sidebar_open = true;
-                            s.save_soon();
-                        }
-                    },
-                ),
+                glass_btn(
+                    "toggle-sidebar",
+                    &icons::SIDEBAR,
+                    tr!("window.show_sidebar"),
+                    t,
+                )
+                .on_press(move |s: &mut Lyra| {
+                    if overlay {
+                        s.sidebar_overlay = true;
+                        s.panel = Panel::None;
+                    } else {
+                        s.sidebar_open = true;
+                        s.save_soon();
+                    }
+                }),
             )
             .child(
-                glass_btn("top-search", &icons::SEARCH, "Search", t).on_press(
+                glass_btn("top-search", &icons::SEARCH, tr!("action.search"), t).on_press(
                     |s: &mut Lyra, tx: &mut rune::Tx| {
                         s.go(Page::Search);
                         tx.focus("search-input", true);
@@ -575,7 +586,7 @@ fn top_controls(
             .gap(6.0)
             .center_y()
             .role("button")
-            .label("Offline Mode")
+            .label(tr!("downloads.offline_mode"))
             .focusable(true)
             .cursor(Cursor::Pointer)
             .hover(t.glass.hover)
@@ -587,7 +598,11 @@ fn top_controls(
                 s.go(Page::Library(LibTab::Downloaded));
             })
             .child(el().size(7.0, 7.0).radius(3.5).fill(t.amber).a11y_hidden())
-            .child(kit::label("Offline", theme::SMALL_STRONG, t.text));
+            .child(kit::label(
+                tr!("window.offline_badge"),
+                theme::SMALL_STRONG,
+                t.text,
+            ));
         glass(pill, 17.0, Tint::Button, t)
     });
     let page_pad = if avail_w < 700.0 { 20.0 } else { 32.0 };
@@ -605,46 +620,46 @@ fn top_controls(
         .child(left.child(nav).child_opt(offline_pill))
 }
 
-const BROWSE_NAV: [(&str, &str, &rune::Icon, Page); 3] = [
-    ("nav-home", "Home", &icons::HOME, Page::Home),
-    ("nav-new", "New", &icons::STAR, Page::Browse),
-    ("nav-radio", "Radio", &icons::RADIO, Page::Radio),
+const BROWSE_NAV: [(&str, rune_i18n::Key, &rune::Icon, Page); 3] = [
+    ("nav-home", msg!("nav.home"), &icons::HOME, Page::Home),
+    ("nav-new", msg!("nav.new"), &icons::STAR, Page::Browse),
+    ("nav-radio", msg!("nav.radio"), &icons::RADIO, Page::Radio),
 ];
 
-const LIBRARY_NAV: [(&str, &str, &rune::Icon, Page); 6] = [
+const LIBRARY_NAV: [(&str, rune_i18n::Key, &rune::Icon, Page); 6] = [
     (
         "nav-recent",
-        "Recently added",
+        msg!("nav.recently_added"),
         &icons::CLOCK,
         Page::Library(LibTab::Recent),
     ),
     (
         "nav-artists",
-        "Artists",
+        msg!("nav.artists"),
         &icons::ARTIST,
         Page::Library(LibTab::Artists),
     ),
     (
         "nav-albums",
-        "Albums",
+        msg!("nav.albums"),
         &icons::ALBUM,
         Page::Library(LibTab::Albums),
     ),
     (
         "nav-songs",
-        "Songs",
+        msg!("nav.songs"),
         &icons::NOTE,
         Page::Library(LibTab::Songs),
     ),
     (
         "nav-made",
-        "Made for You",
+        msg!("nav.made_for_you"),
         &icons::MADE,
         Page::Library(LibTab::MadeForYou),
     ),
     (
         "nav-downloaded",
-        "Downloaded",
+        msg!("nav.downloaded"),
         &icons::DOWNLOAD,
         Page::Library(LibTab::Downloaded),
     ),
@@ -779,8 +794,8 @@ fn sidebar_search(s: &Lyra, primary_key: bool, t: Theme) -> El {
         },
         &s.query,
         theme::SMALL,
-        "Search",
-        "Search",
+        tr!("action.search"),
+        tr!("action.search"),
         t.text2,
         t,
         |s: &mut Lyra| &mut s.query,
@@ -811,25 +826,31 @@ fn sidebar_search(s: &Lyra, primary_key: bool, t: Theme) -> El {
     let ghost = primary_key.then(|| s.inline_completion_suffix()).flatten();
     let wrapped_input = kit::ghost_input(input, &s.query.text, ghost.as_deref(), theme::SMALL, t);
     let clear = has_query.then(|| {
-        button_box("sidebar-search-clear", 24.0, 24.0, 0.0, "Clear search")
-            .focusable(false)
-            .preserve_focus_on_press(true)
-            .cursor(Cursor::Pointer)
-            .on_press(|s: &mut Lyra, tx: &mut rune::Tx| {
-                let stay_focused = s.page == Page::Search;
-                s.clear_search_query();
-                if stay_focused {
-                    s.on_search_focus_change(true);
-                    tx.focus("search-input", false);
-                }
-            })
-            .child(
-                el().size(18.0, 18.0)
-                    .radius(9.0)
-                    .center()
-                    .hover(t.glass.hover)
-                    .child(ic(&icons::CLOSE, 10.5, t.text3)),
-            )
+        button_box(
+            "sidebar-search-clear",
+            24.0,
+            24.0,
+            0.0,
+            tr!("action.clear_search"),
+        )
+        .focusable(false)
+        .preserve_focus_on_press(true)
+        .cursor(Cursor::Pointer)
+        .on_press(|s: &mut Lyra, tx: &mut rune::Tx| {
+            let stay_focused = s.page == Page::Search;
+            s.clear_search_query();
+            if stay_focused {
+                s.on_search_focus_change(true);
+                tx.focus("search-input", false);
+            }
+        })
+        .child(
+            el().size(18.0, 18.0)
+                .radius(9.0)
+                .center()
+                .hover(t.glass.hover)
+                .child(ic(&icons::CLOSE, 10.5, t.text3)),
+        )
     });
     kit::search_box(
         "sidebar-search-box",
@@ -859,7 +880,7 @@ fn sidebar(s: &Lyra, leading: f32, width: f32, overlay: bool, above_bar: bool, t
         &icons::SIDEBAR,
         16.0,
         t.text2,
-        "Hide sidebar",
+        tr!("window.hide_sidebar"),
         t,
     )
     .on_press(move |s: &mut Lyra| {
@@ -941,11 +962,11 @@ fn sidebar(s: &Lyra, leading: f32, width: f32, overlay: bool, above_bar: bool, t
 
     let mut list = col().key("nav").w_full().gap(1.0).px(10.0);
     for (k, lbl, i, p) in BROWSE_NAV {
-        list = list.child(nav_row(s, k, lbl, i, p, t));
+        list = list.child(nav_row(s, k, i18n::text(lbl), i, p, t));
     }
-    list = list.child(section_header("sec-lib", "Library", 12.0, t));
+    list = list.child(section_header("sec-lib", tr!("nav.library"), 12.0, t));
     for (k, lbl, i, p) in LIBRARY_NAV {
-        list = list.child(nav_row(s, k, lbl, i, p, t));
+        list = list.child(nav_row(s, k, i18n::text(lbl), i, p, t));
     }
     let (pins, rest) = playlists::sections(s, t);
     let inner = col()
@@ -972,7 +993,7 @@ fn sidebar(s: &Lyra, leading: f32, width: f32, overlay: bool, above_bar: bool, t
                 .child(el().w_full().pt(7.0).pb(8.0).child(nav_row(
                     s,
                     "nav-settings",
-                    "Settings",
+                    tr!("nav.settings"),
                     &icons::SETTINGS,
                     Page::Settings,
                     t,

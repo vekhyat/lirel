@@ -1174,6 +1174,7 @@ dependencies = [
  "lyra-player",
  "lyra-scrobble",
  "rune",
+ "rune-i18n",
  "rune-notify",
  "rustix",
  "serde",
@@ -2043,6 +2044,21 @@ dependencies = [
 name = "rune-hunspell"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=3ed4d2b45efce6b40c8e495059f2f972b6cf31e1#3ed4d2b45efce6b40c8e495059f2f972b6cf31e1"
+
+[[package]]
+name = "rune-i18n"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=3ed4d2b45efce6b40c8e495059f2f972b6cf31e1#3ed4d2b45efce6b40c8e495059f2f972b6cf31e1"
+dependencies = [
+ "js-sys",
+ "rune-core",
+ "rune-json",
+ "rune-objc",
+ "rune-time",
+ "rune-win32",
+ "wasm-bindgen",
+ "web-sys",
+]
 
 [[package]]
 name = "rune-image"

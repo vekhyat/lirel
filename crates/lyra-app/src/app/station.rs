@@ -31,8 +31,8 @@ impl Lyra {
     }
 
     fn reject_live_station(&mut self) {
-        self.station_notice = Some(LIVE_NOTICE.to_string());
-        self.show_info_toast(LIVE_NOTICE);
+        self.station_notice = Some(crate::i18n::text(LIVE_NOTICE).to_string());
+        self.show_info_toast(crate::i18n::text(LIVE_NOTICE));
     }
 
     /// Plays a catalog station. Live and `format: "stream"` stations are held in the
@@ -65,7 +65,7 @@ impl Lyra {
             ..Default::default()
         };
         let Some(id) = self.catalog_artist_id(&artist) else {
-            self.show_info_toast("Apple Music has no station for this artist.");
+            self.show_info_toast(tr!("toast.no_artist_station"));
             return;
         };
         self.request_station(None, move |be| be.catalog.station_for_artist(&id));
@@ -118,7 +118,7 @@ impl Lyra {
         lookup: impl FnOnce(&Backend) -> lyra_core::Result<Station> + Send + 'static,
     ) {
         if self.offline_mode {
-            self.show_error_toast("Turn off Offline Mode to play radio stations.");
+            self.show_error_toast(tr!("toast.offline_stations"));
             return;
         }
         self.station_seq = self.station_seq.wrapping_add(1);
@@ -153,7 +153,7 @@ impl Lyra {
         match result {
             Ok((station, _)) if station.is_stream() => self.reject_live_station(),
             Ok((station, page)) => self.activate_station(station, page),
-            Err(err) => self.note_station_notice(err.to_string()),
+            Err(err) => self.note_station_notice(crate::i18n::error(&err)),
         }
         true
     }
@@ -167,7 +167,7 @@ impl Lyra {
         // A fresh station may legitimately share songs with the previous queue.
         let tracks = crate::station::unseen(&[], page.tracks);
         if tracks.is_empty() {
-            self.note_station_notice("This station has no songs to play.");
+            self.note_station_notice(tr!("toast.station_empty"));
             return;
         }
         self.note_search_in_use();
@@ -568,7 +568,7 @@ mod tests {
         assert_eq!(spy.stops.load(Ordering::SeqCst), 0);
         assert_eq!(
             app.toast.as_ref().map(|t| t.text.as_str()),
-            Some(LIVE_NOTICE)
+            Some(crate::i18n::text(LIVE_NOTICE))
         );
         assert_eq!(
             app.toast.as_ref().map(|t| t.kind),
@@ -588,7 +588,7 @@ mod tests {
         assert_eq!(spy.stops.load(Ordering::SeqCst), 0);
         assert_eq!(
             app.toast.as_ref().map(|t| t.text.as_str()),
-            Some(LIVE_NOTICE)
+            Some(crate::i18n::text(LIVE_NOTICE))
         );
 
         // 3. Async finish_station resolving an uncached ID to a live stream station must ALSO
@@ -606,7 +606,7 @@ mod tests {
         assert_eq!(spy.stops.load(Ordering::SeqCst), 0);
         assert_eq!(
             app.toast.as_ref().map(|t| t.text.as_str()),
-            Some(LIVE_NOTICE)
+            Some(crate::i18n::text(LIVE_NOTICE))
         );
     }
 

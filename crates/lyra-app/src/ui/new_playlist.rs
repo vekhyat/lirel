@@ -79,26 +79,31 @@ pub fn sheet(_s: &Lyra, editor: &NewPlaylistEditor, win_w: f32, win_h: f32, t: T
         .key("new-playlist-header")
         .w_full()
         .center_y()
-        .child(text("New Playlist").font(theme::H3).color(t.text).grow(1.0))
+        .child(
+            text(tr!("action.new_playlist"))
+                .font(theme::H3)
+                .color(t.text)
+                .grow(1.0),
+        )
         .child(
             kit::icon_btn(
                 "new-playlist-close",
                 &icons::CLOSE,
                 13.5,
                 t.text2,
-                "Close",
+                tr!("action.close"),
                 t,
             )
             .on_press(|s: &mut Lyra| s.cancel_new_playlist()),
         );
     let create = if blank {
-        kit::secondary_btn("new-playlist-create", None, "Create", t)
+        kit::secondary_btn("new-playlist-create", None, tr!("action.create"), t)
             .h(32.0)
             .focusable(false)
             .disabled(true)
             .opacity(0.55)
     } else {
-        kit::accent_btn("new-playlist-create", None, "Create", t)
+        kit::accent_btn("new-playlist-create", None, tr!("action.create"), t)
             .h(32.0)
             .on_press(|s: &mut Lyra| s.submit_new_playlist())
     };
@@ -109,14 +114,13 @@ pub fn sheet(_s: &Lyra, editor: &NewPlaylistEditor, win_w: f32, win_h: f32, t: T
         .gap(14.0)
         .child(header)
         .child_opt((count > 0).then(|| {
-            let songs = if count == 1 { "song" } else { "songs" };
-            text(format!("{count} {songs}"))
+            text(tr_count!("count.songs", count))
                 .font(theme::SMALL)
                 .color(t.text2)
         }))
         .child(field(
             "new-playlist-name",
-            "Playlist Name",
+            tr!("playlist.name"),
             &editor.name,
             true,
             36.0,
@@ -124,7 +128,7 @@ pub fn sheet(_s: &Lyra, editor: &NewPlaylistEditor, win_w: f32, win_h: f32, t: T
         ))
         .child(field(
             "new-playlist-description",
-            "Description",
+            tr!("label.description"),
             &editor.description,
             false,
             72.0,
@@ -137,7 +141,7 @@ pub fn sheet(_s: &Lyra, editor: &NewPlaylistEditor, win_w: f32, win_h: f32, t: T
                 .gap(8.0)
                 .justify_end()
                 .child(
-                    kit::secondary_btn("new-playlist-cancel", None, "Cancel", t)
+                    kit::secondary_btn("new-playlist-cancel", None, tr!("action.cancel"), t)
                         .h(32.0)
                         .on_press(|s: &mut Lyra| s.cancel_new_playlist()),
                 )
@@ -148,7 +152,7 @@ pub fn sheet(_s: &Lyra, editor: &NewPlaylistEditor, win_w: f32, win_h: f32, t: T
         "new-playlist-layer",
         "new-playlist-dim",
         "new-playlist-card",
-        "New Playlist",
+        tr!("action.new_playlist"),
         win_h,
         t,
         Lyra::cancel_new_playlist,

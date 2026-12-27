@@ -183,7 +183,7 @@ impl Lyra {
             })
             .flatten();
         if !self.queue.set(tracks, start) {
-            self.show_error_toast("No songs are available to play.");
+            self.show_error_toast(tr!("toast.no_playable"));
             return;
         }
         if let Some((prev_track, listened_ms)) = prev
@@ -202,9 +202,9 @@ impl Lyra {
         let storefront = self.settings.creds.storefront.as_str();
         self.open_link = crate::ui::menu::song_share_url(storefront, video);
         self.show_info_toast(if self.open_link.is_some() {
-            "Opening the music video in your browser."
+            tr!("toast.video_opening")
         } else {
-            "Lyra can't play music videos."
+            tr!("toast.video_unsupported")
         });
     }
 
@@ -334,7 +334,7 @@ impl Lyra {
             return;
         }
         let Some(first) = tracks.iter().position(Track::is_playable_song) else {
-            self.show_error_toast("No songs are available to play.");
+            self.show_error_toast(tr!("toast.no_playable"));
             return;
         };
         if self.queue.current().is_none() {
@@ -490,7 +490,7 @@ impl Lyra {
                 }
             }
             Err(e @ lyra_core::Error::SongUnavailable) => {
-                self.show_error_toast(e.to_string());
+                self.show_error_toast(crate::i18n::error(&e));
                 let paused = self.status.state == PlayerState::Paused;
                 let next = self.queue.skip_unavailable().cloned();
                 if next.is_some() && !paused {
@@ -522,10 +522,9 @@ impl Lyra {
             Err(e @ lyra_core::Error::DownloadKey) => {
                 log::warn!("play failed: {e}");
                 let message = if self.offline_mode {
-                    "This song's FairPlay key expired. Turn off Offline Mode briefly while online to refresh it."
-                        .to_owned()
+                    tr!("toast.key_expired").to_owned()
                 } else {
-                    e.to_string()
+                    crate::i18n::error(&e)
                 };
                 self.show_error_toast(message);
                 self.finish_history(EndReason::Other);
@@ -534,7 +533,7 @@ impl Lyra {
             Err(e) => {
                 self.note_session_error(&e);
                 log::warn!("play failed: {e}");
-                self.show_error_toast(e.to_string());
+                self.show_error_toast(crate::i18n::error(&e));
                 self.finish_history(EndReason::Other);
                 self.status.state = PlayerState::Error;
             }
@@ -794,7 +793,7 @@ impl Lyra {
         log::warn!("seek failed: {e}");
         self.note_session_error(&e);
         self.progress.clear_seek_pin();
-        self.fail_playback(Some(e.to_string()))
+        self.fail_playback(Some(crate::i18n::error(&e)))
     }
 
     /// Opens a song whose stream died again, where it stopped: its address expires during a long
@@ -814,11 +813,15 @@ impl Lyra {
         let title = self.now.as_ref().map_or("", |track| &track.title);
         let message = match failure {
             Some(Failure::Connection) => {
-                let message = "The connection was lost. Press Play to go on from here.";
+                let message = tr!("toast.connection_lost");
                 return self.fail_playback(Some(message.into()));
             }
-            Some(Failure::Other(why)) => format!("Could not play \"{title}\": {why}"),
-            None => format!("Could not play \"{title}\""),
+            Some(Failure::Other(why)) => tr!(
+                "toast.play_failed_why",
+                title = title,
+                error = crate::i18n::error_text(&why)
+            ),
+            None => tr!("toast.play_failed", title = title),
         };
         let stuck = std::mem::replace(&mut self.gave_up, true) || self.stream_hold();
         if !stuck && self.queue.next().is_some() {
@@ -1394,10 +1397,9 @@ impl Lyra {
             }
             Err(err @ lyra_core::Error::DownloadKey) => {
                 let message = if self.offline_mode {
-                    "This song's FairPlay key expired. Turn off Offline Mode briefly while online to refresh it."
-                        .to_owned()
+                    tr!("toast.key_expired").to_owned()
                 } else {
-                    err.to_string()
+                    crate::i18n::error(&err)
                 };
                 return self.fail_playback(Some(message));
             }
@@ -1456,7 +1458,7 @@ impl Lyra {
             && st.disconnected_output != self.status.disconnected_output
             && let Some(device) = &st.disconnected_output
         {
-            self.show_info_toast(format!("Paused because {device} disconnected"));
+            self.show_info_toast(tr!("toast.output_gone", device = device));
             changed = true;
         }
         // Only accepted polls describe what actually played. Prefetch, stale
@@ -2651,7 +2653,7 @@ mod tests {
         assert_eq!(app.now, now_before);
         assert_eq!(
             app.toast.as_ref().map(|t| t.text.as_str()),
-            Some(crate::station::LIVE_NOTICE)
+            Some(crate::i18n::text(crate::station::LIVE_NOTICE))
         );
     }
 

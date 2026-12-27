@@ -37,7 +37,7 @@ pub fn button(key: &str, s: &Lyra, ink: Color, lit: Color, t: Theme) -> El {
     } else {
         (&icons::SLIDERS, ink)
     };
-    kit::icon_btn(key, icon, 14.5, color, "Sing-Along and lyrics options", t)
+    kit::icon_btn(key, icon, 14.5, color, tr!("lyrics.options"), t)
         .radius(14.0)
         .checked(s.lyrics_options_open)
         .on_press(|s: &mut Lyra| s.lyrics_options_open = !s.lyrics_options_open)
@@ -60,13 +60,13 @@ pub fn popover(s: &Lyra, t: Theme) -> Option<El> {
             row()
                 .w_full()
                 .center_y()
-                .child(kit::label("Font", theme::BODY, t.text))
+                .child(kit::label(tr!("lyrics.font"), theme::BODY, t.text))
                 .child(el().grow(1.0))
                 .child(font_menu::button(s, FontMenu::LyricsOptions, 166.0, t)),
         )
         .child(stepper(
             "lyrics-size",
-            "Size",
+            tr!("lyrics.size"),
             s.lyrics_size.label(),
             [
                 s.lyrics_size != LyricsSize::Small,
@@ -78,7 +78,7 @@ pub fn popover(s: &Lyra, t: Theme) -> Option<El> {
     Some(kit::anchored_popover(
         body,
         "lyrics-options-popover",
-        Some("Sing-Along and lyrics options"),
+        Some(tr!("lyrics.options")),
         14.0,
         anchor.to_string(),
         Side::Bottom,
@@ -114,7 +114,7 @@ fn scripts(s: &Lyra, t: Theme) -> Option<El> {
             .child_opt(said.then(|| {
                 line(
                     "lyrics-pronunciation",
-                    "Pronunciation",
+                    tr!("lyrics.pronunciation"),
                     s.lyrics_pronunciation,
                     Lyra::toggle_lyrics_pronunciation,
                 )
@@ -122,7 +122,7 @@ fn scripts(s: &Lyra, t: Theme) -> Option<El> {
             .child_opt(translated.then(|| {
                 line(
                     "lyrics-translation",
-                    "Translation",
+                    tr!("lyrics.translation"),
                     s.lyrics_translation,
                     Lyra::toggle_lyrics_translation,
                 )
@@ -143,21 +143,21 @@ fn sing_along(s: &Lyra, t: Theme) -> El {
                 .h(28.0)
                 .gap(6.0)
                 .center_y()
-                .child(kit::label("Sing-Along", theme::BODY_STRONG, t.text))
+                .child(kit::label(
+                    tr!("sound.sing_along"),
+                    theme::BODY_STRONG,
+                    t.text,
+                ))
                 .child(kit::beta_badge("sing-along-options-beta", t))
                 .child(el().grow(1.0))
                 .child(
-                    switch("sing-along-toggle", "Sing-Along", on, t)
+                    switch("sing-along-toggle", tr!("sound.sing_along"), on, t)
                         .on_press(Lyra::toggle_sing_along),
                 ),
         )
         .child_opt(bypassed.then(|| {
-            kit::label_wrap(
-                "Not available for this song. It needs stereo or surround sound.",
-                theme::SMALL,
-                t.text2,
-            )
-            .key("sing-along-unavailable")
+            kit::label_wrap(tr!("lyrics.sing_along_unavailable"), theme::SMALL, t.text2)
+                .key("sing-along-unavailable")
         }))
         .child_opt((on && !bypassed).then(|| vocals_slider(s, t)))
 }
@@ -169,7 +169,7 @@ fn vocals_slider(s: &Lyra, t: Theme) -> El {
         .child(
             row()
                 .w_full()
-                .child(kit::label("Vocals", theme::SMALL, t.text2))
+                .child(kit::label(tr!("lyrics.vocals"), theme::SMALL, t.text2))
                 .child(el().grow(1.0))
                 .child(vocals_percent(s, t)),
         )
@@ -225,7 +225,7 @@ pub fn vocals_track(key: &str, s: &Lyra, t: Theme) -> El {
         .size(VOCALS_W, 22.0)
         .center_y()
         .role("slider")
-        .label("Vocals")
+        .label(tr!("lyrics.vocals"))
         .range_value(0.0, 0.0, 1.0)
         .live_range_value(&live.level)
         .focusable(true)
@@ -289,7 +289,11 @@ fn stepper(
             if on { t.text2 } else { t.text3.alpha(0.4) },
             &format!(
                 "{} {}",
-                if by < 0 { "Previous" } else { "Next" },
+                if by < 0 {
+                    tr!("action.previous")
+                } else {
+                    tr!("action.next")
+                },
                 name.to_lowercase()
             ),
             t,

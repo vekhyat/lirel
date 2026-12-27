@@ -162,7 +162,7 @@ pub fn buttons(
         )
         .size(w, H)
         .role("group")
-        .label("Window controls")
+        .label(tr!("window.controls"))
         // Between the circles the bar still moves the window.
         .window_drag();
     if place == Place::TopBar && backdrop {
@@ -235,10 +235,12 @@ fn button(s: &Lyra, b: CaptionButton, maximized: bool, t: Theme) -> El {
         _ => (fg, t.bg.mix(fg, 0.3)),
     };
     let (key, label, symbol) = match b {
-        CaptionButton::Minimize => ("breeze-minimize", "Minimize", &MINIMIZE),
-        CaptionButton::Maximize if maximized => ("breeze-maximize", "Restore", &RESTORE),
-        CaptionButton::Maximize => ("breeze-maximize", "Maximize", &MAXIMIZE),
-        CaptionButton::Close => ("breeze-close", "Close", &CLOSE),
+        CaptionButton::Minimize => ("breeze-minimize", tr!("window.minimize"), &MINIMIZE),
+        CaptionButton::Maximize if maximized => {
+            ("breeze-maximize", tr!("window.restore"), &RESTORE)
+        }
+        CaptionButton::Maximize => ("breeze-maximize", tr!("window.maximize"), &MAXIMIZE),
+        CaptionButton::Close => ("breeze-close", tr!("action.close"), &CLOSE),
     };
     let circle = el()
         .key(key)

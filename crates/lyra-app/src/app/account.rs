@@ -18,7 +18,7 @@ const DRM_RESTORE_POLL_SLOW: f64 = 5.0;
 /// A track this close to its end is not reopened in lossless; the next one will be.
 const UPGRADE_MIN_LEFT_MS: f64 = 5_000.0;
 
-const SESSION_EXPIRED: &str = "Your Apple Music session expired — sign in again";
+const SESSION_EXPIRED: rune_i18n::Key = msg!("error.session_expired");
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum DrmUi {
@@ -31,9 +31,9 @@ pub enum DrmUi {
 }
 
 /// Shown on the verification-code step. Kept here so the form and the tests agree.
-const CODE_WRONG: &str = "That code didn't work";
-const CODE_EXPIRED: &str = "The code expired";
-const CODE_SHORT: &str = "The verification code has six digits.";
+const CODE_WRONG: rune_i18n::Key = msg!("account.code_wrong");
+const CODE_EXPIRED: rune_i18n::Key = msg!("account.code_expired");
+const CODE_SHORT: rune_i18n::Key = msg!("account.code_short");
 
 fn code_digits(text: &str) -> String {
     text.chars().filter(|c| c.is_ascii_digit()).collect()
@@ -67,14 +67,12 @@ fn code_step_failure(msg: &str) -> Option<&'static str> {
     .iter()
     .any(|s| m.contains(s))
     {
-        return Some(CODE_EXPIRED);
+        return Some(crate::i18n::text(CODE_EXPIRED));
     }
     if m.contains("already running") {
-        return Some(
-            "Still finishing the last attempt. Cancel, or wait a moment and send a new code.",
-        );
+        return Some(tr!("account.code_busy"));
     }
-    Some(CODE_WRONG)
+    Some(crate::i18n::text(CODE_WRONG))
 }
 
 fn looks_like_apple_401(msg: &str) -> bool {
@@ -269,7 +267,7 @@ impl Lyra {
             return false;
         }
         self.session_expired = true;
-        self.clear_library_session(Some(SESSION_EXPIRED));
+        self.clear_library_session(Some(crate::i18n::text(SESSION_EXPIRED)));
         self.settings.code = TextEdit::new("");
         let mock = self.be.mock;
         let epoch = self.settings.account_epoch;
@@ -525,7 +523,7 @@ impl Lyra {
         }
         let id = self.settings.apple_id.text.trim().to_string();
         if id.is_empty() || self.settings.password.is_empty() {
-            self.settings.drm = DrmUi::Failed("Enter your Apple ID and password.".into());
+            self.settings.drm = DrmUi::Failed(tr!("account.enter_both").into());
             return;
         }
         let pw = self.settings.password.expose_secret(|p| p.to_string());
@@ -583,7 +581,7 @@ impl Lyra {
             // password form, which has already been cleared.
             self.settings.code_step = true;
             self.settings.drm = DrmUi::NeedsCode;
-            self.settings.code_error = Some(CODE_SHORT.into());
+            self.settings.code_error = Some(crate::i18n::text(CODE_SHORT).into());
             return;
         }
         self.spawn_drm_action("drm code", true, true, false, move |be| {
@@ -617,7 +615,8 @@ impl Lyra {
                     return true;
                 }
                 if let Err(e) = r {
-                    s.settings.drm = DrmUi::Failed(format!("Couldn't cancel sign-in: {e}"));
+                    s.settings.drm =
+                        DrmUi::Failed(tr!("account.cancel_failed", error = crate::i18n::error(&e)));
                 }
                 true
             },
@@ -654,12 +653,16 @@ impl Lyra {
             Ok(DrmAuthStep::NeedsCode) => {
                 // A new challenge after we submitted a code means Apple rejected it and asked again.
                 // The first prompt, and a resend, just show the field.
-                let err =
-                    (self.settings.code_step && self.settings.code_submitted).then_some(CODE_WRONG);
+                let err = (self.settings.code_step && self.settings.code_submitted)
+                    .then_some(crate::i18n::text(CODE_WRONG));
                 self.enter_code_step(err)
             }
             Ok(DrmAuthStep::CodeRetry { expired }) => {
-                self.enter_code_step(Some(if expired { CODE_EXPIRED } else { CODE_WRONG }))
+                self.enter_code_step(Some(crate::i18n::text(if expired {
+                    CODE_EXPIRED
+                } else {
+                    CODE_WRONG
+                })))
             }
             Ok(DrmAuthStep::Failed(msg)) => self.fail_drm(msg),
             Err(e) => self.fail_drm(e.to_string()),
@@ -675,7 +678,7 @@ impl Lyra {
             return self.enter_code_step(Some(inline));
         }
         self.leave_code_step();
-        DrmUi::Failed(msg)
+        DrmUi::Failed(crate::i18n::error_text(&msg).into_owned())
     }
 
     /// Turns the signed-in DRM account into the library session (see
@@ -735,12 +738,12 @@ impl Lyra {
             }
             Err(LinkError::Rejected) => {
                 self.settings.account = AccountUi::LinkFailed {
-                    message: "Apple Music didn't accept this Apple ID for your library. Music still plays. Try again, or sign out and sign in again.".into(),
+                    message: tr!("account.rejected").into(),
                 };
             }
             Err(LinkError::Failed(msg)) => {
                 self.settings.account = AccountUi::LinkFailed {
-                    message: format!("Music plays, but your library couldn't load: {msg}"),
+                    message: tr!("account.library_failed", error = msg),
                 };
             }
         }
@@ -813,7 +816,10 @@ impl Lyra {
                 }
                 s.settings.drm = match drm_out {
                     Ok(()) => DrmUi::Idle,
-                    Err(e) => DrmUi::Failed(format!("Couldn't sign out of your Apple ID: {e}")),
+                    Err(e) => DrmUi::Failed(tr!(
+                        "account.sign_out_failed",
+                        error = crate::i18n::error(&e)
+                    )),
                 };
                 s.refresh_lossless();
                 s.reload_for_account();
@@ -1168,7 +1174,10 @@ mod tests {
         app.drm_submit_code();
         assert!(app.on_code_step());
         assert_eq!(app.settings.drm, DrmUi::NeedsCode);
-        assert_eq!(app.settings.code_error.as_deref(), Some(CODE_SHORT));
+        assert_eq!(
+            app.settings.code_error.as_deref(),
+            Some(crate::i18n::text(CODE_SHORT))
+        );
         assert!(
             fake.submits.lock().unwrap().is_empty(),
             "engine still waiting"
@@ -1184,7 +1193,10 @@ mod tests {
         app.drm_submit_code();
         assert!(app.on_code_step());
         assert_eq!(app.settings.drm, DrmUi::NeedsCode);
-        assert_eq!(app.settings.code_error.as_deref(), Some(CODE_WRONG));
+        assert_eq!(
+            app.settings.code_error.as_deref(),
+            Some(crate::i18n::text(CODE_WRONG))
+        );
         assert!(app.settings.password.is_empty());
         assert_eq!(fake.sign_ins.lock().unwrap().len(), 1);
 
@@ -1222,7 +1234,10 @@ mod tests {
         app.settings.code = TextEdit::new("123456");
         app.drm_submit_code();
         assert!(app.on_code_step());
-        assert_eq!(app.settings.code_error.as_deref(), Some(CODE_EXPIRED));
+        assert_eq!(
+            app.settings.code_error.as_deref(),
+            Some(crate::i18n::text(CODE_EXPIRED))
+        );
         assert!(app.settings.password.is_empty());
 
         // The engine gave up on the challenge (the five-minute wait). Same step, same resend.
@@ -1232,7 +1247,10 @@ mod tests {
         app.settings.code = TextEdit::new("123456");
         app.drm_submit_code();
         assert!(app.on_code_step());
-        assert_eq!(app.settings.code_error.as_deref(), Some(CODE_EXPIRED));
+        assert_eq!(
+            app.settings.code_error.as_deref(),
+            Some(crate::i18n::text(CODE_EXPIRED))
+        );
     }
 
     #[test]
@@ -1271,7 +1289,10 @@ mod tests {
         app.settings.code = TextEdit::new("000000");
         app.drm_submit_code();
         assert!(app.on_code_step());
-        assert_eq!(app.settings.code_error.as_deref(), Some(CODE_WRONG));
+        assert_eq!(
+            app.settings.code_error.as_deref(),
+            Some(crate::i18n::text(CODE_WRONG))
+        );
         assert!(app.settings.password.is_empty());
     }
 
@@ -1376,14 +1397,14 @@ mod tests {
         assert!(matches!(app.settings.account, AccountUi::SignedOut));
         assert_eq!(
             app.settings.session_notice.as_deref(),
-            Some(SESSION_EXPIRED)
+            Some(crate::i18n::text(SESSION_EXPIRED))
         );
         assert!(!app.settings.creds.signed_in());
         assert_eq!(app.settings.drm, DrmUi::Done);
         app.note_session_error(&lyra_core::Error::SessionExpired);
         assert_eq!(
             app.settings.session_notice.as_deref(),
-            Some(SESSION_EXPIRED)
+            Some(crate::i18n::text(SESSION_EXPIRED))
         );
     }
 

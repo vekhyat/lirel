@@ -280,17 +280,31 @@ impl Album {
     }
 }
 
+/// A date from Apple, of which the day or the month too can be missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseDate {
+    pub year: u32,
+    pub month: Option<u32>,
+    pub day: Option<u32>,
+}
+
+impl ReleaseDate {
+    pub fn parse(iso: &str) -> Option<Self> {
+        let date = iso.trim().split('T').next()?.trim();
+        let mut parts = date.split('-').map(str::parse::<u32>);
+        let year = parts.next()?.ok()?;
+        let month = parts.next().transpose().ok()?;
+        let day = parts.next().transpose().ok()?;
+        let fits = (1000..=2999).contains(&year)
+            && month.is_none_or(|m| (1..=12).contains(&m))
+            && day.is_none_or(|d| (1..=31).contains(&d))
+            && parts.next().is_none();
+        fits.then_some(Self { year, month, day })
+    }
+}
+
 /// `2001-03-12` → `March 12, 2001`. Year-only and year-month dates stay shorter.
 pub fn format_release_date(iso: &str) -> Option<String> {
-    release_date_label(iso, false)
-}
-
-/// Compact label for the duration column, e.g. `Mar 12`.
-pub fn format_release_date_short(iso: &str) -> Option<String> {
-    release_date_label(iso, true)
-}
-
-fn release_date_label(iso: &str, short: bool) -> Option<String> {
     const MONTHS: [&str; 12] = [
         "January",
         "February",
@@ -305,35 +319,14 @@ fn release_date_label(iso: &str, short: bool) -> Option<String> {
         "November",
         "December",
     ];
-    let date = iso.trim().split('T').next().unwrap_or("").trim();
-    let mut parts = date.split('-');
-    let year: u32 = parts.next()?.parse().ok()?;
-    if !(1000..=2999).contains(&year) {
-        return None;
-    }
-    let Some(month) = parts.next() else {
+    let ReleaseDate { year, month, day } = ReleaseDate::parse(iso)?;
+    let Some(month) = month else {
         return Some(year.to_string());
     };
-    let month: usize = month.parse().ok()?;
-    let name = MONTHS.get(month.checked_sub(1)?)?;
-    let Some(day) = parts.next() else {
-        return Some(if short {
-            name[..3].to_string()
-        } else {
-            format!("{name} {year}")
-        });
-    };
-    if parts.next().is_some() {
-        return None;
-    }
-    let day: u32 = day.parse().ok()?;
-    if !(1..=31).contains(&day) {
-        return None;
-    }
-    Some(if short {
-        format!("{} {day}", &name[..3])
-    } else {
-        format!("{name} {day}, {year}")
+    let name = MONTHS[month as usize - 1];
+    Some(match day {
+        Some(day) => format!("{name} {day}, {year}"),
+        None => format!("{name} {year}"),
     })
 }
 
@@ -1581,14 +1574,6 @@ mod tests {
         assert_eq!(format_release_date("2001").as_deref(), Some("2001"));
         assert_eq!(format_release_date("2001-13-01"), None);
         assert_eq!(format_release_date("nope"), None);
-        assert_eq!(
-            format_release_date_short("2027-01-22T00:00:00Z").as_deref(),
-            Some("Jan 22")
-        );
-        assert_eq!(format_release_date_short("2027-09").as_deref(), Some("Sep"));
-        assert_eq!(format_release_date_short("2027").as_deref(), Some("2027"));
-        assert_eq!(format_release_date_short("2027-13-01"), None);
-
         let dated = Album {
             release_date: Some("2001-03-12".into()),
             release_year: Some(2001),

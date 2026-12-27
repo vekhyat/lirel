@@ -27,10 +27,10 @@ pub enum AlbumSort {
 impl AlbumSort {
     pub fn label(self) -> &'static str {
         match self {
-            AlbumSort::Title => "Title",
-            AlbumSort::Artist => "Artist",
-            AlbumSort::RecentlyAdded => "Recently Added",
-            AlbumSort::ReleaseDate => "Release Date",
+            AlbumSort::Title => tr!("label.title"),
+            AlbumSort::Artist => tr!("label.artist"),
+            AlbumSort::RecentlyAdded => tr!("label.recently_added"),
+            AlbumSort::ReleaseDate => tr!("label.release_date"),
         }
     }
 
@@ -54,11 +54,11 @@ pub enum SongSort {
 impl SongSort {
     pub fn label(self) -> &'static str {
         match self {
-            SongSort::Title => "Title",
-            SongSort::Artist => "Artist",
-            SongSort::Album => "Album",
-            SongSort::Duration => "Duration",
-            SongSort::DateAdded => "Date Added",
+            SongSort::Title => tr!("label.title"),
+            SongSort::Artist => tr!("label.artist"),
+            SongSort::Album => tr!("label.album"),
+            SongSort::Duration => tr!("label.duration"),
+            SongSort::DateAdded => tr!("label.date_added"),
         }
     }
 
@@ -78,7 +78,7 @@ pub enum ArtistSort {
 impl ArtistSort {
     pub fn label(self) -> &'static str {
         match self {
-            ArtistSort::Name => "Name",
+            ArtistSort::Name => tr!("label.name"),
         }
     }
 }
@@ -98,12 +98,12 @@ pub enum PlaylistSort {
 impl PlaylistSort {
     pub fn label(self) -> &'static str {
         match self {
-            PlaylistSort::Manual => "Playlist Order",
-            PlaylistSort::Title => "Title",
-            PlaylistSort::Artist => "Artist",
-            PlaylistSort::Album => "Album",
-            PlaylistSort::Duration => "Duration",
-            PlaylistSort::DateAdded => "Date Added",
+            PlaylistSort::Manual => tr!("label.playlist_order"),
+            PlaylistSort::Title => tr!("label.title"),
+            PlaylistSort::Artist => tr!("label.artist"),
+            PlaylistSort::Album => tr!("label.album"),
+            PlaylistSort::Duration => tr!("label.duration"),
+            PlaylistSort::DateAdded => tr!("label.date_added"),
         }
     }
 
@@ -124,9 +124,9 @@ pub enum PlaylistsSort {
 impl PlaylistsSort {
     pub fn label(self) -> &'static str {
         match self {
-            PlaylistsSort::Default => "Default",
-            PlaylistsSort::Title => "Title",
-            PlaylistsSort::Curator => "Curator",
+            PlaylistsSort::Default => tr!("label.default"),
+            PlaylistsSort::Title => tr!("label.title"),
+            PlaylistsSort::Curator => tr!("label.curator"),
         }
     }
 }

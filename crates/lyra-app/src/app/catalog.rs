@@ -178,7 +178,7 @@ macro_rules! page_slot {
     };
 }
 
-const OFFLINE_BROWSE_MSG: &str = "Offline Mode is on. Turn it off in Settings to browse online.";
+const OFFLINE_BROWSE_MSG: rune_i18n::Key = msg!("page.offline_browse");
 
 impl Lyra {
     pub(super) fn catalog_load<T>(&mut self, r: lyra_core::Result<T>) -> Load<T> {
@@ -279,11 +279,11 @@ impl Lyra {
             return;
         }
         if self.is_favorite(track) {
-            self.show_info_toast("Only Apple's own Music apps can undo a favourite.");
+            self.show_info_toast(tr!("toast.favourite_undo"));
             return;
         }
         if self.offline_mode {
-            self.show_info_toast("Turn off Offline Mode to update favorites.");
+            self.show_info_toast(tr!("toast.favourite_offline"));
             return;
         }
         let id = track.id.trim().to_owned();
@@ -293,7 +293,7 @@ impl Lyra {
         self.persist_recommender();
         self.spawn_change(
             "favorite",
-            "Could not add the favourite",
+            tr!("toast.favourite_failed"),
             {
                 let id = id.clone();
                 move |be| be.add_favorite_song(&id)
@@ -399,7 +399,7 @@ impl Lyra {
             return;
         }
         if self.offline_mode {
-            self.show_info_toast("Turn off Offline Mode to add to your library.");
+            self.show_info_toast(tr!("toast.library_offline"));
             return;
         }
         let mut fresh = Vec::new();
@@ -429,7 +429,7 @@ impl Lyra {
         let primary = id.to_string();
         self.spawn_change(
             "library-add",
-            "Could not add to your library",
+            tr!("toast.library_failed"),
             {
                 let primary = primary.clone();
                 move |be| be.add_to_library(kind, &primary)
@@ -608,7 +608,7 @@ impl Lyra {
     /// Gets the page on screen, Home and the library again, for changes made on another device.
     pub fn refresh(&mut self) {
         if self.offline_mode {
-            self.show_info_toast("Turn off Offline Mode to refresh.");
+            self.show_info_toast(tr!("toast.refresh_offline"));
             return;
         }
         match self.page.clone() {
@@ -646,7 +646,7 @@ impl Lyra {
             }
             self.load_lyrics(&id);
         }
-        self.show_info_toast("Refreshing");
+        self.show_info_toast(tr!("toast.refreshing"));
     }
 
     /// Starts whatever the page needs.
@@ -697,7 +697,7 @@ impl Lyra {
     fn load_home_if_needed(&mut self, reported: bool) {
         if self.offline_mode {
             if self.home.ready().is_none() {
-                self.home = Load::Failed(OFFLINE_BROWSE_MSG.into());
+                self.home = Load::Failed(crate::i18n::text(OFFLINE_BROWSE_MSG).into());
             }
             return;
         }
@@ -744,7 +744,7 @@ impl Lyra {
             return;
         }
         if self.offline_mode {
-            *slot(self) = Load::Failed(OFFLINE_BROWSE_MSG.into());
+            *slot(self) = Load::Failed(crate::i18n::text(OFFLINE_BROWSE_MSG).into());
             return;
         }
         let epoch = self.catalog_gen;
@@ -844,7 +844,10 @@ impl Lyra {
                 return;
             }
             if offline {
-                map.insert(id.into(), Load::Failed(OFFLINE_BROWSE_MSG.into()));
+                map.insert(
+                    id.into(),
+                    Load::Failed(crate::i18n::text(OFFLINE_BROWSE_MSG).into()),
+                );
                 return;
             }
             map.insert(id.into(), Load::Loading);
@@ -1225,7 +1228,7 @@ impl Lyra {
         if self.offline_mode {
             let target = slot(self);
             if target.ready().is_none() {
-                *target = Load::Failed(OFFLINE_BROWSE_MSG.into());
+                *target = Load::Failed(crate::i18n::text(OFFLINE_BROWSE_MSG).into());
             }
             return;
         }
@@ -1594,7 +1597,7 @@ impl Lyra {
     pub fn load_made_for_you(&mut self) {
         if self.offline_mode {
             if self.made_for_you.ready().is_none() {
-                self.made_for_you = Load::Failed(OFFLINE_BROWSE_MSG.into());
+                self.made_for_you = Load::Failed(crate::i18n::text(OFFLINE_BROWSE_MSG).into());
             }
             return;
         }
@@ -1729,7 +1732,7 @@ impl Lyra {
             && matches!(self.lyrics.get(&id), Some(Load::Failed(_)))
         {
             if self.offline_mode {
-                self.show_info_toast("Turn off Offline Mode to load the lyrics.");
+                self.show_info_toast(tr!("lyrics.offline"));
             }
             self.load_lyrics(&id);
         }

@@ -171,8 +171,8 @@ impl SmartPlaylistEditor {
         };
         Self {
             editing_id: Some(sp.id.clone()),
-            name: TextEdit::new(&sp.name),
-            description: TextEdit::new(&sp.description),
+            name: TextEdit::new(sp.shown_name()),
+            description: TextEdit::new(sp.shown_description()),
             match_mode: sp.match_mode,
             rules: sp.rules.iter().map(SmartRuleDraft::from_rule).collect(),
             limit_enabled,
@@ -190,7 +190,7 @@ impl SmartPlaylistEditor {
         for (idx, draft) in self.rules.iter().enumerate() {
             let rule = draft.to_rule();
             if let Some(msg) = rule.validate() {
-                return Some(format!("Rule {}: {msg}", idx + 1));
+                return Some(tr!("smart.rule_error", rule = idx + 1, error = msg));
             }
         }
         None
@@ -570,7 +570,7 @@ impl Lyra {
         };
         let name = ed.name.text.trim().to_string();
         if name.is_empty() {
-            ed.set_error("Enter a smart playlist name.".into());
+            ed.set_error(tr!("smart.need_name").into());
             return;
         }
         if let Some(rule_err) = ed.validate_rules() {
@@ -586,7 +586,7 @@ impl Lyra {
                 .ok()
                 .is_some_and(|n| n > 0);
             if !valid {
-                ed.set_error("Max songs must be a positive number.".into());
+                ed.set_error(tr!("smart.need_max").into());
                 return;
             }
         }
@@ -611,15 +611,15 @@ impl Lyra {
             Ok(()) => {
                 self.go(Page::SmartPlaylist(id));
                 self.show_toast(if is_edit {
-                    format!("Updated \u{201c}{name}\u{201d}")
+                    tr!("smart.updated", name = name)
                 } else {
-                    format!("Created \u{201c}{name}\u{201d}")
+                    tr!("smart.created", name = name)
                 });
             }
             Err(err) => {
                 log::warn!("smart playlists: {err}");
                 self.go(Page::SmartPlaylist(id));
-                self.show_error_toast(format!("Couldn't save \u{201c}{name}\u{201d}: {err}"));
+                self.show_error_toast(tr!("smart.save_failed", name = name, error = err));
             }
         }
     }
@@ -643,14 +643,15 @@ impl Lyra {
         }
         match save_res {
             Ok(()) => self.show_undo_toast(
-                format!("Deleted \u{201c}{}\u{201d}", removed.name),
+                tr!("smart.deleted", name = removed.shown_name()),
                 super::ToastAction::UndoDeleteSmartPlaylist,
             ),
             Err(err) => {
                 log::warn!("smart playlists: {err}");
-                self.show_error_toast(format!(
-                    "Deleted \u{201c}{}\u{201d}, but couldn't save changes: {err}",
-                    removed.name
+                self.show_error_toast(tr!(
+                    "smart.deleted_unsaved",
+                    name = removed.shown_name(),
+                    error = err
                 ));
             }
         }
@@ -670,16 +671,14 @@ impl Lyra {
         }
         let idx = pos.min(self.smart_playlists.len());
         let id = sp.id.clone();
-        let name = sp.name.clone();
+        let name = sp.shown_name().to_owned();
         self.smart_playlists.insert(idx, sp);
         self.smart_playlist_cache.get_mut().clear();
         match self.persist_smart_playlists() {
-            Ok(()) => self.show_toast(format!("Restored \u{201c}{name}\u{201d}")),
+            Ok(()) => self.show_toast(tr!("smart.restored", name = name)),
             Err(err) => {
                 log::warn!("smart playlists: {err}");
-                self.show_error_toast(format!(
-                    "Restored \u{201c}{name}\u{201d}, but couldn't save changes: {err}"
-                ));
+                self.show_error_toast(tr!("smart.restored_unsaved", name = name, error = err));
             }
         }
         self.go(Page::SmartPlaylist(id));
@@ -693,7 +692,7 @@ impl Lyra {
         self.ensure_favorites_for_smart_playlist(&sp);
         let tracks = self.evaluate_smart_playlist(&sp);
         if tracks.is_empty() {
-            self.show_info_toast("No library songs match these rules.");
+            self.show_info_toast(tr!("smart.no_matches_toast"));
             return;
         }
         self.play_tracks(tracks, start);
@@ -707,7 +706,7 @@ impl Lyra {
             return;
         }
         if self.offline_mode {
-            self.show_error_toast("Turn off Offline Mode to export playlists to Apple Music.");
+            self.show_error_toast(tr!("smart.offline_export"));
             return;
         }
         let Some(sp) = self.smart_playlist(id).cloned() else {
@@ -716,25 +715,25 @@ impl Lyra {
         self.ensure_favorites_for_smart_playlist(&sp);
         let tracks = self.evaluate_smart_playlist(&sp);
         if tracks.is_empty() {
-            self.show_info_toast("No matching songs to export.");
+            self.show_info_toast(tr!("smart.nothing_to_export"));
             return;
         }
         if !self.can_spawn() {
-            self.show_error_toast("Could not export playlist right now.");
+            self.show_error_toast(tr!("smart.export_busy"));
             return;
         }
-        let name = sp.name.clone();
+        let name = sp.shown_name().to_owned();
         let desc = if sp.description.trim().is_empty() {
             Some(sp.summary())
         } else {
-            Some(sp.description.clone())
+            Some(sp.shown_description().to_owned())
         };
         let title = name.clone();
         let count = tracks.len();
         self.export_busy = true;
         self.spawn_change(
             "export smart playlist",
-            "Could not export playlist",
+            tr!("smart.export_failed"),
             move |be| playlist_save::create(be, &name, desc.as_deref(), &tracks),
             move |s, (created, missing)| {
                 s.export_busy = false;
@@ -755,10 +754,7 @@ impl Lyra {
                     s.offer_rest(list, &err);
                     return;
                 }
-                let noun = if count == 1 { "song" } else { "songs" };
-                s.show_toast(format!(
-                    "Saved \u{201c}{title}\u{201d} ({count} {noun}) to Apple Music"
-                ));
+                s.show_toast(tr_count!("smart.exported", count, title = title));
             },
             |s| s.export_busy = false,
         );

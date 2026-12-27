@@ -116,7 +116,7 @@ pub fn parse_iso8601_unix(raw: &str) -> Option<u64> {
     u64::try_from(utc).ok()
 }
 
-fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }

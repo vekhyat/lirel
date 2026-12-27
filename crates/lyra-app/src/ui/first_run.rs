@@ -29,18 +29,18 @@ pub fn view(s: &Lyra, t: Theme) -> El {
         let total = p.total.load(std::sync::atomic::Ordering::Acquire);
         let done = p.done.load(std::sync::atomic::Ordering::Acquire);
         if done == 0 {
-            Cow::Borrowed("Connecting…")
+            Cow::Borrowed(tr!("setup.connecting"))
         } else if total == 0 {
             Cow::Owned(format!("{:.1} MB", done as f64 / 1_000_000.0))
         } else {
-            Cow::Owned(format!(
-                "{:.1} of {:.1} MB",
-                done as f64 / 1_000_000.0,
-                total as f64 / 1_000_000.0
+            Cow::Owned(tr!(
+                "setup.progress",
+                done = format!("{:.1}", done as f64 / 1_000_000.0),
+                total = format!("{:.1}", total as f64 / 1_000_000.0)
             ))
         }
     } else {
-        Cow::Borrowed("Verifying…")
+        Cow::Borrowed(tr!("setup.verifying"))
     };
     let bar = el()
         .key("setup-bar")
@@ -49,7 +49,7 @@ pub fn view(s: &Lyra, t: Theme) -> El {
         .radius(3.0)
         .fill(t.control)
         .role("progressbar")
-        .label("Download progress")
+        .label(tr!("setup.progress_label"))
         .range_value(f64::from(fraction) * 100.0, 0.0, 100.0)
         .child(
             el().w(BAR_W * fraction)
@@ -61,16 +61,16 @@ pub fn view(s: &Lyra, t: Theme) -> El {
         row()
             .gap(10.0)
             .child(
-                accent_btn("setup-retry", None, "Try again", t)
+                accent_btn("setup-retry", None, tr!("action.try_again"), t)
                     .on_press(|s: &mut Lyra| s.install_runtime()),
             )
             .child(
-                secondary_btn("setup-later", None, "Not now", t)
+                secondary_btn("setup-later", None, tr!("action.not_now"), t)
                     .on_press(|s: &mut Lyra| s.dismiss_setup()),
             )
     } else if s.settings.installing {
         row().child(
-            secondary_btn("setup-later", None, "Not now", t)
+            secondary_btn("setup-later", None, tr!("action.not_now"), t)
                 .on_press(|s: &mut Lyra| s.dismiss_setup()),
         )
     } else {
@@ -81,21 +81,13 @@ pub fn view(s: &Lyra, t: Theme) -> El {
         .items_center()
         .justify_center()
         .gap(14.0)
-        .child(kit::label("Setting up Lyra", theme::PAGE_TITLE, t.text))
+        .child(kit::label(tr!("setup.title"), theme::PAGE_TITLE, t.text))
         .child(
             col()
                 .items_center()
                 .gap(2.0)
-                .child(kit::label(
-                    "Lyra needs Apple’s FairPlay libraries to play music.",
-                    theme::BODY,
-                    t.text2,
-                ))
-                .child(kit::label(
-                    "They download once, about 65 MB, and each file is verified.",
-                    theme::BODY,
-                    t.text2,
-                )),
+                .child(kit::label(tr!("setup.why"), theme::BODY, t.text2))
+                .child(kit::label(tr!("setup.size"), theme::BODY, t.text2)),
         )
         .child(el().h(6.0))
         .child(bar)

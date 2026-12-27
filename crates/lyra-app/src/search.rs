@@ -131,7 +131,7 @@ impl SearchScope {
     pub fn label(self) -> &'static str {
         match self {
             Self::AppleMusic => "Apple Music",
-            Self::Library => "Your Library",
+            Self::Library => tr!("label.your_library"),
         }
     }
 }
@@ -151,12 +151,12 @@ pub enum SearchFilter {
 impl SearchFilter {
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "Top Results",
-            Self::Songs => "Songs",
-            Self::Albums => "Albums",
-            Self::Artists => "Artists",
-            Self::Playlists => "Playlists",
-            Self::Stations => "Stations",
+            Self::All => tr!("search.top_results"),
+            Self::Songs => tr!("label.songs"),
+            Self::Albums => tr!("label.albums"),
+            Self::Artists => tr!("label.artists"),
+            Self::Playlists => tr!("label.playlists"),
+            Self::Stations => tr!("label.stations"),
         }
     }
 }
@@ -1333,7 +1333,7 @@ pub fn search_library_indexed(
 
     let mut scored_smart: Vec<(f32, &SmartPlaylist)> = Vec::new();
     for sp in sources.smart_playlists {
-        if let Some(base) = match_tier_score(&sp.name, &norm_q) {
+        if let Some(base) = match_tier_score(sp.shown_name(), &norm_q) {
             scored_smart.push((base + 5.0, sp));
         }
     }
@@ -1469,7 +1469,7 @@ pub fn library_quick_hits_indexed(
         }
     }
     for sp in sources.smart_playlists {
-        if let Some(score) = match_tier_score(&sp.name, &norm_q)
+        if let Some(score) = match_tier_score(sp.shown_name(), &norm_q)
             && score >= 52.0
         {
             scored.push((score + 8.0, QuickHitRef::SmartPlaylist(sp)));
@@ -1654,9 +1654,9 @@ pub fn local_suggestions_indexed(
 
     // 5. Smart playlists (as term completions).
     for sp in sources.smart_playlists {
-        let norm_name = normalize_query(&sp.name);
+        let norm_name = normalize_query(sp.shown_name());
         if let Some(base) = match_tier_score_norm(&norm_name, &norm_q) {
-            add_term(&sp.name, &norm_name, base + 5.0);
+            add_term(sp.shown_name(), &norm_name, base + 5.0);
         }
     }
 

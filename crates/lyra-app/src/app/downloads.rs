@@ -37,23 +37,23 @@ impl TrackOfflineStatus {
 
     pub fn badge_label(self) -> &'static str {
         match self {
-            Self::Ready | Self::LeaseCached { .. } => "Available offline",
-            Self::NeedsOnlineKey => "Needs network to refresh key",
+            Self::Ready | Self::LeaseCached { .. } => tr!("downloads.offline_ready"),
+            Self::NeedsOnlineKey => tr!("downloads.needs_key"),
         }
     }
 
     pub fn detail_label(self) -> String {
         match self {
-            Self::Ready => "Available offline".into(),
+            Self::Ready => tr!("downloads.offline_ready").into(),
             Self::LeaseCached { expires_in_secs } => {
                 let hours = expires_in_secs / 3600;
                 if hours >= 1 {
-                    format!("Available offline · Key ~{hours}h")
+                    tr!("downloads.key_hours", hours = hours)
                 } else {
-                    "Available offline · Key <1h".into()
+                    tr!("downloads.key_soon").into()
                 }
             }
-            Self::NeedsOnlineKey => "Needs network to refresh key".into(),
+            Self::NeedsOnlineKey => tr!("downloads.needs_key").into(),
         }
     }
 }
@@ -69,9 +69,11 @@ pub enum CollectionOfflineStatus {
 impl CollectionOfflineStatus {
     pub fn badge_label(self) -> String {
         match self {
-            Self::AllReady => "Available offline".into(),
-            Self::Partial { ready, total } => format!("{ready}/{total} available offline"),
-            Self::NeedsKey => "Needs network to refresh key".into(),
+            Self::AllReady => tr!("downloads.offline_ready").into(),
+            Self::Partial { ready, total } => {
+                tr!("downloads.partly_ready", ready = ready, total = total)
+            }
+            Self::NeedsKey => tr!("downloads.needs_key").into(),
         }
     }
 }
@@ -166,7 +168,7 @@ impl Lyra {
         self.hold_history();
         if !offline {
             self.art.clear_missing();
-            self.show_info_toast("Offline Mode off — network access resumed");
+            self.show_info_toast(tr!("toast.offline_off"));
             if !self.be.mock
                 && !self.settings.creds.signed_in()
                 && self.settings.creds.developer_token.is_empty()
@@ -188,7 +190,7 @@ impl Lyra {
             self.suggest.cancel();
             self.searcher.cancel();
             self.stop_download();
-            self.show_info_toast("Offline Mode on — playing from downloads only");
+            self.show_info_toast(tr!("toast.offline_on"));
         }
         self.save_soon();
         if !self.be.mock {
@@ -316,7 +318,7 @@ impl Lyra {
             return;
         }
         if self.offline_mode {
-            self.show_info_toast("Turn off Offline Mode to download new music.");
+            self.show_info_toast(tr!("downloads.offline_new"));
             return;
         }
         let (title, artwork, mut tracks) = match target {
@@ -349,7 +351,7 @@ impl Lyra {
         };
         tracks.retain(downloadable_song);
         if tracks.is_empty() {
-            self.show_info_toast("There are no downloadable songs here.");
+            self.show_info_toast(tr!("downloads.none_downloadable"));
             return;
         }
         self.downloads.revision = self.downloads.revision.wrapping_add(1);
@@ -376,7 +378,7 @@ impl Lyra {
             stop: stop.clone(),
         });
         let quality = self.playback_pref();
-        self.show_info_toast("Downloading music. View progress in Downloaded.");
+        self.show_info_toast(tr!("downloads.started"));
         self.spawn(
             "download music",
             move |be| {
@@ -412,20 +414,17 @@ impl Lyra {
     fn finish_download(&mut self, result: lyra_core::Result<Vec<String>>) {
         let job = self.downloads.active.take();
         match result {
-            Ok(failed) if failed.is_empty() => self.show_toast("Download complete"),
+            Ok(failed) if failed.is_empty() => self.show_toast(tr!("downloads.complete")),
             Ok(failed) => {
-                let problem = format!("Could not download: {}", failed.join(", "));
+                let problem = tr!("downloads.failed_list", songs = failed.join(", "));
                 self.downloads.problem = Some(problem);
-                self.show_error_toast(match failed.len() {
-                    1 => "1 song could not be downloaded. See Downloaded.".to_owned(),
-                    n => format!("{n} songs could not be downloaded. See Downloaded."),
-                });
+                self.show_error_toast(tr_count!("downloads.failed_count", failed.len()));
             }
             Err(_) if job.is_some_and(|job| job.stopping()) => {
-                self.show_info_toast("Download stopped. Finished songs are kept.");
+                self.show_info_toast(tr!("downloads.stopped"));
             }
             Err(e) => {
-                let message = format!("Download incomplete. {e}");
+                let message = tr!("downloads.incomplete", error = crate::i18n::error(&e));
                 self.downloads.problem = Some(message.clone());
                 self.show_error_toast(message);
             }
@@ -461,9 +460,9 @@ impl Lyra {
                         }
                         s.downloads.problem = None;
                         s.receive_downloads(Ok(collections), statuses);
-                        s.show_toast("Download removed");
+                        s.show_toast(tr!("downloads.removed"));
                     }
-                    Err(e) => s.show_error_toast(e.to_string()),
+                    Err(e) => s.show_error_toast(crate::i18n::error(&e)),
                 }
                 true
             },

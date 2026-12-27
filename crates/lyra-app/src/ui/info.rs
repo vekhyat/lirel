@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use lyra_core::{StreamQuality, Track, format_release_date};
+use lyra_core::{StreamQuality, Track};
 use rune::{Cursor, El, ScrollSpec, col, el, row, text};
 
 use crate::app::{Lyra, TrackInfoSheet};
@@ -101,39 +101,50 @@ pub fn info_sheet(s: &Lyra, sheet: &TrackInfoSheet, win_w: f32, win_h: f32, t: T
         .child(artwork(s, tr.artwork.as_ref(), 76.0, 76.0, 10.0, t))
         .child(head_meta)
         .child(
-            icon_btn("info-close", &icons::CLOSE, 13.5, t.text2, "Close", t)
-                .on_press(|s: &mut Lyra| s.close_track_info()),
+            icon_btn(
+                "info-close",
+                &icons::CLOSE,
+                13.5,
+                t.text2,
+                tr!("action.close"),
+                t,
+            )
+            .on_press(|s: &mut Lyra| s.close_track_info()),
         );
 
     let mut rows: Vec<(&'static str, Cow<'_, str>, bool)> = Vec::with_capacity(9);
-    rows.push(("Title", Cow::Borrowed(&tr.title), false));
+    rows.push((tr!("label.title"), Cow::Borrowed(&tr.title), false));
     if !tr.artist.is_empty() {
-        rows.push(("Artist", Cow::Borrowed(&tr.artist), false));
+        rows.push((tr!("label.artist"), Cow::Borrowed(&tr.artist), false));
     }
     if !tr.album.is_empty() {
-        rows.push(("Album", Cow::Borrowed(&tr.album), false));
+        rows.push((tr!("label.album"), Cow::Borrowed(&tr.album), false));
     }
     if let Some(composer) = tr.composer.as_deref() {
-        rows.push(("Composer", Cow::Borrowed(composer), false));
+        rows.push((tr!("label.composer"), Cow::Borrowed(composer), false));
     } else if sheet.loading {
-        rows.push(("Composer", Cow::Borrowed("Loading…"), false));
+        rows.push((
+            tr!("label.composer"),
+            Cow::Borrowed(tr!("label.loading")),
+            false,
+        ));
     }
     if let Some(genre) = tr.genre.as_deref() {
-        rows.push(("Genre", Cow::Borrowed(genre), false));
+        rows.push((tr!("label.genre"), Cow::Borrowed(genre), false));
     }
     if let Some(raw) = tr.release_date.as_deref() {
-        let formatted = format_release_date(raw).map_or(Cow::Borrowed(raw), Cow::Owned);
-        rows.push(("Released", formatted, false));
+        let formatted = crate::i18n::release_date(raw).map_or(Cow::Borrowed(raw), Cow::Owned);
+        rows.push((tr!("info.released"), formatted, false));
     }
     if tr.duration_ms > 0 {
         rows.push((
-            "Duration",
+            tr!("label.duration"),
             Cow::Owned(theme::fmt_time(tr.duration_ms)),
             true,
         ));
     }
     if let Some(track_disc) = format_track_disc(tr, sheet.album_tracks) {
-        rows.push(("Track", Cow::Owned(track_disc), true));
+        rows.push((tr!("label.track"), Cow::Owned(track_disc), true));
     }
     if let Some(isrc) = tr.isrc.as_deref() {
         rows.push(("ISRC", Cow::Borrowed(isrc), true));
@@ -207,7 +218,7 @@ pub fn info_sheet(s: &Lyra, sheet: &TrackInfoSheet, win_w: f32, win_h: f32, t: T
         .child(body_scroll)
         .child(
             row().w_full().justify_end().child(
-                accent_btn("info-done", None, "Done", t)
+                accent_btn("info-done", None, tr!("action.done"), t)
                     .h(30.0)
                     .px(18.0)
                     .on_press(|s: &mut Lyra| s.close_track_info()),
@@ -219,7 +230,7 @@ pub fn info_sheet(s: &Lyra, sheet: &TrackInfoSheet, win_w: f32, win_h: f32, t: T
         "info-overlay",
         "info-scrim",
         "info-sheet",
-        "Get Info",
+        tr!("action.get_info"),
         win_h,
         t,
         Lyra::close_track_info,
@@ -245,7 +256,7 @@ fn stream_section(tr: &Track, active: Option<&StreamQuality>, t: Theme) -> El {
                 .child(kit::label(value, theme::NUM, t.text))
         };
         let codec = if q.is_atmos() {
-            "Dolby Atmos (E-AC-3)".into()
+            tr!("info.available_atmos").into()
         } else {
             q.codec.to_uppercase()
         };
@@ -253,23 +264,29 @@ fn stream_section(tr: &Track, active: Option<&StreamQuality>, t: Theme) -> El {
             .w_full()
             .gap(16.0)
             .flex_wrap()
-            .child(cell("Codec", codec))
+            .child(cell(tr!("label.codec"), codec))
+            .child_opt(kit::channels_label(q).map(|ch| cell(tr!("label.channels"), ch.to_string())))
             .child_opt(
-                q.channels_label()
-                    .map(|ch| cell("Channels", ch.to_string())),
+                q.bit_depth
+                    .map(|b| cell(tr!("label.bit_depth"), tr!("info.bits", bits = b))),
             )
-            .child_opt(q.bit_depth.map(|b| cell("Bit Depth", format!("{b}-bit"))))
             .child_opt(
                 q.sample_rate
-                    .map(|r| cell("Sample Rate", kit::format_khz(r))),
+                    .map(|r| cell(tr!("label.sample_rate"), kit::format_khz(r))),
             )
-            .child_opt(q.bitrate_kbps.map(|k| cell("Bitrate", format!("{k} kbps"))));
+            .child_opt(
+                q.bitrate_kbps
+                    .map(|k| cell(tr!("label.bitrate"), format!("{k} kbps"))),
+            );
         return box_
             .child(
                 row()
                     .w_full()
                     .center_y()
-                    .child(kit::label("Current Stream", theme::SMALL_STRONG, t.text2).grow(1.0))
+                    .child(
+                        kit::label(tr!("info.current_stream"), theme::SMALL_STRONG, t.text2)
+                            .grow(1.0),
+                    )
                     .child(kit::stream_readout("info-stream-badge", q, t.text)),
             )
             .child(kit::divider_subtle(t))
@@ -281,13 +298,13 @@ fn stream_section(tr: &Track, active: Option<&StreamQuality>, t: Theme) -> El {
             .w_full()
             .center_y()
             .child(
-                text("Audio Quality")
+                text(tr!("label.audio_quality_title"))
                     .font(theme::SMALL_STRONG)
                     .color(t.text2)
                     .grow(1.0),
             )
             .child(
-                text("Not currently playing")
+                text(tr!("info.not_playing"))
                     .font(theme::TINY)
                     .color(t.text3),
             ),
@@ -301,11 +318,13 @@ fn stream_section(tr: &Track, active: Option<&StreamQuality>, t: Theme) -> El {
 
 fn format_track_disc(tr: &Track, album_tracks: Option<usize>) -> Option<String> {
     match (tr.track_number, album_tracks, tr.disc_number) {
-        (Some(n), Some(total), Some(d)) => Some(format!("{n} of {total}  ·  Disc {d}")),
-        (Some(n), None, Some(d)) => Some(format!("{n}  ·  Disc {d}")),
-        (Some(n), Some(total), None) => Some(format!("{n} of {total}")),
+        (Some(n), Some(total), Some(d)) => {
+            Some(tr!("info.track_of_disc", n = n, total = total, disc = d))
+        }
+        (Some(n), None, Some(d)) => Some(tr!("info.track_disc", n = n, disc = d)),
+        (Some(n), Some(total), None) => Some(tr!("info.track_of", n = n, total = total)),
         (Some(n), None, None) => Some(format!("{n}")),
-        (None, _, Some(d)) => Some(format!("Disc {d}")),
+        (None, _, Some(d)) => Some(tr!("label.disc", disc = d)),
         (None, _, None) => None,
     }
 }
@@ -313,12 +332,12 @@ fn format_track_disc(tr: &Track, album_tracks: Option<usize>) -> Option<String> 
 fn available_formats_label(tr: &Track) -> String {
     let mut parts = Vec::with_capacity(3);
     if tr.traits.hi_res_lossless {
-        parts.push("Hi-Res Lossless (ALAC up to 24-bit/192 kHz)");
+        parts.push(tr!("info.available_hi_res"));
     } else if tr.traits.lossless {
-        parts.push("Lossless (ALAC up to 24-bit/48 kHz)");
+        parts.push(tr!("info.available_lossless"));
     }
     if tr.traits.atmos {
-        parts.push("Dolby Atmos");
+        parts.push(tr!("label.atmos"));
     }
     parts.push("AAC 256 kbps");
     parts.join("  ·  ")

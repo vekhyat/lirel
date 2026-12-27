@@ -10,7 +10,9 @@
 use lyra_core::PlayerState;
 
 /// Shown by `systemd-inhibit --list` and the desktop's power settings.
-const REASON: &str = "Playing music";
+fn reason() -> &'static str {
+    tr!("system.playing_reason")
+}
 
 /// An active hold. Dropping it lets the computer sleep again.
 pub type Hold = Box<dyn Send>;
@@ -87,7 +89,7 @@ pub fn system_hold() -> Result<Hold, String> {
     let hold: Hold = Box::new(linux::hold()?);
     // macOS `PreventUserIdleSystemSleep` and Windows `ES_SYSTEM_REQUIRED` only stop idle sleep.
     #[cfg(not(target_os = "linux"))]
-    let hold: Hold = Box::new(rune::KeepAwakeGuard::system(REASON).map_err(|e| e.to_string())?);
+    let hold: Hold = Box::new(rune::KeepAwakeGuard::system(reason()).map_err(|e| e.to_string())?);
     Ok(hold)
 }
 
@@ -290,12 +292,12 @@ mod linux {
     fn inhibit_desktop(conn: &Connection) -> Option<Desktop> {
         let gnome = || -> zbus::Result<Desktop> {
             let cookie = Proxy::new(conn, GNOME.0, GNOME.1, GNOME.2)?
-                .call("Inhibit", &(APP, 0u32, super::REASON, INHIBIT_SUSPEND))?;
+                .call("Inhibit", &(APP, 0u32, super::reason(), INHIBIT_SUSPEND))?;
             Ok(Desktop::Gnome(cookie))
         };
         let power = || -> zbus::Result<Desktop> {
             let cookie = Proxy::new(conn, POWER.0, POWER.1, POWER.2)?
-                .call("Inhibit", &("Lyra", super::REASON))?;
+                .call("Inhibit", &("Lyra", super::reason()))?;
             Ok(Desktop::PowerManagement(cookie))
         };
         let portal = || -> zbus::Result<Desktop> {
@@ -305,7 +307,7 @@ mod linux {
                 "/org/freedesktop/portal/desktop",
                 "org.freedesktop.portal.Inhibit",
             )?;
-            let options = HashMap::from([("reason", Value::from(super::REASON))]);
+            let options = HashMap::from([("reason", Value::from(super::reason()))]);
             Ok(Desktop::Portal(
                 proxy.call("Inhibit", &("", INHIBIT_SUSPEND, options))?,
             ))
@@ -353,7 +355,7 @@ mod linux {
             "/org/freedesktop/login1",
             "org.freedesktop.login1.Manager",
         )
-        .and_then(|p| p.call("Inhibit", &("sleep", "Lyra", super::REASON, "block-weak")))
+        .and_then(|p| p.call("Inhibit", &("sleep", "Lyra", super::reason(), "block-weak")))
         .map_err(|e| log::debug!("keep-awake: logind block-weak sleep lock unavailable: {e}"))
         .ok()
     }

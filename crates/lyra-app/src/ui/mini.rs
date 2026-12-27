@@ -184,13 +184,13 @@ fn square_top_bar(s: &Lyra, t: Theme) -> El {
             "mini-lyrics",
             &icons::LYRICS,
             Panel::Lyrics,
-            "Lyrics",
+            tr!("label.lyrics"),
         ))
         .child(panel_btn(
             "mini-queue",
             &icons::QUEUE,
             Panel::Queue,
-            "Playing next",
+            tr!("label.playing_next"),
         ))
         .child_opt((s.mini.panel == Panel::Lyrics).then(|| {
             lyrics_options::button("mini-lyrics-options", s, t.text, t.accent_text, t)
@@ -203,13 +203,19 @@ fn square_top_bar(s: &Lyra, t: Theme) -> El {
                 &icons::MINI_STRIP,
                 14.0,
                 false,
-                "Switch to compact strip",
+                tr!("player.mini_strip"),
             )
             .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.set_mini_style(MiniStyle::Strip, tx)),
         )
         .child(
-            btn("mini-pin", &icons::PIN, 13.5, s.mini.on_top, "Keep on top")
-                .on_press(|s: &mut Lyra| s.toggle_mini_on_top()),
+            btn(
+                "mini-pin",
+                &icons::PIN,
+                13.5,
+                s.mini.on_top,
+                tr!("player.keep_on_top"),
+            )
+            .on_press(|s: &mut Lyra| s.toggle_mini_on_top()),
         )
         .child(
             btn(
@@ -217,7 +223,7 @@ fn square_top_bar(s: &Lyra, t: Theme) -> El {
                 &icons::EXPAND,
                 13.0,
                 false,
-                "Return to main window",
+                tr!("player.return_to_window"),
             )
             .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.set_miniplayer(false, tx)),
         );
@@ -250,7 +256,7 @@ fn square_controls(s: &Lyra, w: f32, t: Theme) -> El {
         .child_opt(s.now.is_some().then(|| {
             menu::more_button(
                 "mini-more".into(),
-                "Player options",
+                tr!("player.options"),
                 28.0,
                 MenuTarget::Player,
                 t.text2,
@@ -284,7 +290,7 @@ fn square_transport(s: &Lyra, t: Theme) -> El {
                 "mini-shuffle",
                 &icons::SHUFFLE,
                 s.queue.shuffle(),
-                "Shuffle",
+                tr!("action.shuffle"),
                 t,
             ))
             .on_press(|s: &mut Lyra| s.toggle_shuffle()),
@@ -327,17 +333,31 @@ fn mini_transport(s: &Lyra, compact: bool, t: Theme) -> El {
         .center_y()
         .opacity(if has { 1.0 } else { 0.45 })
         .child(
-            icon_btn("mini-prev", &icons::PREV, nav_sz, ink, "Previous", t)
-                .size(nav_box, nav_box)
-                .radius(nav_box / 2.0)
-                .on_press(|s: &mut Lyra| s.prev()),
+            icon_btn(
+                "mini-prev",
+                &icons::PREV,
+                nav_sz,
+                ink,
+                tr!("action.previous"),
+                t,
+            )
+            .size(nav_box, nav_box)
+            .radius(nav_box / 2.0)
+            .on_press(|s: &mut Lyra| s.prev()),
         )
         .child(play_btn)
         .child(
-            icon_btn("mini-next", &icons::NEXT, nav_sz, ink, "Next", t)
-                .size(nav_box, nav_box)
-                .radius(nav_box / 2.0)
-                .on_press(|s: &mut Lyra| s.next()),
+            icon_btn(
+                "mini-next",
+                &icons::NEXT,
+                nav_sz,
+                ink,
+                tr!("action.next"),
+                t,
+            )
+            .size(nav_box, nav_box)
+            .radius(nav_box / 2.0)
+            .on_press(|s: &mut Lyra| s.next()),
         )
 }
 
@@ -505,7 +525,7 @@ fn strip_utility_cluster(s: &Lyra, ultra_compact: bool, t: Theme) -> El {
                 "mini-lyrics",
                 &icons::LYRICS,
                 s.mini.panel == Panel::Lyrics,
-                "Lyrics",
+                tr!("label.lyrics"),
             )
             .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.toggle_mini_panel(Panel::Lyrics, tx)),
         )
@@ -514,7 +534,7 @@ fn strip_utility_cluster(s: &Lyra, ultra_compact: bool, t: Theme) -> El {
                 "mini-queue",
                 &icons::QUEUE,
                 s.mini.panel == Panel::Queue,
-                "Playing next",
+                tr!("label.playing_next"),
             )
             .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.toggle_mini_panel(Panel::Queue, tx)),
         )
@@ -523,17 +543,27 @@ fn strip_utility_cluster(s: &Lyra, ultra_compact: bool, t: Theme) -> El {
                 "mini-mode-square",
                 &icons::MINI_SQUARE,
                 false,
-                "Switch to square artwork",
+                tr!("player.mini_square"),
             )
             .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.set_mini_style(MiniStyle::Square, tx)),
         )
         .child(
-            btn("mini-pin", &icons::PIN, s.mini.on_top, "Keep on top")
-                .on_press(|s: &mut Lyra| s.toggle_mini_on_top()),
+            btn(
+                "mini-pin",
+                &icons::PIN,
+                s.mini.on_top,
+                tr!("player.keep_on_top"),
+            )
+            .on_press(|s: &mut Lyra| s.toggle_mini_on_top()),
         )
         .child(
-            btn("mini-exit", &icons::EXPAND, false, "Return to main window")
-                .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.set_miniplayer(false, tx)),
+            btn(
+                "mini-exit",
+                &icons::EXPAND,
+                false,
+                tr!("player.return_to_window"),
+            )
+            .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.set_miniplayer(false, tx)),
         )
 }
 
@@ -542,8 +572,16 @@ fn strip_meta_block(s: &Lyra, t: Theme) -> El {
         return flex_col()
             .key("mini-meta")
             .gap(2.0)
-            .child(kit::label_trunc("Not playing", theme::BODY_STRONG, t.text2))
-            .child(kit::label_trunc("Choose a song", theme::SMALL, t.text3));
+            .child(kit::label_trunc(
+                tr!("player.not_playing"),
+                theme::BODY_STRONG,
+                t.text2,
+            ))
+            .child(kit::label_trunc(
+                tr!("player.choose_song"),
+                theme::SMALL,
+                t.text3,
+            ));
     };
     let sub = if !tr.artist.is_empty() {
         tr.artist.as_str()
@@ -587,7 +625,7 @@ fn strip_edge_scrubber(s: &Lyra, t: Theme) -> El {
         .h(10.0)
         .hover_group()
         .role("slider")
-        .label("Song position")
+        .label(tr!("label.song_position"))
         .range_value(0.0, 0.0, 1.0)
         .live_range_value(s.progress.bar())
         .focusable(true)
@@ -624,9 +662,13 @@ fn track_meta_block(s: &Lyra, t: Theme) -> El {
             .key("mini-meta")
             .w_full()
             .gap(2.0)
-            .child(kit::label("Not playing", theme::BODY_STRONG, t.text2))
+            .child(kit::label(
+                tr!("player.not_playing"),
+                theme::BODY_STRONG,
+                t.text2,
+            ))
             .child(kit::label_trunc(
-                "Choose a song to start listening",
+                tr!("player.choose_song_long"),
                 theme::SMALL,
                 t.text3,
             ));
@@ -723,7 +765,7 @@ fn mini_drawer_inner(s: &Lyra, w: f32, t: Theme) -> El {
                     &icons::CLOSE,
                     12.5,
                     t.text2,
-                    "Close",
+                    tr!("action.close"),
                     t,
                 )
                 .size(24.0, 24.0)

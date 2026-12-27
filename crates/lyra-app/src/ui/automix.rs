@@ -147,21 +147,17 @@ fn notice(s: &Lyra, mix: &Mix, font: TextStyle, color: Color) -> El {
 
 /// "Mixing", with a soft light that keeps passing over the letters while `moving`.
 fn mixing(font: TextStyle, color: Color, moving: bool) -> El {
-    const TEXT: &str = "Mixing";
+    let label = |color| kit::label(tr!("player.mixing"), font, color);
     if !moving {
-        return kit::label(TEXT, font, color);
+        return label(color);
     }
     let pass = |from: f32| LoopSpec::slide(LIGHT_SECS, [from, 0.0], [-from, 0.0]);
     // The light's shape travels while the bright letters inside it stay put.
     let light = pin_fill(el())
         .mask_linear(FRAC_PI_2, LIGHT)
         .looping(pass(-1.0))
-        .child(
-            pin_fill(el())
-                .looping(pass(1.0))
-                .child(kit::label(TEXT, font, color)),
-        );
-    el().child(kit::label(TEXT, font, color.alpha(color.a * 0.42)))
+        .child(pin_fill(el()).looping(pass(1.0)).child(label(color)));
+    el().child(label(color.alpha(color.a * 0.42)))
         .child(light.a11y_hidden())
 }
 

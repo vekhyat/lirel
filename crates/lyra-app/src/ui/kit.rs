@@ -16,6 +16,7 @@ use rune::{
 };
 
 use crate::app::{Lyra, Page};
+use crate::i18n;
 use crate::icons;
 use crate::queue::Start;
 pub use crate::theme::color_bits;
@@ -421,14 +422,14 @@ pub fn toolbar_sort_btn(key: &str, active_label: &str, desc: bool, t: Theme) -> 
         .fill(t.surface)
         .border(t.hair, t.sep)
         .role("button")
-        .label(format!("Sort By: {active_label}"))
+        .label(tr!("sort.by_active", order = active_label))
         .focusable(true)
         .cursor(Cursor::Pointer)
         .hover(t.hover)
         .press(t.press)
         .press_scale(0.98)
         .motion(theme::SNAP)
-        .child(label("Sort By:", theme::SMALL, t.text2))
+        .child(label(tr!("sort.by_prefix"), theme::SMALL, t.text2))
         .child(label(
             format!("{active_label} {arrow}"),
             theme::SMALL_STRONG,
@@ -462,7 +463,7 @@ pub fn toolbar_filter(
     )
     .on_input_change(|_s: &mut Lyra, _tx: &mut Tx| {});
     let clear = (!edit.text.trim().is_empty()).then(|| {
-        button_box(clear_key, 20.0, 20.0, 10.0, "Clear filter")
+        button_box(clear_key, 20.0, 20.0, 10.0, tr!("action.clear_filter"))
             .hover(t.hover)
             .press(t.press)
             .motion(theme::SNAP)
@@ -600,8 +601,8 @@ pub fn toast_capsule(
     };
     let max_w = (win_w - 32.0).clamp(180.0, 440.0);
     let (action_label, action_reserve) = match action {
-        Some(crate::app::ToastAction::AddRest) => ("Add the Rest", 110.0),
-        Some(_) => ("Undo", 60.0),
+        Some(crate::app::ToastAction::AddRest) => (tr!("action.add_the_rest"), 110.0),
+        Some(_) => (tr!("action.undo"), 60.0),
         None => ("", 0.0),
     };
     let text_max_w = (max_w - 28.0 - 14.0 - 8.0 - action_reserve).max(100.0);
@@ -676,17 +677,28 @@ pub fn format_khz(hz: u32) -> String {
     }
 }
 
+/// [`StreamQuality::channels_label`] in the user's language.
+pub fn channels_label(q: &StreamQuality) -> Option<&'static str> {
+    Some(match q.channels_label()? {
+        "Mono" => tr!("sound.mono"),
+        "Stereo" => tr!("sound.stereo"),
+        "Atmos → Stereo" => tr!("sound.atmos_stereo"),
+        "7.1.4 → Binaural" => tr!("sound.atmos_binaural"),
+        layout => layout,
+    })
+}
+
 /// Formats a [`StreamQuality`] cleanly as e.g. `"ALAC 24-bit/192 kHz"`, `"AAC 256 kbps"`,
 /// `"Dolby Atmos"`, `"Dolby Atmos Spatial"`, or `"Dolby Atmos 5.1"`.
 pub fn format_stream_quality(q: &StreamQuality) -> String {
     if q.is_atmos() {
         if q.spatial {
-            return "Dolby Atmos Spatial".into();
+            return tr!("label.atmos_spatial").into();
         }
         return match q.channels {
-            Some(6) => "Dolby Atmos 5.1".into(),
-            Some(8) => "Dolby Atmos 7.1".into(),
-            _ => "Dolby Atmos".into(),
+            Some(6) => tr!("label.atmos_5_1").into(),
+            Some(8) => tr!("label.atmos_7_1").into(),
+            _ => tr!("label.atmos").into(),
         };
     }
     let mut out = String::with_capacity(24);
@@ -695,12 +707,7 @@ pub fn format_stream_quality(q: &StreamQuality) -> String {
     }
     match (q.bit_depth, q.sample_rate, q.bitrate_kbps) {
         (Some(b), Some(r), _) => {
-            let khz = r as f64 / 1000.0;
-            if khz.fract() == 0.0 {
-                let _ = write!(out, " {b}-bit/{khz:.0} kHz");
-            } else {
-                let _ = write!(out, " {b}-bit/{khz:.1} kHz");
-            }
+            out.push_str(&tr!("sound.bits_rate", bits = b, rate = format_khz(r)));
         }
         (_, _, Some(k)) => {
             let _ = write!(out, " {k} kbps");
@@ -757,8 +764,8 @@ fn beta_pill(key: &str, fill: Color, border: Color, ink: Color, t: Theme) -> El 
         .fill(fill)
         .border(t.hair, border)
         .role("status")
-        .label("Beta")
-        .child(label("BETA", BETA_TEXT, ink))
+        .label(tr!("label.beta"))
+        .child(label(tr!("label.beta_badge"), BETA_TEXT, ink))
 }
 
 /// Neutral surface Beta badge (`>= 5.4:1` contrast across Standard Dark/Light and all built-in palettes).
@@ -768,9 +775,9 @@ pub fn beta_badge(key: &str, t: Theme) -> El {
 
 pub fn trait_badges(key: &str, traits: AudioTraits, t: Theme) -> El {
     let lossless = if traits.hi_res_lossless {
-        Some(("hires", "Hi-Res Lossless"))
+        Some(("hires", tr!("label.hi_res_lossless")))
     } else if traits.lossless {
-        Some(("lossless", "Lossless"))
+        Some(("lossless", tr!("label.lossless")))
     } else {
         None
     };
@@ -781,11 +788,14 @@ pub fn trait_badges(key: &str, traits: AudioTraits, t: Theme) -> El {
         .child_opt(
             lossless.map(|(k, l)| monochrome_badge(&format!("{key}-{k}"), &icons::WAVE, l, t)),
         )
-        .child_opt(
-            traits.atmos.then(|| {
-                monochrome_badge(&format!("{key}-atmos"), &icons::DOLBY, "Dolby Atmos", t)
-            }),
-        )
+        .child_opt(traits.atmos.then(|| {
+            monochrome_badge(
+                &format!("{key}-atmos"),
+                &icons::DOLBY,
+                tr!("label.atmos"),
+                t,
+            )
+        }))
 }
 
 fn explicit_badge_sized(side: f32, radius: f32, font_size: f32, fill: Color, ink: Color) -> El {
@@ -793,7 +803,7 @@ fn explicit_badge_sized(side: f32, radius: f32, font_size: f32, fill: Color, ink
         .radius(radius)
         .center()
         .fill(fill)
-        .label("Explicit")
+        .label(tr!("label.explicit"))
         .child(label("E", TextStyle::new(font_size, 750.0), ink))
 }
 
@@ -1126,12 +1136,12 @@ impl<'a> ItemRef<'a> {
         match self {
             Self::Album(a) => &a.artist,
             Self::Playlist(p) => &p.curator,
-            Self::Artist(a) => a.genre.as_deref().unwrap_or("Artist"),
-            Self::Station(s) => {
-                s.tagline
-                    .as_deref()
-                    .unwrap_or(if s.is_live { "Live Radio" } else { "Station" })
-            }
+            Self::Artist(a) => a.genre.as_deref().unwrap_or(tr!("label.artist")),
+            Self::Station(s) => s.tagline.as_deref().unwrap_or(if s.is_live {
+                tr!("label.live_radio")
+            } else {
+                tr!("label.station")
+            }),
             Self::Track(t) => &t.artist,
         }
     }
@@ -1278,7 +1288,7 @@ pub fn item_card_ref(
         let play_action = Rc::clone(&action);
         card_hover_play(!t.glass.solid)
             .role("button")
-            .label(format!("Play {}", item.title()))
+            .label(tr!("action.play_item", title = item.title()))
             .on_press(move |s: &mut Lyra| play_action.play(s))
     });
     let key = key_override
@@ -1291,7 +1301,7 @@ pub fn item_card_ref(
         let anchor = format!("more-{key}");
         look.key(anchor.clone())
             .role("button")
-            .label(format!("Options for {}", item.title()))
+            .label(tr!("action.options_for", title = item.title()))
             .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| {
                 menu::open(s, tx, (*target).clone(), anchor.clone());
             })
@@ -1426,10 +1436,17 @@ fn failure_detail(msg: &str) -> String {
     let clean = msg.trim().trim_end_matches('.');
     match clean.strip_prefix("network: ") {
         Some(status) if status.starts_with("HTTP ") => {
-            format!("Apple Music has a problem ({status}). Try again later.")
+            tr!("page.apple_problem", status = status)
         }
-        Some(_) => "Apple Music can't be reached. Check your connection and try again.".into(),
-        None => format!("{clean}."),
+        Some(_) => tr!("page.apple_unreachable").into(),
+        None => {
+            let text = i18n::error_text(msg.trim());
+            if text.ends_with(['.', '。']) {
+                text.into_owned()
+            } else {
+                tr!("error.sentence", message = text)
+            }
+        }
     }
 }
 
@@ -1443,8 +1460,13 @@ pub fn failed_state(
 ) -> El {
     let detail = failure_detail(msg);
     empty_state(key, icon_, title, &detail, t).child_opt(with_retry.then(|| {
-        secondary_btn(&format!("{key}-retry"), None, "Try Again", t)
-            .on_press(|s: &mut Lyra| s.retry_load())
+        secondary_btn(
+            &format!("{key}-retry"),
+            None,
+            tr!("action.try_again_button"),
+            t,
+        )
+        .on_press(|s: &mut Lyra| s.retry_load())
     }))
 }
 

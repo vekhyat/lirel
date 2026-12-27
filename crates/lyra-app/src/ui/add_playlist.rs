@@ -40,9 +40,9 @@ pub fn can_add(playlist: &Playlist) -> bool {
 /// "Add to New Playlist…" when several songs are going in, "New Playlist…" for one.
 pub fn new_playlist_label(count: usize) -> &'static str {
     if count > 1 {
-        "Add to New Playlist…"
+        tr!("action.add_to_new_playlist")
     } else {
-        "New Playlist…"
+        tr!("action.new_playlist_menu")
     }
 }
 
@@ -95,7 +95,7 @@ pub fn menu(s: &Lyra, open: &AddPlaylistMenu, t: Theme) -> rune::El {
             stick_bottom: false,
         })
         .child(
-            text("Add to Playlist")
+            text(tr!("action.add_to_playlist"))
                 .key("add-pl-title")
                 .font(theme::TINY)
                 .color(t.text3)
@@ -135,7 +135,7 @@ pub fn menu(s: &Lyra, open: &AddPlaylistMenu, t: Theme) -> rune::El {
     kit::menu_popover(
         list,
         "add-pl",
-        Some("Add to Playlist"),
+        Some(tr!("action.add_to_playlist")),
         open.anchor.clone(),
         t,
         Lyra::close_add_playlist,

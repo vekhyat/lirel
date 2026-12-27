@@ -37,6 +37,9 @@ cargo build -p lyra-app
 ./target/debug/lyra --snap /tmp/home.png --scene home-playing --size 1440x900 --scale 1 --settle
 ```
 
+To add a language or improve a translation, see
+[Translations](crates/lyra-app/README.md#translations).
+
 ## Important Rules
 
 - **Never commit proprietary files or credentials.** Apple's FairPlay libraries (`rootfs/`),

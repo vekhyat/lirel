@@ -684,20 +684,20 @@ pub fn drawer(s: &Lyra, w: f32, t: Theme) -> El {
             return kit::empty_state(
                 "lyrics-failed",
                 &icons::LYRICS,
-                "Couldn't load the lyrics",
-                "Check your connection and try again.",
+                tr!("lyrics.failed"),
+                tr!("lyrics.failed_note"),
                 t,
             )
             .child(
-                kit::secondary_btn("lyrics-retry", None, "Try Again", t)
+                kit::secondary_btn("lyrics-retry", None, tr!("action.try_again_button"), t)
                     .on_press(Lyra::retry_lyrics),
             );
         }
         return kit::empty_state(
             "no-lyrics",
             &icons::LYRICS,
-            "No lyrics available",
-            "Play a song with synced lyrics to follow along here.",
+            tr!("lyrics.none"),
+            tr!("lyrics.none_drawer"),
             t,
         );
     };
@@ -778,14 +778,14 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
         if s.lyrics_failed() {
             let failed = kit::dark_empty_state(
                 Some(&icons::LYRICS),
-                "Couldn't load the lyrics",
-                "Click to try again.",
+                tr!("lyrics.failed"),
+                tr!("lyrics.click_retry"),
             );
             return el().key("fs-lyrics").w(w).h(h).center().child(
                 failed
                     .key("fs-lyrics-retry")
                     .role("button")
-                    .label("Try loading the lyrics again")
+                    .label(tr!("lyrics.retry"))
                     .focusable(true)
                     .on_press(Lyra::retry_lyrics),
             );
@@ -793,8 +793,8 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
         let none = (!s.lyrics_loading()).then(|| {
             kit::dark_empty_state(
                 Some(&icons::LYRICS),
-                "No lyrics available",
-                "Lyrics will appear here when provided for this song.",
+                tr!("lyrics.none"),
+                tr!("lyrics.none_full"),
             )
         });
         return el().key("fs-lyrics").w(w).h(h).center().child_opt(none);
@@ -920,7 +920,7 @@ fn break_dots(s: &Lyra, i: usize, l: &LyricLine, light: f32, size: f32, color: C
         .origin(0.0, 0.5)
         .opacity(light)
         .opacity_motion(rune::Anim::INSTANT)
-        .label("Instrumental");
+        .label(tr!("lyrics.instrumental"));
     for at in dot_times(l) {
         let alpha = if pos >= at { 0.95 } else { 0.3 };
         dots = dots.child(

@@ -477,10 +477,7 @@ impl Lyra {
 
         if self.offline_mode {
             self.searcher.cancel();
-            self.results = Load::Failed(
-                "Offline Mode is on. Turn it off to search Apple Music, or switch to Your Library."
-                    .into(),
-            );
+            self.results = Load::Failed(tr!("search.offline").into());
             return;
         }
 
@@ -560,10 +557,7 @@ impl Lyra {
         if self.offline_mode {
             self.suggest.cancel();
             self.searcher.cancel();
-            self.results = Load::Failed(
-                "Offline Mode is on. Turn it off to search Apple Music, or switch to Your Library."
-                    .into(),
-            );
+            self.results = Load::Failed(tr!("search.offline").into());
             return;
         }
 

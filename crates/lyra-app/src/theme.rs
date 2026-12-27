@@ -44,6 +44,18 @@ impl Accent {
         Self::Custom(rgb & RGB_MASK)
     }
 
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Red => tr!("accent.red"),
+            Self::Orange => tr!("accent.orange"),
+            Self::Green => tr!("accent.green"),
+            Self::Blue => tr!("accent.blue"),
+            Self::Purple => tr!("accent.purple"),
+            Self::Pink => tr!("accent.pink"),
+            Self::Custom(_) => tr!("label.custom"),
+        }
+    }
+
     // Solid controls use white glyphs. Text needs a lighter shade on dark surfaces.
     pub fn colors(self, dark: bool) -> (Color, Color) {
         let (bg, surface) = if dark {
@@ -719,7 +731,7 @@ pub fn intern_custom_font_family(raw: &str) -> Result<&'static str, &'static str
     let mut prev_space = true;
     for ch in raw.trim().chars() {
         if ch.is_control() || matches!(ch, ';' | '{' | '}' | '\\' | '<' | '>') {
-            return Err("Font name contains unsupported characters.");
+            return Err(tr!("font.bad_chars"));
         }
         if ch.is_whitespace() {
             if !prev_space {
@@ -733,10 +745,10 @@ pub fn intern_custom_font_family(raw: &str) -> Result<&'static str, &'static str
     }
     let normalized = normalized.trim();
     if normalized.is_empty() {
-        return Err("Enter a font family name (e.g. Playfair Display or JetBrains Mono).");
+        return Err(tr!("font.enter_name"));
     }
     if normalized.len() > MAX_CUSTOM_FONT_NAME_BYTES {
-        return Err("Font family name is too long (max 120 characters).");
+        return Err(tr!("font.too_long"));
     }
 
     static POOL: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> =
@@ -747,7 +759,7 @@ pub fn intern_custom_font_family(raw: &str) -> Result<&'static str, &'static str
         return Ok(existing);
     }
     if guard.len() >= MAX_INTERNED_CUSTOM_FONTS {
-        return Err("Custom font limit reached for this session; restart Lyra to add more.");
+        return Err(tr!("font.limit"));
     }
     let leaked: &'static str = Box::leak(normalized.to_owned().into_boxed_str());
     guard.insert(leaked);
@@ -857,31 +869,31 @@ impl LyricsFont {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Sans => "Sans",
-            Self::Serif => "Serif",
-            Self::Italic => "Poetic",
-            Self::Editorial => "Editorial",
-            Self::Display => "Display",
-            Self::Script => "Script",
-            Self::Rounded => "Rounded",
-            Self::Mono => "Mono",
+            Self::Sans => tr!("font.sans"),
+            Self::Serif => tr!("font.serif"),
+            Self::Italic => tr!("font.poetic"),
+            Self::Editorial => tr!("font.editorial"),
+            Self::Display => tr!("font.display"),
+            Self::Script => tr!("font.script"),
+            Self::Rounded => tr!("font.rounded"),
+            Self::Mono => tr!("font.mono"),
             Self::Custom(name) => name,
         }
     }
 
-    pub const fn description(self) -> &'static str {
+    pub fn description(self) -> &'static str {
         match self {
-            Self::Sans => "Clean sans-serif",
-            Self::Serif => "Classic serif",
-            Self::Italic => "Italic serif",
-            Self::Editorial => "Refined magazine",
-            Self::Display => "Bold geometric",
-            Self::Script => "Lyrical script",
-            Self::Rounded => "Soft rounded",
-            Self::Mono => "Studio monospace",
-            Self::Custom(_) => "Custom font",
+            Self::Sans => tr!("font.sans_note"),
+            Self::Serif => tr!("font.serif_note"),
+            Self::Italic => tr!("font.poetic_note"),
+            Self::Editorial => tr!("font.editorial_note"),
+            Self::Display => tr!("font.display_note"),
+            Self::Script => tr!("font.script_note"),
+            Self::Rounded => tr!("font.rounded_note"),
+            Self::Mono => tr!("font.mono_note"),
+            Self::Custom(_) => tr!("font.custom_note"),
         }
     }
 
@@ -945,12 +957,22 @@ pub enum LyricsSize {
 impl LyricsSize {
     pub const OPTIONS: [Self; 4] = [Self::Small, Self::Default, Self::Large, Self::Larger];
 
-    pub const fn label(self) -> &'static str {
+    /// Part of an element's key.
+    pub const fn id(self) -> &'static str {
         match self {
             Self::Small => "Small",
             Self::Default => "Default",
             Self::Large => "Large",
             Self::Larger => "Larger",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => tr!("size.small"),
+            Self::Default => tr!("label.default"),
+            Self::Large => tr!("size.large"),
+            Self::Larger => tr!("size.larger"),
         }
     }
 
@@ -1036,7 +1058,7 @@ pub enum InterfaceFont {
 
 impl Serialize for InterfaceFont {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        FontWire::new(self.label(), self.custom_name()).serialize(serializer)
+        FontWire::new(self.id(), self.custom_name()).serialize(serializer)
     }
 }
 
@@ -1046,7 +1068,7 @@ impl<'de> Deserialize<'de> for InterfaceFont {
         match FontWire::deserialize(deserializer)? {
             FontWire::Preset(name) => Self::OPTIONS
                 .into_iter()
-                .find(|f| f.label() == name)
+                .find(|f| f.id() == name)
                 .ok_or_else(|| D::Error::custom(format!("unknown interface font: {name}"))),
             FontWire::Custom { custom } => Self::custom(&custom).map_err(D::Error::custom),
         }
@@ -1073,14 +1095,26 @@ impl InterfaceFont {
         }
     }
 
-    /// Name shown in Settings, and stored in prefs for the presets.
-    pub const fn label(self) -> &'static str {
+    /// How a preset is stored in prefs. Also part of an element's key.
+    pub const fn id(self) -> &'static str {
         match self {
             Self::Default => "Default",
             Self::System => "System",
             Self::Rounded => "Rounded",
             Self::Serif => "Serif",
             Self::Mono => "Mono",
+            Self::Custom(name) => name,
+        }
+    }
+
+    /// Name shown in Settings.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => tr!("label.default"),
+            Self::System => tr!("font.system"),
+            Self::Rounded => tr!("font.rounded"),
+            Self::Serif => tr!("font.serif"),
+            Self::Mono => tr!("font.mono"),
             Self::Custom(name) => name,
         }
     }
@@ -1250,15 +1284,34 @@ pub fn fmt_time(ms: u64) -> String {
 pub fn fmt_total(ms: u64) -> String {
     let min = (ms / 60_000).max(1);
     if min >= 60 {
-        format!("{} hr {} min", min / 60, min % 60)
+        tr!("time.hours_minutes", hours = min / 60, minutes = min % 60)
     } else {
-        format!("{min} minutes")
+        tr_count!("time.minutes", min)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fonts_and_accents_are_saved_the_same_in_every_language() {
+        let saved = || {
+            serde_json::json!([
+                InterfaceFont::OPTIONS,
+                LyricsFont::OPTIONS,
+                Accent::OPTIONS.map(|(accent, _)| accent),
+            ])
+        };
+        let english = (saved(), InterfaceFont::Serif.label());
+        crate::i18n::apply(Some("zh-Hans"));
+        assert_eq!(saved(), english.0);
+        assert_ne!(InterfaceFont::Serif.label(), english.1);
+        for font in InterfaceFont::OPTIONS {
+            let raw = serde_json::to_value(font).unwrap();
+            assert_eq!(serde_json::from_value::<InterfaceFont>(raw).unwrap(), font);
+        }
+    }
 
     #[test]
     fn accent_text_is_readable_in_both_appearances() {
