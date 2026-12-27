@@ -484,17 +484,19 @@ impl InFlight {
         let silent_from = self.start.elapsed() + self.length();
         self.silent_from
             .store(silent_from.as_nanos() as u64, Ordering::Relaxed);
-        self.since_silence.store(0, Ordering::Relaxed);
+        // Last, so that whoever sees it also sees the new `silent_from`.
+        self.since_silence.store(0, Ordering::Release);
     }
 
     /// How much sound has not come out yet, without the silence in it.
     fn length(&self) -> Duration {
+        let since_silence = Duration::from_nanos(self.since_silence.load(Ordering::Acquire));
         let now = self.start.elapsed();
         let nanos = |n: &AtomicU64| Duration::from_nanos(n.load(Ordering::Relaxed));
         let before_silence = nanos(&self.silent_from).saturating_sub(now);
         nanos(&self.lands_at)
             .saturating_sub(now)
-            .min(before_silence + nanos(&self.since_silence))
+            .min(before_silence + since_silence)
     }
 }
 
