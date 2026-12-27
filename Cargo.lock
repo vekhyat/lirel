@@ -1162,7 +1162,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lyra-app"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "dirs",
  "env_logger",
@@ -1189,7 +1189,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-apple"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "dirs",
  "jiff",
@@ -1205,7 +1205,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-audio"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "env_logger",
  "log",
@@ -1225,7 +1225,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-bionic"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "log",
  "windows-sys 0.61.2",
@@ -1233,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-cli"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "dirs",
  "env_logger",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-core"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "log",
  "serde",
@@ -1264,7 +1264,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-fairplay"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "base64",
  "cc",
@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-mpris"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "log",
  "lyra-core",
@@ -1295,7 +1295,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-player"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "dirs",
  "env_logger",
@@ -1311,7 +1311,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-scrobble"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "dirs",
  "log",
@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-stream"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "aes",
  "cbc",
