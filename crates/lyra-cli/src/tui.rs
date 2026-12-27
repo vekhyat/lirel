@@ -26,7 +26,7 @@ use crate::format::{
     truncate_text,
 };
 use crate::remote::{RemoteClient, RemoteControl};
-use crate::standalone::{describe_core_err, fetch_favorites, format_core_err, may_skip};
+use crate::standalone::{back_from, describe_core_err, fetch_favorites, format_core_err, may_skip};
 use crate::term::{Key, KeyReader, TerminalGuard, terminal_size, termination_signal, write_frame};
 
 fn unavailable_track_message(title: &str) -> String {
@@ -271,19 +271,20 @@ impl StandaloneTuiBackend {
         }
     }
 
-    /// Starts the song after `idx`, or the first one after it that Apple gives.
-    fn start_after(&mut self, mut idx: usize) -> Result<(), String> {
+    /// Starts the first of the songs at `order` that Apple gives.
+    fn start_first(&mut self, order: impl IntoIterator<Item = usize>) -> Result<(), String> {
+        let mut order = order.into_iter().peekable();
         let mut refused = 0;
-        loop {
-            idx += 1;
+        while let Some(idx) = order.next() {
             let Err(err) = self.try_start(idx) else {
                 return Ok(());
             };
             refused += 1;
-            if !may_skip(&err, refused) || idx + 1 >= self.queue.len() {
+            if !may_skip(&err, refused) || order.peek().is_none() {
                 return Err(format_core_err(err));
             }
         }
+        Ok(())
     }
 }
 
@@ -440,7 +441,7 @@ impl TuiBackend for StandaloneTuiBackend {
         if pos_ms > 3_500 || cur == 0 {
             self.playback.seek(0).map_err(format_core_err)
         } else {
-            self.start_index(cur - 1)
+            self.start_first(back_from(cur))
         }
     }
 
@@ -477,7 +478,7 @@ impl TuiBackend for StandaloneTuiBackend {
             && st.state == PlayerState::Ended
             && let Some(cur) = self.current
             && cur + 1 < self.queue.len()
-            && let Err(err) = self.start_after(cur)
+            && let Err(err) = self.start_first(cur + 1..self.queue.len())
         {
             self.auto_advance_blocked = true;
             self.last_error = Some(format!("Auto-advance failed: {err}"));
@@ -2815,10 +2816,12 @@ mod tests {
         *pb.state.lock().unwrap() = PlayerState::Ended;
         backend.tick();
         assert_eq!(backend.queue().unwrap()[0].id, "c");
+        backend.prev().unwrap();
+        assert_eq!(backend.queue().unwrap()[0].id, "a");
 
         let playback = Arc::clone(&pb) as Arc<dyn Playback>;
         let (mut idx, mut skipped) = (2, 0);
-        let order = crate::standalone::back_from(idx);
+        let order = back_from(idx);
         let pref = AudioDefaults::default().pref;
         let mut count = |_: &Track, _: &str| skipped += 1;
         crate::standalone::start_playable(&playback, &list, &mut idx, order, pref, &mut count)
