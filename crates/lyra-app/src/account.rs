@@ -25,7 +25,7 @@ pub enum LinkError {
     Failed(String),
 }
 
-/// What [`link_drm_account`] needs: `Backend` in the app, fakes in tests.
+/// What [`link_drm_account`] needs: `app::account::Linking` in the app, fakes in tests.
 pub trait AccountServices {
     fn drm_account(&self) -> lyra_core::Result<DrmAccount>;
     /// The web developer JWT (`Authorization: Bearer …`).
@@ -34,6 +34,10 @@ pub trait AccountServices {
     fn apply_credentials(&self, creds: &Credentials) -> lyra_core::Result<()>;
     /// `GET /v1/me/storefront` with the applied credentials.
     fn account_storefront(&self) -> lyra_core::Result<String>;
+    /// The web token in use now. It can be a newer one than was applied.
+    fn token_in_use(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Uses the DRM sign-in's Media-User-Token as the library credential, with the developer
@@ -74,6 +78,9 @@ pub fn link_drm_account(svc: &impl AccountServices) -> Result<Credentials, LinkE
     match checked {
         Ok(code) => {
             creds.storefront = code;
+            if let Some(token) = svc.token_in_use() {
+                creds.developer_token = token;
+            }
             svc.apply_credentials(&creds)
                 .map_err(|e| LinkError::Failed(e.to_string()))?;
             Ok(creds)
@@ -169,6 +176,18 @@ fn current_generation(vault: &impl Vault, config: Option<&Path>) -> u64 {
         .map(|s| s.generation)
         .unwrap_or(0);
     from_vault.max(from_file)
+}
+
+/// Makes one change to the session at a time, and only while `is_current`: another sign-in or
+/// sign-out may have come first. The keyring can take long to answer, so the check and the change
+/// belong together.
+pub fn change_session<T>(
+    is_current: impl FnOnce() -> bool,
+    change: impl FnOnce() -> T,
+) -> Option<T> {
+    static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    is_current().then(change)
 }
 
 pub fn store(creds: &Credentials) {
@@ -360,6 +379,7 @@ mod tests {
         account: std::result::Result<DrmAccount, fn() -> Error>,
         storefront: std::result::Result<&'static str, fn() -> Error>,
         applied: std::sync::Mutex<Vec<Credentials>>,
+        renewed: Option<&'static str>,
     }
 
     impl FakeServices {
@@ -371,6 +391,7 @@ mod tests {
                 }),
                 storefront,
                 applied: std::sync::Mutex::new(Vec::new()),
+                renewed: None,
             }
         }
 
@@ -396,6 +417,20 @@ mod tests {
             assert_eq!(applied.media_user_token, "android-mut");
             self.storefront.map(String::from).map_err(|e| e())
         }
+        fn token_in_use(&self) -> Option<String> {
+            self.renewed.map(String::from)
+        }
+    }
+
+    #[test]
+    fn a_web_token_renewed_during_the_check_is_kept() {
+        let svc = FakeServices {
+            renewed: Some("renewed-jwt"),
+            ..FakeServices::new(Ok("GB"))
+        };
+        let creds = link_drm_account(&svc).unwrap();
+        assert_eq!(creds.developer_token, "renewed-jwt");
+        assert_eq!(svc.last_applied(), creds);
     }
 
     #[test]
@@ -429,6 +464,29 @@ mod tests {
         svc.account = Err(|| Error::Unauthorized);
         assert!(matches!(link_drm_account(&svc), Err(LinkError::Failed(_))));
         assert!(svc.applied.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_late_sign_out_waits_for_the_change_before_it_and_checks_again() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::mpsc;
+        let epoch = AtomicU64::new(1);
+        let (started, wait) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                change_session(
+                    || true,
+                    || {
+                        started.send(()).unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        epoch.store(2, Ordering::Release);
+                    },
+                );
+            });
+            wait.recv().unwrap();
+            let late = change_session(|| epoch.load(Ordering::Acquire) == 1, || ());
+            assert!(late.is_none(), "the new sign-in stays");
+        });
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //! (88.2–192 kHz) and AAC (44.1 kHz) differ, so those switches reopen the output: a
 //! short gap.
 
-use crate::{Cancel, lock, prebuffer::Prebuffer, stream_quality};
+use crate::{Cancel, Resolver, lock, open_with_refresh, prebuffer::Prebuffer, stream_quality};
 use lyra_audio::{ChannelLayout, Decoder};
 use lyra_core::{PlaybackPref, StreamQuality};
 use lyra_stream::{
@@ -16,6 +16,7 @@ use lyra_stream::{
     stream::{AudioStream, Canceller, Codec, Track as StreamTrack, Want},
 };
 use std::{
+    sync::atomic::AtomicBool,
     thread,
     time::{Duration, Instant},
 };
@@ -401,37 +402,21 @@ impl Supervisor {
         let Some(fairplay) = &ctx.fairplay else {
             return false;
         };
-        let (want, track) = if up {
-            let live = lock(&ctx.live);
-            (live.renditions.want, live.renditions.track.clone())
-        } else {
-            let mut renditions = lock(&ctx.live).renditions.clone();
-            match renditions.aac_track(&ctx.resolver.agent) {
-                Ok(track) => {
-                    lock(&ctx.live).renditions.aac = Some(track.clone());
-                    (Want::Aac, track)
-                }
-                Err(e) => {
-                    log::warn!("cannot switch to AAC: {e}");
-                    return false;
-                }
-            }
-        };
-        let starts_at = ctx.decoded.decoded() + if up { UP_LEAD } else { Duration::ZERO };
-        let at = self.offset + starts_at;
-        if at + TAIL >= self.duration {
+        let lead = if up { UP_LEAD } else { Duration::ZERO };
+        if self.offset + ctx.decoded.decoded() + lead + TAIL >= self.duration {
             return false;
         }
-        let decryptor = fairplay.decryptor();
-        ctx.cancels.add(Cancel::keys(decryptor.canceller()));
-        let stream =
-            match AudioStream::open(&ctx.resolver.agent, &track, decryptor, at.as_secs_f64()) {
-                Ok(stream) => stream,
-                Err(e) => {
-                    log::warn!("cannot open the {} stream: {e}", codec_name(want));
-                    return false;
-                }
-            };
+        let opened = open_rendition(ctx, up, Resolver::lookup_pref, |track| {
+            let decryptor = fairplay.decryptor();
+            ctx.cancels.add(Cancel::keys(decryptor.canceller()));
+            let starts_at = ctx.decoded.decoded() + lead;
+            let at = (self.offset + starts_at).as_secs_f64();
+            AudioStream::open(&ctx.resolver.agent, track, decryptor, at).map(|s| (s, starts_at))
+        });
+        let Some((want, track, (stream, starts_at))) = opened else {
+            return false;
+        };
+        let at = self.offset + starts_at;
         let download = stream.canceller();
         ctx.cancels.add(Cancel {
             keys: lyra_fairplay::Canceller::default(),
@@ -528,6 +513,58 @@ impl Supervisor {
             ctx.cancels.wait(Duration::from_millis(100));
         }
     }
+}
+
+/// Opens the rendition to switch to. Its address may have expired since the song started: then
+/// the song is looked up again, and what comes of that is kept for the next switch.
+pub(crate) fn open_rendition<T>(
+    ctx: &Prebuffer,
+    up: bool,
+    lookup: impl FnOnce(&Resolver, &str, PlaybackPref, &AtomicBool) -> lyra_core::Result<StreamTrack>
+    + Send
+    + 'static,
+    mut open: impl FnMut(&StreamTrack) -> lyra_stream::Result<T>,
+) -> Option<(Want, StreamTrack, T)> {
+    let renditions = lock(&ctx.live).renditions.clone();
+    let id = renditions.track.song.id.clone();
+    let streamed = !renditions.track.is_downloaded();
+    let opened = open_with_refresh(
+        &id,
+        renditions,
+        streamed.then(|| ctx.resolver.clone()),
+        Some(&ctx.cancels.wake),
+        || ctx.cancels.is_stopped(),
+        lookup,
+        |mut renditions| {
+            let picked = if up {
+                Ok((renditions.want, renditions.track.clone()))
+            } else {
+                let aac = renditions.aac_track(&ctx.resolver.agent);
+                aac.map(|track| (Want::Aac, track))
+            };
+            Some(picked.and_then(|(want, track)| {
+                let stream = open(&track)?;
+                Ok((want, track, renditions, stream))
+            }))
+        },
+    )?;
+    let (want, track, mut renditions, stream) = match opened {
+        Ok(opened) => opened,
+        Err(e) => {
+            let to = if up { "a better quality" } else { "AAC" };
+            log::warn!("cannot switch {id} to {to}: {e}");
+            return None;
+        }
+    };
+    let mut live = lock(&ctx.live);
+    // The next song may have begun meanwhile.
+    if live.renditions.track.song.id != id {
+        return None;
+    }
+    // Until the switch, the AAC playing now still has to be known.
+    renditions.aac = renditions.aac.or_else(|| live.renditions.aac.take());
+    live.renditions = renditions;
+    Some((want, track, stream))
 }
 
 fn secs(s: f64) -> Duration {

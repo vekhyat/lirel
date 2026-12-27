@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use lyra_core::play::EndReason;
-use lyra_core::{Item, PlayerState, PlayerStatus, StreamQuality, Track};
+use lyra_core::{Failure, Item, PlayerState, PlayerStatus, StreamQuality, Track};
 use rune::Tx;
 
 use super::{LibTab, Load, Lyra, Page, Panel, PendingPlay};
@@ -12,6 +12,8 @@ use crate::ui::menu::MenuTarget;
 
 /// Status polls that fail in a row before the transport is shown as stopped.
 const STATUS_FAILURES: u8 = 3;
+/// How far a song gets, in milliseconds, before it counts as playing.
+const PROGRESS_MS: f64 = 10_000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TransitionOutcome {
@@ -745,13 +747,34 @@ impl Lyra {
     /// Opens a song whose stream died again, where it stopped: its address expires during a long
     /// pause, and an outage can outlast the download's retries. False if it just did that.
     fn reopen_failed(&mut self, pos: f64) -> bool {
-        const PROGRESS_MS: f64 = 10_000.0;
         if self.reopened_at.is_some_and(|at| pos < at + PROGRESS_MS) {
             return false;
         }
         self.open_current_at(pos as u64);
         self.reopened_at = Some(pos);
         true
+    }
+
+    /// Says why the song stopped, and goes on with the next one. Not without a connection, which
+    /// that one needs too, nor when no song played since the last time.
+    fn give_up(&mut self, failure: Option<Failure>) -> bool {
+        let title = self.now.as_ref().map_or("", |track| &track.title);
+        let message = match failure {
+            Some(Failure::Connection) => {
+                let message = "The connection was lost. Press Play to go on from here.";
+                return self.fail_playback(Some(message.into()));
+            }
+            Some(Failure::Other(why)) => format!("Could not play \"{title}\": {why}"),
+            None => format!("Could not play \"{title}\""),
+        };
+        let stuck = std::mem::replace(&mut self.gave_up, true) || self.stream_hold();
+        if !stuck && self.queue.next().is_some() {
+            self.start_current(EndReason::Other);
+            self.maybe_refill_station();
+            self.show_error_toast(message);
+            return true;
+        }
+        self.fail_playback(Some(message))
     }
 
     pub fn seek_by(&mut self, delta_ms: f64) {
@@ -1363,16 +1386,11 @@ impl Lyra {
         let failed = st.state == PlayerState::Error && self.status.state != PlayerState::Error;
         // A paused song stays silent: Play opens it again.
         let paused = self.status.state == PlayerState::Paused;
-        if failed && !paused && self.reopen_failed(pos) {
-            return true;
+        if failed && !paused {
+            return self.reopen_failed(pos) || self.give_up(st.failure);
         }
-        if failed
-            && self
-                .now
-                .as_ref()
-                .is_some_and(|track| lyra_core::is_library_song_id(&track.id))
-        {
-            self.show_error_toast("Could not play this uploaded song");
+        if st.state == PlayerState::Playing && pos >= PROGRESS_MS {
+            self.gave_up = false;
         }
         self.status = st;
         if changed || ended {
@@ -2077,6 +2095,57 @@ mod tests {
         app.toggle_play();
         assert_eq!(app.status.state, PlayerState::Playing);
         assert_eq!(app.status.position, Duration::from_secs(91));
+    }
+
+    fn failed(why: Failure, position_ms: u64) -> PlayerStatus {
+        PlayerStatus {
+            failure: Some(why),
+            ..polled(PlayerState::Error, position_ms)
+        }
+    }
+
+    #[test]
+    fn a_song_that_keeps_failing_is_reported_and_the_queue_goes_on() {
+        let mut app = player();
+        app.autoplay = false;
+        let songs = ["a", "b", "c", "d"].map(|id| song(id, 180_000));
+        app.play_tracks(songs.to_vec(), Start::Track(0));
+        let broken = || Failure::Other("the song is damaged".into());
+        let fail_twice = |app: &mut Lyra, ms| {
+            app.on_status(app.play_seq, Ok(failed(broken(), ms)));
+            assert!(app.toast.is_none(), "the second chance is silent");
+            app.on_status(app.play_seq, Ok(failed(broken(), ms)));
+        };
+        fail_twice(&mut app, 90_000);
+        assert_eq!(app.now.as_ref().unwrap().id, "b");
+        assert!(app.is_playing());
+        assert_eq!(
+            app.toast.take().unwrap().text,
+            "Could not play \"a\": the song is damaged"
+        );
+        app.on_status(app.play_seq, Ok(polled(PlayerState::Playing, 20_000)));
+        fail_twice(&mut app, 20_000);
+        assert_eq!(app.now.as_ref().unwrap().id, "c");
+        app.toast = None;
+        // When the next one fails at once too, it is not about the song.
+        fail_twice(&mut app, 0);
+        assert_eq!(app.now.as_ref().unwrap().id, "c");
+        assert_eq!(app.status.state, PlayerState::Error);
+        assert!(app.toast.is_some());
+    }
+
+    #[test]
+    fn a_lost_connection_is_reported_and_keeps_the_place() {
+        let mut app = player();
+        let songs = ["a", "b"].map(|id| song(id, 180_000));
+        app.play_tracks(songs.to_vec(), Start::Track(0));
+        app.on_status(app.play_seq, Ok(failed(Failure::Connection, 90_000)));
+        app.on_status(app.play_seq, Ok(failed(Failure::Connection, 90_000)));
+        assert_eq!(app.now.as_ref().unwrap().id, "a");
+        assert_eq!(app.status.state, PlayerState::Error);
+        assert!(app.toast.take().unwrap().text.contains("connection"));
+        app.toggle_play();
+        assert_eq!(app.status.position, Duration::from_secs(90));
     }
 
     #[test]
