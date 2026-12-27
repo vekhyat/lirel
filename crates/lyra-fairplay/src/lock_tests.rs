@@ -565,7 +565,7 @@ fn failed_key_open_never_wipes_preserved_key_store_but_confirmed_decrypt_rejecti
         fp.set_offline_mode(true);
         FAIL_DECRYPT.store(true, SeqCst);
         let err = dec.decrypt(&mut [0u8; 32]).unwrap_err();
-        assert!(matches!(err, lyra_stream::Error::Decrypt(_)));
+        assert!(matches!(err, lyra_stream::Error::DownloadKey));
         assert!(
             kvs.exists(),
             "offline decrypt failure must preserve kvs.sqlitedb"

@@ -20,6 +20,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Lyra no longer drops the listening history waiting for Apple Music when it can't read its file.
 - Signing out of Last.fm and turning off listening history delete the waiting plays even if Lyra couldn't read their file. If Last.fm plays can't be deleted, Lyra says so.
 - Lyra says so when it can't save which duplicates you hid.
+- Turning shuffle off while a Play Next song plays goes on with the album. The rest of it used to be gone. Waiting Play Next songs also stay next when you turn shuffle on or off.
+- Play and Shuffle on a playlist follow the sorting and filter you see.
+- When an album or playlist can't be loaded, its Play button says why. It used to do nothing.
+- Clicking a music video opens it in your browser and leaves your music playing. It used to stop the music with "This song is unavailable". Music videos in a playlist are skipped.
+- A station asks Apple again when its next songs couldn't be loaded. It used to stop for good after a short connection problem.
+- Ctrl+L scrolls to the playing song in sorted and filtered lists, and works from the MiniPlayer.
+- Ctrl+F, Ctrl+L, Ctrl+N and Ctrl+Alt+M no longer open something behind a dialog or the first setup.
 - You stay signed in when the web token that Lyra gets from Apple runs out, which happens every 70 days. Lyra gets the next one by itself. It used to end your library session and stop Apple Music songs until you signed in again.
 - When Apple does end your library session, Lyra always says so, and Apple Music songs keep playing.
 - Signing in again always renews the library session too. It used to keep the old one, also for another Apple Account.
@@ -36,6 +43,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - After one of your uploaded songs, the Apple Music songs that follow change quality with your connection again.
 - Turning Offline Mode off while Lyra is still starting works. Apple Music songs used to fail until you turned it on and off again.
 - Turning Offline Mode on stops a running download. It used to go on using the network.
+- A playlist download goes on when one song can't be downloaded, and the Downloaded page names the songs that are missing. Before, it stopped at that song every time.
+- Downloading an album, playlist or song again after choosing another quality replaces the files. "Download again" is in the "…" menu, and it also gets songs that were added to a playlist since.
+- Downloads marked "Available offline" also play when the connection is gone and Offline Mode is off.
+- Seeking in a song works after its download was removed.
+- If the key of a download no longer works in Offline Mode, Lyra says how to refresh it instead of showing a general error.
 - Trying an interrupted playlist download again no longer downloads finished songs a second time after the playlist was changed.
 - Messages about playback and downloads no longer begin with "engine:".
 - In the terminal player, picking a song in the queue plays the song you see and keeps the rest of the window's queue. It used to cut the queue to about 50 songs.

@@ -1545,9 +1545,38 @@ impl NativePlayback {
             }
         };
         drop(state);
-        // The address may have expired since the song started.
-        let streamed = !renditions.track.is_downloaded() && !self.offline_mode();
-        let replay = streamed.then(|| self.resolver());
+        let gone = renditions.track.is_downloaded()
+            && self
+                .store
+                .as_ref()
+                .is_some_and(|store| !store.still_has(&id, &renditions.track));
+        let (renditions, replay) = if gone {
+            // The download was removed or replaced since the song started.
+            let superseded = || self.is_superseded(stamp);
+            match self.find(&id, renditions.desired, superseded, Resolver::lookup_pref) {
+                None => return Ok(()),
+                Some(Err(e)) => {
+                    let mut state = lock(&self.state);
+                    if !self.is_superseded(stamp) {
+                        self.retire(std::mem::replace(&mut *state, PlaybackState::Idle));
+                    }
+                    return Err(e);
+                }
+                Some(Ok((mut track, replay))) => {
+                    if track.is_library_file() {
+                        track.song.duration_ms = renditions.track.song.duration_ms;
+                    }
+                    let desired = renditions.desired;
+                    let want = track_want(&track, desired);
+                    let found = Renditions::new(desired, want, track);
+                    (found.for_request(renditions.request), replay)
+                }
+            }
+        } else {
+            // The address may have expired since the song started.
+            let streamed = !renditions.track.is_downloaded() && !self.offline_mode();
+            (renditions, streamed.then(|| self.resolver()))
+        };
         self.open(&id, meta, renditions, at, stamp, replay)
             .map(|_| ())
     }
@@ -1618,10 +1647,9 @@ impl Resolver {
         }
         let key = (id.to_owned(), pref);
         let mut recent = self.recent()?;
-        if let Some(track) = lock(&self.resolved).tracks.remove(&key) {
-            if track.is_downloaded() {
-                return Ok(Some((track, false)));
-            }
+        let prefetched = lock(&self.resolved).tracks.remove(&key);
+        // A download found ahead of time that is not one any more was removed since.
+        if let Some(track) = prefetched.filter(|track| !track.is_downloaded()) {
             recent.insert(key, &track, SystemTime::now());
             return Ok(Some((track, true)));
         }
