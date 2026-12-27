@@ -49,7 +49,7 @@ fn disconnected_body(s: &Lyra, w: f32, t: Theme) -> El {
     );
     let mut body = col().key("lastfm-disconnected").gap(12.0).w_full();
     if !s.lastfm.using_built_in() {
-        body = body.child(personal_key_fields(s, w, t));
+        body = body.child(personal_key_fields(s, w, t).key("lastfm-personal-fields"));
     }
     body.child_opt(s.lastfm.error.as_deref().map(|err| {
         kit::label_wrap(err, theme::SMALL, t.red)
@@ -300,8 +300,15 @@ mod tests {
     use crate::app::{LastFmStatus, Lyra, Page, Saved};
     use crate::backend::Backend;
 
-    fn settings_runtime(app: Lyra, size: (f32, f32)) -> Runtime<Lyra> {
-        let mut rt = Runtime::new(app, crate::ui::view, size, Env::default());
+    // Exercise the card directly so unrelated Settings rows and scroll animations
+    // cannot move controls out of view when the personal key fields appear.
+    fn card_runtime(app: Lyra, width: f32) -> Runtime<Lyra> {
+        let mut rt = Runtime::new(
+            app,
+            |s, cx| super::card(s, cx.window_size().0, s.active_theme(true, cx.env().scale)),
+            (width, 900.0),
+            Env::default(),
+        );
         rt.frame(0.0);
         rt.frame(0.5);
         rt
@@ -315,8 +322,7 @@ mod tests {
         app.go(Page::Settings);
         app.lastfm.built_in = None;
 
-        // Tall viewport so the entire Settings page renders without scrolling in tests.
-        let mut rt = settings_runtime(app, (1060.0, 3600.0));
+        let mut rt = card_runtime(app, 780.0);
 
         // 1. Disconnected state
         assert!(rt.find("lastfm").is_some());
@@ -402,7 +408,7 @@ mod tests {
             api_key: "dummy-key".into(),
             api_secret: "dummy-secret".into(),
         });
-        let mut rt = settings_runtime(app, (560.0, 3600.0));
+        let mut rt = card_runtime(app, 460.0);
         assert!(rt.find("lastfm-connect").is_some());
         assert!(rt.find("lastfm-api-key-input").is_none());
         assert!(rt.find("lastfm-api-secret-input").is_none());
@@ -440,7 +446,9 @@ mod tests {
         app.boot();
         app.go(Page::Settings);
         app.lastfm.built_in = None;
-        let mut rt = settings_runtime(app, (560.0, 2800.0));
+        let mut rt = Runtime::new(app, crate::ui::view, (560.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.5);
         assert!(rt.find("lastfm-disconnected").is_some());
         assert!(rt.find("lastfm-api-key-input").is_some());
         assert!(rt.find("lastfm-api-secret-input").is_some());
