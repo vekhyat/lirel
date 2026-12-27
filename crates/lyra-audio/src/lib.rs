@@ -140,7 +140,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -398,6 +398,7 @@ struct Controls {
     waiting: AtomicBool,
     /// Written by the realtime callback as it plays.
     submitted: Arc<AtomicU64>,
+    in_flight: Arc<InFlight>,
     /// f32 bits of the volume slider.
     volume: AtomicU32,
     equalizer: Mutex<Option<Equalizer>>,
@@ -444,6 +445,49 @@ struct Controls {
     decode_thread: Mutex<Option<thread::Thread>>,
 }
 
+/// The audio that was handed over and is still on its way to the speakers. Bluetooth takes a
+/// few hundred milliseconds.
+struct InFlight {
+    start: Instant,
+    /// When the newest frame comes out, in nanoseconds since `start`.
+    lands_at: AtomicU64,
+    /// The first frame after the last silence. Everything before it has come out by the time this
+    /// one does.
+    first: AtomicU64,
+}
+
+impl Default for InFlight {
+    fn default() -> Self {
+        Self {
+            start: Instant::now(),
+            lands_at: AtomicU64::new(0),
+            first: AtomicU64::new(0),
+        }
+    }
+}
+
+impl InFlight {
+    /// The newest frame comes out in `delay`. `after_silence` is the first new frame, if there was
+    /// silence before it.
+    fn add(&self, delay: Duration, after_silence: Option<u64>) {
+        if let Some(frame) = after_silence {
+            self.first.store(frame, Ordering::Relaxed);
+        }
+        let lands_at = self.start.elapsed() + delay;
+        self.lands_at
+            .store(lands_at.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// How much of the `submitted` frames has not come out yet.
+    fn length(&self, submitted: u64, rate: u32) -> Duration {
+        let lands_at = Duration::from_nanos(self.lands_at.load(Ordering::Relaxed));
+        let since_silence = submitted.saturating_sub(self.first.load(Ordering::Relaxed));
+        lands_at
+            .saturating_sub(self.start.elapsed())
+            .min(frames_time(since_silence, rate))
+    }
+}
+
 impl Controls {
     fn new(
         output: &Output,
@@ -458,6 +502,7 @@ impl Controls {
             stopped: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
             submitted: Arc::new(AtomicU64::new(0)),
+            in_flight: Arc::default(),
             volume: AtomicU32::new(volume::slider(output.volume).unwrap_or(1.0).to_bits()),
             equalizer: Mutex::new(output.equalizer),
             equalizer_version: AtomicU64::new(0),
@@ -725,7 +770,7 @@ impl Controls {
         self.wake();
     }
 
-    /// Audio handed to PipeWire so far for the active track, across rates.
+    /// How much of the active track has come out of the speakers, across rates.
     fn played(&self) -> Duration {
         let frames = self.submitted.load(Ordering::Acquire);
         let flipped = self.advance_boundaries(frames);
@@ -733,7 +778,8 @@ impl Controls {
             let clock = lock(&self.clock);
             let rate = self.rate.load(Ordering::Acquire);
             let delta = frames.saturating_sub(clock.segment_start_frame);
-            clock.played_before + frames_time(delta, rate)
+            (clock.played_before + frames_time(delta, rate))
+                .saturating_sub(self.in_flight.length(frames, rate))
         };
         if flipped && !self.stopped.load(Ordering::Acquire) {
             (self.notify)();
@@ -1290,9 +1336,8 @@ impl Player {
         self.position_frames()
     }
 
-    /// Audio handed to PipeWire since open, across the rates a [`Handoff`] may switch
-    /// between ([`Player::position_frames`] counts at the current rate only). Leads what is
-    /// audible by the device latency.
+    /// Audio heard since open, across the rates a [`Handoff`] may switch between. Unlike
+    /// [`Player::position_frames`], it leaves out what the device still has to play.
     pub fn position(&self) -> std::time::Duration {
         self.controls.played()
     }
@@ -1306,7 +1351,7 @@ impl Player {
             // A panicking worker never records an outcome.
             _ if exited => PlayerState::Failed(Error::Worker.to_string()),
             _ if self.is_paused() => PlayerState::Paused,
-            _ if self.position_frames() > 0 || self.track_transitions() > 0 => PlayerState::Playing,
+            _ if !self.position().is_zero() || self.track_transitions() > 0 => PlayerState::Playing,
             _ => PlayerState::Starting,
         }
     }

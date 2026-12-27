@@ -2,8 +2,8 @@
 #![cfg_attr(windows, allow(dead_code, unused_imports))]
 
 use crate::{
-    Controls, Decoder, EqFilter, Equalizer, Error, GainNormalizer, Join, LoudnessMeter, Output,
-    Overlap, QueuedTrack, Result, SingAlongSettings, TrackBoundary, VocalReducer,
+    Controls, Decoder, EqFilter, Equalizer, Error, GainNormalizer, InFlight, Join, LoudnessMeter,
+    Output, Overlap, QueuedTrack, Result, SingAlongSettings, TrackBoundary, VocalReducer,
     automix::{self, plan::MixPlan},
     lock, mixer,
 };
@@ -1105,6 +1105,7 @@ fn push(
 struct RenderState {
     /// Frames played, shared with `Controls::submitted` so the position is always current.
     frames: Arc<AtomicU64>,
+    in_flight: Arc<InFlight>,
     last_reported: AtomicU64,
     ended: AtomicBool,
     drained: AtomicBool,
@@ -1118,10 +1119,12 @@ struct RenderState {
 }
 
 impl RenderState {
-    fn new(sync: Arc<FeedSync>, frames: Arc<AtomicU64>) -> Self {
+    fn new(sync: Arc<FeedSync>, controls: &Controls) -> Self {
+        let frames = controls.submitted.clone();
         Self {
             last_reported: AtomicU64::new(frames.load(Ordering::Acquire)),
             frames,
+            in_flight: controls.in_flight.clone(),
             ended: AtomicBool::new(false),
             drained: AtomicBool::new(false),
             error: AtomicU8::new(ERR_NONE),
@@ -1182,6 +1185,8 @@ struct RtState {
     sing_along_bypassed: Arc<AtomicBool>,
     eq_rx: Consumer<Option<Equalizer>>,
     eq: Option<EqFilter>,
+    /// Whether the last buffer was silence, or there was none yet.
+    silent: bool,
     shared: Arc<RenderState>,
 }
 
@@ -1472,7 +1477,7 @@ fn render_stream(
     eq.set(controls.equalizer().as_ref());
     let (mut eq_tx, eq_rx) = RingBuffer::<Option<Equalizer>>::new(16);
 
-    let shared = Arc::new(RenderState::new(sync, controls.submitted.clone()));
+    let shared = Arc::new(RenderState::new(sync, controls));
 
     // Main-loop listener only: param_changed and drained run on this thread.
     let _ctrl_listener = stream
@@ -1510,6 +1515,7 @@ fn render_stream(
         sing_along_bypassed: controls.sing_along_bypassed.clone(),
         eq_rx,
         eq: Some(eq),
+        silent: true,
         shared: shared.clone(),
     };
     let _rt_listener = stream
@@ -1519,10 +1525,18 @@ fn render_stream(
             if s.ended.load(Ordering::Acquire) || s.error.load(Ordering::Acquire) != ERR_NONE {
                 return;
             }
-            // The negotiated stream format alone does not tell us the graph clock.
-            if strict_rate && let Ok(time) = stream.time() {
+            let mut delay = Duration::ZERO;
+            if let Ok(time) = stream.time() {
                 let clock = time.rate();
-                if clock.num > 0
+                if clock.denom > 0 {
+                    let ticks = time.delay().max(0) as f64;
+                    delay = Duration::from_secs_f64(
+                        ticks * f64::from(clock.num) / f64::from(clock.denom),
+                    );
+                }
+                // The negotiated stream format alone does not tell us the graph clock.
+                if strict_rate
+                    && clock.num > 0
                     && clock.denom > 0
                     && u64::from(clock.num) * u64::from(rate) != u64::from(clock.denom)
                 {
@@ -1584,6 +1598,7 @@ fn render_stream(
                 // stream goes inactive, so let those be silence.
                 dst[..n * stride].fill(0);
                 write_chunk(data, stride, chunk_size);
+                rt.silent = true;
                 s.held.fetch_add(1, Ordering::Release);
                 return;
             }
@@ -1595,6 +1610,7 @@ fn render_stream(
                 // a partial quantum so we do not glitch mid-buffer or abort the track.
                 dst[..n * stride].fill(0);
                 write_chunk(data, stride, chunk_size);
+                rt.silent = true;
                 s.underruns.fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -1616,6 +1632,11 @@ fn render_stream(
             // Complete the last quantum with silence, outside the source frames.
             dst[written_frames * stride..n * stride].fill(0);
             write_chunk(data, stride, chunk_size);
+            if written_frames > 0 {
+                let after_silence = std::mem::take(&mut rt.silent).then_some(frame_cursor);
+                let length = crate::frames_time(written_frames as u64, rate);
+                s.in_flight.add(delay + length, after_silence);
+            }
             s.frames.fetch_add(written_frames as u64, Ordering::Release);
             if s.sync.done.load(Ordering::Acquire)
                 && reader.slots() < rt.channels
@@ -2949,7 +2970,7 @@ mod tests {
             channels: 2,
         };
         let controls = Controls::new(&Output::default(), fmt, Some("track-a".into()), None);
-        let render = RenderState::new(FeedSync::new(false), controls.submitted.clone());
+        let render = RenderState::new(FeedSync::new(false), &controls);
         let mut underruns = 0;
         assert!(!render.report_progress(&controls, &mut underruns, 48_000));
         for n in 1..=3 {
@@ -2958,6 +2979,33 @@ mod tests {
             assert_eq!(controls.submitted.load(Ordering::Relaxed), 0);
         }
         assert!(!render.report_progress(&controls, &mut underruns, 48_000));
+    }
+
+    #[test]
+    fn position_leaves_out_what_the_device_still_has_to_play() {
+        let fmt = crate::Format {
+            codec: "alac",
+            rate: 48_000,
+            channels: 2,
+        };
+        let controls = Controls::new(&Output::default(), fmt, None, None);
+        let ms = |played: Duration| played.as_millis();
+        // A long delay, so that the time the test takes does not matter.
+        let delay = Duration::from_secs(3600);
+
+        // Nothing has come out yet, however long the delay is.
+        controls.in_flight.add(delay, Some(0));
+        controls.submitted.store(48_000, Ordering::Release);
+        assert_eq!(ms(controls.played()), 0);
+
+        // All of it is out by now.
+        controls.in_flight.add(Duration::ZERO, None);
+        assert_eq!(ms(controls.played()), 1000);
+
+        // After a pause the position stays where it was until the sound is back.
+        controls.in_flight.add(delay, Some(48_000));
+        controls.submitted.store(72_000, Ordering::Release);
+        assert_eq!(ms(controls.played()), 1000);
     }
 
     #[test]
@@ -2997,7 +3045,7 @@ mod tests {
             }),
         });
 
-        let render = RenderState::new(FeedSync::new(false), controls.submitted.clone());
+        let render = RenderState::new(FeedSync::new(false), &controls);
         let mut underruns = 0;
 
         // Half a second into Track A: still Track A.

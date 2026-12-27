@@ -24,6 +24,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - A line stays lit until it is sung, also when the next singer has already begun. Before, the end of many lines went dark too early.
 - Lyrics no longer run up to 0.7 seconds ahead of or behind the song. The clock they follow used to ignore a difference that small.
+- Lyrics and the time shown wait for Bluetooth headphones, which play everything a moment later.
 - Lyrics fit the Dolby Atmos version of songs whose Atmos mix starts later than the stereo one, by up to several seconds.
 - The word being sung no longer has a glow around it, which looked like a box on Hindi lyrics.
 - When lyrics can't be loaded, Lyra says so and lets you try again. It used to say that the song has none.
