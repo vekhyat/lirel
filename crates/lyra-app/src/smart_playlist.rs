@@ -1014,6 +1014,28 @@ mod tests {
     }
 
     #[test]
+    fn malformed_date_added_is_excluded_by_date_rules_and_sorts_last() {
+        let mut tracks = sample_tracks();
+        tracks.truncate(3);
+        tracks[0].date_added = Some("2026-12-10T12:00:00+1é1".into());
+        let ctx = EvalContext {
+            favorites: &HashSet::new(),
+            play_counts: &HashMap::new(),
+            now_unix: crate::play_stats::parse_iso8601_unix("2026-12-19").unwrap(),
+        };
+        let playlist = rule_playlist(SmartRule::new(
+            RuleField::DateAddedDays,
+            RuleOp::WithinDays,
+            "30",
+        ));
+        assert_eq!(eval_ids(&playlist, &tracks, &ctx), vec!["t3"]);
+        for descending in [false, true] {
+            sort_tracks(&mut tracks, SmartSort::DateAdded, descending, &ctx);
+            assert_eq!(tracks.last().unwrap().id, "t1");
+        }
+    }
+
+    #[test]
     fn every_numeric_field_and_operator_evaluates_accurately() {
         let tracks = sample_tracks();
         let favs = HashSet::new();
