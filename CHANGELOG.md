@@ -9,18 +9,25 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 - When only part of a long playlist reaches Apple Music, "Add the Rest" adds the songs that aren't in it. The button is in the message and in the playlist's "…" menu until you close Lyra. It can take half a minute, because Apple Music shows new songs with a delay and Lyra checks what arrived first.
+- Covers of albums, playlists, songs and artists have a menu with Play Next, Add to Playlist, Download and more. Right-click the cover, or use its "…" button.
+- Albums with several discs show where each disc begins.
 - Press Ctrl+R to load the open page, Home and your library again, for example after adding a song on your phone.
 - Stop a running download with the Stop button on the Downloaded page or from the menu of what you are downloading. The songs it has finished stay.
 
 ### Changed
-- The crossfade setting says that songs with different sample rates follow each other without a blend.
 - Plays wait for Last.fm for two weeks, which is how long Last.fm accepts them, however many there are.
+- The crossfade setting says that songs with different sample rates follow each other without a blend.
 
 ### Fixed
 - Lyra says so when a song, album or playlist can't be added to your library. Before, the mark disappeared again without a word.
 - Lyra no longer drops the listening history waiting for Apple Music when it can't read its file.
 - Signing out of Last.fm and turning off listening history delete the waiting plays even if Lyra couldn't read their file. If Last.fm plays can't be deleted, Lyra says so.
 - Lyra says so when it can't save which duplicates you hid.
+- Pin Playlist is in the menu of playlists you haven't opened yet.
+- The queue shows 50 songs and says how many more there are.
+- Pages that can't load show the real reason. "Check your connection" is only there when the connection is the problem.
+- Shuffle and repeat are off while a station plays, because they do nothing there.
+- With the Apple Music playbar style, the "…" menu is there when nothing plays.
 - Turning shuffle off while a Play Next song plays goes on with the album. The rest of it used to be gone. Waiting Play Next songs also stay next when you turn shuffle on or off.
 - Play and Shuffle on a playlist follow the sorting and filter you see.
 - When an album or playlist can't be loaded, its Play button says why. It used to do nothing.
@@ -34,6 +41,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Your library stays on screen while Lyra loads it again after you add something. It used to go empty, which took long in a large library. A new album's artist appears in Artists right away.
 - Songs you play in Offline Mode reach your Apple Music history when you go online. Turning Offline Mode on used to delete the plays that were still waiting.
 - Home shows Recently Played once when Lyra isn't in English.
+- After you change the quality, Dolby Atmos or Spatial Audio while paused, the next song follows without a gap again, and crossfade and AutoMix work.
+- Sound Check no longer plays the stereo version of a song at the level it measured for the Dolby Atmos version, or the other way round. Lyra measures your songs again as you play them.
+- Turning Sound Check on or off or changing its target just before a song ends reaches the next song too. It used to jump to the old level and stay there until it ended.
+- Sound Check follows when a song changes between Dolby Atmos and stereo with your connection. The stereo version used to keep the level meant for the Dolby Atmos one until the song ended.
+- Sound Check also learns the level of a song whose quality changed with your connection while it played.
+- Your uploaded AAC songs follow each other without a gap when they belong together. Lyra used to play the short silence that AAC files have at their start and end.
 - Search marks artists that are in your library.
 - Media controls on Linux can show and set shuffle and repeat, bring a covered window to the front, and go back on the first song. They also follow a volume set with `lyra vol`.
 - Notifications on Linux show names with "&" or "<" in full, and always the newest song when you skip quickly.
@@ -51,12 +64,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - If the key of a download no longer works in Offline Mode, Lyra says how to refresh it instead of showing a general error.
 - Trying an interrupted playlist download again no longer downloads finished songs a second time after the playlist was changed.
 - Messages about playback and downloads no longer begin with "engine:".
-- After you change the quality, Dolby Atmos or Spatial Audio while paused, the next song follows without a gap again, and crossfade and AutoMix work.
-- Sound Check no longer plays the stereo version of a song at the level it measured for the Dolby Atmos version, or the other way round. Lyra measures your songs again as you play them.
-- Turning Sound Check on or off or changing its target just before a song ends reaches the next song too. It used to jump to the old level and stay there until it ended.
-- Sound Check follows when a song changes between Dolby Atmos and stereo with your connection. The stereo version used to keep the level meant for the Dolby Atmos one until the song ended.
-- Sound Check also learns the level of a song whose quality changed with your connection while it played.
-- Your uploaded AAC songs follow each other without a gap when they belong together. Lyra used to play the short silence that AAC files have at their start and end.
 - Searching Your Library says when a part of it couldn't be loaded, with a button to try again. It used to say there were no matches.
 - Space presses the focused button in a dialog. It used to pause the music behind it.
 - Uninstalling on Linux leaves programs alone that only share Lyra's command names, and installing no longer replaces them.

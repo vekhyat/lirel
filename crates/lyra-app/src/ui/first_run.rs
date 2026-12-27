@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use rune::{El, col, el, row};
+use rune::{Align, El, col, el, row};
 
 use crate::app::{DrmUi, Lyra};
 use crate::theme::{self, Theme};
@@ -105,6 +105,7 @@ pub fn view(s: &Lyra, t: Theme) -> El {
                 theme::NUM,
                 if failed.is_some() { t.red } else { t.text2 },
             )
+            .align(Align::Center)
             .max_w(440.0)
             .wrap(),
         )
