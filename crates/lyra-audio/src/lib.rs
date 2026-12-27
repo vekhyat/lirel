@@ -449,12 +449,12 @@ struct Controls {
 /// few hundred milliseconds.
 struct InFlight {
     start: Instant,
-    /// When the newest frame comes out, in nanoseconds since `start`.
+    /// When the newest sound comes out, in nanoseconds since `start`.
     lands_at: AtomicU64,
-    /// The first frame after the last silence.
-    resumes: AtomicU64,
-    /// When the frame before that silence comes out.
+    /// When the last sound before the latest silence comes out.
     silent_from: AtomicU64,
+    /// Nanoseconds of sound handed over since that silence.
+    since_silence: AtomicU64,
 }
 
 impl Default for InFlight {
@@ -462,35 +462,39 @@ impl Default for InFlight {
         Self {
             start: Instant::now(),
             lands_at: AtomicU64::new(0),
-            resumes: AtomicU64::new(0),
             silent_from: AtomicU64::new(0),
+            since_silence: AtomicU64::new(0),
         }
     }
 }
 
 impl InFlight {
-    /// The newest frame comes out in `delay`.
-    fn add(&self, delay: Duration) {
+    /// Hands over sound of this `length`, whose end comes out in `delay`.
+    fn add(&self, length: Duration, delay: Duration) {
         let lands_at = self.start.elapsed() + delay;
+        self.since_silence
+            .fetch_add(length.as_nanos() as u64, Ordering::Relaxed);
         self.lands_at
             .store(lands_at.as_nanos() as u64, Ordering::Relaxed);
     }
 
-    /// Silence follows the first `submitted` frames.
-    fn add_silence(&self, submitted: u64) {
-        self.resumes.store(submitted, Ordering::Relaxed);
+    /// Silence follows what was handed over so far. An earlier silence that is still on its way
+    /// is left out, so that the position never goes back.
+    fn add_silence(&self) {
+        let silent_from = self.start.elapsed() + self.length();
         self.silent_from
-            .store(self.lands_at.load(Ordering::Relaxed), Ordering::Relaxed);
+            .store(silent_from.as_nanos() as u64, Ordering::Relaxed);
+        self.since_silence.store(0, Ordering::Relaxed);
     }
 
-    /// How much of the `submitted` frames has not come out yet.
-    fn length(&self, submitted: u64, rate: u32) -> Duration {
+    /// How much sound has not come out yet, without the silence in it.
+    fn length(&self) -> Duration {
         let now = self.start.elapsed();
-        let left =
-            |at: &AtomicU64| Duration::from_nanos(at.load(Ordering::Relaxed)).saturating_sub(now);
-        // While the silence comes out, only what is before and after it counts.
-        let since_silence = submitted.saturating_sub(self.resumes.load(Ordering::Relaxed));
-        left(&self.lands_at).min(left(&self.silent_from) + frames_time(since_silence, rate))
+        let nanos = |n: &AtomicU64| Duration::from_nanos(n.load(Ordering::Relaxed));
+        let before_silence = nanos(&self.silent_from).saturating_sub(now);
+        nanos(&self.lands_at)
+            .saturating_sub(now)
+            .min(before_silence + nanos(&self.since_silence))
     }
 }
 
@@ -784,8 +788,7 @@ impl Controls {
             let clock = lock(&self.clock);
             let rate = self.rate.load(Ordering::Acquire);
             let delta = frames.saturating_sub(clock.segment_start_frame);
-            (clock.played_before + frames_time(delta, rate))
-                .saturating_sub(self.in_flight.length(frames, rate))
+            (clock.played_before + frames_time(delta, rate)).saturating_sub(self.in_flight.length())
         };
         if flipped && !self.stopped.load(Ordering::Acquire) {
             (self.notify)();

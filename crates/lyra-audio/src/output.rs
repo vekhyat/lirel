@@ -1121,9 +1121,7 @@ struct RenderState {
 impl RenderState {
     fn new(sync: Arc<FeedSync>, controls: &Controls) -> Self {
         let frames = controls.submitted.clone();
-        controls
-            .in_flight
-            .add_silence(frames.load(Ordering::Acquire));
+        controls.in_flight.add_silence();
         Self {
             last_reported: AtomicU64::new(frames.load(Ordering::Acquire)),
             frames,
@@ -1599,7 +1597,7 @@ fn render_stream(
                 // stream goes inactive, so let those be silence.
                 dst[..n * stride].fill(0);
                 write_chunk(data, stride, chunk_size);
-                s.in_flight.add_silence(s.frames.load(Ordering::Relaxed));
+                s.in_flight.add_silence();
                 s.held.fetch_add(1, Ordering::Release);
                 return;
             }
@@ -1611,7 +1609,7 @@ fn render_stream(
                 // a partial quantum so we do not glitch mid-buffer or abort the track.
                 dst[..n * stride].fill(0);
                 write_chunk(data, stride, chunk_size);
-                s.in_flight.add_silence(s.frames.load(Ordering::Relaxed));
+                s.in_flight.add_silence();
                 s.underruns.fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -1635,7 +1633,7 @@ fn render_stream(
             write_chunk(data, stride, chunk_size);
             if written_frames > 0 {
                 let length = crate::frames_time(written_frames as u64, rate);
-                s.in_flight.add(delay + length);
+                s.in_flight.add(length, delay + length);
             }
             s.frames.fetch_add(written_frames as u64, Ordering::Release);
             if s.sync.done.load(Ordering::Acquire)
@@ -2981,39 +2979,89 @@ mod tests {
         assert!(!render.report_progress(&controls, &mut underruns, 48_000));
     }
 
-    #[test]
-    fn position_leaves_out_what_the_device_still_has_to_play() {
+    /// Controls for one second of sound, handed over evenly to a device that plays it 300 ms
+    /// later, at the moment when the last of it was handed over.
+    fn one_second_on_bluetooth() -> Controls {
         let fmt = crate::Format {
             codec: "alac",
             rate: 48_000,
             channels: 2,
         };
         let controls = Controls::new(&Output::default(), fmt, None, None);
-        let ms = |played: Duration| played.as_millis();
-        // A long delay, so that the time the test takes does not matter.
-        let delay = Duration::from_secs(3600);
+        controls.in_flight.add_silence();
+        hand_over(&controls, 1000);
+        controls
+    }
 
-        // Nothing has come out yet, however long the delay is.
-        controls.in_flight.add(delay);
-        controls.submitted.store(48_000, Ordering::Release);
-        assert_eq!(ms(controls.played()), 0);
+    fn hand_over(controls: &Controls, ms: u64) {
+        let delay = Duration::from_millis(300);
+        controls.in_flight.add(Duration::from_millis(ms), delay);
+        controls.submitted.fetch_add(ms * 48, Ordering::AcqRel);
+    }
 
-        // All of it is out by now.
-        controls.in_flight.add(Duration::ZERO);
-        assert_eq!(ms(controls.played()), 1000);
+    fn pass(controls: &mut Controls, ms: u64) {
+        Arc::get_mut(&mut controls.in_flight).unwrap().start -= Duration::from_millis(ms);
+    }
 
-        // After a pause the position stays where it was until the sound is back.
-        controls.in_flight.add_silence(48_000);
-        controls.in_flight.add(delay);
-        controls.submitted.store(72_000, Ordering::Release);
-        assert_eq!(ms(controls.played()), 1000);
+    /// The test itself takes a moment, during which the position goes on.
+    #[track_caller]
+    fn assert_heard(controls: &Controls, ms: u128) {
+        let heard = controls.played().as_millis();
+        assert!((ms..ms + 40).contains(&heard), "{heard} ms, not {ms}");
+    }
 
-        // A gap shorter than the delay: the end of what came before it is still on its way.
-        controls.in_flight.add(Duration::from_millis(1250));
-        controls.in_flight.add_silence(72_000);
-        controls.in_flight.add(delay);
-        controls.submitted.store(96_000, Ordering::Release);
-        assert!((250..750).contains(&ms(controls.played())));
+    #[test]
+    fn position_leaves_out_what_the_device_still_has_to_play() {
+        let mut controls = one_second_on_bluetooth();
+        assert_heard(&controls, 700);
+        // The end is still heard after a pause.
+        controls.in_flight.add_silence();
+        pass(&mut controls, 200);
+        assert_heard(&controls, 900);
+        pass(&mut controls, 800);
+        assert_heard(&controls, 1000);
+        // It stays there until the sound is back.
+        hand_over(&controls, 20);
+        assert_heard(&controls, 1000);
+        pass(&mut controls, 200);
+        hand_over(&controls, 200);
+        assert_heard(&controls, 1000);
+        pass(&mut controls, 200);
+        hand_over(&controls, 200);
+        assert_heard(&controls, 1120);
+    }
+
+    #[test]
+    fn dropouts_in_a_row_do_not_move_the_position_back() {
+        let mut controls = one_second_on_bluetooth();
+        controls.in_flight.add_silence();
+        pass(&mut controls, 100);
+        assert_heard(&controls, 800);
+        pass(&mut controls, 50);
+        hand_over(&controls, 50);
+        assert_heard(&controls, 850);
+        controls.in_flight.add_silence();
+        assert_heard(&controls, 850);
+        controls.in_flight.add_silence();
+        assert_heard(&controls, 850);
+        pass(&mut controls, 100);
+        hand_over(&controls, 50);
+        assert_heard(&controls, 950);
+        pass(&mut controls, 300);
+        assert_heard(&controls, 1100);
+    }
+
+    #[test]
+    fn a_quality_change_keeps_the_sound_that_is_still_on_its_way() {
+        let mut controls = one_second_on_bluetooth();
+        controls.next_segment(96_000, 2);
+        assert_heard(&controls, 700);
+        pass(&mut controls, 100);
+        assert_heard(&controls, 800);
+        drop(RenderState::new(FeedSync::new(false), &controls));
+        assert_heard(&controls, 800);
+        pass(&mut controls, 300);
+        assert_heard(&controls, 1000);
     }
 
     #[test]
