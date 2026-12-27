@@ -9,6 +9,8 @@ use lyra_core::Track;
 use lyra_core::files::StateFile;
 use serde::{Deserialize, Serialize};
 
+use crate::play_stats::parse_iso8601_unix;
+
 const FILE_NAME: &str = "smart-playlists.json";
 const SECS_PER_DAY: u64 = 86_400;
 
@@ -331,7 +333,8 @@ impl SmartRule {
                 eval_u64(track.duration_ms / 1000, self.op, target)
             }
             RuleField::DateAddedDays => {
-                let Some(added_unix) = track.date_added.as_deref().and_then(parse_iso_unix) else {
+                let Some(added_unix) = track.date_added.as_deref().and_then(parse_iso8601_unix)
+                else {
                     return false;
                 };
                 let Some(target_days) = parse_u64(&self.value) else {
@@ -781,8 +784,8 @@ fn sort_tracks(tracks: &mut [Track], sort_by: SmartSort, descending: bool, ctx: 
     tracks.sort_by(|a, b| {
         let primary = match sort_by {
             SmartSort::DateAdded => {
-                let da = a.date_added.as_deref().and_then(parse_iso_unix);
-                let db = b.date_added.as_deref().and_then(parse_iso_unix);
+                let da = a.date_added.as_deref().and_then(parse_iso8601_unix);
+                let db = b.date_added.as_deref().and_then(parse_iso8601_unix);
                 cmp_opt_u64(da, db, descending)
             }
             SmartSort::ReleaseYear => {
@@ -829,112 +832,6 @@ pub fn parse_release_year(iso: Option<&str>) -> Option<u64> {
     }
     let year: u64 = year_part.parse().ok()?;
     (1000..=2999).contains(&year).then_some(year)
-}
-
-/// Parses an ISO-8601 date (`YYYY-MM-DD`) or RFC3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ` or offset)
-/// into seconds since the Unix epoch.
-pub fn parse_iso_unix(input: &str) -> Option<u64> {
-    let s = input.trim();
-    if s.len() < 10 {
-        return None;
-    }
-    let (date_str, time_str) = match s.find(['T', 't', ' ']) {
-        Some(idx) => (&s[..idx], Some(&s[idx + 1..])),
-        None => (s, None),
-    };
-    let mut date_parts = date_str.split('-');
-    let year: i64 = date_parts.next()?.parse().ok()?;
-    let month: u32 = date_parts.next()?.parse().ok()?;
-    let day: u32 = date_parts.next()?.parse().ok()?;
-    if date_parts.next().is_some() {
-        return None;
-    }
-    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
-        return None;
-    }
-    let max_day = days_in_month(year, month);
-    if day < 1 || day > max_day {
-        return None;
-    }
-    let days = days_from_civil(year, month, day);
-    let mut secs = days.checked_mul(SECS_PER_DAY as i64)?;
-
-    if let Some(time_part) = time_str
-        && !time_part.is_empty()
-    {
-        let (hms, offset_secs) = split_tz(time_part)?;
-        let hms_core = hms.split('.').next().unwrap_or(hms);
-        let mut t_parts = hms_core.split(':');
-        let hour: i64 = t_parts.next()?.parse().ok()?;
-        let min: i64 = t_parts.next()?.parse().ok()?;
-        let sec: i64 = t_parts.next().unwrap_or("0").parse().ok()?;
-        if t_parts.next().is_some()
-            || !(0..=23).contains(&hour)
-            || !(0..=59).contains(&min)
-            || !(0..=60).contains(&sec)
-        {
-            return None;
-        }
-        secs = secs
-            .checked_add(hour * 3600 + min * 60 + sec)?
-            .checked_sub(offset_secs)?;
-    }
-
-    u64::try_from(secs).ok()
-}
-
-fn split_tz(time_part: &str) -> Option<(&str, i64)> {
-    if let Some(stripped) = time_part
-        .strip_suffix('Z')
-        .or_else(|| time_part.strip_suffix('z'))
-    {
-        return Some((stripped, 0));
-    }
-    if let Some(pos) = time_part.rfind(['+', '-']) {
-        let sign = if time_part.as_bytes()[pos] == b'-' {
-            -1i64
-        } else {
-            1i64
-        };
-        let tz = &time_part[pos + 1..];
-        let (th, tm) = match tz.split_once(':') {
-            Some((h, m)) => (h, m),
-            None if tz.len() == 4 => (&tz[..2], &tz[2..]),
-            _ => return None,
-        };
-        let hours: i64 = th.parse().ok()?;
-        let mins: i64 = tm.parse().ok()?;
-        if !(0..=23).contains(&hours) || !(0..=59).contains(&mins) {
-            return None;
-        }
-        return Some((&time_part[..pos], sign * (hours * 3600 + mins * 60)));
-    }
-    Some((time_part, 0))
-}
-
-fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-}
-
-fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap_year(year) => 29,
-        2 => 28,
-        _ => 0,
-    }
-}
-
-/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = (y - era * 400) as u64;
-    let m = u64::from(month);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
 }
 
 #[cfg(test)]
@@ -1031,36 +928,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_iso_dates_and_rfc3339_timestamps() {
-        assert_eq!(parse_iso_unix("1970-01-01"), Some(0));
-        assert_eq!(parse_iso_unix("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(parse_iso_unix("1970-01-02T00:00:00Z"), Some(86_400));
-        assert_eq!(
-            parse_iso_unix("2026-12-19T00:00:00Z"),
-            parse_iso_unix("2026-12-19")
-        );
-        assert_eq!(
-            parse_iso_unix("2026-12-19T02:00:00+02:00"),
-            parse_iso_unix("2026-12-19T00:00:00Z")
-        );
-        assert_eq!(
-            parse_iso_unix("2026-12-18T19:00:00-05:00"),
-            parse_iso_unix("2026-12-19T00:00:00Z")
-        );
-        assert_eq!(
-            parse_iso_unix("2024-02-29T12:30:45.123Z"),
-            parse_iso_unix("2024-02-29T12:30:45Z")
-        );
-        assert_eq!(parse_iso_unix("2023-02-29"), None);
-        assert_eq!(parse_iso_unix("not-a-date"), None);
-    }
-
-    #[test]
     fn every_text_field_and_operator_evaluates_case_insensitively() {
         let tracks = sample_tracks();
         let favs = HashSet::new();
         let counts = HashMap::new();
-        let now = parse_iso_unix("2026-12-19T12:00:00Z").unwrap();
+        let now = parse_iso8601_unix("2026-12-19T12:00:00Z").unwrap();
         let ctx = EvalContext {
             favorites: &favs,
             play_counts: &counts,
@@ -1149,7 +1021,7 @@ mod tests {
         counts.insert("t1".into(), 12);
         counts.insert("t2".into(), 5);
         counts.insert("t3".into(), 0);
-        let now = parse_iso_unix("2026-12-19T12:00:00Z").unwrap();
+        let now = parse_iso8601_unix("2026-12-19T12:00:00Z").unwrap();
         let ctx = EvalContext {
             favorites: &favs,
             play_counts: &counts,
@@ -1332,7 +1204,7 @@ mod tests {
         favs.insert("t2".into());
         favs.insert("t4".into());
         let counts = HashMap::new();
-        let now = parse_iso_unix("2026-12-19T12:00:00Z").unwrap();
+        let now = parse_iso8601_unix("2026-12-19T12:00:00Z").unwrap();
         let ctx = EvalContext {
             favorites: &favs,
             play_counts: &counts,
@@ -1423,7 +1295,7 @@ mod tests {
         counts.insert("t2".into(), 3);
         counts.insert("t3".into(), 20);
         counts.insert("t4".into(), 1);
-        let now = parse_iso_unix("2026-12-19T12:00:00Z").unwrap();
+        let now = parse_iso8601_unix("2026-12-19T12:00:00Z").unwrap();
         let ctx = EvalContext {
             favorites: &favs,
             play_counts: &counts,
