@@ -424,9 +424,7 @@ impl Lyra {
             let pos = self.progress.position_ms(self.clock).max(0.0);
             self.open_current_at(pos as u64);
         } else {
-            // A paused song stays silent. Play opens it again, not a stream that is gone. A status
-            // read during the switch must not change that.
-            self.play_seq += 1;
+            // A paused song stays silent. Play opens it again, not a stream that is gone.
             self.fail_playback(None);
         }
     }

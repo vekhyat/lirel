@@ -2701,6 +2701,19 @@ mod tests {
     }
 
     #[test]
+    fn a_status_read_before_a_failure_does_not_lose_the_position() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.play_album("album-0", Start::Play);
+        app.seek_ms(60_000.0);
+        let play = app.play_seq;
+        app.fail_playback(None);
+        app.on_status(play, Ok(PlayerStatus::default()));
+        assert_eq!(app.status.state, lyra_core::PlayerState::Error);
+        assert!(app.progress.position_ms(app.clock) > 59_000.0);
+    }
+
+    #[test]
     fn a_slow_output_does_not_replace_a_later_choice() {
         let mut app = Lyra::new(Backend::mock(), Saved::default());
         app.defer_spawns = true;

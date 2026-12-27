@@ -1148,6 +1148,8 @@ impl Lyra {
         self.end_mix();
         self.finish_history(EndReason::Other);
         self.status.state = PlayerState::Error;
+        // A status read before this must not replace the error and where the song stopped.
+        self.play_seq += 1;
         if let Some(msg) = toast {
             self.show_error_toast(msg);
         }
