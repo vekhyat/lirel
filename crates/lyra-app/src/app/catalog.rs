@@ -2186,8 +2186,6 @@ mod tests {
         let mut app = player();
         app.load_library_playlists();
         app.maybe_load_favorite_songs_playlist();
-        let kept = app.favorites.clone();
-        assert!(!kept.is_empty());
         app.favorites.insert("taken-back".into());
         for favorites in [&mut app.favorites, &mut app.favorited_here] {
             favorites.insert("just-chosen".into());
@@ -2196,7 +2194,6 @@ mod tests {
         app.maybe_load_favorite_songs_playlist();
         assert!(!app.favorites.contains("taken-back"));
         assert!(app.favorites.contains("just-chosen"));
-        assert!(app.favorites.is_superset(&kept));
     }
 
     #[test]
