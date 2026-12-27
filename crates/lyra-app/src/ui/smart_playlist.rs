@@ -476,13 +476,7 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, win_h: f32, 
                 .single_line()
                 .placeholder("Smart Playlist Name", t.text3)
                 .color(t.text)
-                .on_edit(|s: &mut Lyra| {
-                    &mut s
-                        .smart_playlist_editor
-                        .as_mut()
-                        .expect("smart playlist editor")
-                        .name
-                })
+                .on_edit_opt(|s: &mut Lyra| s.smart_playlist_editor.as_mut().map(|ed| &mut ed.name))
                 .on_submit(|s: &mut Lyra, _: &mut Tx| s.save_smart_playlist_editor()),
         );
 
@@ -504,12 +498,10 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, win_h: f32, 
                 .single_line()
                 .placeholder("Description (optional)", t.text3)
                 .color(t.text)
-                .on_edit(|s: &mut Lyra| {
-                    &mut s
-                        .smart_playlist_editor
+                .on_edit_opt(|s: &mut Lyra| {
+                    s.smart_playlist_editor
                         .as_mut()
-                        .expect("smart playlist editor")
-                        .description
+                        .map(|ed| &mut ed.description)
                 }),
         );
 
@@ -741,13 +733,9 @@ fn rule_row(
                     .single_line()
                     .placeholder(rule.field.value_placeholder(), t.text3)
                     .color(t.text)
-                    .on_edit(move |s: &mut Lyra| {
-                        &mut s
-                            .smart_playlist_editor
-                            .as_mut()
-                            .expect("smart playlist editor")
-                            .rules[idx]
-                            .value
+                    .on_edit_opt(move |s: &mut Lyra| {
+                        let rule = s.smart_playlist_editor.as_mut()?.rules.get_mut(idx)?;
+                        Some(&mut rule.value)
                     }),
             )
     });
@@ -901,12 +889,8 @@ fn limit_section(ed: &SmartPlaylistEditor, field_fill: Color, t: Theme) -> El {
                     .single_line()
                     .placeholder("100", t.text3)
                     .color(t.text)
-                    .on_edit(|s: &mut Lyra| {
-                        &mut s
-                            .smart_playlist_editor
-                            .as_mut()
-                            .expect("smart playlist editor")
-                            .limit_max
+                    .on_edit_opt(|s: &mut Lyra| {
+                        s.smart_playlist_editor.as_mut().map(|ed| &mut ed.limit_max)
                     }),
             );
         let sort_btn = picker_pill(

@@ -34,6 +34,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Lyra no longer drops the listening history waiting for Apple Music when it can't read its file.
 - Signing out of Last.fm and turning off listening history delete the waiting plays even if Lyra couldn't read their file. If Last.fm plays can't be deleted, Lyra says so.
 - Lyra says so when it can't save which duplicates you hid.
+- Lyra no longer closes when a sheet for a new playlist goes away while you type in it, for example because the MiniPlayer opens from the tray.
+- Lyra no longer closes on a malformed date in a song that a smart playlist sorts or filters by date.
 - Artists from your library open their Apple Music page from search, and Play starts their station. Artists that are only in your uploads open in your library.
 - When you switch quickly between audio outputs, the last one you choose is used. A slow one that failed could stop the music.
 - Searching your library finds titles made of symbols, like "÷".

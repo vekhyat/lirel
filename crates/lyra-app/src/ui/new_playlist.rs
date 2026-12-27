@@ -33,7 +33,7 @@ pub fn sheet(_s: &Lyra, editor: &NewPlaylistEditor, win_w: f32, win_h: f32, t: T
                  edit: &rune::TextEdit,
                  single: bool,
                  h: f32,
-                 f: fn(&mut Lyra) -> &mut rune::TextEdit| {
+                 f: fn(&mut Lyra) -> Option<&mut rune::TextEdit>| {
         if single {
             let input = text_input(edit, theme::BODY)
                 .key(key)
@@ -43,7 +43,7 @@ pub fn sheet(_s: &Lyra, editor: &NewPlaylistEditor, win_w: f32, win_h: f32, t: T
                 .single_line()
                 .placeholder(label, t.text3)
                 .color(t.text)
-                .on_edit(f)
+                .on_edit_opt(f)
                 .on_submit(|s: &mut Lyra, _: &mut Tx| s.submit_new_playlist());
             row()
                 .key(format!("{key}-box"))
@@ -63,7 +63,7 @@ pub fn sheet(_s: &Lyra, editor: &NewPlaylistEditor, win_w: f32, win_h: f32, t: T
                 .h(h)
                 .placeholder(label, t.text3)
                 .color(t.text)
-                .on_edit(f)
+                .on_edit_opt(f)
                 .on_submit(|s: &mut Lyra, _: &mut Tx| s.submit_new_playlist());
             el().key(format!("{key}-box"))
                 .w_full()
@@ -120,7 +120,7 @@ pub fn sheet(_s: &Lyra, editor: &NewPlaylistEditor, win_w: f32, win_h: f32, t: T
             &editor.name,
             true,
             36.0,
-            |s| &mut s.new_playlist.as_mut().expect("new playlist").name,
+            |s| s.new_playlist.as_mut().map(|ed| &mut ed.name),
         ))
         .child(field(
             "new-playlist-description",
@@ -128,7 +128,7 @@ pub fn sheet(_s: &Lyra, editor: &NewPlaylistEditor, win_w: f32, win_h: f32, t: T
             &editor.description,
             false,
             72.0,
-            |s| &mut s.new_playlist.as_mut().expect("new playlist").description,
+            |s| s.new_playlist.as_mut().map(|ed| &mut ed.description),
         ))
         .child(
             row()
@@ -153,4 +153,44 @@ pub fn sheet(_s: &Lyra, editor: &NewPlaylistEditor, win_w: f32, win_h: f32, t: T
         t,
         Lyra::cancel_new_playlist,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Ime, Runtime};
+
+    use crate::app::{Lyra, Saved};
+    use crate::backend::Backend;
+
+    #[test]
+    fn a_letter_typed_as_the_sheet_closes_is_dropped() {
+        for smart in [false, true] {
+            let mut s = Lyra::new(Backend::mock(), Saved::default());
+            s.sync = true;
+            let field = if smart {
+                s.open_new_smart_playlist_editor();
+                "sp-name-input"
+            } else {
+                s.open_new_playlist(Vec::new());
+                "new-playlist-name"
+            };
+            let mut rt = Runtime::new(s, crate::ui::view, (1280.0, 800.0), Env::default());
+            rt.frame(0.0);
+            rt.click(field);
+            rt.ime(Ime::Commit("a".into()));
+            rt.frame(0.5);
+            let editors = (&rt.state.new_playlist, &rt.state.smart_playlist_editor);
+            let name = match editors {
+                (Some(ed), _) => &ed.name,
+                (_, Some(ed)) => &ed.name,
+                _ => panic!("the sheet is open"),
+            };
+            assert_eq!(name.text, "a");
+            // The MiniPlayer closes both sheets, also from the tray.
+            rt.state.new_playlist = None;
+            rt.state.smart_playlist_editor = None;
+            rt.ime(Ime::Commit("b".into()));
+            rt.frame(1.0);
+        }
+    }
 }

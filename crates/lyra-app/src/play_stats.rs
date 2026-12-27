@@ -554,6 +554,12 @@ mod tests {
         );
         assert_eq!(parse_iso8601_unix("2025-02-29T12:00:00Z"), None);
         assert_eq!(parse_iso8601_unix("not-a-date"), None);
+        for tz in ["Zé", "+é00", "+1é1", "+é", "é"] {
+            assert_eq!(
+                parse_iso8601_unix(&format!("2026-01-01T00:00:00{tz}")),
+                None
+            );
+        }
         assert_eq!(parse_iso8601_unix("2026-13-01T00:00:00Z"), None);
     }
 
