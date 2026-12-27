@@ -214,12 +214,30 @@ pub static SCENES: &[Scene] = &[
     ("equalizer-light", |s| light(s, eq_scene)),
     ("get-info", get_info_scene),
     ("get-info-light", |s| light(s, get_info_scene)),
+    ("search-library-partial", |s| {
+        on_page(s, Page::Search);
+        s.search_scope = crate::search::SearchScope::Library;
+        s.query = rune::TextEdit::new("midnight");
+        s.load_library_albums();
+        s.load_library_artists();
+        s.load_library_playlists();
+        s.lib_songs = Load::Failed("network: unreachable".into());
+    }),
     ("album-in-library", |s| {
         on_page(s, album0());
         if let Some(Load::Ready(album)) = s.albums.get_mut("album-0") {
             album.in_library = true;
             for track in &mut album.tracks {
                 track.in_library = true;
+            }
+        }
+    }),
+    ("album-two-discs", |s| {
+        on_page(s, album0());
+        if let Some(Load::Ready(album)) = s.albums.get_mut("album-0") {
+            for (i, track) in (0..).zip(&mut album.tracks) {
+                track.disc_number = Some(if i < 4 { 1 } else { 2 });
+                track.track_number = Some(if i < 4 { i + 1 } else { i - 3 });
             }
         }
     }),

@@ -390,6 +390,46 @@ impl Lyra {
         self.expanded_shelf = None;
     }
 
+    /// Why the library search can't be sure that nothing matches: a part of the library that is
+    /// still loading, or that failed to load.
+    pub(crate) fn library_search_gap(&self) -> Option<Load<()>> {
+        fn gap<T>(load: &Load<T>) -> Option<Load<()>> {
+            match load {
+                Load::Failed(why) => Some(Load::Failed(why.clone())),
+                Load::Loading => Some(Load::Loading),
+                Load::Idle | Load::Ready(_) => None,
+            }
+        }
+        let gaps = [
+            gap(&self.lib_songs),
+            gap(&self.lib_albums),
+            gap(&self.lib_artists),
+            gap(&self.lib_playlists),
+        ];
+        let mut gaps = gaps.into_iter().flatten();
+        let first = gaps.next()?;
+        // Loading first: what failed can be tried again once the rest is there.
+        if matches!(first, Load::Loading) {
+            return Some(first);
+        }
+        Some(
+            gaps.find(|gap| matches!(gap, Load::Loading))
+                .unwrap_or(first),
+        )
+    }
+
+    pub(super) fn forget_failed_library_loads(&mut self) {
+        fn forget<T>(load: &mut Load<T>) {
+            if matches!(load, Load::Failed(_)) {
+                *load = Load::Idle;
+            }
+        }
+        forget(&mut self.lib_songs);
+        forget(&mut self.lib_albums);
+        forget(&mut self.lib_artists);
+        forget(&mut self.lib_playlists);
+    }
+
     fn ensure_library_loaded_for_search(&mut self) {
         if self.offline_mode {
             return;

@@ -92,10 +92,20 @@ if [[ "$PREFIX" == "$HOME/.local" && ${XDG_DATA_HOME:-} == /* ]]; then
     DATA_DIR="$XDG_DATA_HOME"
 fi
 
+# Lyra's launchers are links into the lib/lyra beside them. Anything else under these names
+# belongs to someone else, or to a Lyra in another prefix.
+is_lyra_launcher() {
+    [ -L "$1" ] && [[ "$(readlink -- "$1")" == ../lib/lyra/* ]]
+}
+
 if [ "$UNINSTALL" -eq 1 ]; then
     echo "Uninstalling Lyra from $PREFIX ..."
     rm -rf -- "$PREFIX/lib/lyra"
-    rm -f -- "$PREFIX/bin/lyra" "$PREFIX/bin/lyra-cli" "$PREFIX/bin/lyra-desktop"
+    for name in lyra lyra-cli lyra-desktop; do
+        if is_lyra_launcher "$PREFIX/bin/$name"; then
+            rm -f -- "$PREFIX/bin/$name"
+        fi
+    done
     # Older installs used <prefix>/share even when XDG_DATA_HOME was set.
     for data in "$DATA_DIR" "$PREFIX/share"; do
         rm -f -- "$data/applications/lyra.desktop"
