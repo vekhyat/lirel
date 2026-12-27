@@ -85,17 +85,19 @@ impl Lyra {
             lyra_mpris::Command::PlayTracks { track_ids, start } => {
                 self.play_tracks_from_control(track_ids, start);
             }
-            lyra_mpris::Command::PlayQueueItem { index, track_id } => {
-                self.play_queue_item_from_control(index, &track_id);
+            lyra_mpris::Command::PlayQueueItem(shown) => {
+                self.play_queue_item_from_control(&shown);
             }
             lyra_mpris::Command::Raise | lyra_mpris::Command::Quit => {}
         }
     }
 
-    fn play_queue_item_from_control(&mut self, index: usize, track_id: &str) {
+    fn play_queue_item_from_control(&mut self, shown: &[String]) {
         let upcoming = self.queue.upcoming_refs(QUEUE_SHOWN);
-        let ids = self.now.iter().chain(upcoming).map(|t| t.id.as_str());
-        match lyra_mpris::find_queue_item(ids, index, track_id) {
+        let queue = self.now.iter().chain(upcoming).map(|t| t.id.as_str());
+        let queue: Vec<&str> = queue.collect();
+        let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
+        match lyra_mpris::find_queue_item(&queue, &shown) {
             Some(0) if self.queue.current().is_some() && !self.stream_hold() => {
                 self.start_current(lyra_core::play::EndReason::SkipForward);
             }

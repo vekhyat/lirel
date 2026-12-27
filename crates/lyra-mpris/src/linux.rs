@@ -336,11 +336,8 @@ impl LyraControl {
         Ok(())
     }
 
-    fn play_queue_item(&self, index: u32, track_id: String) {
-        (self.on_command)(Command::PlayQueueItem {
-            index: index as usize,
-            track_id,
-        });
+    fn play_queue_item(&self, shown: Vec<String>) {
+        (self.on_command)(Command::PlayQueueItem(shown));
     }
 
     fn set_volume(&self, volume: f64) -> zbus::fdo::Result<()> {

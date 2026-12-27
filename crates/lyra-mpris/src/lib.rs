@@ -187,24 +187,21 @@ pub enum Command {
         track_ids: Vec<String>,
         start: usize,
     },
-    /// Go to a song of the queue as `QueueJson` gave it (`org.lyra.Control.PlayQueueItem`).
-    PlayQueueItem {
-        index: usize,
-        track_id: String,
-    },
+    /// Go to the last of these songs, which `QueueJson` gave from the current one up to it
+    /// (`org.lyra.Control.PlayQueueItem`).
+    PlayQueueItem(Vec<String>),
     Raise,
     Quit,
 }
 
-/// Where a song that was at `index` of the queue is now. The current song is the first, so songs
-/// only move up while the music plays. `None` once it has played.
-pub fn find_queue_item<'a>(
-    queue: impl IntoIterator<Item = &'a str>,
-    index: usize,
-    track_id: &str,
-) -> Option<usize> {
-    let ids = queue.into_iter().take(index + 1).enumerate();
-    ids.filter(|(_, id)| *id == track_id).last().map(|(i, _)| i)
+/// Where the last of the `shown` songs is in `queue` now. Both begin with the current song, so
+/// what was shown moves up while the music plays. The songs before it tell a song that is in the
+/// queue twice apart. `None` once it has played, or if the queue is another one.
+pub fn find_queue_item(queue: &[&str], shown: &[&str]) -> Option<usize> {
+    (0..shown.len())
+        .map(|played| &shown[played..])
+        .find(|rest| queue.starts_with(rest))
+        .map(|rest| rest.len() - 1)
 }
 
 /// Validates and trims `org.lyra.Control.PlayTracks` arguments.
@@ -992,14 +989,15 @@ mod tests {
             }
         );
 
-        let queue = ["b", "c", "b", "d"];
-        assert_eq!(crate::find_queue_item(queue, 2, "b"), Some(2));
-        assert_eq!(crate::find_queue_item(queue, 2, "c"), Some(1), "moved up");
+        let find = crate::find_queue_item;
+        assert_eq!(find(&["a", "b", "x"], &["a", "b", "x"]), Some(2));
+        assert_eq!(find(&["b", "x", "y", "x"], &["a", "b", "x"]), Some(1));
         assert_eq!(
-            crate::find_queue_item(queue, 1, "a"),
-            None,
-            "already played"
+            find(&["x", "y", "x"], &["a", "b", "x"]),
+            Some(0),
+            "the first x"
         );
+        assert_eq!(find(&["y", "x"], &["a", "b", "x"]), None, "already played");
 
         assert!(crate::validate_play_tracks(&[], 0).is_err());
         assert!(crate::validate_play_tracks(&["123".into(), "   ".into()], 0).is_err());

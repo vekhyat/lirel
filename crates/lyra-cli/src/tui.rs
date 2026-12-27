@@ -141,8 +141,9 @@ pub trait TuiBackend {
     /// Adds songs to the end of the queue. A Lyra window has no command for this, so in remote
     /// mode its queue keeps the songs it was started with.
     fn append_tracks(&mut self, _tracks: Vec<Track>) {}
-    /// Goes to a song that the queue showed at `index`. It may have moved up since.
-    fn play_queue_item(&mut self, index: usize, song: &QueueEntry) -> Result<(), String>;
+    /// Goes to the last of these songs, which the queue showed from the first one on. They may
+    /// have moved up since.
+    fn play_queue_item(&mut self, shown: &[QueueEntry]) -> Result<(), String>;
     fn toggle_play(&mut self) -> Result<(), String>;
     fn next(&mut self) -> Result<(), String>;
     fn prev(&mut self) -> Result<(), String>;
@@ -386,10 +387,12 @@ impl TuiBackend for StandaloneTuiBackend {
         }
     }
 
-    fn play_queue_item(&mut self, index: usize, song: &QueueEntry) -> Result<(), String> {
+    fn play_queue_item(&mut self, shown: &[QueueEntry]) -> Result<(), String> {
         let cur = self.current.unwrap_or(0);
-        let ids = self.queue.iter().skip(cur).map(|t| t.id.as_str());
-        let at = lyra_mpris::find_queue_item(ids, index, &song.id)
+        let queue = self.queue.iter().skip(cur).take(shown.len());
+        let queue: Vec<&str> = queue.map(|t| t.id.as_str()).collect();
+        let shown: Vec<&str> = shown.iter().map(|t| t.id.as_str()).collect();
+        let at = lyra_mpris::find_queue_item(&queue, &shown)
             .ok_or("That song is no longer in the queue")?;
         self.start_index(cur + at)
     }
@@ -524,8 +527,9 @@ impl<R: RemoteControl> TuiBackend for RemoteTuiBackend<R> {
         self.remote.play_tracks(&ids, mapped_start)
     }
 
-    fn play_queue_item(&mut self, index: usize, song: &QueueEntry) -> Result<(), String> {
-        self.remote.play_queue_item(index, &song.id)
+    fn play_queue_item(&mut self, shown: &[QueueEntry]) -> Result<(), String> {
+        let shown: Vec<String> = shown.iter().map(|t| t.id.clone()).collect();
+        self.remote.play_queue_item(&shown)
     }
 
     fn toggle_play(&mut self) -> Result<(), String> {
@@ -555,7 +559,7 @@ impl<R: RemoteControl> TuiBackend for RemoteTuiBackend<R> {
 enum PlayerCmd {
     PlayTracks(Vec<Track>, usize),
     AppendTracks(Vec<Track>),
-    PlayQueueItem(usize, QueueEntry),
+    PlayQueueItem(Vec<QueueEntry>),
     Toggle,
     Next,
     Prev,
@@ -681,15 +685,15 @@ impl PlayerWorker {
             match &command {
                 Ok(PlayerCmd::PlayTracks(tracks, start)) => shared
                     .publish_loading(tracks.get(*start).map(|t| QueueEntry::from_track(t, true))),
-                Ok(PlayerCmd::PlayQueueItem(_, song)) => {
-                    shared.publish_loading(Some(song.clone()));
+                Ok(PlayerCmd::PlayQueueItem(shown)) => {
+                    shared.publish_loading(shown.last().cloned());
                 }
                 Ok(PlayerCmd::Next | PlayerCmd::Prev) => shared.publish_loading(None),
                 _ => {}
             }
             let result = match command {
                 Ok(PlayerCmd::PlayTracks(tracks, start)) => backend.play_tracks(tracks, start),
-                Ok(PlayerCmd::PlayQueueItem(index, song)) => backend.play_queue_item(index, &song),
+                Ok(PlayerCmd::PlayQueueItem(shown)) => backend.play_queue_item(&shown),
                 Ok(PlayerCmd::Toggle) => backend.toggle_play(),
                 Ok(PlayerCmd::Next) => backend.next(),
                 Ok(PlayerCmd::Prev) => backend.prev(),
@@ -759,8 +763,8 @@ impl TuiBackend for PlayerWorker {
         let _ = self.send(PlayerCmd::AppendTracks(tracks));
     }
 
-    fn play_queue_item(&mut self, index: usize, song: &QueueEntry) -> Result<(), String> {
-        self.send(PlayerCmd::PlayQueueItem(index, song.clone()))
+    fn play_queue_item(&mut self, shown: &[QueueEntry]) -> Result<(), String> {
+        self.send(PlayerCmd::PlayQueueItem(shown.to_vec()))
     }
 
     fn toggle_play(&mut self) -> Result<(), String> {
@@ -1519,8 +1523,8 @@ impl TuiApp {
                 }
             }
             TuiTab::Queue => {
-                if let Some(song) = self.queue.get(self.selected) {
-                    if let Err(e) = backend.play_queue_item(self.selected, song) {
+                if let Some(shown) = self.queue.get(..=self.selected) {
+                    if let Err(e) = backend.play_queue_item(shown) {
                         self.playback_error = Some(e.clone());
                         self.notice = Some(e);
                     } else {
@@ -2510,6 +2514,9 @@ mod tests {
                 let _ = gate.recv();
             }
             if self.fail_track_id.lock().unwrap().as_deref() == Some(track.id.as_str()) {
+                if track.id.starts_with("refused") {
+                    return Err(lyra_core::Error::SongUnavailable);
+                }
                 return Err(lyra_core::Error::Network("stream failed".into()));
             }
             *self.state.lock().unwrap() = PlayerState::Playing;
@@ -2659,7 +2666,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingRemote {
         played: std::sync::Mutex<Vec<(Vec<String>, usize)>>,
-        jumps: std::sync::Mutex<Vec<(usize, String)>>,
+        jumps: std::sync::Mutex<Vec<Vec<String>>>,
         queue_entries: std::sync::Mutex<Vec<QueueEntry>>,
     }
 
@@ -2674,9 +2681,8 @@ mod tests {
                 .push((track_ids.to_vec(), start));
             Ok(())
         }
-        fn play_queue_item(&self, index: usize, track_id: &str) -> Result<(), String> {
-            let mut jumps = self.jumps.lock().unwrap();
-            jumps.push((index, track_id.to_string()));
+        fn play_queue_item(&self, shown: &[String]) -> Result<(), String> {
+            self.jumps.lock().unwrap().push(shown.to_vec());
             Ok(())
         }
         fn pause(&self) -> Result<(), String> {
@@ -2768,7 +2774,7 @@ mod tests {
         press(&mut app, Key::Down, &mut backend);
         press(&mut app, Key::Enter, &mut backend);
         assert_eq!(backend.remote.played.lock().unwrap().len(), 1);
-        assert_eq!(*backend.remote.jumps.lock().unwrap(), [(1, "q2".into())]);
+        assert_eq!(*backend.remote.jumps.lock().unwrap(), [["q1", "q2"]]);
     }
 
     fn songs(ids: &[&str]) -> Vec<Track> {
@@ -2802,6 +2808,25 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_song_is_passed_over_in_the_direction_of_travel() {
+        let list = songs(&["a", "refused", "c"]);
+        let (pb, mut backend) = scripted("refused");
+        backend.play_tracks(list.clone(), 0).unwrap();
+        *pb.state.lock().unwrap() = PlayerState::Ended;
+        backend.tick();
+        assert_eq!(backend.queue().unwrap()[0].id, "c");
+
+        let playback = Arc::clone(&pb) as Arc<dyn Playback>;
+        let (mut idx, mut skipped) = (2, 0);
+        let order = crate::standalone::back_from(idx);
+        let pref = AudioDefaults::default().pref;
+        let mut count = |_: &Track, _: &str| skipped += 1;
+        crate::standalone::start_playable(&playback, &list, &mut idx, order, pref, &mut count)
+            .unwrap();
+        assert_eq!((idx, skipped), (0, 1));
+    }
+
+    #[test]
     fn a_shorter_list_that_fails_to_start_leaves_a_readable_queue() {
         let (_pb, mut backend) = scripted("d");
         backend.play_tracks(songs(&["a", "b", "c"]), 2).unwrap();
@@ -2817,9 +2842,9 @@ mod tests {
             .unwrap();
         let shown = backend.queue().unwrap();
         backend.next().unwrap();
-        backend.play_queue_item(2, &shown[2]).unwrap();
+        backend.play_queue_item(&shown[..=2]).unwrap();
         assert_eq!(*pb.play_calls.lock().unwrap(), ["a", "b", "c"]);
-        assert!(backend.play_queue_item(1, &shown[1]).is_err(), "b played");
+        assert!(backend.play_queue_item(&shown[..=1]).is_err(), "b played");
     }
 
     #[test]

@@ -252,7 +252,14 @@ impl Standalone {
         let _ = pb.set_volume(volume);
 
         let mut idx = 0;
-        let first_quality = start_playable(&pb, &tracks, &mut idx, pref, &mut print_skipped)?;
+        let first_quality = start_playable(
+            &pb,
+            &tracks,
+            &mut idx,
+            0..tracks.len(),
+            pref,
+            &mut print_skipped,
+        )?;
 
         // Non-TTY execution: in mock mode return immediate structured/text output so scripted runs
         // and unit tests complete deterministically; in real mode stream until the queue finishes.
@@ -484,32 +491,40 @@ pub fn may_skip(err: &CoreError, refused: u32) -> bool {
     !every_song && refused < MAX_REFUSED
 }
 
-/// Plays `tracks[*idx]`, or the first song after it that can be played. `skipped` hears about
-/// those left out.
-fn start_playable(
+/// Plays the first of the songs at `order` that can be played, and puts its place in `idx`.
+/// `skipped` hears about those left out.
+pub(crate) fn start_playable(
     pb: &Arc<dyn Playback>,
     tracks: &[Track],
     idx: &mut usize,
+    order: impl IntoIterator<Item = usize>,
     pref: lyra_core::PlaybackPref,
     skipped: &mut dyn FnMut(&Track, &str),
 ) -> Result<StreamQuality, String> {
+    let mut order = order.into_iter().peekable();
     let mut refused = 0;
-    loop {
-        match pb.play(&tracks[*idx], pref, 0) {
+    while let Some(at) = order.next() {
+        match pb.play(&tracks[at], pref, 0) {
             Ok(quality) => {
-                prefetch_upcoming(pb, tracks, *idx, pref);
+                *idx = at;
+                prefetch_upcoming(pb, tracks, at, pref);
                 return Ok(quality);
             }
             Err(err) => {
                 refused += 1;
-                if !may_skip(&err, refused) || *idx + 1 >= tracks.len() {
+                if !may_skip(&err, refused) || order.peek().is_none() {
                     return Err(format_core_err(err));
                 }
-                skipped(&tracks[*idx], &describe_core_err(&err));
-                *idx += 1;
+                skipped(&tracks[at], &describe_core_err(&err));
             }
         }
     }
+    Err("no song to play".to_string())
+}
+
+/// The songs before `now`, and that one again if none of them can be played.
+pub(crate) fn back_from(now: usize) -> impl Iterator<Item = usize> {
+    (0..now).rev().chain([now])
 }
 
 fn print_skipped(track: &Track, why: &str) {
@@ -599,9 +614,9 @@ fn play_non_tty_loop(
             let _ = pb.stop();
             return Ok(String::new());
         }
-        idx += 1;
         last_transition_seq = None;
-        quality = start_playable(pb, tracks, &mut idx, pref, &mut print_skipped)?;
+        let after = idx + 1..tracks.len();
+        quality = start_playable(pb, tracks, &mut idx, after, pref, &mut print_skipped)?;
     }
 }
 
@@ -630,11 +645,15 @@ fn run_live_player_bar(
         let _ = out.flush();
     }
 
-    let start = |idx: &mut usize, notice: &mut Option<String>| {
+    let start = |idx: &mut usize, back: bool, notice: &mut Option<String>| {
         *notice = None;
-        start_playable(pb, tracks, idx, pref, &mut |track, why| {
-            *notice = Some(skip_message(track, why));
-        })
+        let mut skipped = |track: &Track, why: &str| *notice = Some(skip_message(track, why));
+        let now = *idx;
+        if back {
+            start_playable(pb, tracks, idx, back_from(now), pref, &mut skipped)
+        } else {
+            start_playable(pb, tracks, idx, now + 1..tracks.len(), pref, &mut skipped)
+        }
     };
     let result = loop {
         if termination_signal().is_some() {
@@ -654,9 +673,8 @@ fn run_live_player_bar(
         }
         if status.state == PlayerState::Ended {
             if idx + 1 < tracks.len() {
-                idx += 1;
                 last_transition_seq = None;
-                match start(&mut idx, &mut notice) {
+                match start(&mut idx, false, &mut notice) {
                     Ok(q) => {
                         quality = q;
                         paused = false;
@@ -717,9 +735,8 @@ fn run_live_player_bar(
                     }
                     Key::Char('n') => {
                         if idx + 1 < tracks.len() {
-                            idx += 1;
                             last_transition_seq = None;
-                            match start(&mut idx, &mut notice) {
+                            match start(&mut idx, false, &mut notice) {
                                 Ok(q) => {
                                     quality = q;
                                     paused = false;
@@ -732,9 +749,8 @@ fn run_live_player_bar(
                         if pos_ms > 3_500 || idx == 0 {
                             let _ = pb.seek(0);
                         } else {
-                            idx -= 1;
                             last_transition_seq = None;
-                            match start(&mut idx, &mut notice) {
+                            match start(&mut idx, true, &mut notice) {
                                 Ok(q) => {
                                     quality = q;
                                     paused = false;
