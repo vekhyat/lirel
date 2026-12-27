@@ -638,13 +638,11 @@ impl Controls {
     pub(crate) fn push_overlap(&self, overlap: Overlap) {
         let mut clock = lock(&self.clock);
         clock.overlaps.push(overlap);
-        let edge = clock
-            .overlaps
-            .next_edge(self.in_flight.submitted.load(Ordering::Acquire));
+        let edge = clock.overlaps.next_edge(self.heard());
         self.overlap_edge.store(edge, Ordering::Release);
     }
 
-    /// Called by the output loop with the frames played. Notifies when an overlap starts or
+    /// Called by the output loop with the frames heard. Notifies when an overlap starts or
     /// ends, so the app does not wait for its next poll.
     pub(crate) fn announce_overlap(&self, frames: u64) {
         if frames < self.overlap_edge.load(Ordering::Acquire) {
@@ -660,20 +658,26 @@ impl Controls {
         }
     }
 
-    /// The overlap being heard at the frames PipeWire has played.
+    /// The overlap being heard.
     pub(crate) fn blend(&self) -> Option<Blend> {
         if self.stopped.load(Ordering::Acquire) {
             return None;
         }
         // Read under the lock: a new segment restarts the frame count while holding it.
         let clock = lock(&self.clock);
-        clock.overlaps.heard(
-            self.in_flight.submitted.load(Ordering::Acquire),
-            self.rate.load(Ordering::Acquire),
-        )
+        clock
+            .overlaps
+            .heard(self.heard(), self.rate.load(Ordering::Acquire))
     }
 
-    /// Advances active track metadata when PipeWire's consumed frame count crosses any
+    /// The frames of this segment that have come out of the speakers.
+    pub(crate) fn heard(&self) -> u64 {
+        let (frames, pending) = self.in_flight.snapshot();
+        let rate = u128::from(self.rate.load(Ordering::Acquire));
+        frames.saturating_sub((pending.as_nanos() * rate / 1_000_000_000) as u64)
+    }
+
+    /// Advances active track metadata when the frames heard cross any
     /// queued [`TrackBoundary`]. Returns true if at least one transition occurred.
     pub(crate) fn advance_boundaries(&self, frames: u64) -> bool {
         if frames < self.next_boundary_frame.load(Ordering::Acquire) {
@@ -794,10 +798,9 @@ impl Controls {
             || self.overlap_edge.load(Ordering::Acquire) != u64::MAX
     }
 
-    /// Advances any crossed boundaries up to `submitted` and returns the monotonic transition count.
+    /// Advances any boundaries that have been heard and returns the monotonic transition count.
     pub(crate) fn transition_seq(&self) -> u64 {
-        let frames = self.in_flight.submitted.load(Ordering::Acquire);
-        if self.advance_boundaries(frames) && !self.stopped.load(Ordering::Acquire) {
+        if self.advance_boundaries(self.heard()) && !self.stopped.load(Ordering::Acquire) {
             (self.notify)();
         }
         self.transitions.load(Ordering::Acquire)
@@ -836,7 +839,7 @@ impl Controls {
 
     /// How much of the active track has come out of the speakers, across rates.
     fn played(&self) -> Duration {
-        let flipped = self.advance_boundaries(self.in_flight.submitted.load(Ordering::Acquire));
+        let flipped = self.advance_boundaries(self.heard());
         let pos = {
             // A new segment starts the frames over under this lock.
             let clock = lock(&self.clock);
@@ -920,8 +923,7 @@ impl Controls {
     }
 
     fn active_track_id(&self) -> Option<String> {
-        let frames = self.in_flight.submitted.load(Ordering::Acquire);
-        let flipped = self.advance_boundaries(frames);
+        let flipped = self.advance_boundaries(self.heard());
         let id = lock(&self.clock).track_id.clone();
         if flipped && !self.stopped.load(Ordering::Acquire) {
             (self.notify)();
@@ -930,8 +932,7 @@ impl Controls {
     }
 
     fn active_duration(&self) -> Option<Duration> {
-        let frames = self.in_flight.submitted.load(Ordering::Acquire);
-        let flipped = self.advance_boundaries(frames);
+        let flipped = self.advance_boundaries(self.heard());
         let dur = lock(&self.clock).duration;
         if flipped && !self.stopped.load(Ordering::Acquire) {
             (self.notify)();

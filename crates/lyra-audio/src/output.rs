@@ -1154,10 +1154,11 @@ impl RenderState {
         }
         let frames = self.in_flight.submitted.load(Ordering::Acquire);
         let submitted = self.last_reported.swap(frames, Ordering::Relaxed) != frames;
-        if controls.advance_boundaries(frames) && !controls.stopped.load(Ordering::Acquire) {
+        let heard = controls.heard();
+        if controls.advance_boundaries(heard) && !controls.stopped.load(Ordering::Acquire) {
             (controls.notify)();
         }
-        controls.announce_overlap(frames);
+        controls.announce_overlap(heard);
         submitted || filled_silence
     }
 }
@@ -3032,6 +3033,34 @@ mod tests {
         pass(&mut controls, 200);
         hand_over(&controls, 200);
         assert_heard(&controls, 1120);
+    }
+
+    #[test]
+    fn the_next_song_takes_over_when_it_is_heard() {
+        let mut controls = one_second_on_bluetooth();
+        controls.push_boundary(TrackBoundary {
+            at_frame: 48_000,
+            b_offset: Duration::ZERO,
+            track_id: "b".into(),
+            format: crate::Format {
+                codec: "alac",
+                rate: 48_000,
+                channels: 2,
+            },
+            duration: None,
+            loudness: None,
+        });
+        // The next song is on its way, and the end of this one is still heard.
+        pass(&mut controls, 100);
+        hand_over(&controls, 100);
+        assert_heard(&controls, 800);
+        assert_eq!(controls.active_track_id(), None);
+        assert_eq!(controls.transition_seq(), 0);
+
+        pass(&mut controls, 250);
+        assert_eq!(controls.active_track_id().as_deref(), Some("b"));
+        assert_eq!(controls.transition_seq(), 1);
+        assert_heard(&controls, 50);
     }
 
     #[test]
