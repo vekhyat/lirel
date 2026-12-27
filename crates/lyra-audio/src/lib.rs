@@ -857,27 +857,19 @@ impl Controls {
             .map_or(0.0, |l| l.gain_db(settings.target_lufs))
     }
 
-    /// The gain the song goes on with in its other mix. One of unknown loudness is left alone
-    /// until it is heard.
-    pub(crate) fn gain_of_mix(&self, loudness: Option<Loudness>) -> f32 {
-        match loudness {
-            Some(_) => self.gain_of(loudness),
-            None => self.effective_loudness().1,
-        }
-    }
-
-    /// [`Self::effective_loudness`], and the gain behind the next change of mix or track.
+    /// [`Self::effective_loudness`], and the gain the RT thread has scheduled next: for a mix of
+    /// known loudness, or for the next track.
     pub(crate) fn loudness_update(&self) -> (bool, f32, Option<f32>) {
         let (enabled, gain_db) = self.effective_loudness();
-        let (mix, next) = {
+        let next = {
             let clock = lock(&self.clock);
-            let next = clock.boundaries.front().map(|b| b.loudness);
-            (clock.mix_change.map(|(_, loudness, _)| loudness), next)
+            let mix = clock
+                .mix_change
+                .filter(|(_, loudness, _)| loudness.is_some());
+            mix.map(|(_, loudness, _)| loudness)
+                .or_else(|| clock.boundaries.front().map(|b| b.loudness))
         };
-        let next_db = mix
-            .map(|l| self.gain_of_mix(l))
-            .or_else(|| next.map(|l| self.gain_of(l)));
-        (enabled, gain_db, next_db)
+        (enabled, gain_db, next.map(|l| self.gain_of(l)))
     }
 
     pub(crate) fn sing_along(&self) -> SingAlongSettings {

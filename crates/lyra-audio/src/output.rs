@@ -637,11 +637,14 @@ fn feed(
                 meter = LoudnessMeter::new(rate, channels);
                 next_meter_publish = meter_publish_step;
                 let at_frame = segment_produced + (tail_a.len() / ch) as u64;
-                let _ = gain_sched_tx.push(ScheduledGain {
-                    at_frame,
-                    mix_db: 0.0,
-                    song_db: Some(controls.gain_of_mix(block.loudness)),
-                });
+                // Without a known level the meter takes over once the mix is heard.
+                if block.loudness.is_some() {
+                    let _ = gain_sched_tx.push(ScheduledGain {
+                        at_frame,
+                        mix_db: 0.0,
+                        song_db: Some(controls.gain_of(block.loudness)),
+                    });
+                }
                 controls.push_mix_change(at_frame, block.loudness, atmos);
             }
             meter.add_frames(block.samples);
