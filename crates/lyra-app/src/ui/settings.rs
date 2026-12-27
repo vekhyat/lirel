@@ -4,7 +4,9 @@ use lyra_core::{QualityPref, SpatialMode};
 use rune::{Color, El, Shadow, col, el, row, secret_input, text, text_input};
 
 use super::pages::page_header;
-use crate::app::{AccountUi, Appearance, DrmUi, Load, Lyra, PlaybarStyle, SidebarLogo, UpdateUi};
+use crate::app::{
+    AccountUi, Appearance, DrmUi, FullscreenLayout, Load, Lyra, PlaybarStyle, SidebarLogo, UpdateUi,
+};
 use crate::icons;
 use crate::theme::{self, Theme};
 use crate::ui::font_menu::{self, FontMenu};
@@ -1058,6 +1060,26 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
             theme::SMALL,
             t.text3,
         ));
+    let fullscreen_layout = segmented_choice(
+        "fullscreen-layout",
+        s.fullscreen_layout,
+        [
+            (FullscreenLayout::Immersive, "Immersive"),
+            (FullscreenLayout::Classic, "Classic"),
+        ],
+        216.0,
+        t,
+        Lyra::set_fullscreen_layout,
+    );
+    let fullscreen_row = col()
+        .w_full()
+        .gap(4.0)
+        .child(setting_row("Fullscreen Now Playing", fullscreen_layout, t))
+        .child(kit::label_wrap(
+            "Choose the immersive cover with on-cover controls or the classic square cover with lyrics beside it.",
+            theme::SMALL,
+            t.text3,
+        ));
     let logos = segmented_choice(
         "sidebar-logo",
         s.sidebar_logo,
@@ -1101,6 +1123,7 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
     sections.extend([
         accent_color_section(s, t),
         playbar_row,
+        fullscreen_row,
         setting_row("Sidebar logo", logos, t),
         col()
             .w_full()
@@ -2002,6 +2025,24 @@ mod tests {
         rt.frame(0.2);
         assert_eq!(rt.state.accent, theme::Accent::Custom(0x88C0D0));
         assert!(rt.find("accent-match-theme").is_none());
+    }
+
+    #[test]
+    fn fullscreen_layout_can_be_changed_in_appearance_settings() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Settings);
+        let mut rt = Runtime::new(app, crate::ui::view, (1200.0, 3200.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.5);
+        assert_eq!(rt.state.fullscreen_layout, FullscreenLayout::Immersive);
+        rt.click("fullscreen-layout-Classic");
+        rt.frame(0.2);
+        assert_eq!(rt.state.fullscreen_layout, FullscreenLayout::Classic);
+        rt.click("fullscreen-layout-Immersive");
+        rt.frame(0.2);
+        assert_eq!(rt.state.fullscreen_layout, FullscreenLayout::Immersive);
     }
 
     #[test]
