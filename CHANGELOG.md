@@ -7,8 +7,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-12-28
+
 ### Added
-- Lyra is available in Simplified Chinese. It follows the system's language, and Settings → Appearance has a choice of language. Titles from Apple Music are not affected.
+- Lyra is available in Simplified Chinese. It follows the system's language, and Settings → Appearance has a choice of language. Titles from Apple Music are not affected. No native speaker has checked the text yet, so corrections are welcome in #79.
 - Settings → Appearance lets you choose Immersive or Classic for full-screen Now Playing. Classic brings back the separate square album cover, controls below it, and the original lyrics layout, while keeping the latest lyrics timing and playback improvements.
 
 ## [0.7.3] - 2026-12-28
