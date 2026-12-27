@@ -1794,6 +1794,20 @@ impl Catalog for AppleMusic {
         Ok(out)
     }
 
+    fn motion_cover(&self, song_id: &str) -> lyra_core::Result<Option<String>> {
+        let sf = self.storefront()?;
+        let id = path_id(song_id)?;
+        let albums = self.get_catalog(
+            &format!("/v1/catalog/{sf}/songs/{id}/albums"),
+            &[("extend", "editorialVideo")],
+        )?;
+        let films = &albums["data"][0]["attributes"]["editorialVideo"];
+        Ok(["motionDetailSquare", "motionSquareVideo1x1"]
+            .iter()
+            .find_map(|kind| films[*kind]["video"].as_str())
+            .map(str::to_owned))
+    }
+
     fn lyrics(&self, track_id: &str) -> lyra_core::Result<Lyrics> {
         if lyra_core::is_library_song_id(track_id) {
             return Err(lyra_core::Error::NotFound);
@@ -3735,6 +3749,29 @@ mod network_and_cache_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn motion_cover_requests_square_editorial_video_and_accepts_missing_art() {
+        let server = FakeAmp::start(|_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                return Some((200, fixture("storefront.json")));
+            }
+            let body = if path.starts_with("/v1/catalog/us/songs/123/albums?")
+                && path.contains("extend=editorialVideo")
+            {
+                r#"{"data":[{"attributes":{"editorialVideo":{"motionSquareVideo1x1":{"video":"https://mvod.itunes.apple.com/cover.m3u8"}}}}]}"#
+            } else {
+                r#"{"data":[{"attributes":{}}]}"#
+            };
+            Some((200, body.into()))
+        });
+        let client = test_client(&server.base, "us");
+        assert_eq!(
+            client.motion_cover("123").unwrap().as_deref(),
+            Some("https://mvod.itunes.apple.com/cover.m3u8")
+        );
+        assert_eq!(client.motion_cover("456").unwrap(), None);
     }
 
     #[test]

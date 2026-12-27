@@ -470,9 +470,94 @@ impl Drop for Writer {
     }
 }
 
+/// Animated covers need a local MP4 path for the native player. Each one occupies a
+/// normal media cache entry, sharing the playback budget, LRU and Clear generation.
+pub struct Cover {
+    cache: Cache,
+    dir: PathBuf,
+    epoch: u64,
+}
+
+impl Cover {
+    pub fn new(template: &str, side: u32) -> Option<Self> {
+        Some(Self::in_cache(Cache::system()?, template, side))
+    }
+
+    fn in_cache(cache: Cache, template: &str, side: u32) -> Self {
+        let key = digest(format!("motion-v1:{side}:{template}").as_bytes());
+        let dir = cache.root.join(key);
+        Self {
+            cache,
+            dir,
+            epoch: CLEARED.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Verify the whole file before giving it to a decoder. A corrupt file is a miss.
+    pub fn read(&self, limit: u64) -> Option<PathBuf> {
+        if LIMIT.load(Ordering::Relaxed) == 0 || !fs::symlink_metadata(&self.dir).ok()?.is_dir() {
+            return None;
+        }
+        for entry in fs::read_dir(&self.dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "mp4") || !entry.file_type().ok()?.is_file()
+            {
+                continue;
+            }
+            let size = entry.metadata().ok()?.len();
+            let hash = path.file_stem()?.to_str()?;
+            if (1..=limit).contains(&size) && read_verified_block(&path, size, hash).ok()?.is_some()
+            {
+                let _ = crate::folder::set_modified(&self.dir, SystemTime::now());
+                return Some(path);
+            }
+            let _ = fs::remove_file(path);
+        }
+        None
+    }
+
+    pub fn store(&self, bytes: &[u8]) -> io::Result<Option<PathBuf>> {
+        let path = self.dir.join(format!("{}.mp4", digest(bytes)));
+        let _lock = self.cache.locked()?;
+        let limit = LIMIT.load(Ordering::Relaxed);
+        if bytes.is_empty()
+            || bytes.len() as u64 > limit
+            || self.epoch != CLEARED.load(Ordering::Relaxed)
+        {
+            return Ok(None);
+        }
+        lyra_core::files::write_private_cache(&path, bytes)?;
+        self.cache.trim_locked(limit)?;
+        Ok(Some(path))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animated_covers_share_the_budget_and_reject_corrupt_or_stale_data() {
+        let (_dir, asset) = setup();
+        let cache = asset.cache;
+        let mut cover = Cover::in_cache(cache.clone(), "cover", 768);
+        let data = b"test movie";
+        let path = cover.store(data).unwrap().unwrap();
+        assert_eq!(cache.trim(u64::MAX).unwrap(), data.len() as u64);
+        assert_eq!(cover.read(data.len() as u64).as_ref(), Some(&path));
+        let other = Cover::in_cache(cache.clone(), "cover", 1080);
+        assert!(other.read(u64::MAX).is_none());
+        fs::write(&path, b"bad movie!").unwrap();
+        assert!(cover.read(u64::MAX).is_none());
+        assert!(!path.exists());
+        cover.store(data).unwrap();
+        assert!(cover.read(3).is_none());
+        cover.store(data).unwrap();
+        assert_eq!(cache.trim(0).unwrap(), 0);
+        cover.epoch = cover.epoch.wrapping_sub(1);
+        assert!(cover.store(data).unwrap().is_none());
+        assert!(!path.exists());
+    }
 
     fn setup() -> (tempfile::TempDir, Asset) {
         let dir = tempfile::tempdir().unwrap();

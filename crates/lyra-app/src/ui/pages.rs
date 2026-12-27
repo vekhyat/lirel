@@ -1462,6 +1462,7 @@ struct Hero<'a> {
     notes: Option<&'a str>,
     art: Option<&'a lyra_core::Artwork>,
     favorite_art: bool,
+    song: Option<&'a str>,
     traits: lyra_core::AudioTraits,
     menu: MenuTarget,
     explicit: bool,
@@ -1489,7 +1490,12 @@ fn hero(
     let art = if h.favorite_art {
         kit::favorite_songs_artwork(side, side, 10.0, true, t)
     } else {
-        artwork(s, h.art, side, side, 10.0, t)
+        kit::artwork_surface(s, h.art, side, side, 10.0, false, t)
+            .child_opt(
+                h.song
+                    .and_then(|id| kit::motion_cover(s, h.art, id, 10.0, t)),
+            )
+            .child(kit::artwork_border(10.0, t))
     }
     .key("hero-art")
     .matched(mid)
@@ -2282,6 +2288,11 @@ fn album_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t: Th
                     notes: a.editorial_notes.as_deref(),
                     art: a.artwork.as_ref(),
                     favorite_art: false,
+                    song: a
+                        .tracks
+                        .iter()
+                        .find(|tr| !lyra_core::is_library_song_id(&tr.id))
+                        .map(|tr| tr.id.as_str()),
                     traits: a.traits,
                     menu: MenuTarget::Album(a.id.clone()),
                     explicit: a.explicit,
@@ -2345,6 +2356,7 @@ fn playlist_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t:
                     notes: p.description.as_deref(),
                     art: p.artwork.as_ref(),
                     favorite_art,
+                    song: None,
                     traits,
                     menu: MenuTarget::Playlist(p.id.clone()),
                     explicit: false,

@@ -7,6 +7,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Optional animated album covers in Now Playing and on album pages, adapted from AP12314’s work in #90. Enable them in Appearance. They share the media cache and respect Reduce motion.
+
 ## [0.7.3] - 2026-12-27
 
 ### Added
