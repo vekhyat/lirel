@@ -315,6 +315,7 @@ mod tests {
                 lossless: true,
                 hi_res_lossless: false,
                 atmos: false,
+                dolby_audio: false,
             },
             is_music_video: false,
             in_library: false,

@@ -138,6 +138,7 @@ fn traits_for(i: usize) -> AudioTraits {
         lossless: true,
         hi_res_lossless: i.is_multiple_of(2),
         atmos: i.is_multiple_of(3),
+        dolby_audio: false,
     }
 }
 
@@ -1518,7 +1519,7 @@ impl Playback for MockPlayback {
                     || t.output_device.contains("usb")
             }
         };
-        if pref.for_output(spatial).dolby_atmos && track.traits.atmos {
+        if pref.for_output(spatial, false).dolby_atmos && track.traits.atmos {
             return Ok(StreamQuality {
                 codec: "atmos".into(),
                 sample_rate: Some(48_000),

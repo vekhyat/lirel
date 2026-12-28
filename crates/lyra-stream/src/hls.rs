@@ -62,6 +62,13 @@ pub struct AtmosVariant {
     pub bitrate_kbps: u32,
 }
 
+/// The chosen Dolby Audio (AC-3, 5.1) variant. `bitrate_kbps` is 0 when the master does not label it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DolbyAudioVariant {
+    pub url: String,
+    pub bitrate_kbps: u32,
+}
+
 impl Master {
     /// Parses a master playlist. A media playlist is accepted too and becomes a
     /// single variant pointing at `base` with no attributes.
@@ -202,6 +209,29 @@ impl Master {
             bitrate_kbps,
         })
     }
+
+    /// Best Dolby Audio (AC-3) variant: CODECS exactly `ac-3`, highest labelled bitrate first
+    /// (Apple's `audio-ac3-448`), then highest bandwidth. Unlabelled ones rank last.
+    pub fn select_dolby_audio(&self) -> Option<DolbyAudioVariant> {
+        self.variants
+            .iter()
+            .filter(|v| v.codecs.trim().eq_ignore_ascii_case("ac-3"))
+            .map(|v| (ac3_kbps(&v.audio_group).unwrap_or(0), v))
+            .max_by_key(|(kbps, v)| (*kbps, v.bandwidth))
+            .map(|(bitrate_kbps, v)| DolbyAudioVariant {
+                url: v.url.clone(),
+                bitrate_kbps,
+            })
+    }
+}
+
+/// `audio-ac3-448` → kbps. AC-3 goes up to 640.
+fn ac3_kbps(group: &str) -> Option<u32> {
+    let kbps = strip_prefix_ignore_ascii_case(group, "audio-ac3-")?;
+    if !kbps.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    kbps.parse().ok().filter(|kbps| (32..=640).contains(kbps))
 }
 
 /// `audio-atmos-2768` / `audio-atmos-768` / `audio-ec3-768` → kbps.

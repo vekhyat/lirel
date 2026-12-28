@@ -186,9 +186,9 @@ impl Lyra {
     }
 
     fn lyric_shift(&self) -> f64 {
-        let atmos = self.quality.as_ref().is_some_and(|q| q.is_atmos());
+        let dolby = self.quality.as_ref().is_some_and(|q| q.is_dolby());
         self.current_lyrics()
-            .filter(|_| atmos)
+            .filter(|_| dolby)
             .map_or(0.0, |ly| ly.atmos_offset_ms as f64)
     }
 

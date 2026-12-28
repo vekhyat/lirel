@@ -16,7 +16,7 @@ use lyra_fairplay::FairPlay;
 use lyra_stream::{
     fmp4::SoundCheck,
     meter::Meter,
-    stream::{AudioStream, Codec, Download, Track, Want},
+    stream::{AudioStream, Download, Track, Want},
 };
 use std::{
     sync::{
@@ -391,7 +391,7 @@ impl Prebuffer {
         let loudness = resolve_known_loudness(
             &self.loudness_cache,
             &id,
-            decoder.format().is_atmos(),
+            decoder.format().is_dolby(),
             opened.sound_check,
         );
         let live_update = LiveUpdate {
@@ -456,7 +456,7 @@ impl Prebuffer {
     /// song started, when the system default moved from headphones to speakers.
     fn suits_output(&self, next: &Track, desired: PlaybackPref, target: Option<&str>) -> bool {
         let request = self.request();
-        if !request.needs_output() || next.is_downloaded() || !next.song.atmos() {
+        if !request.needs_output() || next.is_downloaded() || !next.song.dolby() {
             return true;
         }
         let devices = lyra_audio::output_devices_cached(DEVICE_CACHE_TTL).ok();
@@ -589,7 +589,7 @@ impl Prebuffer {
         if self.cancels.is_stopped() || lock(&self.resolver.resolved).generation != generation {
             return None;
         }
-        let layout = if stream.codec() == Codec::Atmos || head.renditions.want == Want::Atmos {
+        let layout = if stream.codec().is_dolby() || head.renditions.want.is_dolby() {
             let checked = CheckedDevices(lyra_audio::output_devices_cached(DEVICE_CACHE_TTL).ok());
             checked.atmos_layout(target_device, desired.spatial)
         } else {

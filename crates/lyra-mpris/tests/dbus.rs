@@ -42,6 +42,7 @@ fn sample_track() -> Track {
             lossless: true,
             hi_res_lossless: true,
             atmos: false,
+            dolby_audio: false,
         },
         is_music_video: false,
         in_library: false,

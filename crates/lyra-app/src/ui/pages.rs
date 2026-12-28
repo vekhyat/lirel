@@ -1568,7 +1568,7 @@ fn hero(
         .flex_wrap()
         .child(text(h.meta).font(theme::SMALL_STRONG).color(t.text2))
         .child_opt(
-            (h.traits.lossless || h.traits.hi_res_lossless || h.traits.atmos)
+            crate::app::has_audio_traits(h.traits)
                 .then(|| kit::trait_badges("hero-badges", h.traits, t)),
         );
 
@@ -2759,11 +2759,13 @@ fn summarize_playlist_tracks(tracks: &[Track]) -> (u64, lyra_core::AudioTraits) 
     let mut lossless = !tracks.is_empty();
     let mut hi_res = lossless;
     let mut atmos = lossless;
+    let mut dolby_audio = lossless;
     for tr in tracks {
         total += tr.duration_ms;
         lossless &= tr.traits.lossless;
         hi_res &= tr.traits.hi_res_lossless;
         atmos &= tr.traits.atmos;
+        dolby_audio &= tr.traits.dolby_audio;
     }
     (
         total,
@@ -2771,6 +2773,7 @@ fn summarize_playlist_tracks(tracks: &[Track]) -> (u64, lyra_core::AudioTraits) 
             lossless,
             hi_res_lossless: hi_res,
             atmos,
+            dolby_audio,
         },
     )
 }

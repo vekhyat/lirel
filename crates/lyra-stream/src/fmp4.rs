@@ -1017,6 +1017,8 @@ fn parse_moov(body: &[u8], indexed: bool) -> Result<Init> {
         alac_format(&entry.config)?
     } else if &entry.codec == b"ec-3" {
         ec3_format(&entry.config, track.timescale, entry.channels)?
+    } else if &entry.codec == b"ac-3" {
+        ac3_format(&entry.config)?
     } else {
         aac_format(&entry.config, entry.channels)?
     };
@@ -1163,6 +1165,22 @@ pub fn ec3_bitrate_kbps(dec3: &[u8]) -> Option<u32> {
     }
     let data_rate = u32::from(u16::from_be_bytes([dec3[0], dec3[1]]) >> 3);
     (data_rate != 0).then_some(data_rate)
+}
+
+/// (rate, channels, 16) from an AC-3 `dac3` box (ETSI TS 102 366 F.4): fscod, bsid, bsmod,
+/// acmod, lfeon, bit_rate_code. Apple's sample entry says 2 channels for 5.1.
+fn ac3_format(dac3: &[u8]) -> Result<(u32, u8, u8)> {
+    let mut bits = Bits::new(dac3);
+    let fscod = bits.take(2)? as usize;
+    let _bsid = bits.take(5)?;
+    let _bsmod = bits.take(3)?;
+    let acmod = bits.take(3)? as usize;
+    let lfeon = bits.take(1)? as u8;
+    let rate = EC3_RATES
+        .get(fscod)
+        .copied()
+        .ok_or_else(|| bad("reserved AC-3 sample rate"))?;
+    Ok((rate, EC3_ACMOD_CHANNELS[acmod] + lfeon, 16))
 }
 
 /// (rate, channels, 16) from an E-AC-3 `dec3` box (ETSI TS 102 366 Annex F),
@@ -1446,13 +1464,16 @@ fn parse_stsd(body: &[u8]) -> Result<SampleEntry> {
 
 fn unsupported_codec(codec: [u8; 4]) -> Error {
     Error::Unavailable(format!(
-        "codec '{}' (only ALAC, AAC, and E-AC-3 are supported)",
+        "codec '{}' (only ALAC, AAC, AC-3, and E-AC-3 are supported)",
         fourcc(codec)
     ))
 }
 
 fn parse_audio_entry(typ: [u8; 4], body: &[u8]) -> Result<SampleEntry> {
-    if !matches!(&typ, b"enca" | b"drms" | b"alac" | b"mp4a" | b"ec-3") {
+    if !matches!(
+        &typ,
+        b"enca" | b"drms" | b"alac" | b"mp4a" | b"ac-3" | b"ec-3"
+    ) {
         return Err(unsupported_codec(typ));
     }
     let mut c = Cur::new(body);
@@ -1467,8 +1488,8 @@ fn parse_audio_entry(typ: [u8; 4], body: &[u8]) -> Result<SampleEntry> {
         2 => c.skip(36)?,
         v => return Err(bad(format!("unknown audio sample entry version {v}"))),
     }
-    let [sinf_box, alac_box, esds_box, dec3_box] =
-        find_children(c.rest(), [*b"sinf", *b"alac", *b"esds", *b"dec3"])?;
+    let [sinf_box, alac_box, esds_box, dac3_box, dec3_box] =
+        find_children(c.rest(), [*b"sinf", *b"alac", *b"esds", *b"dac3", *b"dec3"])?;
 
     let (mut codec, mut tenc) = (typ, None);
     if &typ == b"enca" {
@@ -1518,6 +1539,7 @@ fn parse_audio_entry(typ: [u8; 4], body: &[u8]) -> Result<SampleEntry> {
             cookie.to_vec()
         }
         b"mp4a" => parse_esds(require_box(esds_box, b"esds", "AAC sample entry")?)?,
+        b"ac-3" => require_box(dac3_box, b"dac3", "AC-3 sample entry")?.to_vec(),
         b"ec-3" => dec3_box.map(<[u8]>::to_vec).unwrap_or_default(),
         _ => return Err(unsupported_codec(codec)),
     };

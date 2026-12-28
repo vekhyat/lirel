@@ -1105,8 +1105,8 @@ impl NativePlayback {
         };
         let duration = Duration::from_millis(renditions.track.duration_ms());
         let query_devices = || lyra_audio::output_devices_cached(DEVICE_CACHE_TTL).ok();
-        let needs_devices =
-            lock(&self.settings).device.is_some() || renditions.track.codec() == Some(Codec::Atmos);
+        let needs_devices = lock(&self.settings).device.is_some()
+            || renditions.track.codec().is_some_and(Codec::is_dolby);
         let mut device_check = DeviceCheck::start(needs_devices, Some(&self.signal), query_devices);
         let mut devices: Option<CheckedDevices> = None;
         let replay_generation = replay.as_ref().map(|r| r.generation);
@@ -1143,7 +1143,7 @@ impl NativePlayback {
         let known_loudness = resolve_known_loudness(
             &self.loudness_cache,
             id,
-            decoder.format().is_atmos(),
+            decoder.format().is_dolby(),
             sound_check,
         );
         // Start only once every retired player is gone. New players retire only under the
@@ -1360,7 +1360,7 @@ impl NativePlayback {
             Err(e) => return Some(Err(e)),
         };
         let downloaded = track.is_downloaded();
-        let layout = if stream.codec() == Codec::Atmos || renditions.want == Want::Atmos {
+        let layout = if stream.codec().is_dolby() || renditions.want.is_dolby() {
             let checked = devices.get_or_insert_with(|| {
                 let check = device_check.take().unwrap_or_else(|| {
                     DeviceCheck::spawn(Some(&self.signal), || {
@@ -1966,7 +1966,7 @@ fn stream_quality(
         sample_rate: Some(stream.init().sample_rate),
         bit_depth: match codec {
             Codec::Alac => Some(u32::from(stream.init().bits)),
-            Codec::Aac | Codec::Atmos => None,
+            Codec::Aac | Codec::Atmos | Codec::DolbyAudio => None,
         },
         bitrate_kbps: track
             .format()
@@ -1978,6 +1978,8 @@ fn stream_quality(
             }),
         channels: Some(match codec {
             Codec::Atmos => layout.channels(),
+            // On a 7.1 output it still has its own 5.1 channels.
+            Codec::DolbyAudio => layout.channels().min(stream.init().channels),
             Codec::Alac | Codec::Aac => 2,
         }),
         spatial: codec == Codec::Atmos && layout.is_binaural(),
@@ -1998,6 +2000,9 @@ pub(crate) fn wants_for(pref: PlaybackPref) -> Vec<Want> {
     let mut wants = Vec::with_capacity(3);
     if pref.dolby_atmos {
         wants.push(Want::Atmos);
+        if !pref.skip_dolby_audio {
+            wants.push(Want::DolbyAudio);
+        }
     }
     wants.push(stereo);
     if stereo != Want::Aac {
@@ -2010,6 +2015,7 @@ pub(crate) fn wants_for(pref: PlaybackPref) -> Vec<Want> {
 pub(crate) fn track_want(track: &StreamTrack, pref: PlaybackPref) -> Want {
     match track.codec() {
         Some(Codec::Atmos) => Want::Atmos,
+        Some(Codec::DolbyAudio) => Want::DolbyAudio,
         Some(Codec::Alac) => Want::Alac {
             hi_res: matches!(pref.quality, QualityPref::HiResLossless),
         },
@@ -2176,7 +2182,8 @@ impl CheckedDevices {
 
     /// What `pref` asks for on the active sink.
     pub(crate) fn settle(&self, target: Option<&str>, pref: PlaybackPref) -> PlaybackPref {
-        pref.for_output(self.atmos_layout(target, pref.spatial) != ChannelLayout::Stereo)
+        let layout = self.atmos_layout(target, pref.spatial);
+        pref.for_output(layout != ChannelLayout::Stereo, layout.channels() > 2)
     }
 
     pub(crate) fn atmos_layout(&self, target: Option<&str>, spatial: SpatialMode) -> ChannelLayout {
@@ -2278,7 +2285,7 @@ impl NativePlayback {
         superseded: impl FnMut() -> bool,
     ) -> PlaybackPref {
         if !pref.needs_output() {
-            return pref.for_output(true);
+            return pref.for_output(true, true);
         }
         let devices = self.checked_devices(superseded);
         let target = lock(&self.settings).device.clone();
@@ -2368,7 +2375,7 @@ impl NativePlayback {
             return Some((renditions, replay));
         }
         let track = &renditions.track;
-        if track.is_downloaded() || !track.song.atmos() {
+        if track.is_downloaded() || !track.song.dolby() {
             renditions.desired = desired;
             return Some((renditions, replay));
         }
@@ -2958,7 +2965,12 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(
             *lock(&tried),
-            vec![Want::Atmos, Want::Alac { hi_res: true }, Want::Aac]
+            vec![
+                Want::Atmos,
+                Want::DolbyAudio,
+                Want::Alac { hi_res: true },
+                Want::Aac
+            ]
         );
     }
 
@@ -2976,7 +2988,10 @@ mod tests {
             }
         });
         assert!(result.is_ok());
-        assert_eq!(*lock(&tried), vec![Want::Atmos, Want::Aac]);
+        assert_eq!(
+            *lock(&tried),
+            vec![Want::Atmos, Want::DolbyAudio, Want::Aac]
+        );
     }
 
     #[test]
@@ -3224,15 +3239,15 @@ mod tests {
         assert_eq!(wants_for(HIRES_PREF), vec![HIRES, Want::Aac]);
         assert_eq!(
             wants_for(PlaybackPref::new(QualityPref::High, true)),
-            vec![Want::Atmos, Want::Aac]
+            vec![Want::Atmos, Want::DolbyAudio, Want::Aac]
         );
         assert_eq!(
             wants_for(PlaybackPref::new(QualityPref::Lossless, true)),
-            vec![Want::Atmos, LOSSLESS, Want::Aac]
+            vec![Want::Atmos, Want::DolbyAudio, LOSSLESS, Want::Aac]
         );
         assert_eq!(
             wants_for(PlaybackPref::new(QualityPref::HiResLossless, true)),
-            vec![Want::Atmos, HIRES, Want::Aac]
+            vec![Want::Atmos, Want::DolbyAudio, HIRES, Want::Aac]
         );
     }
 
@@ -3567,14 +3582,14 @@ mod tests {
             spatial_only: true,
             ..PlaybackPref::with_spatial(QualityPref::Lossless, true, SpatialMode::On)
         };
-        let desired = request.for_output(true);
+        let desired = request.for_output(true, false);
         let mut atmos = resolved_track();
         atmos.media.as_mut().unwrap().file_url = "https://cdn.test/atmos".into();
         lock(&pb.recent).insert(("1".into(), desired), &atmos, SystemTime::now());
 
         let mut stereo = resolved_track();
         let settle = |track: &StreamTrack| {
-            let open = Renditions::new(request.for_output(false), LOSSLESS, track.clone());
+            let open = Renditions::new(request.for_output(false, false), LOSSLESS, track.clone());
             pb.settle("1", open.for_request(request), None, || false)
                 .unwrap()
                 .0
@@ -3589,7 +3604,7 @@ mod tests {
             "https://cdn.test/atmos"
         );
         // A newer play or seek wins.
-        let open = Renditions::new(request.for_output(false), LOSSLESS, stereo);
+        let open = Renditions::new(request.for_output(false, false), LOSSLESS, stereo);
         assert!(
             pb.settle("1", open.for_request(request), None, || true)
                 .is_none()
@@ -4146,6 +4161,12 @@ mod tests {
         ] {
             let settled = checked.settle(target, request(spatial));
             assert_eq!(settled.dolby_atmos, atmos, "{target:?} {spatial:?}");
+            // Dolby Audio has no binaural rendering, so only surround outputs get it.
+            assert_eq!(
+                wants_for(settled).contains(&Want::DolbyAudio),
+                target == Some("sink.avr51"),
+                "{target:?} {spatial:?}"
+            );
         }
         assert!(
             !CheckedDevices(None)

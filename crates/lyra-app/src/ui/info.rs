@@ -86,12 +86,10 @@ pub fn info_sheet(s: &Lyra, sheet: &TrackInfoSheet, win_w: f32, win_h: f32, t: T
         ))
         .child(artist_el)
         .child_opt(album_el)
-        .child_opt(
-            (tr.traits.lossless || tr.traits.hi_res_lossless || tr.traits.atmos).then(|| {
-                el().pt(3.0)
-                    .child(kit::trait_badges("info-traits", tr.traits, t))
-            }),
-        );
+        .child_opt(crate::app::has_audio_traits(tr.traits).then(|| {
+            el().pt(3.0)
+                .child(kit::trait_badges("info-traits", tr.traits, t))
+        }));
 
     let header = row()
         .key("info-header")
@@ -257,6 +255,8 @@ fn stream_section(tr: &Track, active: Option<&StreamQuality>, t: Theme) -> El {
         };
         let codec = if q.is_atmos() {
             tr!("info.available_atmos").into()
+        } else if q.is_dolby_audio() {
+            tr!("info.available_dolby_audio").into()
         } else {
             q.codec.to_uppercase()
         };
@@ -338,6 +338,9 @@ fn available_formats_label(tr: &Track) -> String {
     }
     if tr.traits.atmos {
         parts.push(tr!("label.atmos"));
+    }
+    if tr.traits.dolby_audio {
+        parts.push(tr!("label.dolby_audio"));
     }
     parts.push("AAC 256 kbps");
     parts.join("  ·  ")

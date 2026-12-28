@@ -33,9 +33,9 @@ pub struct Format {
 }
 
 impl Format {
-    /// Dolby Atmos is a mix of its own, at its own level.
-    pub fn is_atmos(&self) -> bool {
-        self.codec == "atmos"
+    /// Dolby Atmos and Dolby Audio are mixes of their own, at their own level.
+    pub fn is_dolby(&self) -> bool {
+        matches!(self.codec, "atmos" | "dolby-audio")
     }
 }
 
@@ -116,7 +116,7 @@ pub struct Block<'a> {
     pub rate: u32,
     /// Number of interleaved channels per frame (2 for stereo, 6 for 5.1, 8 for 7.1).
     pub channels: u8,
-    /// Whether they come from the song's Dolby Atmos mix.
+    /// Whether they come from the song's Dolby Atmos or Dolby Audio mix.
     pub atmos: bool,
     pub(crate) loudness: Option<Loudness>,
     /// Interleaved full-scale signed 32-bit PCM.
@@ -320,15 +320,29 @@ impl Decoder {
     /// Decodes raw E-AC-3 / Dolby Atmos JOC access units from `source`. `dec3` is
     /// the MP4 'dec3' (`EC3SpecificBox`) payload (or empty for 48 kHz default).
     pub fn eac3(dec3: &[u8], layout: ChannelLayout, source: Box<dyn PacketSource>) -> Result<Self> {
-        let eac3 = Eac3Decoder::new(dec3, layout)?;
+        Ok(Self::dolby(
+            "atmos",
+            Eac3Decoder::new(dec3, layout)?,
+            source,
+        ))
+    }
+
+    /// Decodes raw AC-3 syncframes (Apple's "Dolby Audio") from `source`. `dac3` is the MP4
+    /// 'dac3' (`AC3SpecificBox`) payload.
+    pub fn ac3(dac3: &[u8], layout: ChannelLayout, source: Box<dyn PacketSource>) -> Result<Self> {
+        let ac3 = Eac3Decoder::new_ac3(dac3, layout)?;
+        Ok(Self::dolby("dolby-audio", ac3, source))
+    }
+
+    fn dolby(codec: &'static str, decoder: Eac3Decoder, source: Box<dyn PacketSource>) -> Self {
         let format = Format {
-            codec: "atmos",
-            rate: eac3.rate(),
-            channels: eac3.channels(),
+            codec,
+            rate: decoder.rate(),
+            channels: decoder.channels(),
         };
-        Ok(Self {
+        Self {
             packets: Packets::Source(source),
-            decoder: CodecBackend::Eac3(Box::new(eac3)),
+            decoder: CodecBackend::Eac3(Box::new(decoder)),
             format,
             samples: Vec::new(),
             discard: None,
@@ -339,7 +353,7 @@ impl Decoder {
             handoff: None,
             damage: FileDamage::default(),
             loudness: None,
-        })
+        }
     }
 
     fn new(packets: Packets, decoder: Box<dyn AudioDecoder>) -> Result<Self> {
@@ -574,7 +588,7 @@ impl Decoder {
             return Ok(Some(Block {
                 rate: self.format.rate,
                 channels: self.format.channels,
-                atmos: self.format.is_atmos(),
+                atmos: self.format.is_dolby(),
                 loudness: self.loudness,
                 samples: &self.samples[drop * channels..end * channels],
             }));

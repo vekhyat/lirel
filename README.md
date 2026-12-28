@@ -114,7 +114,8 @@ To set the right sample rate for your DAC, follow the lossless audio guide for
 - **Lossless and Hi-Res audio.** Stream ALAC at up to 24-bit/192 kHz. Click the
   audio format badge to check or change the stream quality.
 - **Dolby Atmos and spatial audio.** Turn on Dolby Atmos in Settings to play
-  5.1 and 7.1 surround on a multichannel receiver. For stereo headphones, turn on
+  5.1 and 7.1 surround on a multichannel receiver. It also plays the 5.1 mix of songs
+  that Apple Music has in Dolby Audio instead. For stereo headphones, turn on
   Headphone Spatial Audio (Beta), which renders 7.1.4 Atmos on two channels.
 - **Gapless, crossfade and AutoMix.** Live albums and DJ sets play with no silence
   between tracks. You can also set a crossfade, or try AutoMix (Beta), which matches
@@ -299,9 +300,9 @@ and pull requests help too.
 <summary><strong>Architecture and tech stack</strong></summary>
 
 Lyra is written in Rust (edition 2024). It draws the interface on the GPU with
-[Rune](https://github.com/anomalyco/rune), decodes ALAC, AAC and E-AC-3 Dolby Atmos
-with [Symphonia](https://github.com/pdeljanov/Symphonia) and OpenJOC, outputs audio
-through [PipeWire](https://pipewire.org) on Linux or WASAPI on Windows, and runs
+[Rune](https://github.com/anomalyco/rune), decodes ALAC, AAC, Dolby Audio (AC-3)
+and Dolby Atmos (E-AC-3) with [Symphonia](https://github.com/pdeljanov/Symphonia)
+and OpenJOC, outputs audio through [PipeWire](https://pipewire.org) on Linux or WASAPI on Windows, and runs
 Apple's Android FairPlay libraries in-process.
 
 Security findings and workspace hardening details are documented in
@@ -386,7 +387,7 @@ audio CLI.
   FairPlay library lockfile, fetch script and Apple sign-in attempt limiter are derived
   from Adam. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - [SADIE II Database](https://zenodo.org/records/10886409) (Apache-2.0, University of
-  York Audio Lab) and OpenJOC (Apache-2.0): used for E-AC-3 Dolby Atmos JOC decoding
+  York Audio Lab) and OpenJOC (Apache-2.0): used for Dolby Audio and Dolby Atmos decoding
   and 7.1.4 binaural HRTF rendering. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - The bundled fonts use the SIL Open Font License. See
   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

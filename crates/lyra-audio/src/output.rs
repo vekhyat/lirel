@@ -291,7 +291,7 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
                 );
                 controls.next_segment(next_format.rate, next_format.channels);
                 if measured.is_none() {
-                    controls.change_mix(next.loudness, next_format.is_atmos());
+                    controls.change_mix(next.loudness, next_format.is_dolby());
                 }
                 decoder = next;
                 carry = samples;
@@ -558,7 +558,7 @@ fn feed(
         || LoudnessMeter::new(rate, channels),
         |meter| meter.at_rate(rate),
     );
-    let mut atmos = decoder.format().is_atmos();
+    let mut atmos = decoder.format().is_dolby();
     let meter_publish_step = (u64::from(rate) * 4 / 10).max(1);
     let mut next_meter_publish = meter.measured_frames() + meter_publish_step;
     let eq_lookahead = match controls.equalizer() {
@@ -866,7 +866,7 @@ fn feed(
                 current_start_offset = Duration::ZERO;
                 current_duration = next_duration;
                 meter = LoudnessMeter::new(rate, channels);
-                atmos = next_fmt.is_atmos();
+                atmos = next_fmt.is_dolby();
                 next_meter_publish = meter_publish_step;
                 any = true;
                 continue;
@@ -1013,7 +1013,7 @@ fn feed(
                 lufs,
                 meter_b.peak(),
                 meter_b.measured_secs(),
-                next_fmt.is_atmos(),
+                next_fmt.is_dolby(),
             );
         }
         if !prepared.b_remainder.is_empty()
@@ -1035,7 +1035,7 @@ fn feed(
         current_start_offset = Duration::ZERO;
         current_duration = next_duration;
         meter = meter_b;
-        atmos = next_fmt.is_atmos();
+        atmos = next_fmt.is_dolby();
         next_meter_publish = meter.measured_frames() + meter_publish_step;
         any = true;
     }

@@ -8,7 +8,7 @@ use crate::{
     catalog::{self, Song},
     cbcs,
     fmp4::{self, Init},
-    hls::{self, AacVariant, AlacVariant, AtmosVariant, CbcsMedia},
+    hls::{self, AacVariant, AlacVariant, AtmosVariant, CbcsMedia, DolbyAudioVariant},
     library,
     media::Source,
     meter::{Meter, Window},
@@ -30,24 +30,40 @@ use std::{
 pub enum Want {
     /// Dolby Atmos (E-AC-3 JOC, typically 768 kbps / 48 kHz).
     Atmos,
+    /// Dolby Audio (AC-3 5.1, 448 kbps / 48 kHz), which some songs have in place of Atmos.
+    DolbyAudio,
     /// Lossless. `hi_res` false caps the variant at 48 kHz.
     Alac { hi_res: bool },
     /// Stereo AAC-LC, 256 kbps on Apple Music.
     Aac,
 }
 
+impl Want {
+    /// Whether this is a Dolby mix, not the stereo one.
+    pub fn is_dolby(self) -> bool {
+        matches!(self, Want::Atmos | Want::DolbyAudio)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Codec {
     Atmos,
+    DolbyAudio,
     Alac,
     Aac,
 }
 
 impl Codec {
-    /// "atmos" / "alac" / "aac".
+    /// Whether this is a Dolby mix, not the stereo one.
+    pub fn is_dolby(self) -> bool {
+        matches!(self, Codec::Atmos | Codec::DolbyAudio)
+    }
+
+    /// "atmos" / "dolby-audio" / "alac" / "aac".
     pub fn as_str(self) -> &'static str {
         match self {
             Codec::Atmos => "atmos",
+            Codec::DolbyAudio => "dolby-audio",
             Codec::Alac => "alac",
             Codec::Aac => "aac",
         }
@@ -57,6 +73,7 @@ impl Codec {
     pub fn fourcc(self) -> [u8; 4] {
         match self {
             Codec::Atmos => *b"ec-3",
+            Codec::DolbyAudio => *b"ac-3",
             Codec::Alac => *b"alac",
             Codec::Aac => *b"mp4a",
         }
@@ -67,6 +84,7 @@ impl Codec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Selected {
     Atmos(AtmosVariant),
+    DolbyAudio(DolbyAudioVariant),
     Alac(AlacVariant),
     Aac(AacVariant),
     File { url: String },
@@ -76,6 +94,7 @@ impl Selected {
     pub fn url(&self) -> &str {
         match self {
             Selected::Atmos(v) => &v.url,
+            Selected::DolbyAudio(v) => &v.url,
             Selected::Alac(v) => &v.url,
             Selected::Aac(v) => &v.url,
             Selected::File { url } => url,
@@ -85,6 +104,7 @@ impl Selected {
     pub fn codec(&self) -> Option<Codec> {
         match self {
             Selected::Atmos(_) => Some(Codec::Atmos),
+            Selected::DolbyAudio(_) => Some(Codec::DolbyAudio),
             Selected::Alac(_) => Some(Codec::Alac),
             Selected::Aac(_) => Some(Codec::Aac),
             Selected::File { .. } => None,
@@ -289,6 +309,7 @@ impl Track {
             .copied()
             .filter(|w| match w {
                 Want::Atmos => song.atmos(),
+                Want::DolbyAudio => song.dolby_audio(),
                 Want::Alac { .. } => song.lossless(),
                 Want::Aac => true,
             })
@@ -296,6 +317,7 @@ impl Track {
         if eligible.is_empty() {
             return Err(Error::Unavailable(match first_want {
                 Want::Atmos => "this song has no Dolby Atmos version".into(),
+                Want::DolbyAudio => "this song has no Dolby Audio version".into(),
                 Want::Alac { .. } => "this song has no lossless version".into(),
                 Want::Aac => "this song has no stereo AAC version".into(),
             }));
@@ -369,12 +391,13 @@ impl Track {
         let (_, effective_want, variant) = chosen.ok_or_else(|| {
             Error::Unavailable(match eligible[0] {
                 Want::Atmos => "no Dolby Atmos variant in the master playlist".into(),
+                Want::DolbyAudio => "no Dolby Audio variant in the master playlist".into(),
                 Want::Alac { .. } => "no ALAC variant in the master playlist".into(),
                 Want::Aac => "no stereo AAC variant in the master playlist".into(),
             })
         })?;
         let media = hls::fetch_media(agent, variant.url())?;
-        let aac = aac.filter(|_| matches!(variant.codec(), Some(Codec::Alac | Codec::Atmos)));
+        let aac = aac.filter(|_| variant.codec().is_some_and(|codec| codec != Codec::Aac));
         Ok((
             Track {
                 song,
@@ -518,6 +541,12 @@ impl Track {
         Some(match &self.variant {
             Selected::Atmos(v) => TrackFormat {
                 codec: Codec::Atmos,
+                sample_rate: Some(48_000),
+                bits: None,
+                bitrate_kbps: nonzero(v.bitrate_kbps),
+            },
+            Selected::DolbyAudio(v) => TrackFormat {
+                codec: Codec::DolbyAudio,
                 sample_rate: Some(48_000),
                 bits: None,
                 bitrate_kbps: nonzero(v.bitrate_kbps),
@@ -1131,13 +1160,13 @@ impl<D: SampleDecryptor> AudioStream<D> {
                 .ok_or_else(|| Error::Playlist("no init byte range to seek with".into()))?;
             warm_track_key(&decryptor, &media, &adam_id);
             // Unless an AAC seek lands within one access unit (<= 1024 / 8000 s) of the
-            // segment start, or the stream is Atmos (1536-frame MDCT preroll), the target
+            // segment start, or the stream is Dolby (1536-frame MDCT preroll), the target
             // segment cannot change after init arrives: overlap segment download with init
             // fetch to save one RTT.
             let can_overlap = match codec {
                 Codec::Alac => true,
                 Codec::Aac => start_secs - segment_start >= 1024.0 / 8000.0,
-                Codec::Atmos => false,
+                Codec::Atmos | Codec::DolbyAudio => false,
             };
             let overlapped = can_overlap
                 .then(|| {
@@ -1151,11 +1180,11 @@ impl<D: SampleDecryptor> AudioStream<D> {
                 Some(pair) => pair,
                 None => {
                     // The overlap for the first MDCT access unit of a segment lives
-                    // in the preceding segment (1024 frames for AAC, 1536 for E-AC-3).
+                    // in the preceding segment (1024 frames for AAC, 1536 for Dolby).
                     // Fetch it for seeks near the boundary.
                     let preroll_frames = match codec {
                         Codec::Aac => Some(1024.0),
-                        Codec::Atmos => Some(1536.0),
+                        Codec::Atmos | Codec::DolbyAudio => Some(1536.0),
                         Codec::Alac => None,
                     };
                     if let Some(frames) = preroll_frames
@@ -1182,7 +1211,7 @@ impl<D: SampleDecryptor> AudioStream<D> {
             )));
         }
         let skip = ((start_secs - segment_start).max(0.0) * f64::from(init.timescale)) as u64;
-        let uses_mdct = matches!(codec, Codec::Aac | Codec::Atmos);
+        let uses_mdct = codec != Codec::Alac;
         let priming = if uses_mdct && segment == 0 {
             init.priming
         } else {
@@ -1397,6 +1426,7 @@ fn warm_track_key<D: SampleDecryptor>(decryptor: &D, media: &CbcsMedia, adam_id:
 fn select_variant(master: &hls::Master, want: Want) -> Option<Selected> {
     match want {
         Want::Atmos => master.select_atmos().map(Selected::Atmos),
+        Want::DolbyAudio => master.select_dolby_audio().map(Selected::DolbyAudio),
         Want::Alac { hi_res } => master.select_alac(hi_res).map(Selected::Alac),
         Want::Aac => master.select_aac().map(Selected::Aac),
     }
@@ -1406,6 +1436,9 @@ fn is_better_variant(candidate: &Selected, current: Option<&Selected>) -> bool {
     match (candidate, current) {
         (_, None) => true,
         (Selected::Atmos(c), Some(Selected::Atmos(cur))) => c.bitrate_kbps > cur.bitrate_kbps,
+        (Selected::DolbyAudio(c), Some(Selected::DolbyAudio(cur))) => {
+            c.bitrate_kbps > cur.bitrate_kbps
+        }
         (Selected::Alac(c), Some(Selected::Alac(cur))) => (c.rate, c.bits) > (cur.rate, cur.bits),
         (Selected::Aac(c), Some(Selected::Aac(cur))) => c.bitrate_kbps > cur.bitrate_kbps,
         _ => false,

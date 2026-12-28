@@ -44,14 +44,15 @@ impl<D: lyra_stream::SampleDecryptor + Send> PacketSource for lyra_stream::strea
 }
 
 impl Decoder {
-    /// Decode a decrypted Apple Music stream (ALAC, AAC, or Dolby Atmos in stereo).
+    /// Decode a decrypted Apple Music stream (ALAC, AAC, or a Dolby mix in stereo).
     pub fn apple<D: lyra_stream::SampleDecryptor + Send + 'static>(
         stream: lyra_stream::stream::AudioStream<D>,
     ) -> Result<Self> {
         Self::apple_with_layout(stream, ChannelLayout::Stereo)
     }
 
-    /// Decode a decrypted Apple Music stream, rendering Dolby Atmos (`ec-3`) to `layout`.
+    /// Decode a decrypted Apple Music stream, rendering Dolby Atmos (`ec-3`) and
+    /// Dolby Audio (`ac-3`) to `layout`.
     pub fn apple_with_layout<D: lyra_stream::SampleDecryptor + Send + 'static>(
         stream: lyra_stream::stream::AudioStream<D>,
         layout: ChannelLayout,
@@ -59,6 +60,9 @@ impl Decoder {
         let config = stream.init().codec_config.clone();
         match stream.codec() {
             lyra_stream::stream::Codec::Atmos => Decoder::eac3(&config, layout, Box::new(stream)),
+            lyra_stream::stream::Codec::DolbyAudio => {
+                Decoder::ac3(&config, layout, Box::new(stream))
+            }
             lyra_stream::stream::Codec::Alac => Decoder::alac(&config, Box::new(stream)),
             lyra_stream::stream::Codec::Aac => Decoder::aac(&config, Box::new(stream)),
         }
