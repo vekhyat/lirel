@@ -510,8 +510,11 @@ pub struct Lyra {
     favorited_unsure: HashMap<String, (f64, HashSet<String>)>,
     /// The IDs of the playlists that `favorites` came from.
     favorites_from: HashSet<String>,
-    /// The opened Favorite Songs is to be loaded again.
-    favorites_stale: bool,
+    /// The IDs of library playlists that are older than the last refresh. The one that the new
+    /// list marks as Favorite Songs is loaded again.
+    favorites_stale: HashSet<String>,
+    /// Favorite Songs as it was before it was asked for again.
+    favorites_copy: Option<Playlist>,
     /// How many times each song's favourite mark was toggled. A failed request only
     /// reverts the mark when it is still the latest toggle.
     /// Resources added this session (`album:id`, `song:id`, …). Combined with
@@ -840,7 +843,8 @@ impl Lyra {
             favorited_here: HashMap::new(),
             favorited_unsure: HashMap::new(),
             favorites_from: HashSet::new(),
-            favorites_stale: false,
+            favorites_stale: HashSet::new(),
+            favorites_copy: None,
             old_sound: None,
             library_added: HashSet::new(),
             library_epoch: 0,

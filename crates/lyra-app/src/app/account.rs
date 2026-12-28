@@ -985,7 +985,8 @@ impl Lyra {
         self.favorited_here.clear();
         self.favorited_unsure.clear();
         self.favorites_from.clear();
-        self.favorites_stale = false;
+        self.favorites_stale.clear();
+        self.favorites_copy = None;
         self.library_added.clear();
         self.popular_track_ids.clear();
         self.popular_track_keys.clear();

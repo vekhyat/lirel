@@ -286,6 +286,7 @@ impl Lyra {
         let id = track.id.trim().to_owned();
         self.favorites.insert(id.clone());
         self.favorited_here.insert(id.clone(), self.clock);
+        self.favorited_unsure.remove(&id);
         self.recommender.note_favorite(track, true);
         self.persist_recommender();
         self.spawn_change(
@@ -620,7 +621,18 @@ impl Lyra {
             _ => {}
         }
         // Favourites taken back on another device are found by loading their playlist again.
-        self.favorites_stale = true;
+        let list = self.lib_playlists.ready();
+        if let Some(favorites) = list.and_then(|list| Playlist::find_favorite_songs(list)) {
+            let id = favorites.id.clone();
+            self.drop_favorites_copy(&id);
+        }
+        // The new list can mark another one of those that are open.
+        self.favorites_stale.clear();
+        if self.marked_favorites().is_none() {
+            let open = self.playlists.values().filter_map(Load::ready);
+            let open = open.filter(|p| p.is_library).map(|p| p.id.clone());
+            self.favorites_stale.extend(open);
+        }
         self.be.forget_catalog_cache();
         let play = self.pending_play.take();
         self.refresh_startup_catalog();
@@ -958,11 +970,38 @@ impl Lyra {
             page_slot!(playlists, playlists),
             |be, k| be.catalog.playlist(k),
             Self::on_playlist_ready,
-            Self::resume_pending_play,
+            |s| {
+                s.restore_favorites_copy();
+                s.resume_pending_play();
+            },
         );
+        self.restore_favorites_copy();
+    }
+
+    /// Makes Favorite Songs `id` load again. Should that fail, the copy from before comes back.
+    fn drop_favorites_copy(&mut self, id: &str) {
+        if self.playlists.get(id).is_some_and(|p| p.ready().is_some())
+            && let Some(Load::Ready(copy)) = self.playlists.remove(id)
+        {
+            self.favorites_copy = Some(copy);
+        }
+    }
+
+    fn restore_favorites_copy(&mut self) {
+        let Some(copy) = self.favorites_copy.take() else {
+            return;
+        };
+        match self.playlists.get(&copy.id) {
+            Some(Load::Ready(_)) => {}
+            Some(Load::Failed(_)) => {
+                self.playlists.insert(copy.id.clone(), Load::Ready(copy));
+            }
+            _ => self.favorites_copy = Some(copy),
+        }
     }
 
     fn on_playlist_ready(&mut self, id: &str, p: &mut Playlist) {
+        self.favorites_stale.remove(id);
         p.is_favorites |= self.marked_favorites() == Some(id);
         self.apply_saved_playlist_order(id, p);
         if self.lists_favorites(p) {
@@ -1045,6 +1084,9 @@ impl Lyra {
         if self.track_order.remove(&id).is_some() {
             self.save_soon();
         }
+        if std::mem::take(&mut self.favorites_stale).contains(&id) {
+            self.drop_favorites_copy(&id);
+        }
     }
 
     /// Apple owns the order of Favorite Songs. Discard any previous locally saved order
@@ -1092,15 +1134,11 @@ impl Lyra {
         let Some(fav) = found else {
             return;
         };
-        let stale = std::mem::take(&mut self.favorites_stale);
         if !fav.tracks.is_empty() {
             self.seed_favorites_from_playlist(&fav);
         }
         if let Some(Load::Ready(loaded)) = self.playlists.get(&fav.id).cloned() {
             self.seed_favorites_from_playlist(&loaded);
-            if stale && !self.offline_mode && self.can_spawn() {
-                self.reload_favorites(fav.id);
-            }
             return;
         }
         if self.playlists.get(&fav.id).is_some_and(load_kept) {
@@ -1109,34 +1147,6 @@ impl Lyra {
         if !self.offline_mode && (self.sync || self.handle.is_some()) {
             self.load_playlist(&fav.id);
         }
-    }
-
-    /// Loads the opened Favorite Songs `id` again. The copy stays until a new one has arrived.
-    fn reload_favorites(&mut self, id: String) {
-        let epoch = self.catalog_gen;
-        self.spawn(
-            "favorite songs",
-            move |be| {
-                let found = be.catalog.playlist(&id);
-                (id, found)
-            },
-            move |s, (id, found)| {
-                if epoch != s.catalog_gen {
-                    return false;
-                }
-                if let Err(err) = &found {
-                    s.note_session_error(err);
-                    return false;
-                }
-                s.finish_cached(
-                    epoch,
-                    id,
-                    found,
-                    page_slot!(playlists, playlists),
-                    Self::on_playlist_ready,
-                )
-            },
-        );
     }
 
     /// Seeds `self.favorites` from any already-loaded Favorite Songs playlist, or triggers
@@ -2560,7 +2570,67 @@ mod tests {
         app.refresh();
         app.maybe_load_favorite_songs_playlist();
         assert!(app.playlists["p.06aW3b8"].ready().is_some());
-        assert!(app.favorites.contains("real") && !app.favorites_stale);
+        assert!(app.favorites.contains("real") && app.favorites_copy.is_none());
+        // Until the answer is there it is loading, so Play waits for it.
+        app.defer_spawns = true;
+        app.refresh();
+        app.load_playlist("p.06aW3b8");
+        assert!(matches!(app.playlists["p.06aW3b8"], Load::Loading));
+        // Offline and online again: that request is void, and another one is made.
+        let void = app.deferred_spawns.pop().unwrap();
+        app.refresh_startup_catalog();
+        app.load_playlist("p.06aW3b8");
+        void(&mut app);
+        assert!(matches!(app.playlists["p.06aW3b8"], Load::Loading));
+        app.deferred_spawns.pop().unwrap()(&mut app);
+        assert!(app.playlists["p.06aW3b8"].ready().is_some());
+    }
+
+    #[test]
+    fn a_refresh_loads_the_playlist_that_the_new_list_marks() {
+        let mut app = opened_before_the_mark();
+        if let Load::Ready(list) = &mut app.lib_playlists {
+            let mine = app.playlists["p.mine"].ready().unwrap().clone();
+            list.insert(0, mine);
+        }
+        app.page = Page::Home;
+        app.refresh();
+        assert!(!app.playlists.contains_key("p.mine"));
+        assert!(app.playlists["pl-fav"].ready().is_some());
+        list_with_the_mark_arrives(&mut app);
+        let apples = app.playlists["pl-fav"].ready().unwrap();
+        assert!(apples.tracks.iter().all(|t| t.id != "real"), "loaded again");
+
+        // One that has come since the refresh is new enough.
+        let mut app = opened_before_the_mark();
+        app.page = Page::Home;
+        app.refresh();
+        let mut apples = app.be.catalog.playlist("pl-fav").unwrap();
+        apples.tracks = vec![song("new", 1000)];
+        deliver(&mut app, apples);
+        list_with_the_mark_arrives(&mut app);
+        let apples = app.playlists["pl-fav"].ready().unwrap();
+        assert_eq!(apples.tracks[0].id, "new");
+    }
+
+    #[test]
+    fn a_favourite_made_again_has_its_own_five_minutes() {
+        let mut app = opened_before_the_mark();
+        let mut mine = app.playlists["p.mine"].ready().unwrap().clone();
+        let without = mine.clone();
+        let chosen = song("just-chosen", 1000);
+        mine.tracks.push(chosen.clone());
+        app.defer_spawns = true;
+        app.favorite(&chosen);
+        deliver(&mut app, mine.clone());
+        deliver(&mut app, without);
+        assert!(!app.is_favorite(&chosen));
+        app.clock += FAVORITE_SYNC_SECS + 1.0;
+        app.favorite(&chosen);
+        deliver(&mut app, mine);
+        app.defer_spawns = false;
+        list_with_the_mark_arrives(&mut app);
+        assert!(app.is_favorite(&chosen));
     }
 
     #[test]
