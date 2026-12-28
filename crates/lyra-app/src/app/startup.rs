@@ -47,14 +47,6 @@ impl Snapshots {
         }
     }
 
-    #[cfg(test)]
-    pub fn in_dir(dir: &std::path::Path) -> Self {
-        Self {
-            directory: Some(dir.to_owned()),
-            ..Self::default()
-        }
-    }
-
     pub fn read<T: DeserializeOwned>(&self, name: &str) -> Load<T> {
         self.directory
             .as_ref()
@@ -137,10 +129,6 @@ pub(super) struct Ticket {
 }
 
 impl Ticket {
-    fn path(&self) -> PathBuf {
-        self.dir.join(format!("{}.json", self.name))
-    }
-
     fn write<T: Serialize>(&self, value: &T) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
         let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
@@ -151,50 +139,21 @@ impl Ticket {
         }
         let sequence = self.sequence.lock().unwrap_or_else(|e| e.into_inner());
         if sequence.get(self.name) == Some(&self.id) {
-            lyra_core::persist(file, &self.path())?;
+            let path = self.dir.join(format!("{}.json", self.name));
+            lyra_core::persist(file, &path)?;
         }
         Ok(())
     }
 }
 
-pub(super) fn remember<T: Serialize + DeserializeOwned>(
+pub(super) fn remember<T: Serialize>(
     ticket: Option<Ticket>,
     result: lyra_core::Result<T>,
 ) -> lyra_core::Result<T> {
-    remember_with(ticket, result, None)
-}
-
-/// Saves what was loaded. `keep` first takes over what only the saved copy says, so that both are
-/// replaced in one step.
-pub(super) fn remember_with<T: Serialize + DeserializeOwned>(
-    ticket: Option<Ticket>,
-    mut result: lyra_core::Result<T>,
-    keep: Option<fn(&mut T, T)>,
-) -> lyra_core::Result<T> {
-    if let (Some(ticket), Ok(value)) = (ticket, &mut result) {
-        if let Some(keep) = keep
-            && let Ok(saved) = fs::read(ticket.path())
-            && let Ok(saved) = serde_json::from_slice(&saved)
-        {
-            keep(value, saved);
-        }
+    if let (Some(ticket), Ok(value)) = (ticket, &result) {
         let _ = ticket.write(value);
     }
     result
-}
-
-/// Keeps Apple's mark on Favorite Songs when a new list comes without any. The playlist has to be
-/// in it: the saved list can be of the account before.
-pub(super) fn keep_favorites_mark(list: &mut [Playlist], saved: Vec<Playlist>) {
-    let marked = |p: &Playlist| p.is_library && p.is_favorites;
-    if list.iter().any(marked) {
-        return;
-    }
-    if let Some(saved) = saved.into_iter().find(marked)
-        && let Some(playlist) = list.iter_mut().find(|p| p.id == saved.id)
-    {
-        playlist.is_favorites = true;
-    }
 }
 
 pub(super) fn begin<T>(load: &mut Load<T>, force: bool) -> bool {
