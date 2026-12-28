@@ -227,6 +227,7 @@ impl Lyra {
     /// Plays a playlist, loading it first when its tracks are not here yet.
     pub fn play_playlist(&mut self, id: &str, start: Start) {
         self.queue_seq += 1;
+        self.retry_favorites(id);
         if let Some(p) = self.playlists.get(id).and_then(Load::ready) {
             let tracks = p.tracks.clone();
             self.play_tracks(tracks, start);

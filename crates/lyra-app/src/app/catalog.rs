@@ -964,6 +964,7 @@ impl Lyra {
     }
 
     pub fn load_playlist(&mut self, id: &str) {
+        self.retry_favorites(id);
         self.spawn_cached_load(
             "playlist",
             id,
@@ -985,6 +986,17 @@ impl Lyra {
             && let Some(Load::Ready(copy)) = self.playlists.remove(id)
         {
             self.favorites_copy = Some(copy);
+        }
+    }
+
+    /// A copy of Favorite Songs that came back after a failure is only there until the playlist
+    /// can be asked for again. Playlist `id` loads again if it is one.
+    pub(super) fn retry_favorites(&mut self, id: &str) {
+        if !self.offline_mode
+            && self.can_spawn()
+            && self.favorites_retry.take_if(|retry| retry == id).is_some()
+        {
+            self.drop_favorites_copy(id);
         }
     }
 
@@ -1142,11 +1154,7 @@ impl Lyra {
         if !fav.tracks.is_empty() {
             self.seed_favorites_from_playlist(&fav);
         }
-        let online = !self.offline_mode && self.can_spawn();
-        // The copy that came back after a failure is only there until it can be asked for again.
-        if online && self.favorites_retry.take_if(|id| *id == fav.id).is_some() {
-            self.drop_favorites_copy(&fav.id);
-        }
+        self.retry_favorites(&fav.id);
         if let Some(Load::Ready(loaded)) = self.playlists.get(&fav.id).cloned() {
             self.seed_favorites_from_playlist(&loaded);
             return;
@@ -1154,7 +1162,7 @@ impl Lyra {
         if self.playlists.get(&fav.id).is_some_and(load_kept) {
             return;
         }
-        if online {
+        if !self.offline_mode && self.can_spawn() {
             self.load_playlist(&fav.id);
         }
     }
@@ -2635,11 +2643,27 @@ mod tests {
         app.maybe_load_favorite_songs_playlist();
         assert!(matches!(app.playlists["p.06aW3b8"], Load::Loading));
         assert_eq!(app.deferred_spawns.len(), 1);
-        // Still nothing, so the copy is back and the next occasion is used too.
-        app.deferred_spawns.remove(0)(&mut app);
-        assert!(app.playlists["p.06aW3b8"].ready().is_some() && app.favorites.contains("real"));
-        app.maybe_load_favorite_songs_playlist();
-        assert_eq!(app.deferred_spawns.len(), 1);
+        // Still nothing, so the copy is back and each occasion is used: opening it, Play, and
+        // a menu action.
+        let fail = |app: &mut Lyra| {
+            assert!(matches!(app.playlists["p.06aW3b8"], Load::Loading));
+            assert_eq!(app.deferred_spawns.len(), 1, "asked for once");
+            app.deferred_spawns.remove(0)(app);
+            assert!(app.playlists["p.06aW3b8"].ready().is_some());
+            assert!(app.favorites.contains("real") && app.now.is_none());
+        };
+        fail(&mut app);
+        app.go(Page::Playlist("p.06aW3b8".into()));
+        fail(&mut app);
+        app.play_playlist("p.06aW3b8", crate::queue::Start::Track(0));
+        fail(&mut app);
+        let target = crate::ui::menu::MenuTarget::Playlist("p.06aW3b8".into());
+        app.once_loaded(&target, |s| s.play_next(vec![song("old", 1000)]));
+        fail(&mut app);
+        // Offline, the copy opens and plays.
+        app.offline_mode = true;
+        app.load_playlist("p.06aW3b8");
+        assert!(app.playlists["p.06aW3b8"].ready().is_some() && app.deferred_spawns.is_empty());
     }
 
     #[test]
