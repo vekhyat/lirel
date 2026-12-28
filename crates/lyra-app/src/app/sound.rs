@@ -471,7 +471,17 @@ impl Lyra {
         self.commit_equalizer();
     }
 
+    pub fn set_equalizer_auto_preamp(&mut self, auto: bool) {
+        if !auto {
+            // Start from the level that is playing.
+            self.equalizer.preamp = self.equalizer.preamp_db().max(-12.0);
+        }
+        self.equalizer.auto_preamp = auto;
+        self.commit_equalizer();
+    }
+
     pub fn set_equalizer_preamp_preview(&mut self, db: f32) {
+        self.equalizer.auto_preamp = false;
         self.equalizer.preamp = (db.clamp(-12.0, 12.0) * 2.0).round() / 2.0;
     }
 
@@ -483,6 +493,7 @@ impl Lyra {
     }
 
     pub fn reset_equalizer(&mut self) {
+        self.equalizer.auto_preamp = true;
         self.equalizer.preamp = 0.0;
         self.equalizer.apply_preset(EqualizerPreset::Flat);
         self.commit_equalizer();
@@ -667,7 +678,8 @@ mod tests {
         assert_eq!(s.equalizer.preset, EqualizerPreset::Custom);
         assert_eq!(s.equalizer.bands[0], 9.5);
         s.set_equalizer_preamp_preview(18.0);
-        assert_eq!(s.equalizer.preamp, 12.0);
+        assert!(!s.equalizer.auto_preamp);
+        assert_eq!(s.equalizer.preamp_db(), 12.0);
         s.commit_equalizer();
 
         // Round-trip Saved serialization.
@@ -683,7 +695,8 @@ mod tests {
 
         s.reset_equalizer();
         assert_eq!(s.equalizer.preset, EqualizerPreset::Flat);
-        assert_eq!(s.equalizer.preamp, 0.0);
+        assert!(s.equalizer.auto_preamp);
+        assert_eq!(s.equalizer.preamp_db(), 0.0);
         assert_eq!(s.equalizer.bands, [0.0; 10]);
 
         s.set_equalizer_enabled(false);

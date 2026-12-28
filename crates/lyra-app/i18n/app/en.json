@@ -874,6 +874,8 @@
   "sound.playback": "Playback",
   "sound.playback_note": "Choose where Lyra plays, how tracks transition, and shape the sound with Sound Check, Sing-Along, and the equalizer.",
   "sound.preamp": "Preamp",
+  "sound.preamp_auto": "Automatic preamp",
+  "sound.preamp_auto_note": "Turns the music down to make room for boosts, so loud songs keep their full dynamics. To set the level yourself, move the Pre slider.",
   "sound.preamp_short": "Pre",
   "sound.preset": "Preset",
   "sound.quality_open": "Audio Quality…",

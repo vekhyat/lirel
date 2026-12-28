@@ -1189,7 +1189,7 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
                 .radius(8.0)
                 .on_press(|s: &mut Lyra| s.reset_equalizer()),
         );
-    let track_h = (win_h - 280.0).clamp(100.0, 156.0);
+    let track_h = (win_h - 346.0).clamp(100.0, 156.0);
     let mid_y = track_h / 2.0;
     let fader_w = ((sheet_w - 44.0 - 28.0 - 44.0 - 12.0 - 24.0) / 11.0).clamp(24.0, 40.0);
     let zero_line_c = if t.dark {
@@ -1217,7 +1217,7 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
             "eq-preamp",
             tr!("sound.preamp_short"),
             EqTarget::Preamp,
-            eq.preamp,
+            eq.preamp_db(),
             eq.enabled,
             track_h,
             fader_w,
@@ -1274,6 +1274,30 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
         .items_start()
         .child(col().w(42.0).gap(6.0).child(scale_col).child(el().h(28.0)))
         .child(fader_stage);
+    let auto_preamp_row = row()
+        .key("eq-auto-preamp-row")
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(
+            flex_col()
+                .gap(2.0)
+                .child(kit::label(tr!("sound.preamp_auto"), theme::BODY, t.text))
+                .child(kit::label_wrap(
+                    tr!("sound.preamp_auto_note"),
+                    theme::SMALL,
+                    t.text3,
+                )),
+        )
+        .child(
+            switch(
+                "eq-auto-preamp",
+                tr!("sound.preamp_auto"),
+                eq.auto_preamp,
+                t,
+            )
+            .on_press(|s: &mut Lyra| s.set_equalizer_auto_preamp(!s.equalizer.auto_preamp)),
+        );
     let inner = col()
         .key("eq-sheet-inner")
         .w(sheet_w)
@@ -1292,7 +1316,8 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
                 .border(1.0, t.sep)
                 .opacity(if eq.enabled { 1.0 } else { 0.62 })
                 .child(sliders),
-        );
+        )
+        .child(auto_preamp_row);
     kit::modal_sheet(
         inner,
         "eq-overlay",
@@ -1371,7 +1396,7 @@ enum EqTarget {
 impl EqTarget {
     fn get(self, s: &Lyra) -> f32 {
         match self {
-            Self::Preamp => s.equalizer.preamp,
+            Self::Preamp => s.equalizer.preamp_db(),
             Self::Band(i) => s.equalizer.bands[i],
         }
     }
@@ -1461,13 +1486,14 @@ fn eq_fader(
                 )
                 .a11y_hidden(),
         );
-    let non_zero = clamped.abs() >= 0.05;
+    // The automatic preamp can be below the end of the slider.
+    let non_zero = db.abs() >= 0.05;
     let db_str: Cow<'static, str> = if !non_zero {
         Cow::Borrowed("0")
-    } else if clamped > 0.0 {
-        Cow::Owned(format!("+{clamped:.1}"))
+    } else if db > 0.0 {
+        Cow::Owned(format!("+{db:.1}"))
     } else {
-        Cow::Owned(format!("{clamped:.1}"))
+        Cow::Owned(format!("{db:.1}"))
     };
     col()
         .grow(1.0)
@@ -1622,19 +1648,37 @@ mod tests {
             mods: rune::Mods::default(),
         });
         rt.frame(0.05);
-        assert!((rt.state.equalizer.preamp - 0.5).abs() < 1e-4);
+        assert!((rt.state.equalizer.preamp_db() - 0.5).abs() < 1e-4);
         rt.key(rune::KeyEvent {
             key: rune::Key::End,
             mods: rune::Mods::default(),
         });
         rt.frame(0.05);
-        assert!((rt.state.equalizer.preamp - 12.0).abs() < 1e-4);
+        assert!((rt.state.equalizer.preamp_db() - 12.0).abs() < 1e-4);
         rt.key(rune::KeyEvent {
             key: rune::Key::Home,
             mods: rune::Mods::default(),
         });
         rt.frame(0.05);
-        assert!((rt.state.equalizer.preamp - (-12.0)).abs() < 1e-4);
+        assert!((rt.state.equalizer.preamp_db() - (-12.0)).abs() < 1e-4);
+
+        // The automatic preamp follows the curve. Off again keeps its level, and so does moving
+        // the slider, which takes over from it.
+        rt.update(|s, _| s.select_equalizer_preset(lyra_core::EqualizerPreset::Dance));
+        rt.frame(0.1);
+        rt.click("eq-auto-preamp");
+        rt.frame(0.1);
+        assert!(rt.state.equalizer.auto_preamp);
+        let automatic = rt.state.equalizer.preamp_db();
+        assert!(automatic < -7.0);
+        rt.click("eq-auto-preamp");
+        rt.frame(0.1);
+        assert!(!rt.state.equalizer.auto_preamp);
+        assert_eq!(rt.state.equalizer.preamp_db(), automatic);
+        rt.click("eq-auto-preamp");
+        rt.update(|s, _| s.set_equalizer_preamp_preview(-3.0));
+        assert!(!rt.state.equalizer.auto_preamp);
+        assert_eq!(rt.state.equalizer.preamp_db(), -3.0);
 
         // Close EQ and check Settings playback Beta badges & Sing-Along bypass note.
         rt.update(|s, _| s.close_equalizer());

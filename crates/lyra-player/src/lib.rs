@@ -2107,7 +2107,7 @@ fn volume_of(volume: u8) -> f32 {
 
 fn equalizer_of(eq: &EqualizerSettings) -> Option<Equalizer> {
     eq.enabled.then_some(Equalizer {
-        preamp_db: eq.preamp,
+        preamp_db: eq.preamp_db(),
         bands_db: eq.bands,
     })
 }
@@ -3383,6 +3383,7 @@ mod tests {
         assert_eq!([0, 50, 100, 200].map(volume_of), [0.0, 0.5, 1.0, 1.0]);
         let mut eq = EqualizerSettings {
             enabled: false,
+            auto_preamp: false,
             preamp: 3.0,
             bands: [2.0; 10],
             ..EqualizerSettings::default()
@@ -3394,6 +3395,9 @@ mod tests {
             bands_db: [2.0; 10],
         };
         assert_eq!(equalizer_of(&eq), Some(want_eq));
+        eq.auto_preamp = true;
+        // Ten boosts of 2 dB overlap, so they need more room than that.
+        assert!(equalizer_of(&eq).unwrap().preamp_db < -2.0);
     }
 
     #[test]

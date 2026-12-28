@@ -3690,7 +3690,7 @@ mod tests {
             assert_eq!(played.len(), source.len());
             let peak = played.iter().map(|s| s.unsigned_abs()).max().unwrap();
             let peak = f64::from(peak) / 2_147_483_648.0;
-            assert!(peak <= crate::loudness::CEILING_LINEAR + 1e-8, "{peak}");
+            assert!(peak <= 1.0, "{peak}");
             assert!(peak > 0.7, "{gain_db} dB: only {peak}");
         }
     }

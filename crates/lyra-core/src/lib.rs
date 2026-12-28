@@ -1421,6 +1421,13 @@ pub const EQ_BAND_LABELS: [&str; 10] = [
     "32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K",
 ];
 
+/// Centre frequencies of the equalizer bands, in Hz.
+pub const EQ_BANDS_HZ: [f64; 10] = [
+    31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+];
+/// Q of every equalizer band: one octave wide at the -3 dB points of the boost.
+pub const EQ_BAND_Q: f64 = std::f64::consts::SQRT_2;
+
 /// What an [`AudioOutputDevice`] plays through, for its icon.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum OutputKind {
@@ -1532,11 +1539,13 @@ impl EqualizerPreset {
 
 /// Persisted and live 10-band equalizer state.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
+#[serde(from = "SavedEqualizer")]
 pub struct EqualizerSettings {
     pub enabled: bool,
     pub preset: EqualizerPreset,
-    /// Preamp in dB (`[-12.0, +12.0]`).
+    /// Lower the level to make room for the boosts, in place of `preamp`.
+    pub auto_preamp: bool,
+    /// Preamp in dB (`[-12.0, +12.0]`) while `auto_preamp` is off.
     pub preamp: f32,
     /// 10 band gains in dB (`[-12.0, +12.0]`).
     pub bands: [f32; 10],
@@ -1547,19 +1556,97 @@ impl Default for EqualizerSettings {
         Self {
             enabled: false,
             preset: EqualizerPreset::Flat,
+            auto_preamp: true,
             preamp: 0.0,
             bands: [0.0; 10],
         }
     }
 }
 
+/// [`EqualizerSettings`] as saved.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SavedEqualizer {
+    enabled: bool,
+    preset: EqualizerPreset,
+    /// Missing before Lyra had an automatic preamp.
+    auto_preamp: Option<bool>,
+    preamp: f32,
+    bands: [f32; 10],
+}
+
+impl From<SavedEqualizer> for EqualizerSettings {
+    fn from(saved: SavedEqualizer) -> Self {
+        Self {
+            enabled: saved.enabled,
+            preset: saved.preset,
+            // A preamp that someone set by hand stays as it is.
+            auto_preamp: saved.auto_preamp.unwrap_or(saved.preamp == 0.0),
+            preamp: saved.preamp,
+            bands: saved.bands,
+        }
+    }
+}
+
 impl EqualizerSettings {
+    /// The preamp that applies, in dB.
+    pub fn preamp_db(&self) -> f32 {
+        if self.auto_preamp {
+            auto_preamp_db(&self.bands)
+        } else {
+            self.preamp
+        }
+    }
+
     pub fn apply_preset(&mut self, preset: EqualizerPreset) {
         self.preset = preset;
         if preset != EqualizerPreset::Custom {
             self.bands = preset.bands();
         }
     }
+}
+
+/// The preamp, in dB, that brings the highest point of the curve of `bands` down to 0 dB, so that
+/// boosts do not reach the equalizer's limiter.
+///
+/// Neighbouring boosts add up, so this is more than the highest slider.
+fn auto_preamp_db(bands: &[f32; 10]) -> f32 {
+    /// The filters differ a little with the sample rate, mostly in the treble.
+    const RATES: [f64; 4] = [44_100.0, 48_000.0, 96_000.0, 192_000.0];
+    /// 20 Hz to 20 kHz in steps of 1/12 octave.
+    const STEPS: i32 = 120;
+
+    if bands.iter().all(|&gain| gain == 0.0) {
+        return 0.0;
+    }
+    let peak = RATES
+        .into_iter()
+        .flat_map(|rate| {
+            (0..STEPS).map(move |step| {
+                eq_response_db(bands, rate, 20.0 * (f64::from(step) / 12.0).exp2())
+            })
+        })
+        .fold(0.0, f64::max);
+    // In steps of the 0.1 dB that the slider shows. A peak of 5.001 dB is 5 dB, not 5.1 dB: the
+    // limiter takes care of that little.
+    (0.0 - (peak * 10.0 - 0.05).ceil() / 10.0) as f32
+}
+
+/// Gain of the equalizer at `freq` Hz for a stream of `rate` Hz, in dB.
+fn eq_response_db(bands: &[f32; 10], rate: f64, freq: f64) -> f64 {
+    let warp = |freq: f64| (std::f64::consts::PI * freq / rate).tan();
+    let at = warp(freq);
+    let power: f64 = EQ_BANDS_HZ
+        .iter()
+        .zip(bands)
+        .map(|(&centre, &gain)| {
+            let w = at / warp(centre);
+            let amp = 10f64.powf(f64::from(gain) / 40.0);
+            let off = (1.0 - w * w).powi(2);
+            (off + (w * amp / EQ_BAND_Q).powi(2)) / (off + (w / (amp * EQ_BAND_Q)).powi(2))
+        })
+        .product();
+    10.0 * power.log10()
 }
 
 /// Lossless-capable playback. Implemented by `lyra_player::NativePlayback`.
@@ -1643,6 +1730,43 @@ pub trait Playback: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_preamp_makes_room_for_the_whole_curve() {
+        let mut eq = EqualizerSettings {
+            preamp: 3.0,
+            ..EqualizerSettings::default()
+        };
+        assert_eq!(eq.preamp_db(), 0.0);
+        // Neighbouring boosts add up to 8.7 dB with a highest slider of 7 dB.
+        eq.apply_preset(EqualizerPreset::Dance);
+        assert!(
+            (-8.9..=-8.6).contains(&eq.preamp_db()),
+            "{}",
+            eq.preamp_db()
+        );
+        // Cuts alone never raise the level.
+        eq.bands = [-12.0; 10];
+        assert_eq!(eq.preamp_db(), 0.0);
+        eq.auto_preamp = false;
+        assert_eq!(eq.preamp_db(), 3.0);
+    }
+
+    #[test]
+    fn saved_equalizers_without_automatic_preamp_keep_one_set_by_hand() {
+        let load = |json: &str| serde_json::from_str::<EqualizerSettings>(json).unwrap();
+        assert_eq!(load("{}"), EqualizerSettings::default());
+        assert!(load(r#"{"enabled":true,"preset":"Dance","preamp":0.0}"#).auto_preamp);
+        let by_hand = load(r#"{"enabled":true,"preamp":-4.5}"#);
+        assert!(!by_hand.auto_preamp);
+        assert_eq!(by_hand.preamp_db(), -4.5);
+        // 0 dB set by hand since then stays.
+        let zero = EqualizerSettings {
+            auto_preamp: false,
+            ..EqualizerSettings::default()
+        };
+        assert_eq!(load(&serde_json::to_string(&zero).unwrap()), zero);
+    }
 
     #[test]
     fn release_labels_follow_apple_dates() {

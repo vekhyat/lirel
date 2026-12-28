@@ -2,19 +2,17 @@
 //!
 //! Neighbouring boosts add up, so a preset lifts parts of the spectrum by more than its highest
 //! slider (Dance: +7 dB on the slider, +8.7 dB at 63 Hz), and most masters already peak at full
-//! scale. The limiter lowers all channels together by as much as the audio really needs. Quiet
-//! audio, or audio that Sound Check or a negative preamp has already turned down, passes with
-//! exactly the gains on the sliders.
+//! scale. The automatic preamp ([`lyra_core::EqualizerSettings::preamp_db`]) makes room for that,
+//! so the dynamics of the music stay as they are. The limiter is there for a preamp set by hand,
+//! and for the odd peak that the filters' phase shift raises. It lowers all channels together by
+//! as much as the audio really needs, and leaves everything else exactly as it is.
+//!
+//! The limiter starts at full scale. A lower ceiling would turn down every loud master as soon as
+//! any slider leaves 0 dB, by far more than a small change to the curve calls for.
 
 use crate::limiter::{LimiterGain, smoothing};
-use crate::loudness::CEILING_LINEAR;
+use lyra_core::{EQ_BAND_Q, EQ_BANDS_HZ};
 
-/// Centre frequencies of the ISO octave bands, in Hz.
-pub const EQ_BANDS_HZ: [f64; 10] = [
-    31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
-];
-/// One octave wide at the -3 dB points of the boost.
-const Q: f64 = std::f64::consts::SQRT_2;
 /// Gains are clamped to ±24 dB; non-finite values count as 0 dB.
 const MAX_DB: f32 = 24.0;
 /// Maximum interleaved channels processed by one equalizer instance (up to 7.1).
@@ -130,7 +128,7 @@ impl Band {
 
     #[inline(always)]
     fn tune(&mut self) {
-        let k = 1.0 / (Q * self.amp.now);
+        let k = 1.0 / (EQ_BAND_Q * self.amp.now);
         self.a1 = 1.0 / (1.0 + self.g * (self.g + k));
         self.a2 = self.g * self.a1;
         self.a3 = self.g * self.a2;
@@ -169,8 +167,8 @@ pub struct EqFilter {
     lookahead: usize,
     speed: f64,
     preamp: Glide,
-    /// Highest level the limiter lets through. Rises to full scale to let go for a bypass.
-    ceiling: Glide,
+    /// Whether the limiter lets go quickly, for a bypass.
+    relax: bool,
     bands: [Band; 10],
     /// Bands that are not at 0 dB, first `active_len` entries.
     active: [u8; 10],
@@ -205,7 +203,7 @@ impl EqFilter {
             lookahead,
             speed: smoothing(f64::from(rate), GLIDE_SECS),
             preamp: Glide::at(1.0),
-            ceiling: Glide::at(FULL_SCALE),
+            relax: true,
             bands: EQ_BANDS_HZ.map(|freq| Band::new(rate, freq)),
             active: [0; 10],
             active_len: 0,
@@ -226,7 +224,6 @@ impl EqFilter {
         let mut filter = Self::new(rate);
         filter.set(eq);
         filter.preamp.now = filter.preamp.target;
-        filter.ceiling.now = filter.ceiling.target;
         for band in &mut filter.bands {
             band.amp.now = band.amp.target;
             band.tune();
@@ -250,11 +247,7 @@ impl EqFilter {
                 self.active_len += 1;
             }
         }
-        self.ceiling.target = if self.is_target_flat() {
-            FULL_SCALE
-        } else {
-            CEILING_LINEAR * FULL_SCALE
-        };
+        self.relax = self.is_target_flat();
         self.gliding = true;
         self.limiter.forget_sustained();
         self.reopen();
@@ -271,7 +264,6 @@ impl EqFilter {
             self.open = !(self.is_target_flat()
                 && self.active_len == 0
                 && self.preamp.settled()
-                && self.ceiling.settled()
                 && self.limiter.is_unity());
         } else if self.held_frames() == 0 {
             self.open = !self.is_target_flat();
@@ -319,7 +311,6 @@ impl EqFilter {
     #[inline(always)]
     fn push_frames(&mut self, mut samples: impl Iterator<Item = i32>, channels: usize) {
         let mask = self.frames.len() - 1;
-        let relax = self.ceiling.target == FULL_SCALE;
         'frames: loop {
             let mut frame = [0.0; MAX_CHANNELS];
             for x in &mut frame[..channels] {
@@ -340,8 +331,8 @@ impl EqFilter {
             let peak = frame[..channels]
                 .iter()
                 .fold(0.0, |m: f64, x| m.max(x.abs()));
-            let allowed = if peak > self.ceiling.now {
-                self.ceiling.now / peak
+            let allowed = if peak > FULL_SCALE {
+                FULL_SCALE / peak
             } else {
                 1.0
             };
@@ -349,7 +340,7 @@ impl EqFilter {
             let tail = self.head + self.held_frames();
             self.frames[tail & mask] = frame;
             self.waiting += 1;
-            self.advance_limiter(allowed, relax, channels);
+            self.advance_limiter(allowed, self.relax, channels);
             self.until_sweep -= 1;
             if self.until_sweep == 0 {
                 self.sweep();
@@ -400,8 +391,7 @@ impl EqFilter {
     #[inline(never)]
     fn glide(&mut self) {
         self.preamp.step(self.speed);
-        self.ceiling.step(self.speed);
-        let mut settled = self.preamp.settled() && self.ceiling.settled();
+        let mut settled = self.preamp.settled();
         for &i in &self.active[..self.active_len] {
             let band = &mut self.bands[usize::from(i)];
             band.amp.step(self.speed);
@@ -468,7 +458,7 @@ impl EqFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lyra_core::EqualizerPreset;
+    use lyra_core::{EqualizerPreset, EqualizerSettings};
 
     fn preset(preset: EqualizerPreset) -> Equalizer {
         Equalizer {
@@ -554,6 +544,65 @@ mod tests {
                 assert!(bend < 0.005 * amplitude, "{rate} Hz {amplitude}: {bend}");
                 assert!(left.iter().all(|x| x.abs() <= 1.0));
             }
+        }
+    }
+
+    #[test]
+    fn a_small_change_to_the_curve_keeps_a_loud_song_loud() {
+        let rate = 48_000;
+        for gain in [-1.0, 0.5, 1.0] {
+            let mut eq = Equalizer::default();
+            eq.bands_db[8] = gain;
+            let mut filter = EqFilter::with_settings(rate, Some(&eq));
+            let mut samples = tone(rate, 100.0, 1.0, rate as usize, 2);
+            filter.process(&mut samples);
+            let half = samples.len() / 2;
+            let peak = samples[half..].iter().map(|s| s.unsigned_abs()).max();
+            let peak = f64::from(peak.unwrap()) / FULL_SCALE;
+            assert!(peak > 0.999, "{gain} dB at 8 kHz: {peak}");
+        }
+    }
+
+    #[test]
+    fn automatic_preamp_brings_the_top_of_the_curve_to_full_scale() {
+        const IMPULSE: i32 = 1 << 28;
+        let mut curves: Vec<[f32; 10]> = EqualizerPreset::ALL.map(EqualizerPreset::bands).to_vec();
+        curves.push([6.0; 10]);
+        curves.push([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -12.0, 12.0, -12.0]);
+        for bands_db in curves {
+            let settings = EqualizerSettings {
+                bands: bands_db,
+                ..EqualizerSettings::default()
+            };
+            let eq = Equalizer {
+                preamp_db: settings.preamp_db(),
+                bands_db,
+            };
+            let tops = [44_100, 48_000, 88_200, 96_000, 192_000].map(|rate: u32| {
+                // The spectrum of the filter's answer to an impulse is its curve.
+                let mut answer = vec![0; rate as usize / 5];
+                answer[0] = IMPULSE;
+                EqFilter::with_settings(rate, Some(&eq)).process_channels(&mut answer, 1);
+                let gain = |freq: f64| {
+                    let step = 2.0 * std::f64::consts::PI * freq / f64::from(rate);
+                    let (re, im) =
+                        answer
+                            .iter()
+                            .enumerate()
+                            .fold((0.0, 0.0), |(re, im), (i, &s)| {
+                                let (sin, cos) = (step * i as f64).sin_cos();
+                                (re + f64::from(s) * cos, im + f64::from(s) * sin)
+                            });
+                    f64::hypot(re, im) / f64::from(IMPULSE)
+                };
+                (0..60)
+                    .map(|step| gain(20.0 * (f64::from(step) / 6.0 + 1.0 / 24.0).exp2()))
+                    .fold(0.0, f64::max)
+            });
+            // One preamp has to do for every sample rate: none goes more than 0.03 dB over, and
+            // the one with the highest curve gets close.
+            let top = tops.into_iter().fold(0.0, f64::max);
+            assert!((0.95..1.0035).contains(&top), "{bands_db:?}: {tops:?}");
         }
     }
 

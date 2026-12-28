@@ -3,8 +3,6 @@ use lyra_audio::{EQ_BANDS_HZ, EqFilter, Equalizer, Output, volume_gain};
 use lyra_core::EqualizerPreset;
 
 const FULL_SCALE: f64 = 2_147_483_648.0;
-/// The limiter's ceiling, -1 dBFS, plus one unit of rounding.
-const CEILING: f64 = 0.891_250_939;
 
 fn sine(rate: u32, freq: f64, amplitude: f64, frames: usize) -> Vec<i32> {
     (0..frames)
@@ -101,7 +99,7 @@ fn boost_leaves_distant_frequencies_alone() {
 }
 
 #[test]
-fn preamp_scales_and_stays_under_the_ceiling() {
+fn preamp_scales_and_stays_within_full_scale() {
     let eq = Equalizer {
         preamp_db: -6.020_6,
         bands_db: [0.0; 10],
@@ -118,7 +116,7 @@ fn preamp_scales_and_stays_under_the_ceiling() {
     filter.set(Some(&boost));
     let mut samples = sine(44100, 1000.0, 1.0, 44100);
     filter.process(&mut samples);
-    assert!(peak(&samples) <= CEILING, "{}", peak(&samples));
+    assert!(peak(&samples) <= 1.0, "{}", peak(&samples));
     assert!(distortion_db(&samples, 44100, &[1000.0]) < -100.0);
 }
 
@@ -229,13 +227,11 @@ fn every_preset_is_clean(rate: u32) {
                     preamp_db: 0.0,
                     bands_db: preset.bands(),
                 };
-                // Flat is a bypass: full scale stays full scale.
-                let ceiling = if eq.is_flat() { 1.0 } else { CEILING };
                 let play = |samples: &[i32]| {
                     let mut samples = samples.to_vec();
                     EqFilter::with_settings(rate, Some(&eq)).process(&mut samples);
                     let peak = peak(&samples);
-                    assert!(peak <= ceiling, "{preset:?} {rate} Hz: {peak}");
+                    assert!(peak <= 1.0, "{preset:?} {rate} Hz: {peak}");
                     samples
                 };
                 for (freq, sine) in sines {
@@ -258,7 +254,7 @@ fn every_preset_is_clean(rate: u32) {
 
 #[test]
 fn audio_with_headroom_gets_the_exact_curve() {
-    // The same music 24 dB down, where no preset can reach the ceiling, scales exactly. That
+    // The same music 24 dB down, where no preset can reach full scale, scales exactly. That
     // covers Sound Check and a negative preamp too: both lower the level before the limiter.
     for preset in EqualizerPreset::ALL {
         let play = |amplitude: f64, preamp_db: f32| {
