@@ -17,7 +17,7 @@ pub struct Pin {
     pub id: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Collection {
     pub pin: Pin,
     pub title: String,
