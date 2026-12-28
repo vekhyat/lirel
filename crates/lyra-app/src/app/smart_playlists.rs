@@ -731,10 +731,10 @@ impl Lyra {
         let title = name.clone();
         let count = tracks.len();
         self.export_busy = true;
-        self.spawn_change(
+        self.spawn_playlist_create(
             "export smart playlist",
             tr!("smart.export_failed"),
-            move |be| playlist_save::create(be, &name, desc.as_deref(), &tracks),
+            move |be, epoch| playlist_save::create(be, epoch, &name, desc.as_deref(), &tracks),
             move |s, (created, missing)| {
                 s.export_busy = false;
                 s.playlists

@@ -207,7 +207,38 @@ impl crate::account::AccountServices for Linking<'_> {
     }
 }
 
+/// A worker's originating library session. The session-change mutex prevents a new
+/// account's credentials from being installed between checking the epoch and making
+/// a request. Already dispatched requests can finish against the old credentials.
+#[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
+pub(super) struct AccountEpoch {
+    epoch: u64,
+    guard: Arc<AtomicU64>,
+}
+
+impl AccountEpoch {
+    pub(super) fn current(&self) -> bool {
+        self.guard.load(Ordering::Acquire) == self.epoch
+    }
+
+    pub(super) fn request<T>(
+        &self,
+        work: impl FnOnce() -> lyra_core::Result<T>,
+    ) -> lyra_core::Result<T> {
+        crate::account::change_session(|| self.current(), work)
+            .unwrap_or(Err(lyra_core::Error::Unauthorized))
+    }
+}
+
 impl SettingsState {
+    pub(super) fn epoch(&self) -> AccountEpoch {
+        AccountEpoch {
+            epoch: self.account_epoch,
+            guard: Arc::clone(&self.account_epoch_guard),
+        }
+    }
+
     /// What to tell the user once Apple no longer accepts the saved session.
     pub fn expired_notice(&self) -> Option<&str> {
         self.lossless
@@ -243,6 +274,18 @@ impl Lyra {
         self.settings
             .account_epoch_guard
             .store(self.settings.account_epoch, Ordering::Release);
+        self.unfinished_playlists.clear();
+        self.export_busy = false;
+        // The duplicate finder owns a snapshot of this account and may be
+        // waiting for a save callback that will now be deliberately ignored.
+        self.duplicates = None;
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|toast| toast.action == Some(super::ToastAction::AddRest))
+        {
+            self.toast = None;
+        }
     }
 
     fn clear_library_session(&mut self, notice: Option<&str>) {
@@ -830,6 +873,7 @@ impl Lyra {
 
     pub(super) fn restore_account(&mut self) {
         let epoch = self.settings.account_epoch;
+        let guard = Arc::clone(&self.settings.account_epoch_guard);
         let offline = self.offline_mode;
         self.spawn(
             "restore account",
@@ -847,8 +891,15 @@ impl Lyra {
                         ..Default::default()
                     },
                 };
-                let _ = be.apply_credentials(&creds);
-                if creds.signed_in() && !offline {
+                let applied = crate::account::change_session(
+                    || guard.load(Ordering::Acquire) == epoch,
+                    || be.apply_credentials(&creds),
+                );
+                if applied.is_some()
+                    && guard.load(Ordering::Acquire) == epoch
+                    && creds.signed_in()
+                    && !offline
+                {
                     // The player needs a web token that is still good for its first song.
                     be.renew_web_token();
                 }
