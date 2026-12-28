@@ -9,7 +9,7 @@ use lyra_core::{
 };
 use rune::{Align, Color, Cursor, Drag, El, Phase, ScrollSpec, Side, Tx, col, el, row};
 
-use crate::app::{Load, Lyra};
+use crate::app::{BIT_PERFECT_OUTPUT, Load, Lyra};
 use crate::icons;
 use crate::theme::{self, Theme};
 use crate::ui::kit::{self, ChildOpt, flex_col, ic, icon_btn, secondary_btn, toggle_btn};
@@ -163,7 +163,15 @@ pub fn output_popover(s: &Lyra, t: Theme) -> El {
                 .child(kit::label_wrap(err, theme::SMALL, t.red))
         }))
         .child(kit::padded_divider(8.0, 4.0, t.sep_subtle, t))
-        .child(
+        .child_opt(BIT_PERFECT_OUTPUT.then(|| {
+            el().w_full().px(10.0).py(4.0).child(bit_perfect_row(
+                "out-bit-perfect",
+                tr!("sound.bit_perfect_short"),
+                s,
+                t,
+            ))
+        }))
+        .child(kit::bypassed(
             row()
                 .key("out-open-eq")
                 .w_full()
@@ -185,7 +193,8 @@ pub fn output_popover(s: &Lyra, t: Theme) -> El {
                 )
                 .child(kit::label(tr!("sound.equalizer_open"), theme::BODY, t.text).grow(1.0))
                 .child(kit::label(eq_val, theme::SMALL, eq_color)),
-        );
+            s.bit_perfect_enabled(),
+        ));
     kit::anchored_popover(
         body,
         "output-popover",
@@ -988,6 +997,23 @@ fn sing_along_section(s: &Lyra, t: Theme) -> El {
     section
 }
 
+fn bit_perfect_row(key: &str, note: &str, s: &Lyra, t: Theme) -> El {
+    row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(
+            flex_col()
+                .gap(2.0)
+                .child(kit::label(tr!("sound.bit_perfect"), theme::BODY, t.text))
+                .child(kit::label_wrap(note, theme::SMALL, t.text3)),
+        )
+        .child(
+            switch(key, tr!("sound.bit_perfect"), s.bit_perfect, t)
+                .on_press(Lyra::toggle_bit_perfect),
+        )
+}
+
 pub fn playback_card(s: &Lyra, t: Theme) -> El {
     let mut out_col =
         col()
@@ -1015,29 +1041,6 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
         }
         out_col = out_col.child(list);
     }
-    #[cfg(windows)]
-    {
-        out_col = out_col.child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .center_y()
-                .child(
-                    flex_col()
-                        .gap(2.0)
-                        .child(kit::label(tr!("sound.bit_perfect"), theme::BODY, t.text))
-                        .child(kit::label_wrap(
-                            tr!("sound.bit_perfect_note"),
-                            theme::SMALL,
-                            t.text3,
-                        )),
-                )
-                .child(
-                    switch("bit-perfect", tr!("sound.bit_perfect"), s.bit_perfect, t)
-                        .on_press(Lyra::toggle_bit_perfect),
-                ),
-        );
-    }
     let eq_sub: Cow<'_, str> = if s.equalizer.enabled {
         Cow::Owned(tr!(
             "sound.eq_on",
@@ -1053,14 +1056,27 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
             t,
         ))
         .child(out_col)
+        .child(kit::divider_subtle(t));
+    let card = if BIT_PERFECT_OUTPUT {
+        card.child(bit_perfect_row(
+            "bit-perfect",
+            tr!("sound.bit_perfect_note"),
+            s,
+            t,
+        ))
         .child(kit::divider_subtle(t))
-        .child(transitions_section(s, t))
+    } else {
+        card
+    };
+    let exact = s.bit_perfect_enabled();
+    let card = card
+        .child(kit::bypassed(transitions_section(s, t), exact))
         .child(kit::divider_subtle(t))
-        .child(loudness_section(s, t))
+        .child(kit::bypassed(loudness_section(s, t), exact))
         .child(kit::divider_subtle(t))
-        .child(sing_along_section(s, t))
+        .child(kit::bypassed(sing_along_section(s, t), exact))
         .child(kit::divider_subtle(t))
-        .child(
+        .child(kit::bypassed(
             row()
                 .w_full()
                 .center_y()
@@ -1100,7 +1116,8 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
                     )
                     .on_press(toggle_eq),
                 ),
-        );
+            exact,
+        ));
     if s.be.mock {
         card
     } else {
@@ -1495,6 +1512,62 @@ mod tests {
 
     use crate::app::{Lyra, Page, Saved};
     use crate::backend::Backend;
+
+    #[test]
+    fn bit_perfect_switches_in_the_output_list_and_locks_what_it_leaves_out() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.play_album("album-0", crate::queue::Start::Play);
+        app.go(Page::Settings);
+        app.toggle_output_picker();
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 2400.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.5);
+
+        rt.click("out-bit-perfect");
+        rt.frame(0.3);
+        assert!(rt.state.bit_perfect_enabled());
+        assert!(rt.state.is_playing());
+        assert!(rt.state.output_picker_open);
+        // The equalizer does nothing now.
+        rt.click("out-open-eq");
+        rt.frame(0.2);
+        assert!(!rt.state.eq_open);
+        rt.update(|s, _| s.close_output_picker());
+        rt.frame(0.5);
+
+        let locked = [
+            "settings-loudness-switch",
+            "settings-sing-along-switch",
+            "settings-eq-switch",
+            "dolby-atmos-switch",
+        ];
+        let on = |s: &Lyra| {
+            [
+                s.loudness_norm.enabled,
+                s.sing_along.enabled,
+                s.equalizer.enabled,
+                s.dolby_atmos,
+            ]
+        };
+        let before = on(&rt.state);
+        for key in locked {
+            rt.click(key);
+            rt.frame(0.2);
+        }
+        assert_eq!(on(&rt.state), before);
+
+        // Off again, they work.
+        rt.click("bit-perfect");
+        rt.frame(0.3);
+        assert!(!rt.state.bit_perfect_enabled());
+        for key in locked {
+            rt.click(key);
+            rt.frame(0.2);
+        }
+        assert_eq!(on(&rt.state), before.map(|on| !on));
+    }
 
     #[test]
     fn playback_card_toggles_sound_check_and_sing_along_controls() {

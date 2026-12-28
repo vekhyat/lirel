@@ -31,7 +31,7 @@ pub fn is_shown(s: &Lyra) -> bool {
 
 /// Opens the options. While Sing-Along is lowering the vocals, it shows a lit microphone.
 pub fn button(key: &str, s: &Lyra, ink: Color, lit: Color, t: Theme) -> El {
-    let singing = s.sing_along.enabled && !s.status.sing_along_bypassed;
+    let singing = s.sing_along.enabled && !s.status.sing_along_bypassed && !s.bit_perfect_enabled();
     let (icon, color) = if singing {
         (&icons::MIC, lit)
     } else {
@@ -132,12 +132,13 @@ fn scripts(s: &Lyra, t: Theme) -> Option<El> {
 }
 
 fn sing_along(s: &Lyra, t: Theme) -> El {
+    let exact = s.bit_perfect_enabled();
     let on = s.sing_along.enabled;
-    let bypassed = on && s.status.sing_along_bypassed;
+    let bypassed = on && s.status.sing_along_bypassed && !exact;
     col()
         .w_full()
         .gap(8.0)
-        .child(
+        .child(kit::bypassed(
             row()
                 .w_full()
                 .h(28.0)
@@ -154,12 +155,17 @@ fn sing_along(s: &Lyra, t: Theme) -> El {
                     switch("sing-along-toggle", tr!("sound.sing_along"), on, t)
                         .on_press(Lyra::toggle_sing_along),
                 ),
-        )
+            exact,
+        ))
+        .child_opt(exact.then(|| {
+            kit::label_wrap(tr!("sound.bit_perfect_bypassed"), theme::SMALL, t.text2)
+                .key("sing-along-bit-perfect")
+        }))
         .child_opt(bypassed.then(|| {
             kit::label_wrap(tr!("lyrics.sing_along_unavailable"), theme::SMALL, t.text2)
                 .key("sing-along-unavailable")
         }))
-        .child_opt((on && !bypassed).then(|| vocals_slider(s, t)))
+        .child_opt((on && !bypassed && !exact).then(|| vocals_slider(s, t)))
 }
 
 fn vocals_slider(s: &Lyra, t: Theme) -> El {

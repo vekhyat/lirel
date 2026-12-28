@@ -24,9 +24,12 @@ const PREFS_DEBOUNCE_SECS: f64 = 0.6;
 
 static PREFS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static PREFS_WRITE_GEN: AtomicU64 = AtomicU64::new(0);
+/// The newest generation in the file.
+static PREFS_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 fn should_write_prefs(epoch: u64) -> bool {
     epoch >= PREFS_WRITE_GEN.load(Ordering::Acquire)
+        && epoch > PREFS_WRITTEN.load(Ordering::Acquire)
 }
 
 /// Any serde value in Rune's prefs file, whose own JSON type serde doesn't know: it crosses as
@@ -58,8 +61,9 @@ fn write_prefs(epoch: u64, saved: &Saved) {
         log::warn!("prefs: couldn't secure config directory: {e}");
     }
     let mut prefs = rune::prefs::Prefs::open(PREFS_ID);
-    if let Err(e) = prefs.set("lyra", &Json(saved)) {
-        log::warn!("prefs: {e}");
+    match prefs.set("lyra", &Json(saved)) {
+        Ok(()) => PREFS_WRITTEN.store(epoch, Ordering::Release),
+        Err(e) => log::warn!("prefs: {e}"),
     }
 }
 
@@ -209,6 +213,11 @@ pub struct Saved {
     pub loudness_norm: LoudnessSettings,
     /// Real-time stereo vocal reduction ("Sing-Along") settings.
     pub sing_along: SingAlongSettings,
+    /// The Lyra that wrote these, or an older one while the request for a donation after the
+    /// update still waits. None before the first launch.
+    pub last_version: Option<String>,
+    /// When the request for a donation was last shown, in Unix seconds.
+    pub support_asked: u64,
     /// Launch directly in MiniPlayer mode.
     pub miniplayer: bool,
     /// MiniPlayer layout: square artwork (340×340) or compact strip (340×84).
@@ -265,6 +274,8 @@ impl Default for Saved {
             library_sort: LibrarySort::default(),
             output_device: None,
             bit_perfect: false,
+            last_version: None,
+            support_asked: 0,
             equalizer: EqualizerSettings::default(),
             transition_mode: TransitionMode::Gapless,
             loudness_norm: LoudnessSettings::default(),
@@ -342,6 +353,8 @@ impl Lyra {
             library_sort: self.library_sort,
             output_device: self.output_device.clone(),
             bit_perfect: self.bit_perfect,
+            last_version: self.version_to_save(),
+            support_asked: self.support_asked_at(),
             equalizer: self.equalizer.clone(),
             transition_mode: self.transition_mode,
             loudness_norm: self.loudness_norm,
@@ -392,8 +405,8 @@ impl Lyra {
         self.persist_if_changed(false);
     }
 
-    /// Flushes any pending prefs synchronously on exit so recent edits are not dropped,
-    /// and waits for any in-flight background write to finish before `_exit()`.
+    /// Flushes any pending prefs synchronously on exit so recent edits are not dropped, also those
+    /// whose background write has not started. One in flight finishes before `_exit()`.
     pub(crate) fn flush_prefs(&mut self) {
         if self.sync {
             return;
@@ -401,7 +414,7 @@ impl Lyra {
         if self.prefs_save_at.take().is_some() {
             self.persist_if_changed(true);
         }
-        let _guard = PREFS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        write_prefs(PREFS_WRITE_GEN.load(Ordering::Acquire), &self.saved);
     }
 }
 
@@ -476,6 +489,12 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         library_sort: field!(library_sort),
         output_device: field!(output_device),
         bit_perfect: field!(bit_perfect),
+        // Lyra 0.7.6 and older did not write it.
+        last_version: match value.get("last_version") {
+            Some(_) => field!(last_version),
+            None => Some(String::new()),
+        },
+        support_asked: field!(support_asked),
         equalizer: field!(equalizer),
         transition_mode: field!(transition_mode).normalized(),
         loudness_norm: field!(loudness_norm).normalized(),
@@ -784,6 +803,9 @@ mod tests {
         let newer = PREFS_WRITE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         assert!(!should_write_prefs(older));
         assert!(should_write_prefs(newer));
+        // Quitting writes it unless its background write has already done so.
+        PREFS_WRITTEN.store(newer, Ordering::Release);
+        assert!(!should_write_prefs(newer));
     }
 
     #[test]

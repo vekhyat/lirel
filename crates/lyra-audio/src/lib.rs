@@ -207,9 +207,10 @@ impl BitPerfectSession {
         Ok(session.device.insert(find()?).clone())
     }
 
-    /// The device it plays on, once a player opened one.
+    /// The device it plays on: from when a player opened one until it is lost or refused.
     pub fn current(&self) -> Option<String> {
-        lock(&self.0).device.clone()
+        let session = lock(&self.0);
+        session.device.clone().filter(|_| session.ended.is_none())
     }
 
     /// Whether that device was unplugged. A paused player has let go of it and cannot tell.

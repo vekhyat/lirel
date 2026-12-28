@@ -46,6 +46,7 @@ mod smart_playlists;
 mod sound;
 mod startup;
 mod station;
+mod support;
 mod updates;
 
 pub use account::{AccountUi, DrmUi, SettingsState};
@@ -404,10 +405,15 @@ pub struct Lyra {
     pub quality_popover_open: bool,
     /// Sing-Along and text options of the lyrics view.
     pub lyrics_options_open: bool,
+    /// The UPI code for donations, over Settings or in the request below.
+    pub upi_open: bool,
+    support: support::Request,
     pub font_menu: Option<crate::ui::font_menu::FontMenu>,
     /// The play (`play_seq`) that was opened before the sound quality changed, while it is paused.
     old_sound: Option<u64>,
     pub output_devices: Load<Vec<AudioOutputDevice>>,
+    /// The newest request for that list.
+    outputs_seq: u64,
     pub output_device: Option<String>,
     pub output_error: Option<String>,
     /// Counts the outputs chosen, so that a slow one doesn't replace a later choice.
@@ -792,8 +798,11 @@ impl Lyra {
             output_picker_open: false,
             quality_popover_open: false,
             lyrics_options_open: false,
+            upi_open: false,
+            support: support::Request::new(&saved, support::now()),
             font_menu: None,
             output_devices: Load::Idle,
+            outputs_seq: 0,
             output_device: saved.output_device.clone(),
             output_error: None,
             output_choice: Default::default(),
@@ -934,8 +943,7 @@ impl Lyra {
     }
 
     pub fn bit_perfect_enabled(&self) -> bool {
-        // Tests cover what the app does with it on every system.
-        cfg!(any(windows, test)) && self.bit_perfect
+        BIT_PERFECT_OUTPUT && self.bit_perfect
     }
 
     // ── Appearance & custom themes ───────────────────────────────────────────
@@ -1449,6 +1457,8 @@ impl Lyra {
             || self.add_playlist.is_some()
             || self.info_sheet.is_some()
             || self.eq_open
+            || self.upi_open
+            || self.asks_for_support()
     }
 
     /// The song and message on screen, to pass to [`Self::animate_since`].
@@ -1580,6 +1590,7 @@ impl Lyra {
         self.playlist_sort_open = false;
         self.quality_popover_open = false;
         self.lyrics_options_open = false;
+        self.upi_open = false;
         self.font_menu = None;
         if *entering != Page::Search {
             self.search_focused = false;
@@ -2035,6 +2046,9 @@ impl Lyra {
         }
     }
 }
+
+/// Whether this system has bit-perfect output. Tests cover what the app does with it everywhere.
+pub const BIT_PERFECT_OUTPUT: bool = cfg!(any(windows, test));
 
 const HISTORY_CAP: usize = 64;
 

@@ -2829,11 +2829,16 @@ impl Playback for NativePlayback {
     }
 
     fn output_devices(&self) -> Result<Vec<AudioOutputDevice>> {
+        let exact = match &*lock(&self.state) {
+            PlaybackState::Active(c) => c.is_bit_perfect(),
+            PlaybackState::Opening(o) | PlaybackState::Ended(o) => o.renditions.request.bit_perfect,
+            PlaybackState::Idle | PlaybackState::Resolving { .. } => false,
+        };
         let chosen = {
             let settings = lock(&self.settings);
             // Bit-perfect sound stays where it is when the system default changes, or the chosen
             // device is plugged in again.
-            let on = settings.session.current();
+            let on = settings.session.current().filter(|_| exact);
             on.or_else(|| settings.device.clone())
         };
         let devices = lyra_audio::output_devices().map_err(audio_err)?;
@@ -2846,11 +2851,16 @@ impl Playback for NativePlayback {
         let mut state = lock(&self.state);
         {
             let mut settings = lock(&self.settings);
-            if settings.device == device && !elsewhere {
+            let over = settings.session.has_ended();
+            if settings.device == device && !elsewhere && !over {
                 return Ok(());
             }
             settings.device = device;
-            settings.session = Default::default();
+            // One that was refused stays over, also while its player is still closing. Play opens
+            // the song on the new device.
+            if !over {
+                settings.session = Default::default();
+            }
         }
         if let PlaybackState::Opening(o) = &*state
             && o.renditions.request.needs_output()
@@ -2874,6 +2884,13 @@ impl Playback for NativePlayback {
         };
         if done || c.player.is_stopped() {
             return Ok(());
+        }
+        if c.is_bit_perfect() && lock(&self.settings).session.has_ended() {
+            if !c.player.is_paused() {
+                return Ok(());
+            }
+            // Its output was unplugged, which paused it. It waits for Play on the new one.
+            lock(&self.settings).session = Default::default();
         }
         let at = c.position();
         c.stop();
@@ -3693,8 +3710,8 @@ mod tests {
         assert!(matches!(pb.seek(100), Err(Error::Engine(message)) if message == reason));
         assert_eq!(pb.seek_gen.load(Ordering::Acquire), seek);
         assert_eq!(pb.status().unwrap().state, PlayerState::Error);
+        assert!(lock(&pb.settings).session.has_ended());
 
-        // Choosing an output began a new session. This one is over like after an unplugged DAC.
         let refused = |pb: &NativePlayback| {
             wait_until("the output to be refused", || {
                 pb.status().unwrap().state == PlayerState::Error

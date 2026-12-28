@@ -265,6 +265,18 @@ pub fn divider_subtle(t: Theme) -> El {
     el().w_full().h(t.hair).fill(t.sep_subtle)
 }
 
+/// How strongly a control shows that has no effect now.
+pub const BYPASSED: f32 = 0.4;
+
+/// `el` as it is while bit-perfect audio leaves out what it sets: dimmed, and out of reach.
+pub fn bypassed(el: El, bypassed: bool) -> El {
+    if bypassed {
+        el.opacity(BYPASSED).inert()
+    } else {
+        el
+    }
+}
+
 pub fn padded_divider(px: f32, py: f32, color: Color, t: Theme) -> El {
     el().w_full()
         .px(px)
@@ -300,7 +312,7 @@ pub fn toggle_btn(key: &str, i: &'static Icon, size: f32, on: bool, title: &str,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pill_btn(
+pub fn pill_btn(
     key: &str,
     i: Option<&'static Icon>,
     title: &str,

@@ -454,6 +454,10 @@ impl Lyra {
                 // Only the current play may prefetch, using the queue as it is now.
                 self.prefetch();
                 self.quality = Some(q);
+                // Bit-perfect audio can play elsewhere than other sound with the same choice.
+                if self.output_picker_open || self.page == super::Page::Settings {
+                    self.refresh_output_devices();
+                }
                 let d = self.status.duration.as_millis() as f64;
                 let pos = self.progress.position_ms(self.clock);
                 let moved = (pos - start_ms as f64).abs() > 1.0;
@@ -2846,6 +2850,8 @@ mod tests {
         seek_calls: std::sync::Mutex<Vec<u64>>,
         /// How often Play went on with a song.
         resumed: std::sync::atomic::AtomicUsize,
+        /// How many songs had started each time the outputs were listed.
+        listed: std::sync::Mutex<Vec<usize>>,
         /// How many of the songs the user started.
         chosen: std::sync::atomic::AtomicUsize,
         stop_calls: std::sync::atomic::AtomicUsize,
@@ -2894,6 +2900,11 @@ mod tests {
         }
         fn set_output_device(&self, device_id: &str) -> lyra_core::Result<()> {
             self.inner.set_output_device(device_id)
+        }
+        fn output_devices(&self) -> lyra_core::Result<Vec<lyra_core::AudioOutputDevice>> {
+            let songs = self.play_calls.lock().unwrap().len();
+            self.listed.lock().unwrap().push(songs);
+            self.inner.output_devices()
         }
         fn resume_chosen(&self) -> lyra_core::Result<()> {
             self.resumed
@@ -3469,6 +3480,19 @@ mod tests {
             // Nothing is left that could stop the song that Play has just opened.
             assert_eq!(spy.stop_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         }
+    }
+
+    #[test]
+    fn the_open_output_list_is_read_again_once_bit_perfect_is_switched() {
+        let (mut app, spy) = ending_song(true);
+        app.toggle_output_picker();
+        assert_eq!(*spy.listed.lock().unwrap(), [1]);
+        app.toggle_bit_perfect();
+        // Only the song that opened again tells where it plays.
+        assert_eq!(*spy.listed.lock().unwrap(), [1, 2]);
+        app.close_output_picker();
+        app.toggle_bit_perfect();
+        assert_eq!(*spy.listed.lock().unwrap(), [1, 2]);
     }
 
     #[test]

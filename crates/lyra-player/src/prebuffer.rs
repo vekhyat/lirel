@@ -200,7 +200,8 @@ impl Prebuffer {
         };
         // Warm Apple's AutoMix analysis as soon as we know both track IDs (minutes before the
         // transition), so seeking or late promotion finds both analyses already in memory.
-        if lock(&self.settings).transition_mode == TransitionMode::AutoMix {
+        // Bit-perfect songs are not mixed.
+        if !desired.bit_perfect && lock(&self.settings).transition_mode == TransitionMode::AutoMix {
             let same_album = lock(&self.resolver.resolved)
                 .next_meta
                 .as_ref()

@@ -20,8 +20,12 @@ pub fn on_key_capture(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.text_focused() || e.mods.ctrl || e.mods.cmd || e.mods.alt || e.mods.shift {
         return false;
     }
-    // In the font menu, Space picks the font. In a dialog it presses the focused button.
-    if s.font_menu.is_some_and(|menu| menu.is_shown(s)) || s.has_open_modal() {
+    // In the font menu, Space picks the font. In a dialog or the output list it presses the
+    // focused button.
+    if s.font_menu.is_some_and(|menu| menu.is_shown(s))
+        || s.has_open_modal()
+        || s.output_picker_open
+    {
         return false;
     }
     if matches!(&e.key, Key::Text(t) if t == " ") {
@@ -105,7 +109,13 @@ pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     match &e.key {
-        Key::Text(t) if t == " " && !s.has_open_modal() => s.toggle_play(),
+        Key::Text(t) if t == " " && !s.has_open_modal() => {
+            if !tx.key_repeat() {
+                s.toggle_play();
+            }
+        }
+        // What is behind a dialog stays as it is.
+        Key::Left | Key::Right | Key::Up | Key::Down if s.has_open_modal() => return false,
         Key::Text(t) if t == "/" && !s.mini.active && !s.has_open_modal() => {
             s.go(Page::Search);
             tx.focus("search-input", true);
@@ -271,6 +281,43 @@ mod tests {
 
         assert!(!on_button(&mut app, PointerButton::Back));
         assert!(!on_button(&mut app, PointerButton::Forward));
+    }
+
+    #[test]
+    fn space_presses_what_has_focus_in_the_output_list_and_the_upi_code() {
+        let mut rt = runtime_with_track();
+        // As the app does: its capture handler comes before the focused element.
+        let space = |rt: &mut Runtime<Lyra>| {
+            if !on_key_capture(&mut rt.state, &text_key(" "), &mut Tx::default()) {
+                rt.key(text_key(" "));
+            }
+            rt.frame(0.1);
+        };
+        rt.state.status.state = PlayerState::Paused;
+        rt.update(|s, tx| {
+            s.toggle_output_picker();
+            tx.focus("out-bit-perfect", true);
+        });
+        rt.frame(0.3);
+        space(&mut rt);
+        assert!(rt.state.bit_perfect);
+        assert_eq!(rt.state.status.state, PlayerState::Paused);
+
+        rt.update(|s, _| {
+            s.close_output_picker();
+            s.go(Page::Settings);
+            s.upi_open = true;
+        });
+        rt.frame(0.3);
+        rt.update(|_, tx| tx.focus("upi-copy", true));
+        rt.frame(0.1);
+        space(&mut rt);
+        assert!(rt.state.toast.is_some());
+        assert_eq!(rt.state.status.state, PlayerState::Paused);
+        // Now Playing stays behind it.
+        rt.key(text_key("f"));
+        rt.frame(0.1);
+        assert!(!rt.state.fullscreen);
     }
 
     #[test]

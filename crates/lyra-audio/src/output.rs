@@ -2255,6 +2255,7 @@ mod tests {
 
         first.session.end("DAC disconnected".into());
         assert!(next.session.has_ended());
+        assert_eq!(next.session.current(), None);
         first.session.end("something after it".into());
         let refused = device(&next, "speakers").unwrap_err();
         assert_eq!(refused, "output: DAC disconnected");
