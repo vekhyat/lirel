@@ -7,6 +7,20 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.7] - 2026-12-28
+
+### Added
+- On Windows, the output list in the player bar has a switch for Bit-perfect audio.
+- Settings has a card to support Lyra with a donation, through Buy Me a Coffee or, in India, any UPI app. Lyra also asks after an update, at most once a month.
+
+### Changed
+- While Bit-perfect audio is on, the controls it leaves out are dimmed: Lyra's volume, playback transitions, Sound Check, Sing-Along, the equalizer and Dolby Atmos.
+
+### Fixed
+- In full-screen Now Playing, clicking the selected Playing Next button closes the list, like the Lyrics button does.
+- After a device refuses a song in bit-perfect mode, choosing another output waits for you to press Play.
+- Settings changed just before you quit Lyra are no longer lost.
+
 ## [0.7.6] - 2026-12-28
 
 ### Added
