@@ -995,6 +995,8 @@ impl Lyra {
         match self.playlists.get(&copy.id) {
             Some(Load::Ready(_)) => {}
             Some(Load::Failed(_)) => {
+                // While another Play waits, what waits for this playlist hasn't been told yet.
+                self.fail_after_load(&copy.id);
                 self.favorites_retry = Some(copy.id.clone());
                 self.playlists.insert(copy.id.clone(), Load::Ready(copy));
             }
@@ -2638,6 +2640,40 @@ mod tests {
         assert!(app.playlists["p.06aW3b8"].ready().is_some() && app.favorites.contains("real"));
         app.maybe_load_favorite_songs_playlist();
         assert_eq!(app.deferred_spawns.len(), 1);
+    }
+
+    #[test]
+    fn play_next_does_not_queue_the_old_favorite_songs_while_an_album_loads() {
+        use crate::ui::menu::MenuTarget;
+
+        let mut app = player();
+        let playlist = Playlist {
+            id: "p.06aW3b8".into(),
+            title: "Lieblingstitel".into(),
+            is_library: true,
+            is_favorites: true,
+            tracks: vec![song("real", 1000)],
+            ..Playlist::default()
+        };
+        app.lib_playlists = Load::Ready(vec![playlist.clone()]);
+        deliver(&mut app, playlist);
+        app.page = Page::Home;
+        app.defer_spawns = true;
+        app.refresh();
+        app.deferred_spawns.clear();
+        app.maybe_load_favorite_songs_playlist();
+        app.play_album("a", crate::queue::Start::Track(0));
+        assert_eq!(app.deferred_spawns.len(), 2, "the playlist and the album");
+        let ran = |s: &mut Lyra| s.play_next(vec![song("old", 1000)]);
+        app.once_loaded(&MenuTarget::Playlist("p.06aW3b8".into()), ran);
+        app.once_loaded(&MenuTarget::Album("a".into()), |_| {});
+        assert_eq!(app.after_load.len(), 2);
+        app.toast = None;
+        // The playlist fails first.
+        app.deferred_spawns.remove(0)(&mut app);
+        assert!(app.playlists["p.06aW3b8"].ready().is_some());
+        assert_eq!(app.after_load.len(), 1, "the album's is still waiting");
+        assert!(app.pending_play.is_some() && app.toast.is_some() && app.now.is_none());
     }
 
     #[test]

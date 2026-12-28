@@ -273,6 +273,18 @@ impl Lyra {
         self.run_after_load();
     }
 
+    /// Turns away what waits for playlist `id`, which couldn't be loaded. The rest keeps waiting.
+    pub(super) fn fail_after_load(&mut self, id: &str) {
+        let before = self.after_load.len();
+        self.after_load
+            .retain(|(target, _)| !matches!(target, MenuTarget::Playlist(of) if of == id));
+        if self.after_load.len() < before
+            && let Some(err) = load_state(self.playlists.get(id)).1
+        {
+            self.show_error_toast(err);
+        }
+    }
+
     fn run_after_load(&mut self) {
         for (target, then) in std::mem::take(&mut self.after_load) {
             let (loading, failed) = match &target {
