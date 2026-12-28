@@ -374,7 +374,27 @@ impl Lyra {
         }
         self.sync_tray();
         self.sync_keep_awake();
+        self.sync_lyrics_display_awake(tx);
         self.sync_discord();
+    }
+
+    pub fn sync_lyrics_display_awake(&mut self, tx: &mut Tx) {
+        let want = !self.sync
+            && tx.window_visible()
+            && self.fullscreen
+            && !self.mini.active
+            && self.fs_panel == Panel::Lyrics
+            && self.now.is_some()
+            && !crate::ui::first_run::shows(self);
+        if self.lyrics_display_awake != want {
+            self.lyrics_display_awake = want;
+            tx.set_keep_awake(want);
+        }
+        // Rune applies the native hold. Limit the session-bus fallback to the
+        // focused window because the desktop lease has no window lifetime.
+        #[cfg(target_os = "linux")]
+        self.lyrics_display_fallback
+            .set(want && self.window_focused);
     }
 
     pub fn toggle_discord(&mut self) {
@@ -452,6 +472,7 @@ pub struct FrameLaunch {
     pub kde: bool,
     /// What Lyra asks Rune for (`Titlebar::own_frame`), from Settings and the desktop.
     pub own_frame: bool,
+    default_own_frame: bool,
     /// `RUNE_LINUX_FRAME`, which decides the frame whatever Lyra asks.
     pub forced: Option<bool>,
 }
@@ -459,11 +480,21 @@ pub struct FrameLaunch {
 impl FrameLaunch {
     /// This session's choice for `pref`.
     pub fn detect(pref: WindowFrame) -> Self {
-        let kde = is_kde(std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref());
+        Self::for_desktop(
+            pref,
+            std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+            std::env::var("RUNE_LINUX_FRAME").ok().as_deref(),
+        )
+    }
+
+    fn for_desktop(pref: WindowFrame, desktop: Option<&str>, forced: Option<&str>) -> Self {
+        // COSMIC can draw a separate titlebar. Prefer buttons in Lyra's top bar there.
+        let default_own_frame = cfg!(target_os = "linux") && desktop_is(desktop, "cosmic");
         Self {
-            kde,
-            own_frame: wants_own_frame(pref),
-            forced: forced_frame(std::env::var("RUNE_LINUX_FRAME").ok().as_deref()),
+            kde: desktop_is(desktop, "kde"),
+            own_frame: wants_own_frame(pref, default_own_frame),
+            default_own_frame,
+            forced: forced_frame(forced),
         }
     }
 
@@ -478,12 +509,13 @@ impl FrameLaunch {
 impl Lyra {
     /// Whether Settings asks for Lyra's own window frame on this desktop.
     pub fn wants_own_frame(&self) -> bool {
-        wants_own_frame(self.window_frame)
+        wants_own_frame(self.window_frame, self.frame_launch.default_own_frame)
     }
 
     /// Flips the window frame setting, for the next launch.
     pub fn toggle_own_frame(&mut self) {
-        self.window_frame = frame_pref(!self.wants_own_frame());
+        self.window_frame =
+            frame_pref(!self.wants_own_frame(), self.frame_launch.default_own_frame);
         self.save_soon();
     }
 
@@ -504,23 +536,17 @@ fn forced_frame(value: Option<&str>) -> Option<bool> {
     }
 }
 
-fn is_kde(desktop: Option<&str>) -> bool {
+fn desktop_is(desktop: Option<&str>, name: &str) -> bool {
     desktop.is_some_and(|d| {
         d.split(':')
-            .any(|entry| entry.trim().eq_ignore_ascii_case("kde"))
+            .any(|entry| entry.trim().eq_ignore_ascii_case(name))
     })
 }
 
-/// Whether Lyra draws its own frame by default. On KDE Plasma it would save a second titlebar
-/// above Lyra's top bar, but Rune's frame has no shadow there and no resize area outside the
-/// window (#16), so it stays opt-in until it does. GNOME draws no titlebar, and Rune draws a
-/// frame there whatever Lyra asks.
-const OWN_FRAME_DEFAULT: bool = false;
-
 /// What Lyra asks Rune for with `pref`.
-pub fn wants_own_frame(pref: WindowFrame) -> bool {
+fn wants_own_frame(pref: WindowFrame, default: bool) -> bool {
     match pref {
-        WindowFrame::Auto => OWN_FRAME_DEFAULT,
+        WindowFrame::Auto => default,
         WindowFrame::Lyra => true,
         WindowFrame::Desktop => false,
     }
@@ -528,9 +554,9 @@ pub fn wants_own_frame(pref: WindowFrame) -> bool {
 
 /// The setting that keeps `own`: `Auto` when it is the default, so it follows the default if
 /// that changes.
-pub fn frame_pref(own: bool) -> WindowFrame {
+fn frame_pref(own: bool, default: bool) -> WindowFrame {
     match own {
-        _ if own == OWN_FRAME_DEFAULT => WindowFrame::Auto,
+        _ if own == default => WindowFrame::Auto,
         true => WindowFrame::Lyra,
         false => WindowFrame::Desktop,
     }
@@ -550,24 +576,39 @@ mod frame_tests {
     use super::*;
 
     #[test]
-    fn own_frame_is_opt_in() {
-        assert!(!wants_own_frame(WindowFrame::Auto));
-        assert!(wants_own_frame(WindowFrame::Lyra));
-        assert!(!wants_own_frame(WindowFrame::Desktop));
+    fn own_frame_is_opt_in_on_kde() {
+        let launch = |pref| FrameLaunch::for_desktop(pref, Some("KDE"), None);
+        assert!(!launch(WindowFrame::Auto).own_frame);
+        assert!(launch(WindowFrame::Lyra).own_frame);
+        assert!(!launch(WindowFrame::Desktop).own_frame);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cosmic_defaults_to_integrated_window_controls() {
+        for desktop in ["COSMIC", "pop:cosmic"] {
+            let launch = |pref| FrameLaunch::for_desktop(pref, Some(desktop), None);
+            assert!(launch(WindowFrame::Auto).own_frame, "{desktop}");
+            assert!(!launch(WindowFrame::Auto).breeze());
+            assert!(!launch(WindowFrame::Desktop).own_frame);
+        }
     }
 
     #[test]
-    fn kde_is_read_from_the_desktop_list() {
-        assert!(is_kde(Some("KDE")));
-        assert!(!is_kde(Some("ubuntu:GNOME")));
-        assert!(!is_kde(Some("Hyprland")));
-        assert!(!is_kde(None));
+    fn matches_entries_in_the_desktop_list() {
+        assert!(desktop_is(Some("KDE"), "kde"));
+        assert!(desktop_is(Some("pop: COSMIC"), "cosmic"));
+        assert!(!desktop_is(Some("ubuntu:GNOME"), "kde"));
+        assert!(!desktop_is(Some("cosmic-alternative"), "cosmic"));
+        assert!(!desktop_is(None, "cosmic"));
     }
 
     #[test]
     fn frame_pref_keeps_the_default_as_auto() {
-        assert_eq!(frame_pref(false), WindowFrame::Auto);
-        assert_eq!(frame_pref(true), WindowFrame::Lyra);
+        assert_eq!(frame_pref(false, false), WindowFrame::Auto);
+        assert_eq!(frame_pref(true, false), WindowFrame::Lyra);
+        assert_eq!(frame_pref(true, true), WindowFrame::Auto);
+        assert_eq!(frame_pref(false, true), WindowFrame::Desktop);
     }
 
     #[cfg(target_os = "linux")]
@@ -589,6 +630,7 @@ mod frame_tests {
         let launch = |kde, own_frame, forced| FrameLaunch {
             kde,
             own_frame,
+            default_own_frame: false,
             forced,
         };
         assert!(launch(true, true, None).breeze());
@@ -604,6 +646,35 @@ mod tests {
     use super::*;
     use crate::app::Saved;
     use crate::backend::Backend;
+
+    #[test]
+    fn hiding_fullscreen_lyrics_releases_the_display_hold_until_shown() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.fullscreen = true;
+        app.fs_panel = Panel::Lyrics;
+        app.now = Some(Track::default());
+        app.window_focused = true;
+        let mut rt =
+            rune::Runtime::new(app, |_, _| rune::el(), (700.0, 800.0), rune::Env::default());
+        rt.poll = Some(|s, _, tx| {
+            s.sync_lyrics_display_awake(tx);
+            false
+        });
+        rt.frame(0.0);
+        assert!(rt.state.lyrics_display_awake);
+        #[cfg(target_os = "linux")]
+        assert!(rt.state.lyrics_display_fallback.held());
+
+        rt.set_live_visible(false);
+        rt.covered_wake();
+        assert!(!rt.state.lyrics_display_awake);
+        #[cfg(target_os = "linux")]
+        assert!(!rt.state.lyrics_display_fallback.held());
+
+        rt.set_live_visible(true);
+        rt.frame(0.1);
+        assert!(rt.state.lyrics_display_awake);
+    }
 
     #[test]
     fn mpris_set_volume_and_nudge_volume_schedule_prefs_saving() {

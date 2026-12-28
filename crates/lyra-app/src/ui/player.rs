@@ -2351,7 +2351,7 @@ pub fn fullscreen(
     }
 
     let root = root.child(backdrop());
-    if w < FS_COLUMN_W || (!classic && panel) {
+    if panel && (w < FS_COLUMN_W || !classic) {
         let pad = (w * 0.05).clamp(16.0, 36.0);
         let content_w = (w - pad * 2.0).max(240.0);
         let compact_h = h < 700.0;
@@ -2367,11 +2367,6 @@ pub fn fullscreen(
 
         let controls_h = if compact_h { 126.0 } else { 134.0 };
         let panel_h = (h - (TOP + 6.0) - art_side - controls_h - gap * 2.0 - 20.0).max(160.0);
-        let middle = if panel {
-            fs_panel_view(s, content_w, panel_h, reduced, t)
-        } else {
-            el().grow(1.0).min_h(0.0)
-        };
         let controls = col()
             .key("fs-controls")
             .w(content_w)
@@ -2388,7 +2383,7 @@ pub fn fullscreen(
             .gap(gap)
             .items_center()
             .child(header)
-            .child(middle)
+            .child(fs_panel_view(s, content_w, panel_h, reduced, t))
             .child(controls);
         return root.child(stack).child(top);
     }
@@ -2587,7 +2582,6 @@ fn fs_tabs(s: &Lyra) -> El {
             .label(label)
             .checked(active)
             .focusable(true)
-            .on_press(move |s: &mut Lyra| s.set_fs_panel(target))
             .child_opt(
                 active
                     .then(|| kit::sliding_pill("fs-tab-pill", 14.0).fill(Color::WHITE.alpha(0.18))),
@@ -2603,8 +2597,13 @@ fn fs_tabs(s: &Lyra) -> El {
         .gap(2.0)
         .padding(3.0)
         .center_y()
-        .child(tab("fs-tab-lyrics", tr!("label.lyrics"), Panel::Lyrics))
-        .child(tab("fs-tab-queue", tr!("label.playing_next"), Panel::Queue))
+        .child(
+            tab("fs-tab-lyrics", tr!("label.lyrics"), Panel::Lyrics).on_press(Lyra::toggle_lyrics),
+        )
+        .child(
+            tab("fs-tab-queue", tr!("label.playing_next"), Panel::Queue)
+                .on_press(|s: &mut Lyra| s.set_fs_panel(Panel::Queue)),
+        )
 }
 
 /// The current song's buttons: lyrics options on the lyrics tab, and the track menu.
@@ -2770,6 +2769,7 @@ mod tests {
                     "play-pause",
                     "fs-progress",
                     "vol-hit",
+                    "fs-tab-lyrics",
                     "fs-more",
                     "fs-close",
                 ] {
@@ -2798,6 +2798,98 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dismissing_narrow_fullscreen_lyrics_enlarges_the_cover() {
+        let dismissals: [fn(&mut Runtime<Lyra>); 2] = [
+            |rt| {
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Escape,
+                    mods: rune::Mods::default(),
+                });
+            },
+            |rt| rt.click("fs-tab-lyrics"),
+        ];
+        for (w, h) in [(560.0, 520.0), (700.0, 800.0)] {
+            for layout in [FullscreenLayout::Immersive, FullscreenLayout::Classic] {
+                for dismiss in dismissals {
+                    let mut s = fullscreen_player();
+                    s.fullscreen_layout = layout;
+                    s.fs_panel = Panel::Lyrics;
+                    let mut rt = Runtime::new(s, crate::ui::view, (w, h), Env::default());
+                    rt.on_key = Some(crate::keys::on_key);
+                    rt.frame(0.0);
+                    let thumbnail = rt.presented("fs-art").unwrap().0;
+
+                    dismiss(&mut rt);
+                    for _ in 0..90 {
+                        rt.frame(1.0 / 60.0);
+                    }
+                    assert!(rt.state.fullscreen);
+                    assert_eq!(rt.state.fs_panel, Panel::None);
+                    assert!(rt.find("fs-panel-Lyrics").is_none());
+
+                    let [x, y, art_w, art_h] = rt.presented("fs-art").unwrap().0;
+                    assert!(art_w >= thumbnail[2] * 2.0, "{layout:?} at {w}x{h}");
+                    assert!((art_w - art_h).abs() < 1.0);
+                    assert!((x + art_w * 0.5 - w * 0.5).abs() < 1.0);
+                    let controls = rt.presented("play-pause").unwrap().0;
+                    assert!(controls[1] >= y + art_h);
+                    assert!(controls[1] + controls[3] <= h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fullscreen_lyrics_request_display_awake_until_dismissed() {
+        let mut s = fullscreen_player();
+        s.sync = false;
+        s.fs_panel = Panel::None;
+        let mut rt = Runtime::new(
+            s,
+            |s, cx| {
+                let awake = cx.keep_awake();
+                crate::ui::view(s, cx).child(
+                    el().key(if awake {
+                        "display-awake"
+                    } else {
+                        "display-idle"
+                    })
+                    .size(1.0, 1.0)
+                    .a11y_hidden(),
+                )
+            },
+            (700.0, 800.0),
+            Env::default(),
+        );
+        rt.poll = Some(|s, _, tx| {
+            s.sync_desktop(tx);
+            false
+        });
+        rt.on_key = Some(crate::keys::on_key);
+        rt.frame(0.0);
+        assert!(rt.find("display-idle").is_some());
+
+        rt.click("fs-tab-lyrics");
+        rt.frame(0.1);
+        assert!(rt.find("display-awake").is_some());
+
+        rt.click("fs-tab-lyrics");
+        rt.frame(0.1);
+        assert!(rt.find("display-idle").is_some());
+
+        rt.click("fs-tab-lyrics");
+        rt.frame(0.1);
+        assert!(rt.find("display-awake").is_some());
+
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.1);
+        assert!(rt.find("display-idle").is_some());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 name: Release
 
-# GitHub release of the Linux tarball, AppImage and Windows installer.
+# GitHub release of the Linux tarball, AppImage, on-demand codecs and Windows installer.
 # Tag pushes (v*) build and publish that tag. workflow_dispatch builds the tag named in the input.
 # The build and the ci.yml checks run side by side; nothing is published unless both pass.
 # Apple's FairPlay libraries are never packaged: scripts/package-lyra.sh refuses them, and
@@ -35,7 +35,7 @@ jobs:
       ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
   package:
-    name: Linux AppImage and tarball
+    name: Linux AppImage, tarball and cover codecs
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
@@ -64,6 +64,8 @@ jobs:
               libxkbcommon-dev \
               libvulkan-dev \
               libfontconfig1-dev \
+              gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+              patchelf \
               librsvg2-bin \
               desktop-file-utils; } || status=$?
             echo "$status" > "$RUNNER_TEMP/apt.status"
@@ -134,18 +136,30 @@ jobs:
           fi
           echo "Releasing Lyra $cargo_ver"
 
+      - name: Stage the animated-cover codec kit
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/lyra-cover-codecs"
+          bash scripts/stage-cover-codecs.sh "$stage"
+          manifest="$stage/licenses/source-packages.txt"
+          test -s "$manifest"
+          checksum="$(cat scripts/stage-cover-codecs.sh "$manifest" | sha256sum)"
+          printf '%s\n' "LYRA_COVER_CODEC_REVISION=${checksum:0:16}" \
+            "LYRA_COVER_CODEC_STAGE=$stage" >> "$GITHUB_ENV"
+
       - name: Build Lyra
         # Opt in only after accepting that the pair is recoverable from the executable.
         env:
           LYRA_LASTFM_API_KEY: ${{ vars.LYRA_EMBED_LASTFM == 'true' && secrets.LASTFM_API_KEY || '' }}
           LYRA_LASTFM_API_SECRET: ${{ vars.LYRA_EMBED_LASTFM == 'true' && secrets.LASTFM_API_SECRET || '' }}
+          LYRA_COVER_CODEC_DOWNLOAD: '1'
         run: bash scripts/build-lyra.sh
 
       - name: Check glibc baseline
         run: bash scripts/check-glibc.sh dist/lyra "$LYRA_MAX_GLIBC"
 
-      - name: Package AppImage and tarball
-        run: bash scripts/package-lyra.sh
+      - name: Package AppImage, tarball and cover codecs
+        run: bash scripts/package-lyra.sh --bundle-cover-codecs
 
       - name: Reject FairPlay libraries in the archives
         run: |
@@ -153,9 +167,10 @@ jobs:
           shopt -s nullglob
           tarballs=(dist/Lyra-*-x86_64.tar.gz)
           appimages=(dist/Lyra-*-x86_64.AppImage)
+          cover_codecs=(dist/Lyra-*-x86_64-cover-codecs.tar.gz)
           shopt -u nullglob
-          if [ "${#tarballs[@]}" -ne 1 ] || [ "${#appimages[@]}" -ne 1 ]; then
-            echo "error: expected one tarball and one AppImage in dist/" >&2
+          if [ "${#tarballs[@]}" -ne 1 ] || [ "${#appimages[@]}" -ne 1 ] || [ "${#cover_codecs[@]}" -ne 1 ]; then
+            echo "error: expected a tarball, AppImage and cover codec archive in dist/" >&2
             exit 1
           fi
 
@@ -191,12 +206,14 @@ jobs:
             done
           }
 
-          while IFS= read -r path; do
-            reject "tarball" "$path"
-          done < <(tar -tzf "${tarballs[0]}")
-
           extract="$(mktemp -d)"
           trap 'rm -rf "$extract"' EXIT
+          for archive in "${tarballs[0]}" "${cover_codecs[0]}"; do
+            tar -tzf "$archive" > "$extract/tar-entries"
+            while IFS= read -r path; do
+              reject "${archive##*/}" "$path"
+            done < "$extract/tar-entries"
+          done
           cp -- "${appimages[0]}" "$extract/Lyra.AppImage"
           chmod +x "$extract/Lyra.AppImage"
           (cd "$extract" && ./Lyra.AppImage --appimage-extract >/dev/null)
@@ -209,7 +226,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum -- Lyra-*-x86_64.AppImage Lyra-*-x86_64.tar.gz > SHA256SUMS
+          sha256sum -- Lyra-*-x86_64.AppImage Lyra-*-x86_64.tar.gz Lyra-*-x86_64-cover-codecs.tar.gz > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
 
@@ -220,6 +237,7 @@ jobs:
           path: |
             dist/Lyra-*-x86_64.AppImage
             dist/Lyra-*-x86_64.tar.gz
+            dist/Lyra-*-x86_64-cover-codecs.tar.gz
             dist/SHA256SUMS
           if-no-files-found: error
           compression-level: 0
@@ -303,13 +321,19 @@ jobs:
           ' CHANGELOG.md >> "$notes"
           printf '\n> **Note:** Apple FairPlay libraries are not bundled in release packages. Lyra automatically downloads and SHA-256-verifies them on first launch.\n' >> "$notes"
 
-          shopt -s nullglob
-          files=(dist/Lyra-*-x86_64.AppImage dist/Lyra-*-x86_64.tar.gz "dist/Lyra-$ver-x86_64-setup.exe" dist/SHA256SUMS)
-          shopt -u nullglob
-          if [ "${#files[@]}" -ne 4 ]; then
-            echo "error: expected AppImage, tarball, installer and SHA256SUMS, found ${#files[@]} files" >&2
-            exit 1
-          fi
+          files=(
+            "dist/Lyra-$ver-x86_64.AppImage"
+            "dist/Lyra-$ver-x86_64.tar.gz"
+            "dist/Lyra-$ver-x86_64-cover-codecs.tar.gz"
+            "dist/Lyra-$ver-x86_64-setup.exe"
+            dist/SHA256SUMS
+          )
+          for file in "${files[@]}"; do
+            if [ ! -f "$file" ]; then
+              echo "error: missing release asset $file" >&2
+              exit 1
+            fi
+          done
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${files[@]}" --clobber

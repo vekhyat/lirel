@@ -7,7 +7,6 @@ use super::pages::page_header;
 use crate::app::{
     AccountUi, Appearance, DrmUi, FullscreenLayout, Load, Lyra, PlaybarStyle, SidebarLogo, UpdateUi,
 };
-use crate::i18n;
 use crate::icons;
 use crate::theme::{self, Theme};
 use crate::ui::font_menu::{self, FontMenu};
@@ -965,51 +964,6 @@ fn fonts_card(s: &Lyra, t: Theme) -> El {
     )
 }
 
-/// Nothing while there is only one language.
-fn language_section(s: &Lyra, t: Theme) -> Option<El> {
-    let languages = i18n::languages();
-    if languages.len() < 2 {
-        return None;
-    }
-    let chosen = i18n::available(s.language.as_deref());
-    let system = (None, tr!("settings.language.system"));
-    let mut choices = row()
-        .key("language-choices")
-        .flex_wrap()
-        .gap(8.0)
-        .role("radiogroup")
-        .label(tr!("settings.language.title"));
-    for (id, name) in
-        std::iter::once(system).chain(languages.iter().map(|l| (Some(l.id()), l.label())))
-    {
-        let on = chosen == id;
-        choices = choices.child(
-            compact_secondary_btn(&format!("language-{}", id.unwrap_or("system")), name, t)
-                .role("radio")
-                .checked(on)
-                .border(
-                    if on { 1.5 } else { 1.0 },
-                    if on { t.accent_text } else { t.sep },
-                )
-                .on_press(move |s: &mut Lyra| s.select_language(id)),
-        );
-    }
-    Some(
-        row()
-            .key("language-section")
-            .w_full()
-            .flex_wrap()
-            .gap(10.0)
-            .center_y()
-            .child(font_heading(
-                tr!("settings.language.title"),
-                tr!("settings.language.note"),
-                t,
-            ))
-            .child(choices),
-    )
-}
-
 fn appearance_card(s: &Lyra, t: Theme) -> El {
     let active_custom = s.active_custom_theme();
     let mode_opts = [
@@ -1161,6 +1115,8 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         |s, px, _| {
             s.animated_artwork_px = px;
             s.films.reset();
+            #[cfg(all(target_os = "linux", feature = "real"))]
+            s.ensure_cover_codecs();
         },
     );
     let hint = if s.films.decoder_missing() {
@@ -1176,8 +1132,54 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
     } else {
         tr!("settings.covers_note")
     };
-    let mut sections = Vec::from_iter(language_section(s, t));
-    sections.push(theme_palette_section(s, t));
+    let cover_help = kit::label_wrap(hint, theme::SMALL, t.text3);
+    #[cfg(all(target_os = "linux", feature = "real"))]
+    let cover_help = if s.animated_artwork_px != 0 {
+        use crate::motion::CodecSetup;
+
+        match &s.cover_codec_setup {
+            CodecSetup::Idle => cover_help,
+            CodecSetup::Preparing => {
+                kit::label_wrap(tr!("settings.covers_preparing"), theme::SMALL, t.text3)
+            }
+            CodecSetup::Restart => col()
+                .gap(6.0)
+                .child(kit::label_wrap(
+                    tr!("settings.covers_restart_note"),
+                    theme::SMALL,
+                    t.text3,
+                ))
+                .child(
+                    compact_secondary_btn("covers-restart", tr!("update.restart"), t)
+                        .on_press(Lyra::restart_for_cover_codecs),
+                ),
+            CodecSetup::UseSystem => col()
+                .gap(6.0)
+                .child(kit::label_wrap(
+                    tr!("settings.covers_bundle_failed"),
+                    theme::SMALL,
+                    t.text3,
+                ))
+                .child(
+                    compact_secondary_btn(
+                        "covers-use-system",
+                        tr!("settings.covers_use_system"),
+                        t,
+                    )
+                    .on_press(Lyra::restart_for_cover_codecs),
+                ),
+            CodecSetup::Failed(msg) => col()
+                .gap(6.0)
+                .child(kit::label_wrap(msg, theme::SMALL, t.text3))
+                .child(
+                    compact_secondary_btn("covers-retry", tr!("settings.covers_retry"), t)
+                        .on_press(Lyra::ensure_cover_codecs),
+                ),
+        }
+    } else {
+        cover_help
+    };
+    let mut sections = vec![theme_palette_section(s, t)];
     if let Some(mode_row) = theme_row {
         sections.push(mode_row);
     }
@@ -1190,7 +1192,7 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
             .w_full()
             .gap(4.0)
             .child(setting_row(tr!("settings.covers"), films, t))
-            .child(kit::label_wrap(hint, theme::SMALL, t.text3)),
+            .child(cover_help),
         toggle_row(
             "rm-switch",
             tr!("settings.reduce_motion"),
@@ -1848,41 +1850,31 @@ mod tests {
     }
 
     #[test]
-    fn a_language_change_shows_at_once_and_moves_no_element_key() {
-        let mut app = Lyra::new(Backend::mock(), Saved::default());
-        app.sync = true;
-        app.boot();
-        app.go(Page::Settings);
-        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 3200.0), Env::default());
-        rt.frame(0.0);
-        rt.frame(0.5);
-        let label = |rt: &Runtime<Lyra>, key: &str| {
-            let found = rt
-                .elements()
-                .into_iter()
-                .find(|e| e.key.as_deref() == Some(key));
-            found.unwrap_or_else(|| panic!("no {key}")).label.unwrap()
+    fn appearance_uses_the_startup_language_without_a_picker() {
+        let labels = |locale| {
+            crate::i18n::apply(Some(locale));
+            let mut app = Lyra::new(Backend::mock(), Saved::default());
+            app.sync = true;
+            app.boot();
+            app.go(Page::Settings);
+            let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 3200.0), Env::default());
+            rt.frame(0.0);
+            rt.frame(0.5);
+            assert!(rt.find("language-section").is_none());
+            let elements = rt.elements();
+            ["nav-home", "nav-settings", "theme-Dark"].map(|key| {
+                elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .and_then(|e| e.label.clone())
+                    .unwrap_or_else(|| panic!("no label for {key}"))
+            })
         };
-        let keys = |rt: &Runtime<Lyra>| -> Vec<Option<String>> {
-            rt.elements().into_iter().map(|e| e.key).collect()
-        };
-        let before = keys(&rt);
-        // The sidebar is a memo.
-        let shown = ["nav-home", "nav-settings", "theme-Dark", "language-system"];
-        let english = shown.map(|key| label(&rt, key));
-        assert_eq!(english[..3], ["Home", "Settings", "Dark"]);
-
-        rt.click("language-en-XA");
-        rt.frame(0.3);
-        assert_eq!(rt.state.language.as_deref(), Some("en-XA"));
-        for (key, english) in shown.iter().zip(&english) {
-            assert_ne!(label(&rt, key), *english, "{key}");
+        let english = labels("en");
+        assert_eq!(english, ["Home", "Settings", "Dark"]);
+        for (label, english) in labels("zh-Hans").into_iter().zip(english) {
+            assert_ne!(label, english);
         }
-        assert_eq!(keys(&rt), before);
-
-        rt.click("language-en");
-        rt.frame(0.3);
-        assert_eq!(shown.map(|key| label(&rt, key)), english);
     }
 
     #[test]

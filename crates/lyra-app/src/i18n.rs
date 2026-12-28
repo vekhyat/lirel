@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 
 use lyra_core::{Album, Error, ReleaseDate};
-use rune_i18n::{DateSkeleton, I18n, Key, LocaleInfo, NameWidth, TimeZone};
+use rune_i18n::{DateSkeleton, I18n, Key, NameWidth, TimeZone};
 
 mod catalog {
     include!(concat!(env!("OUT_DIR"), "/i18n.rs"));
@@ -141,16 +141,6 @@ pub fn revision() -> u64 {
     translator().locale_revision()
 }
 
-/// The languages to choose from. Debug builds add made-up ones that show untranslated text.
-pub fn languages() -> &'static [LocaleInfo] {
-    translator().locales()
-}
-
-/// The saved choice, if this build has that language.
-pub fn available(language: Option<&str>) -> Option<&str> {
-    language.filter(|id| translator().find_locale(id).is_some())
-}
-
 /// Shows Lyra in the chosen language, or in the best match for the system's.
 pub fn apply(language: Option<&str>) {
     let translator = translator();
@@ -228,9 +218,10 @@ mod tests {
             messages(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}")))
         };
         let source = read(SOURCE);
-        let listed: Vec<&str> = languages()
+        let listed: Vec<&str> = translator()
+            .locales()
             .iter()
-            .map(LocaleInfo::id)
+            .map(|locale| locale.id())
             .filter(|id| !matches!(*id, "en-XA" | "ar-XB"))
             .collect();
         assert_eq!(listed[0], SOURCE);
@@ -305,7 +296,6 @@ mod tests {
         assert_eq!(tr!("nav.home"), "Home");
         assert_eq!(tr_count!("count.songs", 1), "1 song");
         assert_eq!(tr_count!("count.songs", 0), "0 songs");
-        assert_eq!(available(Some("tlh")), None);
         apply(Some("tlh"));
     }
 

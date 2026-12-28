@@ -2,9 +2,11 @@
 # package-lyra.sh — package a built dist/lyra/ tree into release artifacts:
 #   - dist/Lyra-<version>-<arch>.tar.gz   (contains lyra/ with install.sh)
 #   - dist/Lyra-<version>-<arch>.AppImage (portable AppImage with static type2 runtime)
+#   - dist/Lyra-<version>-<arch>-cover-codecs.tar.gz (optional animated-cover codecs)
 #
 # Usage:
-#   scripts/package-lyra.sh [--appimage] [--tar] [--src DIR] [--out DIR] [--cache-dir DIR]
+#   scripts/package-lyra.sh [--appimage] [--tar] [--bundle-cover-codecs]
+#                           [--src DIR] [--out DIR] [--cache-dir DIR]
 #
 # Defaults to building both formats when neither --appimage nor --tar is passed.
 # Version is read from the root Cargo.toml [workspace.package] version.
@@ -18,6 +20,7 @@ OUT_DIR="$REPO/dist"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/lyra-packaging"
 BUILD_TAR=0
 BUILD_APPIMAGE=0
+BUNDLE_COVER_CODECS=0
 
 # Pinned AppImage tooling (verified by SHA-256 before use).
 APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
@@ -33,7 +36,7 @@ die() {
 }
 
 usage() {
-    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -44,6 +47,10 @@ while [ $# -gt 0 ]; do
             ;;
         --appimage)
             BUILD_APPIMAGE=1
+            shift
+            ;;
+        --bundle-cover-codecs)
+            BUNDLE_COVER_CODECS=1
             shift
             ;;
         --src)
@@ -184,6 +191,35 @@ done
 
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+
+COVER_CODECS_OUT=""
+if [ "$BUNDLE_COVER_CODECS" -eq 1 ]; then
+    probe_data="$WORK/probe-data"
+    codecs_revision="${LYRA_COVER_CODEC_REVISION:-dev}"
+    [[ "$codecs_revision" =~ ^[a-zA-Z0-9_-]+$ ]] || die "invalid cover codec revision: $codecs_revision"
+    codecs_revision_dir="$probe_data/lyra/cover-codecs/$codecs_revision"
+    codecs_dir="$codecs_revision_dir/cover-codecs"
+    if [ -n "${LYRA_COVER_CODEC_STAGE:-}" ]; then
+        [ -d "$LYRA_COVER_CODEC_STAGE" ] || die "missing staged cover codecs: $LYRA_COVER_CODEC_STAGE"
+        mkdir -p "$codecs_revision_dir"
+        cp -a -- "$LYRA_COVER_CODEC_STAGE" "$codecs_dir"
+    else
+        bash "$REPO/scripts/stage-cover-codecs.sh" "$codecs_dir"
+    fi
+    check_no_fairplay "$codecs_dir"
+    if [ -n "$(find "$codecs_dir" ! -type d ! -type f -print -quit)" ]; then
+        die "the cover codec archive can contain only regular files and directories"
+    fi
+    if [ -n "${LYRA_MAX_GLIBC:-}" ]; then
+        bash "$REPO/scripts/check-glibc.sh" "$codecs_dir" "$LYRA_MAX_GLIBC"
+    fi
+    XDG_DATA_HOME="$probe_data" XDG_CACHE_HOME="$WORK/probe-cache" \
+        GST_PLUGIN_SYSTEM_PATH_1_0= GST_PLUGIN_PATH_1_0= \
+        "$SRC_DIR/lyra" --check-animated-cover-decoder
+    COVER_CODECS_OUT="$OUT_DIR/Lyra-${VERSION}-${ARCH}-cover-codecs.tar.gz"
+    echo "==> Building on-demand cover codecs → $COVER_CODECS_OUT ..."
+    tar -czf "$COVER_CODECS_OUT" -C "$codecs_revision_dir" cover-codecs
+fi
 
 # Project-built libandroid/libOpenSLES/libdl. The helper copies these from
 # android-stubs next to itself and must not need a compiler in installed layouts.
@@ -356,4 +392,7 @@ if [ -n "$TAR_OUT" ]; then
 fi
 if [ -n "$APPIMAGE_OUT" ]; then
     ls -lh "$APPIMAGE_OUT"
+fi
+if [ -n "$COVER_CODECS_OUT" ]; then
+    ls -lh "$COVER_CODECS_OUT"
 fi
