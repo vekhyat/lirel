@@ -15,6 +15,14 @@ const STATUS_FAILURES: u8 = 3;
 /// How far a song gets, in milliseconds, before it counts as playing.
 const PROGRESS_MS: f64 = 10_000.0;
 
+/// Who starts a song.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlayedBy {
+    User,
+    /// Lyra goes on by itself, so bit-perfect sound stays on the output it plays on.
+    Queue,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TransitionOutcome {
     None,
@@ -193,7 +201,7 @@ impl Lyra {
         self.note_search_in_use();
         self.station_notice = None;
         self.reset_recommendations();
-        self.start_current(EndReason::SkipForward);
+        self.start_chosen(EndReason::SkipForward);
     }
 
     /// Opens a music video in the browser: Lyra has no player for them. What plays goes on.
@@ -348,17 +356,32 @@ impl Lyra {
         self.after_queue_change();
     }
 
+    /// Starts the queue's song by itself, like after the one before has ended.
+    ///
     /// A new queue item can replace a playing song before its final poll,
     /// even when both items have the same ID.
-    pub(super) fn start_current(&mut self, reason: EndReason) {
+    fn start_current(&mut self, reason: EndReason) {
+        self.start(reason, PlayedBy::Queue);
+    }
+
+    /// [`Self::start_current`], because the user asked for that song.
+    pub(super) fn start_chosen(&mut self, reason: EndReason) {
+        self.start(reason, PlayedBy::User);
+    }
+
+    fn start(&mut self, reason: EndReason, by: PlayedBy) {
         self.queue_drag = None;
         self.finish_history(reason);
         self.reopened_at = None;
-        self.open_current_at(0);
+        self.open_at(0, by);
     }
 
     /// Quality changes reopen the same play, even at position zero.
     pub(super) fn open_current_at(&mut self, start_ms: u64) {
+        self.open_at(start_ms, PlayedBy::Queue);
+    }
+
+    fn open_at(&mut self, start_ms: u64, by: PlayedBy) {
         let Some(mut track) = self.queue.current().cloned() else {
             return;
         };
@@ -369,6 +392,7 @@ impl Lyra {
             && (self.settings.restore_since.is_some()
                 || matches!(self.settings.lossless, Load::Loading | Load::Idle));
         self.play_seq += 1;
+        self.awaits_play = false;
         let seq = self.play_seq;
         self.last_transition_seq = None;
         self.end_mix();
@@ -396,7 +420,10 @@ impl Lyra {
             "play",
             move |be| {
                 let _ = be.apply_volume();
-                be.playback.play(&playing, pref, start_ms)
+                match by {
+                    PlayedBy::User => be.playback.play_chosen(&playing, pref, start_ms),
+                    PlayedBy::Queue => be.playback.play(&playing, pref, start_ms),
+                }
             },
             move |s, r| s.finish_play(seq, start_ms, r),
         );
@@ -509,7 +536,7 @@ impl Lyra {
                     self.refill_recommendations();
                     if self.queue.can_next() {
                         // Headless backends can finish a refill inline.
-                        self.next();
+                        self.go_on();
                     } else if self.recommendations.loading
                         || self.queue.station().is_some_and(|s| s.loading)
                     {
@@ -565,13 +592,24 @@ impl Lyra {
             }
             PlayerState::Paused if self.old_sound == Some(self.play_seq) => {
                 let pos = self.progress.position_ms(self.clock).max(0.0);
-                self.open_current_at(pos as u64);
+                self.open_at(pos as u64, PlayedBy::User);
             }
             PlayerState::Paused => {
                 self.status.disconnected_output = None;
                 self.last_status = self.clock;
                 self.set_transport_running(true);
-                self.spawn("resume", |be| be.playback.resume(), |_, _| false);
+                let play = self.play_seq;
+                self.spawn(
+                    "resume",
+                    |be| be.playback.resume_chosen(),
+                    move |s, r| match r {
+                        // A bit-perfect song opens again if its output was unplugged.
+                        Err(e) if play == s.play_seq => {
+                            s.fail_playback(Some(crate::i18n::error(&e)))
+                        }
+                        _ => false,
+                    },
+                );
                 if let Some(track) = self.now.clone() {
                     self.lastfm_now_playing(&track);
                 }
@@ -581,20 +619,21 @@ impl Lyra {
                 let d = self.progress.duration_ms();
                 // Scrubbing back from the end and pressing play should resume there, not restart.
                 if d > 0.0 && pos + 50.0 < d {
-                    self.open_current_at(pos as u64);
+                    self.open_at(pos as u64, PlayedBy::User);
                 } else {
-                    self.start_current(EndReason::SkipForward);
+                    self.start_chosen(EndReason::SkipForward);
                 }
             }
             PlayerState::Error if self.now.is_some() && !self.stream_hold() => {
-                self.open_current_at(self.progress.position_ms(self.clock).max(0.0) as u64);
+                let pos = self.progress.position_ms(self.clock).max(0.0);
+                self.open_at(pos as u64, PlayedBy::User);
             }
             PlayerState::Idle | PlayerState::Error => {
                 if self.stream_hold() {
                     return;
                 }
                 if self.queue.current().is_some() {
-                    self.start_current(EndReason::SkipForward);
+                    self.start_chosen(EndReason::SkipForward);
                 } else if let Some(Load::Ready(shelves)) = Some(&self.home)
                     && let Some(Item::Album(a)) = shelves
                         .iter()
@@ -614,6 +653,15 @@ impl Lyra {
     }
 
     pub fn next(&mut self) {
+        self.skip_to_next(PlayedBy::User);
+    }
+
+    /// Goes on with a song that only arrived after the one before had ended.
+    pub(super) fn go_on(&mut self) {
+        self.skip_to_next(PlayedBy::Queue);
+    }
+
+    fn skip_to_next(&mut self, by: PlayedBy) {
         if self.stream_hold() || !self.queue.can_next() {
             return;
         }
@@ -628,7 +676,7 @@ impl Lyra {
             self.note_playback_outcome(&track, listened_ms, true);
         }
         if self.queue.next().is_some() {
-            self.start_current(EndReason::SkipForward);
+            self.start(EndReason::SkipForward, by);
             self.maybe_refill_station();
         } else if self.recommendations.loading {
             self.status.state = PlayerState::Ended;
@@ -645,7 +693,7 @@ impl Lyra {
             return;
         }
         if self.queue.prev().is_some() {
-            self.start_current(EndReason::SkipBackward);
+            self.start_chosen(EndReason::SkipBackward);
         } else if self.progress.position_ms(self.clock) > 0.0 {
             // First song, or repeat does not wrap: restart in place. Reopening the session
             // flashes Loading for the song that is already on screen.
@@ -713,7 +761,7 @@ impl Lyra {
             if let Some((prev_track, listened_ms)) = prev {
                 self.note_playback_outcome(&prev_track, listened_ms, true);
             }
-            self.start_current(EndReason::SkipForward);
+            self.start_chosen(EndReason::SkipForward);
         }
     }
 
@@ -735,6 +783,10 @@ impl Lyra {
             PlayerState::Playing | PlayerState::Loading
         );
         let resume_from_end = self.status.state == PlayerState::Ended && (d <= 0.0 || ms + 1.0 < d);
+        if resume_from_end && self.old_sound == Some(self.play_seq) {
+            self.open_current_at(ms as u64);
+            return;
+        }
         if resume_from_end {
             // Dragging back from the end should play from the drop point, not sit frozen on Ended.
             self.status.state = PlayerState::Playing;
@@ -743,7 +795,6 @@ impl Lyra {
         self.reopened_at = None;
         self.status.position = Duration::from_millis(ms as u64);
         self.progress.sync(ms, d, playing, self.clock);
-        self.progress.pin_seek(ms);
         self.end_mix();
         self.ended_handled = false;
         self.lyric_glide = None;
@@ -751,6 +802,16 @@ impl Lyra {
         self.lyric_line = self.lyric_index(sung);
         self.lyric_fill_ms = self.lyric_fill(sung, false).0;
         self.lyric_scroll_pending = true;
+        if self.status.state == PlayerState::Error
+            && (self.awaits_play || self.bit_perfect_enabled())
+        {
+            // The player may still have a different song from the queue.
+            // Save the displayed position for the next explicit Play.
+            self.progress.clear_seek_pin();
+            self.sync_mpris();
+            return;
+        }
+        self.progress.pin_seek(ms);
         let seek_to = ms as u64;
         self.send_seek(seek_to);
         if resume_from_end {
@@ -768,12 +829,23 @@ impl Lyra {
         let (play, seek) = (self.play_seq, self.seek_seq);
         self.spawn(
             "seek",
-            move |be| be.playback.seek(ms),
-            move |s, r| {
-                if let Err(e) = r {
-                    return s.seek_failed(play, seek, e);
+            move |be| {
+                let sought = be.playback.seek(ms);
+                let st = sought.is_err().then(|| be.playback.status().ok());
+                (sought, st.flatten())
+            },
+            move |s, (sought, st)| {
+                if let Err(e) = sought {
+                    return s.seek_failed(play, seek, e, st);
                 }
                 let latest = (play, seek) == (s.play_seq, s.seek_seq);
+                // The player is there now, so polls sent from here on are right about where it
+                // is, even in the next song. One still on its way may not be. While the song
+                // opens, `finish_play` seeks again, and the bar has to stay put for that.
+                if latest && s.status.state != PlayerState::Loading {
+                    s.transport_seq += 1;
+                    s.progress.clear_seek_pin();
+                }
                 if latest && s.status.state == PlayerState::Playing {
                     s.status_wake = true;
                     if !s.status_in_flight {
@@ -785,9 +857,29 @@ impl Lyra {
         );
     }
 
-    fn seek_failed(&mut self, play: u64, seek: u64, e: lyra_core::Error) -> bool {
-        if (play, seek) != (self.play_seq, self.seek_seq) {
+    /// `st` is what the player said right after it refused the seek.
+    fn seek_failed(
+        &mut self,
+        play: u64,
+        seek: u64,
+        e: lyra_core::Error,
+        st: Option<PlayerStatus>,
+    ) -> bool {
+        if (play, seek) != (self.play_seq, self.seek_seq) || self.awaits_play {
             return false;
+        }
+        // The song had failed before the seek got there, and no poll had told the app yet. It may
+        // be the queued song, so this goes the way of any other poll that reports a failure.
+        if let Some(mut st) = st.filter(|st| st.state == PlayerState::Error && st.failure.is_some())
+        {
+            log::warn!("seek failed, the song had stopped: {e}");
+            // Polls already on their way are older than this one.
+            self.transport_seq += 1;
+            self.progress.clear_seek_pin();
+            if st.track_id.as_deref() == self.now.as_ref().map(|now| now.id.as_str()) {
+                st.position = self.status.position;
+            }
+            return self.apply_status(st);
         }
         log::warn!("seek failed: {e}");
         self.note_session_error(&e);
@@ -947,6 +1039,9 @@ impl Lyra {
     }
 
     pub fn toggle_mute(&mut self) {
+        if self.bit_perfect_enabled() {
+            return;
+        }
         if self.volume > 0.0 {
             self.unmuted_volume = self.volume;
             self.set_volume(0.0);
@@ -957,6 +1052,9 @@ impl Lyra {
     }
 
     pub fn set_volume(&mut self, v: f32) {
+        if self.bit_perfect_enabled() {
+            return;
+        }
         self.volume = v.clamp(0.0, 1.0);
         if self.volume > 0.0 {
             self.unmuted_volume = self.volume;
@@ -969,6 +1067,9 @@ impl Lyra {
     /// The volume while its slider is dragged: heard at once, and kept by [`Self::set_volume`]
     /// on release.
     pub fn preview_volume(&mut self, v: f32) {
+        if self.bit_perfect_enabled() {
+            return;
+        }
         let before = (self.volume * 100.0).round();
         self.volume = v.clamp(0.0, 1.0);
         if (self.volume * 100.0).round() != before {
@@ -1215,8 +1316,15 @@ impl Lyra {
 
     /// Handles a seamless backend-initiated transition (gapless, crossfade, or AutoMix)
     /// when `status.transition_seq` advances or `status.track_id` flips without ending the stream.
-    fn maybe_accept_seamless_transition(&mut self, st: &PlayerStatus) -> TransitionOutcome {
-        if !matches!(st.state, PlayerState::Playing | PlayerState::Paused) {
+    /// The queued song can also fail as it takes over, before any poll saw it playing. The app
+    /// moves on to it all the same, so that the error and Play are about that song.
+    ///
+    /// `st` is rewritten when the app shows another song than the one that failed.
+    fn maybe_accept_seamless_transition(&mut self, st: &mut PlayerStatus) -> TransitionOutcome {
+        if !matches!(
+            st.state,
+            PlayerState::Playing | PlayerState::Paused | PlayerState::Error
+        ) {
             return TransitionOutcome::None;
         }
         let Some(cur_id) = self.now.as_ref().map(|cur| cur.id.as_str()) else {
@@ -1278,6 +1386,47 @@ impl Lyra {
             return TransitionOutcome::Accepted;
         }
 
+        // A refused output waits for the user: with the device gone, the intended song would open
+        // on another one at full level. So does one that was unplugged, which only pauses the
+        // player, and a failure does not end a pause either. That song is only shown, and Play
+        // opens it.
+        let hold = match st.state {
+            PlayerState::Paused => true,
+            PlayerState::Error => {
+                self.status.state == PlayerState::Paused || self.refused_output(st).is_some()
+            }
+            _ => false,
+        };
+        if hold {
+            if st.state == PlayerState::Paused {
+                // The player still has the song that is not wanted, and must not resume it. In
+                // the error state, Play opens the one shown, which lets go of the other.
+                if st.disconnected_output != self.status.disconnected_output
+                    && let Some(device) = &st.disconnected_output
+                {
+                    self.show_info_toast(tr!("toast.output_gone", device = device));
+                }
+                self.status.state = PlayerState::Paused;
+            }
+            self.awaits_play = true;
+            let prev = self.now.clone();
+            let Some(next) = self.queue.on_ended().cloned().or_else(|| prev.clone()) else {
+                return TransitionOutcome::None;
+            };
+            self.queue_drag = None;
+            self.finish_history(EndReason::Natural);
+            self.quality = None;
+            *st = PlayerStatus {
+                state: PlayerState::Error,
+                track_id: Some(next.id.clone()),
+                transition_seq: st.transition_seq,
+                failure: st.failure.take(),
+                ..Default::default()
+            };
+            self.apply_seamless_track(st, prev, next);
+            return TransitionOutcome::Accepted;
+        }
+
         if let Some(prev_track) = self.now.clone() {
             let listened_ms = prev_track
                 .duration_ms
@@ -1303,6 +1452,17 @@ impl Lyra {
             self.sync_mpris();
         }
         TransitionOutcome::Replaced
+    }
+
+    /// Why the output refused to play bit-perfect sound. Nothing may open it again except the
+    /// user, who sees which device that is.
+    fn refused_output<'a>(&self, st: &'a PlayerStatus) -> Option<&'a str> {
+        match &st.failure {
+            Some(Failure::Other(error)) if error.starts_with("output: ") => {
+                self.bit_perfect_enabled().then_some(error.as_str())
+            }
+            _ => None,
+        }
     }
 
     fn apply_seamless_track(&mut self, st: &PlayerStatus, prev: Option<Track>, mut track: Track) {
@@ -1371,7 +1531,10 @@ impl Lyra {
             self.maybe_refill_station();
             self.refill_recommendations();
         }
-        self.prefetch();
+        // After a failure, opening the song again does this.
+        if st.state != PlayerState::Error {
+            self.prefetch();
+        }
     }
 
     /// No poll is out. Sends the next one if something asked for it meanwhile.
@@ -1386,10 +1549,10 @@ impl Lyra {
         self.status_answered();
         // While the output changes the player can be empty for a moment. What the song did before
         // that decides how it goes on.
-        if seq != self.play_seq || self.switching_output == Some(seq) {
+        if seq != self.play_seq || self.switching_output == Some(seq) || self.awaits_play {
             return false;
         }
-        let mut st = match r {
+        let st = match r {
             Ok(st) => {
                 self.status_failures = 0;
                 st
@@ -1412,6 +1575,11 @@ impl Lyra {
                 return self.fail_playback(None);
             }
         };
+        self.apply_status(st)
+    }
+
+    /// Shows what the player reported about the current play.
+    fn apply_status(&mut self, mut st: PlayerStatus) -> bool {
         // A session still opening reports Idle; keep showing Loading until play() answers.
         if self.status.state == PlayerState::Loading && st.state == PlayerState::Idle {
             return false;
@@ -1427,7 +1595,7 @@ impl Lyra {
             st.blend = None;
         }
         let before = st.blend.as_ref().and_then(|_| self.now.clone());
-        let mut changed = match self.maybe_accept_seamless_transition(&st) {
+        let mut changed = match self.maybe_accept_seamless_transition(&mut st) {
             TransitionOutcome::None => false,
             TransitionOutcome::Accepted => true,
             TransitionOutcome::Replaced => {
@@ -1435,6 +1603,8 @@ impl Lyra {
                 return true;
             }
         };
+        // Another song than the failed one is shown from its start.
+        let pos = st.position.as_millis() as f64;
         changed |= self.sync_mix(&st, before);
         changed |= st.state != self.status.state;
         let dur = if st.duration.is_zero() {
@@ -1468,6 +1638,16 @@ impl Lyra {
         // A paused song stays silent: Play opens it again.
         let paused = self.status.state == PlayerState::Paused;
         if failed && !paused {
+            if let Some(error) = self.refused_output(&st) {
+                let message = crate::i18n::error_text(error).into_owned();
+                self.awaits_play = true;
+                // The failed song may have taken over in this very poll.
+                self.status = PlayerStatus {
+                    state: self.status.state,
+                    ..st
+                };
+                return self.fail_playback(Some(message));
+            }
             return self.reopen_failed(pos) || self.give_up(st.failure);
         }
         if st.state == PlayerState::Playing && pos >= PROGRESS_MS {
@@ -1873,6 +2053,8 @@ mod tests {
             vec![song("a", 180_000), song("b", 180_000)],
             Start::Track(0),
         );
+        // The player has not answered the seek yet.
+        app.defer_spawns = true;
         app.seek_ms(12_000.0);
         app.on_status(app.play_seq, Ok(ended(180_000)));
         assert_eq!(
@@ -2142,11 +2324,12 @@ mod tests {
         app.defer_spawns = true;
         app.seek_ms(60_000.0);
         app.status.state = PlayerState::Loading;
+        let down = || lyra_core::Error::Network("down".into());
         // Only the newest seek counts.
         let (play, seek) = (app.play_seq, app.seek_seq);
-        assert!(!app.seek_failed(play, seek - 1, lyra_core::Error::Network("down".into())));
+        assert!(!app.seek_failed(play, seek - 1, down(), None));
         assert_eq!(app.status.state, PlayerState::Loading);
-        assert!(app.seek_failed(play, seek, lyra_core::Error::Network("down".into())));
+        assert!(app.seek_failed(play, seek, down(), None));
         assert_eq!(app.status.state, PlayerState::Error);
         assert!(app.toast.is_some());
         app.toggle_play();
@@ -2660,8 +2843,15 @@ mod tests {
     struct TransitionSpyPlayback {
         inner: lyra_core::mock::MockPlayback,
         play_calls: std::sync::Mutex<Vec<String>>,
+        seek_calls: std::sync::Mutex<Vec<u64>>,
+        /// How often Play went on with a song.
+        resumed: std::sync::atomic::AtomicUsize,
+        /// How many of the songs the user started.
+        chosen: std::sync::atomic::AtomicUsize,
         stop_calls: std::sync::atomic::AtomicUsize,
         prefetched: std::sync::Mutex<Vec<Vec<String>>>,
+        /// What a poll reads instead of the mock's own status.
+        status: std::sync::Mutex<Option<PlayerStatus>>,
     }
 
     impl lyra_core::Playback for TransitionSpyPlayback {
@@ -2686,13 +2876,45 @@ mod tests {
             self.inner.stop()
         }
         fn seek(&self, ms: u64) -> lyra_core::Result<()> {
+            self.seek_calls.lock().unwrap().push(ms);
+            // Like the real player, one that failed on bit-perfect output does not seek.
+            if let Some(Failure::Other(why)) = self
+                .status
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|st| st.failure.clone())
+            {
+                return Err(lyra_core::Error::Engine(why));
+            }
             self.inner.seek(ms)
         }
         fn set_volume(&self, vol: u8) -> lyra_core::Result<()> {
             self.inner.set_volume(vol)
         }
+        fn set_output_device(&self, device_id: &str) -> lyra_core::Result<()> {
+            self.inner.set_output_device(device_id)
+        }
+        fn resume_chosen(&self) -> lyra_core::Result<()> {
+            self.resumed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.resume()
+        }
+        fn play_chosen(
+            &self,
+            track: &Track,
+            pref: lyra_core::PlaybackPref,
+            start_ms: u64,
+        ) -> lyra_core::Result<StreamQuality> {
+            self.chosen
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.play(track, pref, start_ms)
+        }
         fn status(&self) -> lyra_core::Result<PlayerStatus> {
-            self.inner.status()
+            match &*self.status.lock().unwrap() {
+                Some(status) => Ok(status.clone()),
+                None => self.inner.status(),
+            }
         }
         fn prefetch(
             &self,
@@ -2981,6 +3203,370 @@ mod tests {
             spy.stop_calls.load(std::sync::atomic::Ordering::SeqCst),
             stops_before + 1
         );
+    }
+
+    /// `a` near its end with `b` and `c` queued, on an engine that has crossed songs before.
+    fn ending_song(bit_perfect: bool) -> (Lyra, std::sync::Arc<TransitionSpyPlayback>) {
+        let spy = std::sync::Arc::new(TransitionSpyPlayback::default());
+        let mut app = Lyra::new(Backend::with_playback(spy.clone()), Saved::default());
+        app.sync = true;
+        app.autoplay = false;
+        app.bit_perfect = bit_perfect;
+        app.play_tracks(
+            vec![song("a", 180_000), song("b", 210_000), song("c", 195_000)],
+            Start::Track(0),
+        );
+        let playing = PlayerStatus {
+            track_id: Some("a".into()),
+            transition_seq: 4,
+            ..polled(PlayerState::Playing, 179_000)
+        };
+        app.on_status(app.play_seq, Ok(playing));
+        (app, spy)
+    }
+
+    const FORMAT_REFUSED: &str = "output: the device cannot play the source format";
+
+    /// The engine moved on to `id`, whose format the output then refused.
+    fn refused(id: &str, transition_seq: u64) -> PlayerStatus {
+        PlayerStatus {
+            duration: Duration::from_secs(210),
+            track_id: Some(id.into()),
+            transition_seq,
+            ..failed(Failure::Other(FORMAT_REFUSED.into()), 0)
+        }
+    }
+
+    fn upcoming_ids(app: &Lyra) -> Vec<String> {
+        app.queue.upcoming(3).into_iter().map(|t| t.id).collect()
+    }
+
+    #[test]
+    fn a_queued_song_the_output_refuses_shows_its_own_error_and_play_retries_it() {
+        let (mut app, spy) = ending_song(true);
+        let seq = app.play_seq;
+        assert!(app.on_status(seq, Ok(refused("b", 5))));
+        assert_eq!(app.now.as_ref().unwrap().id, "b");
+        assert_eq!(app.queue.current().unwrap().id, "b");
+        assert_eq!(upcoming_ids(&app), ["c"]);
+        assert_eq!(app.status.state, PlayerState::Error);
+        assert_eq!(app.status.track_id.as_deref(), Some("b"));
+        assert_eq!(app.status.duration, Duration::from_secs(210));
+        assert_eq!(app.progress.position_ms(app.clock), 0.0);
+        assert_eq!(app.toast.take().unwrap().text, FORMAT_REFUSED);
+        assert_eq!(*spy.play_calls.lock().unwrap(), ["a"], "nothing reopens");
+
+        // An answer from before the failure changes nothing.
+        let late = PlayerStatus {
+            track_id: Some("a".into()),
+            transition_seq: 4,
+            ..polled(PlayerState::Playing, 179_500)
+        };
+        assert!(!app.on_status(seq, Ok(late)));
+        assert_eq!(app.now.as_ref().unwrap().id, "b");
+        assert_eq!(app.status.state, PlayerState::Error);
+
+        app.toggle_play();
+        assert_eq!(*spy.play_calls.lock().unwrap(), ["a", "b"]);
+        assert_eq!(app.status.state, PlayerState::Playing);
+        assert_eq!(app.status.position, Duration::ZERO);
+        assert!(app.playback_pref().bit_perfect);
+
+        // Refused again: it waits for the next Play, and does not skip to `c`.
+        app.on_status(app.play_seq, Ok(refused("b", 5)));
+        assert_eq!(app.now.as_ref().unwrap().id, "b");
+        assert_eq!(app.status.state, PlayerState::Error);
+        assert_eq!(app.toast.take().unwrap().text, FORMAT_REFUSED);
+        assert_eq!(*spy.play_calls.lock().unwrap(), ["a", "b"]);
+    }
+
+    #[test]
+    fn an_output_error_only_moves_the_queue_to_a_song_the_engine_was_given() {
+        for (id, transition_seq) in [("a", 4), ("unrelated", 4)] {
+            let (mut app, spy) = ending_song(true);
+            app.on_status(app.play_seq, Ok(refused(id, transition_seq)));
+            assert_eq!(app.now.as_ref().unwrap().id, "a", "{id}");
+            assert_eq!(upcoming_ids(&app), ["b", "c"], "{id}");
+            assert_eq!(app.status.state, PlayerState::Error, "{id}");
+            assert_eq!(*spy.play_calls.lock().unwrap(), ["a"], "{id}");
+        }
+    }
+
+    #[test]
+    fn an_output_error_after_a_late_queue_edit_keeps_the_queue_in_step() {
+        // Play Next came too late: the engine already had `b`.
+        let (mut app, spy) = ending_song(true);
+        app.play_next(vec![song("x", 170_000)]);
+        app.on_status(app.play_seq, Ok(refused("b", 5)));
+        assert_eq!(app.queue.current().unwrap().id, "b");
+        assert_eq!(upcoming_ids(&app), ["x", "c"]);
+        assert_eq!(app.status.state, PlayerState::Error);
+        assert_eq!(*spy.play_calls.lock().unwrap(), ["a"]);
+
+        // Without `b`, the song that should follow waits for Play. With the device gone it would
+        // open on another one. When none follows, the finished song can start over.
+        type Edit = fn(&mut Lyra);
+        let edits: [(Edit, &str, u64); 2] = [
+            (|app| app.edit_queue(0, "b", QueueEdit::Remove), "c", 195),
+            (Lyra::clear_queue, "a", 180),
+        ];
+        for (edit, held, secs) in edits {
+            let (mut app, spy) = ending_song(true);
+            edit(&mut app);
+            let lost = PlayerStatus {
+                position: Duration::from_millis(900),
+                ..refused("b", 5)
+            };
+            app.on_status(app.play_seq, Ok(lost));
+            assert_eq!(app.now.as_ref().unwrap().id, held);
+            assert_eq!(app.queue.current().unwrap().id, held);
+            assert_eq!(app.status.state, PlayerState::Error);
+            assert_eq!(app.status.track_id.as_deref(), Some(held));
+            assert_eq!(app.progress.position_ms(app.clock), 0.0);
+            assert_eq!(app.progress.duration_ms(), secs as f64 * 1000.0);
+            assert_eq!(app.toast.take().unwrap().text, FORMAT_REFUSED);
+            assert_eq!(*spy.play_calls.lock().unwrap(), ["a"], "{held} by itself");
+            app.toggle_play();
+            assert_eq!(*spy.play_calls.lock().unwrap(), ["a", held]);
+            assert_eq!(app.status.state, PlayerState::Playing);
+        }
+    }
+
+    #[test]
+    fn changing_output_and_seeking_after_refusal_wait_for_play() {
+        for (remove, displayed) in [(false, "b"), (true, "c")] {
+            let (mut app, spy) = ending_song(true);
+            if remove {
+                app.edit_queue(0, "b", QueueEdit::Remove);
+            }
+            app.on_status(app.play_seq, Ok(refused("b", 5)));
+            assert_eq!(app.now.as_ref().unwrap().id, displayed);
+            assert_eq!(app.status.state, PlayerState::Error);
+
+            app.select_output_device("another-dac".into());
+            app.seek_ms(12_000.0);
+            assert_eq!(app.output_device.as_deref(), Some("another-dac"));
+            assert_eq!(app.status.state, PlayerState::Error);
+            assert_eq!(app.status.position, Duration::from_secs(12));
+            assert!(spy.seek_calls.lock().unwrap().is_empty());
+            assert_eq!(*spy.play_calls.lock().unwrap(), ["a"]);
+
+            app.toggle_play();
+            assert_eq!(*spy.play_calls.lock().unwrap(), ["a", displayed]);
+            assert_eq!(app.status.state, PlayerState::Playing);
+            assert_eq!(app.status.position, Duration::from_secs(12));
+        }
+    }
+
+    #[test]
+    fn a_song_refused_after_a_seek_near_the_end_is_not_taken_for_a_late_answer() {
+        let (mut app, spy) = ending_song(true);
+        let still_on_a = |app: &Lyra| {
+            assert_eq!(app.now.as_ref().unwrap().id, "a");
+            assert_eq!(app.status.state, PlayerState::Playing);
+            assert!(app.progress.position_ms(app.clock) > 178_000.0);
+        };
+        app.defer_spawns = true;
+        app.seek_ms(178_500.0);
+        *spy.status.lock().unwrap() = Some(refused("b", 5));
+        // Read before the player got to the seek, whichever of the two answers first.
+        app.poll_status(app.clock);
+        app.deferred_spawns.remove(1)(&mut app);
+        still_on_a(&app);
+        app.poll_status(app.clock);
+        app.deferred_spawns.remove(0)(&mut app);
+        app.deferred_spawns.remove(0)(&mut app);
+        still_on_a(&app);
+
+        // Read after it: the few seconds left are over, and `b` was refused.
+        app.poll_status(app.clock);
+        app.deferred_spawns.remove(0)(&mut app);
+        assert_eq!(app.now.as_ref().unwrap().id, "b");
+        assert_eq!(app.queue.current().unwrap().id, "b");
+        assert_eq!(app.status.state, PlayerState::Error);
+        assert_eq!(app.toast.take().unwrap().text, FORMAT_REFUSED);
+        app.toggle_play();
+        assert_eq!(*spy.play_calls.lock().unwrap(), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_seek_that_finds_the_queued_song_refused_moves_on_to_it() {
+        for (remove, displayed) in [(false, "b"), (true, "c")] {
+            let (mut app, spy) = ending_song(true);
+            if remove {
+                app.edit_queue(0, "b", QueueEdit::Remove);
+            }
+            app.defer_spawns = true;
+            // This poll still saw `a`, and answers last.
+            app.poll_status(app.clock);
+            *spy.status.lock().unwrap() = Some(refused("b", 5));
+            app.seek_ms(60_000.0);
+            app.deferred_spawns.remove(1)(&mut app);
+            assert_eq!(app.now.as_ref().unwrap().id, displayed);
+            assert_eq!(app.queue.current().unwrap().id, displayed);
+            assert_eq!(app.status.state, PlayerState::Error);
+            assert_eq!(app.progress.position_ms(app.clock), 0.0);
+            assert_eq!(app.toast.take().unwrap().text, FORMAT_REFUSED);
+            app.deferred_spawns.remove(0)(&mut app);
+            assert_eq!(app.now.as_ref().unwrap().id, displayed);
+            assert_eq!(app.status.state, PlayerState::Error);
+            assert_eq!(*spy.play_calls.lock().unwrap(), ["a"], "nothing reopens");
+
+            app.defer_spawns = false;
+            app.toggle_play();
+            assert_eq!(*spy.play_calls.lock().unwrap(), ["a", displayed]);
+        }
+    }
+
+    #[test]
+    fn a_seek_in_a_song_the_output_refused_keeps_its_place_for_play() {
+        let (mut app, spy) = ending_song(true);
+        *spy.status.lock().unwrap() = Some(refused("a", 4));
+        app.seek_ms(60_000.0);
+        assert_eq!(app.now.as_ref().unwrap().id, "a");
+        assert_eq!(app.status.state, PlayerState::Error);
+        assert_eq!(app.toast.take().unwrap().text, FORMAT_REFUSED);
+        assert_eq!(*spy.play_calls.lock().unwrap(), ["a"]);
+        app.toggle_play();
+        assert_eq!(*spy.play_calls.lock().unwrap(), ["a", "a"]);
+        assert_eq!(app.status.position, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn an_output_lost_after_a_late_removal_waits_for_play() {
+        // The user may have paused before the player told of the song it moved on to.
+        for (bit_perfect, user_paused) in [(true, false), (false, false), (true, true)] {
+            let (mut app, spy) = ending_song(bit_perfect);
+            app.edit_queue(0, "b", QueueEdit::Remove);
+            if user_paused {
+                app.toggle_play();
+            }
+            app.toast = None;
+            let paused = PlayerStatus {
+                duration: Duration::from_secs(210),
+                track_id: Some("b".into()),
+                transition_seq: 5,
+                disconnected_output: (!user_paused).then(|| "Headphones".into()),
+                ..polled(PlayerState::Paused, 900)
+            };
+            app.on_status(app.play_seq, Ok(paused.clone()));
+            // The player goes on reporting the song it still has.
+            app.on_status(app.play_seq, Ok(paused));
+            assert_eq!(app.now.as_ref().unwrap().id, "c");
+            assert_eq!(app.queue.current().unwrap().id, "c");
+            assert!(!app.is_playing());
+            assert_eq!(app.progress.position_ms(app.clock), 0.0);
+            assert_eq!(
+                app.toast.take().map(|toast| toast.text.to_string()),
+                (!user_paused).then(|| "Paused because Headphones disconnected".to_string())
+            );
+            assert_eq!(*spy.play_calls.lock().unwrap(), ["a"], "nothing opens");
+            app.seek_ms(12_000.0);
+            assert!(spy.seek_calls.lock().unwrap().is_empty());
+            app.toggle_play();
+            assert_eq!(*spy.play_calls.lock().unwrap(), ["a", "c"]);
+            assert_eq!(app.status.position, Duration::from_secs(12));
+            // Nothing is left that could stop the song that Play has just opened.
+            assert_eq!(spy.stop_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn only_songs_the_user_starts_begin_a_new_bit_perfect_session() {
+        let (mut app, spy) = ending_song(false);
+        let chosen = |spy: &TransitionSpyPlayback| {
+            let count = spy.chosen.load(std::sync::atomic::Ordering::SeqCst);
+            (spy.play_calls.lock().unwrap().len(), count)
+        };
+        assert_eq!(chosen(&spy), (1, 1));
+        // Repeat One starts the song over by itself.
+        app.cycle_repeat();
+        app.cycle_repeat();
+        assert_eq!(app.repeat(), Repeat::One);
+        app.on_status(app.play_seq, Ok(ended(180_000)));
+        assert_eq!(chosen(&spy), (2, 1));
+        // So does a song whose stream died.
+        app.on_status(app.play_seq, Ok(refused("a", 4)));
+        assert_eq!(chosen(&spy), (3, 1));
+        app.next();
+        assert_eq!(chosen(&spy), (4, 2));
+        app.status.state = PlayerState::Error;
+        app.toggle_play();
+        assert_eq!(chosen(&spy), (5, 3));
+    }
+
+    #[test]
+    fn a_seek_back_from_the_end_is_not_a_press_of_play() {
+        let (mut app, spy) = ending_song(true);
+        let resumed = || spy.resumed.load(std::sync::atomic::Ordering::SeqCst);
+        app.clear_queue();
+        app.on_status(app.play_seq, Ok(ended(180_000)));
+        assert_eq!(app.status.state, PlayerState::Ended);
+        app.seek_ms(60_000.0);
+        assert_eq!(app.status.state, PlayerState::Playing);
+        assert_eq!(*spy.seek_calls.lock().unwrap(), [60_000]);
+        assert_eq!(resumed(), 0);
+        app.toggle_play();
+        app.toggle_play();
+        assert_eq!(resumed(), 1);
+    }
+
+    #[test]
+    fn a_seek_after_a_failure_starts_the_song_again_without_bit_perfect() {
+        let (mut app, spy) = ending_song(false);
+        app.fail_playback(None);
+        app.seek_ms(60_000.0);
+        assert_eq!(*spy.seek_calls.lock().unwrap(), [60_000]);
+    }
+
+    #[test]
+    fn a_seek_answered_while_the_song_opens_keeps_its_place() {
+        let mut app = player();
+        app.defer_spawns = true;
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
+        app.seek_ms(8_000.0);
+        let answer = app.deferred_spawns.pop().unwrap();
+        answer(&mut app);
+        app.on_status(app.play_seq, Ok(polled(PlayerState::Loading, 0)));
+        assert_eq!(app.progress.position_ms(app.clock), 8_000.0);
+    }
+
+    #[test]
+    fn a_queued_song_refused_during_a_pause_stays_silent_until_play() {
+        let (mut app, spy) = ending_song(true);
+        app.toggle_play();
+        app.toast = None;
+        app.on_status(app.play_seq, Ok(refused("b", 5)));
+        assert_eq!(app.now.as_ref().unwrap().id, "b");
+        assert!(app.toast.is_none());
+        assert_eq!(*spy.play_calls.lock().unwrap(), ["a"]);
+        app.toggle_play();
+        assert_eq!(*spy.play_calls.lock().unwrap(), ["a", "b"]);
+
+        let (mut app, spy) = ending_song(true);
+        app.toggle_play();
+        app.edit_queue(0, "b", QueueEdit::Remove);
+        app.on_status(app.play_seq, Ok(refused("b", 5)));
+        assert_eq!(app.now.as_ref().unwrap().id, "c");
+        assert!(app.toast.is_none());
+        assert_eq!(*spy.play_calls.lock().unwrap(), ["a"]);
+        app.toggle_play();
+        assert_eq!(*spy.play_calls.lock().unwrap(), ["a", "c"]);
+    }
+
+    #[test]
+    fn a_queued_song_that_fails_without_bit_perfect_does_not_stop_the_music() {
+        let (mut app, spy) = ending_song(false);
+        app.on_status(app.play_seq, Ok(refused("b", 5)));
+        assert_eq!(app.now.as_ref().unwrap().id, "b");
+        assert_eq!(app.status.state, PlayerState::Playing);
+        assert_eq!(*spy.play_calls.lock().unwrap(), ["a", "b"]);
+
+        let (mut app, spy) = ending_song(false);
+        app.edit_queue(0, "b", QueueEdit::Remove);
+        app.on_status(app.play_seq, Ok(refused("b", 5)));
+        assert_eq!(app.status.state, PlayerState::Playing);
+        assert_eq!(*spy.play_calls.lock().unwrap(), ["a", "c"]);
     }
 
     #[test]

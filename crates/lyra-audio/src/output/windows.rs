@@ -203,7 +203,13 @@ fn is_loss(e: &windows::core::Error) -> bool {
 }
 
 impl Stream {
-    fn open(all: &IMMDeviceEnumerator, output: &Output, rate: u32, channels: u8) -> Result<Stream> {
+    fn open(
+        all: &IMMDeviceEnumerator,
+        output: &Output,
+        rate: u32,
+        channels: u8,
+        precision: Option<u16>,
+    ) -> Result<Stream> {
         let wants_audio = Event::new()?;
         let device = match &output.target {
             Some(id) => {
@@ -214,7 +220,12 @@ impl Stream {
             None => devices::default_device(all)?,
         };
         let (client, samples) = if output.exclusive {
-            exclusive(&device, rate, channels)?
+            exclusive(
+                &device,
+                rate,
+                channels,
+                precision.filter(|_| output.bit_perfect),
+            )?
         } else {
             (shared(&device, output, rate, channels)?, Samples::Wide)
         };
@@ -315,15 +326,29 @@ fn shared(device: &IMMDevice, output: &Output, rate: u32, channels: u8) -> Resul
     }
 }
 
-/// The device to itself, in the best format it takes at the song's rate.
-fn exclusive(device: &IMMDevice, rate: u32, channels: u8) -> Result<(IAudioClient, Samples)> {
-    let formats = [
+fn exclusive_formats(precision: Option<u16>) -> impl Iterator<Item = (Samples, u16)> {
+    let mut formats = [
         (Samples::Wide, 32),
         (Samples::Wide, 24),
         (Samples::Packed, 24),
         (Samples::Short, 16),
     ];
-    for (samples, valid) in formats {
+    if precision.is_some() {
+        formats.sort_by_key(|&(_, valid)| valid);
+    }
+    formats
+        .into_iter()
+        .filter(move |&(_, valid)| precision.is_none_or(|bits| valid >= bits))
+}
+
+/// The device to itself, at the song's rate and with enough valid bits.
+fn exclusive(
+    device: &IMMDevice,
+    rate: u32,
+    channels: u8,
+    precision: Option<u16>,
+) -> Result<(IAudioClient, Samples)> {
+    for (samples, valid) in exclusive_formats(precision) {
         let format = format(rate, channels, samples, valid)?;
         let open = |period: i64| -> windows::core::Result<(IAudioClient, HRESULT)> {
             // SAFETY: a live device; the format lives through the calls.
@@ -369,9 +394,13 @@ fn exclusive(device: &IMMDevice, rate: u32, channels: u8) -> Result<(IAudioClien
             }
         }
     }
-    Err(Error::Output(format!(
-        "the device does not take {rate} Hz with {channels} channels in exclusive mode"
-    )))
+    Err(Error::Output(if let Some(precision) = precision {
+        format!(
+            "the device cannot play {rate} Hz, {precision}-bit, {channels}-channel audio in bit-perfect mode"
+        )
+    } else {
+        format!("the device does not take {rate} Hz with {channels} channels in exclusive mode")
+    }))
 }
 
 /// The volume, applied to samples: Windows has no per-stream volume for exclusive streams.
@@ -585,6 +614,7 @@ impl RtState {
 pub(super) fn render_stream(
     rate: u32,
     channels: u8,
+    precision: Option<u16>,
     output: Output,
     reader: Consumer<i32>,
     gain_sched_rx: Consumer<ScheduledGain>,
@@ -620,7 +650,7 @@ pub(super) fn render_stream(
         return Ok(None);
     }
     play(
-        rate, channels, &output, rt, settings, returned, &changed, controls,
+        rate, channels, precision, &output, rt, settings, returned, &changed, controls,
     )
 }
 
@@ -628,6 +658,7 @@ pub(super) fn render_stream(
 fn play(
     rate: u32,
     channels: u8,
+    precision: Option<u16>,
     output: &Output,
     mut rt: RtState,
     mut settings: Settings,
@@ -637,7 +668,7 @@ fn play(
 ) -> Result<Option<Interrupted>> {
     let shared = rt.shared.clone();
     let all = devices::enumerator()?;
-    let mut stream = Stream::open(&all, output, rate, channels)?;
+    let mut stream = Stream::open(&all, output, rate, channels, precision)?;
     let _priority = Priority::raise();
     let mut gain = Gain(volume_gain(controls.volume()));
     let mut scratch = Vec::new();
@@ -668,7 +699,7 @@ fn play(
             {
                 // The next song asks the list what this output can play.
                 devices::invalidate_cache();
-                if let Ok(next) = Stream::open(&all, output, rate, channels) {
+                if let Ok(next) = Stream::open(&all, output, rate, channels, precision) {
                     log::info!("playing on {} now", next.name);
                     // SAFETY: a live client.
                     let _ = unsafe { stream.client.Stop() };
@@ -733,7 +764,14 @@ fn play(
             let rest = returned
                 .take()
                 .expect("dropping the state returns the audio");
-            return Ok(Some((stream.name, rest)));
+            return Ok(Some((Some(stream.name), rest)));
+        }
+        if output.bit_perfect && !playing && controls.paused.load(Ordering::Acquire) {
+            drop(rt);
+            let rest = returned
+                .take()
+                .expect("dropping the state returns the audio");
+            return Ok(Some((None, rest)));
         }
         if shared.ended.load(Ordering::Acquire) {
             let ended = ended.get_or_insert_with(Instant::now);
@@ -765,6 +803,27 @@ fn play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_formats_keep_source_precision() {
+        assert_eq!(
+            exclusive_formats(Some(16)).next(),
+            Some((Samples::Short, 16))
+        );
+        assert_eq!(
+            exclusive_formats(Some(24)).collect::<Vec<_>>(),
+            [
+                (Samples::Wide, 24),
+                (Samples::Packed, 24),
+                (Samples::Wide, 32)
+            ]
+        );
+        assert_eq!(
+            exclusive_formats(Some(32)).collect::<Vec<_>>(),
+            [(Samples::Wide, 32)]
+        );
+        assert!(exclusive_formats(None).any(|candidate| candidate == (Samples::Packed, 24)));
+    }
 
     #[test]
     fn samples_keep_their_upper_bits() {

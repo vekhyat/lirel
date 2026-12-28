@@ -108,6 +108,7 @@ pub struct Decoder {
     packets: Packets,
     decoder: CodecBackend,
     format: Format,
+    exact_pcm: bool,
     samples: Vec<i32>,
     /// Frames still to drop; None until the source was asked after its first packet.
     discard: Option<u64>,
@@ -132,6 +133,8 @@ pub struct Block<'a> {
     pub rate: u32,
     /// Number of interleaved channels per frame (2 for stereo, 6 for 5.1, 8 for 7.1).
     pub channels: u8,
+    /// Valid PCM bits before samples are widened to the internal signed 32-bit format.
+    pub(crate) precision: Option<u16>,
     /// Which of the song's mixes they come from.
     pub mix: Mix,
     pub(crate) loudness: Option<Loudness>,
@@ -360,6 +363,7 @@ impl Decoder {
             packets: Packets::Source(source),
             decoder: CodecBackend::Eac3(Box::new(decoder)),
             format,
+            exact_pcm: false,
             samples: Vec::new(),
             discard: None,
             skip: 0,
@@ -389,6 +393,7 @@ impl Decoder {
             packets,
             decoder: CodecBackend::Symphonia(decoder),
             format,
+            exact_pcm: false,
             samples: Vec::new(),
             discard: None,
             skip: 0,
@@ -429,6 +434,30 @@ impl Decoder {
         cookie.get(5).copied().map(u32::from)
     }
 
+    pub(crate) fn pcm_precision(&self) -> Option<u16> {
+        let CodecBackend::Symphonia(decoder) = &self.decoder else {
+            return None;
+        };
+        let params = decoder.codec_params();
+        let lossless = params.codec == CODEC_ID_ALAC
+            || self.format.codec == "flac"
+            || self.format.codec.starts_with("pcm");
+        // Floating-point samples have no integer precision to keep.
+        if !lossless || self.format.codec.starts_with("pcm_f") {
+            return None;
+        }
+        Some(
+            self.alac_bit_depth()
+                .or(params.bits_per_sample)
+                .filter(|bits| (1..=32).contains(bits))
+                .unwrap_or(32) as u16,
+        )
+    }
+
+    pub(crate) fn preserve_pcm(&mut self) {
+        self.exact_pcm = true;
+    }
+
     /// The handle to swap this decoder's source from another thread.
     pub fn handoff(&mut self) -> Handoff {
         self.handoff.get_or_insert_with(Handoff::default).clone()
@@ -448,7 +477,7 @@ impl Decoder {
             return false;
         }
         let decoded = self.decoded();
-        let (next, starts_at) = {
+        let (mut next, starts_at) = {
             let mut slot = handoff.slot();
             if !matches!(&*slot, Some((_, at)) if *at <= decoded) {
                 return false;
@@ -459,6 +488,9 @@ impl Decoder {
             handoff.0.has_offer.store(false, Ordering::Release);
             offer
         };
+        if self.exact_pcm {
+            next.preserve_pcm();
+        }
         let handoff = handoff.clone();
         let rate = next.format.rate;
         if rate != self.format.rate {
@@ -551,7 +583,7 @@ impl Decoder {
                                     let channels = buf.spec().channels().count();
                                     let mono = channels == 1 && is_file;
                                     if buf.spec().rate() != self.format.rate
-                                        || (channels != 2 && !mono)
+                                        || (channels != usize::from(self.format.channels) && !mono)
                                     {
                                         return Err(Error::Source(
                                             "expected stereo at a constant sample rate",
@@ -567,7 +599,8 @@ impl Decoder {
                                     frames
                                 }
                                 Err(e)
-                                    if let Packets::File { time_base, .. } = self.packets
+                                    if !self.exact_pcm
+                                        && let Packets::File { time_base, .. } = self.packets
                                         && damaged_packet(&e) =>
                                 {
                                     let frames = self.damage.silence(
@@ -604,6 +637,7 @@ impl Decoder {
             return Ok(Some(Block {
                 rate: self.format.rate,
                 channels: self.format.channels,
+                precision: self.pcm_precision(),
                 mix: self.format.mix(),
                 loudness: self.loudness,
                 samples: &self.samples[drop * channels..end * channels],

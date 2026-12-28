@@ -479,6 +479,10 @@ struct Current {
 }
 
 impl Current {
+    fn is_bit_perfect(&self) -> bool {
+        lock(&self.live).renditions.request.bit_perfect
+    }
+
     /// Stops the player and ends its decode thread's waits (see [`Cancel`]).
     fn stop(&self) {
         self.player.stop();
@@ -735,6 +739,7 @@ impl PlaybackState {
 /// Why the song that `download` was for stopped. The connection, if there was nothing left to play.
 fn failure_of(download: Option<&Canceller>, why: String) -> Failure {
     match download {
+        _ if why.starts_with("output: ") => Failure::Other(why),
         Some(download) if !download.is_complete() && download.buffered() == 0 => {
             Failure::Connection
         }
@@ -768,6 +773,7 @@ pub(crate) struct Settings {
     pub volume: f32,
     pub equalizer: Option<Equalizer>,
     pub device: Option<String>,
+    pub session: lyra_audio::BitPerfectSession,
     pub transition_mode: TransitionMode,
     pub loudness_norm: LoudnessSettings,
     pub sing_along: SingAlongSettings,
@@ -780,6 +786,7 @@ impl Default for Settings {
             volume: 1.0,
             equalizer: None,
             device: None,
+            session: Default::default(),
             transition_mode: TransitionMode::Gapless,
             loudness_norm: LoudnessSettings::default(),
             sing_along: SingAlongSettings::default(),
@@ -1012,10 +1019,21 @@ impl NativePlayback {
         }
     }
 
-    fn output_with_loudness(&self, loudness: Option<Loudness>, start_offset: Duration) -> Output {
-        let s = lock(&self.settings);
+    fn output_with_loudness(
+        &self,
+        loudness: Option<Loudness>,
+        start_offset: Duration,
+        bit_perfect: bool,
+    ) -> Output {
+        let mut s = lock(&self.settings);
+        if !bit_perfect {
+            // This one follows the system default, so bit-perfect sound starts from there again.
+            s.session = Default::default();
+        }
         Output {
             target: s.device.clone(),
+            session: s.session.clone(),
+            bit_perfect,
             volume: s.volume,
             equalizer: s.equalizer,
             loudness_norm: s.loudness_norm,
@@ -1160,7 +1178,8 @@ impl NativePlayback {
                 continue;
             }
             drop(retiring);
-            let mut output = self.output_with_loudness(known_loudness, start);
+            let mut output =
+                self.output_with_loudness(known_loudness, start, renditions.request.bit_perfect);
             if output.target.is_some() || decoder.format().channels > 2 || devices.is_some() {
                 // Settings can change during startup, including default → selected.
                 // Never wait for PipeWire under the transport lock.
@@ -1622,7 +1641,7 @@ impl Resolver {
         pref: PlaybackPref,
     ) -> Result<Option<(StreamTrack, bool)>> {
         let offline = self.offline_mode.load(Ordering::Acquire);
-        if let Some(track) = downloads::pinned_track_in(self.store.as_ref(), id, offline)? {
+        if let Some(track) = downloads::pinned_track_in(self.store.as_ref(), id, pref, offline)? {
             return Ok(Some((track, false)));
         }
         if offline {
@@ -2195,7 +2214,8 @@ impl CheckedDevices {
     }
 
     fn apply(&self, output: &mut Output) {
-        if let Some(target) = &output.target
+        if !output.bit_perfect
+            && let Some(target) = &output.target
             && !target_playable(target, self.0.as_deref())
         {
             log::warn!("audio output {target} is not connected; playing on the system default");
@@ -2226,9 +2246,28 @@ impl NativePlayback {
         + Send
         + 'static,
     ) -> Result<StreamQuality> {
+        self.start(track, pref, start_ms, false, lookup)
+    }
+
+    /// `chosen` starts a new bit-perfect session.
+    fn start(
+        &self,
+        track: &Track,
+        pref: PlaybackPref,
+        start_ms: u64,
+        chosen: bool,
+        lookup: impl FnOnce(&Resolver, &str, PlaybackPref, &AtomicBool) -> Result<StreamTrack>
+        + Send
+        + 'static,
+    ) -> Result<StreamQuality> {
         let stamp = {
             let mut state = lock(&self.state);
             let stamp = self.bump_track();
+            if chosen {
+                // Under the state lock: a song that was still opening is superseded now, and
+                // cannot take the new session.
+                lock(&self.settings).session = Default::default();
+            }
             let old = std::mem::replace(
                 &mut *state,
                 PlaybackState::Resolving {
@@ -2290,6 +2329,18 @@ impl NativePlayback {
         let devices = self.checked_devices(superseded);
         let target = lock(&self.settings).device.clone();
         devices.settle(target.as_deref(), pref)
+    }
+
+    /// Whether bit-perfect sound stays on another device than `wanted`, or the system default.
+    fn plays_elsewhere(&self, wanted: Option<&str>) -> bool {
+        let Some(on) = lock(&self.settings).session.current() else {
+            return false;
+        };
+        if let Some(wanted) = wanted {
+            return wanted != on;
+        }
+        lyra_audio::output_devices()
+            .is_ok_and(|devices| devices.iter().any(|d| d.is_default && d.node_name != on))
     }
 
     fn checked_devices(&self, superseded: impl FnMut() -> bool) -> CheckedDevices {
@@ -2554,6 +2605,15 @@ impl Playback for NativePlayback {
         self.play_with_lookup(track, pref, start_ms, Resolver::lookup_pref)
     }
 
+    fn play_chosen(
+        &self,
+        track: &Track,
+        pref: PlaybackPref,
+        start_ms: u64,
+    ) -> Result<StreamQuality> {
+        self.start(track, pref, start_ms, true, Resolver::lookup_pref)
+    }
+
     fn pause(&self) -> Result<()> {
         lock(&self.state).set_paused(true);
         Ok(())
@@ -2562,6 +2622,44 @@ impl Playback for NativePlayback {
     fn resume(&self) -> Result<()> {
         lock(&self.state).set_paused(false);
         Ok(())
+    }
+
+    fn resume_chosen(&self) -> Result<()> {
+        let session = lock(&self.settings).session.clone();
+        // Asked before taking the state lock.
+        let gone = session.device_gone();
+        let mut state = lock(&self.state);
+        {
+            let mut settings = lock(&self.settings);
+            if !gone && !settings.session.has_ended() {
+                drop(settings);
+                state.set_paused(false);
+                return Ok(());
+            }
+            // The session is over, also if its device is back by now. The user goes on, so there
+            // is a new one.
+            settings.session = Default::default();
+        }
+        let at = match &mut *state {
+            PlaybackState::Active(c) if c.is_bit_perfect() => {
+                c.sync_transition(&self.loudness_cache, &self.loudness_saver);
+                let at = c.position();
+                c.stop();
+                c.player.resume();
+                at
+            }
+            PlaybackState::Opening(o) if o.renditions.request.bit_perfect => {
+                o.paused = false;
+                o.offset
+            }
+            // What is still looked up opens in the new session.
+            _ => {
+                state.set_paused(false);
+                return Ok(());
+            }
+        };
+        let seek = self.bump_seek();
+        self.reopen(state, at, seek)
     }
 
     fn stop(&self) -> Result<()> {
@@ -2577,6 +2675,12 @@ impl Playback for NativePlayback {
         let mut state = lock(&self.state);
         if let PlaybackState::Active(c) = &mut *state {
             c.sync_transition(&self.loudness_cache, &self.loudness_saver);
+            // Bit-perfect output that failed only opens again for `play`.
+            if let AudioState::Failed(reason) = c.player.state()
+                && c.is_bit_perfect()
+            {
+                return Err(Error::Engine(reason));
+            }
         }
         state.signal_stop();
         let seek = self.bump_seek();
@@ -2601,13 +2705,22 @@ impl Playback for NativePlayback {
     fn status(&self) -> Result<PlayerStatus> {
         let mut state = lock(&self.state);
         let mut persist = false;
-        if let PlaybackState::Active(c) = &mut *state {
-            c.sync_transition(&self.loudness_cache, &self.loudness_saver);
-            if !c.measurement_persisted && c.player.state() == AudioState::Finished {
-                persist = c.record_measurements(&self.loudness_cache, true);
+        let status = loop {
+            if let PlaybackState::Active(c) = &mut *state {
+                c.sync_transition(&self.loudness_cache, &self.loudness_saver);
+                if !c.measurement_persisted && c.player.state() == AudioState::Finished {
+                    persist |= c.record_measurements(&self.loudness_cache, true);
+                }
             }
-        }
-        let status = state.status_checked(self.transition_seq.load(Ordering::Acquire));
+            let status = state.status_checked(self.transition_seq.load(Ordering::Acquire));
+            // The output thread may have moved on to the queued song meanwhile, and failed to
+            // open it. That failure must not be reported with the previous song's ID.
+            let moved_on = matches!(&*state, PlaybackState::Active(c)
+                if c.player.transition_seq() > c.active_transitions);
+            if !moved_on {
+                break status;
+            }
+        };
         drop(state);
         if persist {
             self.loudness_saver.save_async(&self.loudness_cache);
@@ -2638,7 +2751,7 @@ impl Playback for NativePlayback {
         let account = self.account_opt();
         let wants = wants_for(pref);
         self.spawn_prefetch(claim, upcoming, pref, move |id, _| {
-            if let Some(track) = downloads::pinned_track_in(store.as_ref(), id, offline)? {
+            if let Some(track) = downloads::pinned_track_in(store.as_ref(), id, pref, offline)? {
                 return Ok(track);
             }
             if offline {
@@ -2716,20 +2829,28 @@ impl Playback for NativePlayback {
     }
 
     fn output_devices(&self) -> Result<Vec<AudioOutputDevice>> {
-        let chosen = lock(&self.settings).device.clone();
+        let chosen = {
+            let settings = lock(&self.settings);
+            // Bit-perfect sound stays where it is when the system default changes, or the chosen
+            // device is plugged in again.
+            let on = settings.session.current();
+            on.or_else(|| settings.device.clone())
+        };
         let devices = lyra_audio::output_devices().map_err(audio_err)?;
         Ok(map_output_devices(devices, chosen.as_deref()))
     }
 
     fn set_output_device(&self, device_id: &str) -> Result<()> {
         let device = (!device_id.is_empty()).then(|| device_id.to_owned());
+        let elsewhere = self.plays_elsewhere(device.as_deref());
         let mut state = lock(&self.state);
         {
             let mut settings = lock(&self.settings);
-            if settings.device == device {
+            if settings.device == device && !elsewhere {
                 return Ok(());
             }
             settings.device = device;
+            settings.session = Default::default();
         }
         if let PlaybackState::Opening(o) = &*state
             && o.renditions.request.needs_output()
@@ -2745,7 +2866,13 @@ impl Playback for NativePlayback {
             return Ok(());
         };
         c.sync_transition(&self.loudness_cache, &self.loudness_saver);
-        if c.player.is_stopped() || c.player.state() == AudioState::Finished {
+        let done = match c.player.state() {
+            AudioState::Finished => true,
+            // Bit-perfect output that failed only opens again for `play`.
+            AudioState::Failed(_) => c.is_bit_perfect(),
+            _ => false,
+        };
+        if done || c.player.is_stopped() {
             return Ok(());
         }
         let at = c.position();
@@ -3511,7 +3638,7 @@ mod tests {
 
     #[test]
     fn a_failure_says_whether_the_song_did_not_arrive() {
-        let failure = |url: String| {
+        let failure = |url: String, reason: &str| {
             let mut track = file_track();
             track.media.as_mut().unwrap().file_url = url;
             let media = track.media.as_ref().unwrap();
@@ -3522,13 +3649,67 @@ mod tests {
                 assert!(begun.elapsed() < Duration::from_secs(20));
                 thread::sleep(Duration::from_millis(20));
             }
-            failure_of(Some(&handle), "decrypt".into())
+            failure_of(Some(&handle), reason.into())
         };
-        assert_eq!(failure("https://127.0.0.1:9/".into()), Failure::Connection);
+        let unreachable = "https://127.0.0.1:9/";
+        assert_eq!(failure(unreachable.into(), "decrypt"), Failure::Connection);
+        let output = "output: the device cannot play the source format";
+        assert_eq!(
+            failure(unreachable.into(), output),
+            Failure::Other(output.into())
+        );
         let song = format!("file://{}", fixture_m4a().display());
-        assert_eq!(failure(song), Failure::Other("decrypt".into()));
+        assert_eq!(failure(song, "decrypt"), Failure::Other("decrypt".into()));
         let upload = "file: network: request could not be completed";
         assert_eq!(failure_of(None, upload.into()), Failure::Connection);
+    }
+
+    /// Only Windows has this output, so everywhere else it is always refused.
+    #[test]
+    #[cfg(not(windows))]
+    fn only_play_opens_a_refused_bit_perfect_output_again() {
+        let pb = playback();
+        let pref = HIRES_PREF.with_bit_perfect(true);
+        let lookup = || {
+            let url = file_track().media.unwrap().file_url;
+            move |_: &Resolver, _: &str, _: PlaybackPref, _: &AtomicBool| {
+                let mut track = resolved_track();
+                track.variant = Selected::File { url };
+                track.media = None;
+                Ok(track)
+            }
+        };
+        pb.play_with_lookup(&song(), pref, 0, lookup()).unwrap();
+        wait_until("the missing output to fail", || {
+            pb.status().unwrap().state == PlayerState::Error
+        });
+        let Some(Failure::Other(reason)) = pb.status().unwrap().failure else {
+            panic!("an output error should keep its reason");
+        };
+
+        let seek = pb.seek_gen.load(Ordering::Acquire);
+        pb.set_output_device("another-output").unwrap();
+        assert_eq!(lock(&pb.settings).device.as_deref(), Some("another-output"));
+        assert!(matches!(pb.seek(100), Err(Error::Engine(message)) if message == reason));
+        assert_eq!(pb.seek_gen.load(Ordering::Acquire), seek);
+        assert_eq!(pb.status().unwrap().state, PlayerState::Error);
+
+        // Choosing an output began a new session. This one is over like after an unplugged DAC.
+        let refused = |pb: &NativePlayback| {
+            wait_until("the output to be refused", || {
+                pb.status().unwrap().state == PlayerState::Error
+                    && lock(&pb.settings).session.has_ended()
+            });
+        };
+        pb.play_with_lookup(&song(), pref, 0, lookup()).unwrap();
+        refused(&pb);
+        pb.resume().unwrap();
+        assert!(lock(&pb.settings).session.has_ended());
+        assert_eq!(pb.seek_gen.load(Ordering::Acquire), seek + 1);
+        // Play opens the song again, although nothing says that the device is gone.
+        pb.resume_chosen().unwrap();
+        assert_eq!(pb.seek_gen.load(Ordering::Acquire), seek + 2);
+        refused(&pb);
     }
 
     #[test]

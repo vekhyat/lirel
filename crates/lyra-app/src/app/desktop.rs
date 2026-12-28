@@ -99,7 +99,7 @@ impl Lyra {
         let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
         match lyra_mpris::find_queue_item(&queue, &shown) {
             Some(0) if self.queue.current().is_some() && !self.stream_hold() => {
-                self.start_current(lyra_core::play::EndReason::SkipForward);
+                self.start_chosen(lyra_core::play::EndReason::SkipForward);
             }
             Some(at) if at > 0 && self.queue.station().is_none() => self.jump_upcoming(at - 1),
             Some(_) => self.show_info_toast(tr!("toast.station_order")),

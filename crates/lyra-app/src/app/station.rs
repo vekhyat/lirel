@@ -189,7 +189,7 @@ impl Lyra {
             },
             tracks,
         );
-        self.start_current(lyra_core::play::EndReason::SkipForward);
+        self.start_chosen(lyra_core::play::EndReason::SkipForward);
         // The first page can be so short that no other song would ask for the next.
         self.maybe_refill_station();
     }
@@ -241,7 +241,7 @@ impl Lyra {
             );
             self.queue.append_station_tracks(tracks);
             if waiting {
-                self.next();
+                self.go_on();
             } else {
                 self.prefetch();
                 self.sync_mpris();

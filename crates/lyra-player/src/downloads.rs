@@ -14,7 +14,11 @@ use lyra_core::{
     downloads::{Collection, Progress},
 };
 use lyra_fairplay::{Account, FairPlay};
-use lyra_stream::{downloads::Store, hls, library, stream::Track};
+use lyra_stream::{
+    downloads::Store,
+    hls, library,
+    stream::{Codec, Track},
+};
 
 use super::{NativePlayback, RESTORE_WAIT, audio_err, stream_err, wants_for};
 
@@ -23,6 +27,8 @@ pub use lyra_stream::downloads::{OFFLINE_LEASE_TTL_SECS, OfflineStatus};
 
 pub(super) const OFFLINE_UNPINNED_MESSAGE: &str =
     "Offline Mode is enabled. Download this song to play it offline.";
+
+const DOLBY_DOWNLOAD_MESSAGE: &str = "This song was downloaded in Dolby, which bit-perfect audio cannot play. Turn off Offline Mode to stream it in stereo.";
 
 pub fn download_store() -> Result<Store> {
     Store::system().map_err(stream_err)
@@ -36,14 +42,29 @@ pub(super) fn system_store() -> Option<Store> {
 pub(super) fn pinned_track_in(
     store: Option<&Store>,
     id: &str,
+    pref: PlaybackPref,
     offline_mode: bool,
 ) -> Result<Option<Track>> {
-    match store.map_or(Ok(None), |store| store.track(id)) {
+    let found = match store.map_or(Ok(None), |store| store.track(id)) {
         Err(e) if !offline_mode => {
             log::warn!("streaming {id}: {e}");
-            Ok(None)
+            None
         }
-        found => found.map_err(stream_err),
+        found => found.map_err(stream_err)?,
+    };
+    fit_for(found, pref, offline_mode)
+}
+
+/// Dolby would be mixed to stereo for bit-perfect output, so such a download only counts without
+/// it. The song streams in stereo instead.
+fn fit_for(found: Option<Track>, pref: PlaybackPref, offline_mode: bool) -> Result<Option<Track>> {
+    let dolby = found
+        .as_ref()
+        .is_some_and(|track| matches!(track.codec(), Some(Codec::Atmos | Codec::DolbyAudio)));
+    match (pref.bit_perfect && dolby, offline_mode) {
+        (true, true) => Err(Error::Engine(DOLBY_DOWNLOAD_MESSAGE.into())),
+        (true, false) => Ok(None),
+        (false, _) => Ok(found),
     }
 }
 
@@ -369,6 +390,31 @@ mod tests {
         let samples = decoder.next_block().unwrap().expect("decoded PCM frames");
         assert!(!samples.is_empty());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dolby_download_is_not_mixed_down_for_bit_perfect_output() {
+        let root = temp_dir("dolby-bit-perfect");
+        let store = Store::in_dir(root.clone());
+        let song = pin_fixture_upload(&store, "i.Dolby1");
+        let stereo = store.track(&song.id).unwrap().unwrap();
+        let mut dolby = stereo.clone();
+        dolby.variant = Selected::DolbyAudio(hls::DolbyAudioVariant {
+            url: String::new(),
+            bitrate_kbps: 0,
+        });
+        let normal = PlaybackPref::new(QualityPref::HiResLossless, true);
+        let exact = normal.with_bit_perfect(true);
+        for offline in [false, true] {
+            let fits = |track: &Track, pref| fit_for(Some(track.clone()), pref, offline);
+            assert!(fits(&dolby, normal).unwrap().is_some());
+            assert!(fits(&stereo, exact).unwrap().is_some());
+            match fits(&dolby, exact) {
+                Ok(streams_instead) => assert!(!offline && streams_instead.is_none()),
+                Err(e) => assert!(offline && e.to_string().contains("Dolby"), "{e}"),
+            }
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

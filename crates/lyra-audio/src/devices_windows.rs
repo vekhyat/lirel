@@ -16,6 +16,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize, STGM_READ,
 };
+use windows::core::PCWSTR;
 
 // The same two types as in `devices.rs`.
 
@@ -98,6 +99,24 @@ pub(crate) fn id(device: &IMMDevice) -> Result<String> {
 pub(crate) fn default_device(all: &IMMDeviceEnumerator) -> Result<IMMDevice> {
     // SAFETY: a live enumerator.
     Ok(unsafe { all.GetDefaultAudioEndpoint(eRender, eMultimedia) }?)
+}
+
+/// The id of the system's default output now.
+pub(crate) fn default_id() -> Result<String> {
+    let _com = Com::new();
+    let all = enumerator()?;
+    let device = default_device(&all)?;
+    id(&device)
+}
+
+/// Whether the output with this id is plugged in and on.
+pub(crate) fn is_active(id: &str) -> bool {
+    let _com = Com::new();
+    let id: Vec<u16> = id.encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated id, and a live device.
+    let state =
+        enumerator().and_then(|all| Ok(unsafe { all.GetDevice(PCWSTR(id.as_ptr()))?.GetState() }?));
+    state.is_ok_and(|state| state == DEVICE_STATE_ACTIVE)
 }
 
 /// Lists the outputs, sorted by name.

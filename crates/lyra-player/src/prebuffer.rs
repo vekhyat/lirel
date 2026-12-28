@@ -306,7 +306,12 @@ impl Prebuffer {
 
         let (mode, target_device) = {
             let s = lock(&self.settings);
-            (s.transition_mode, s.device.clone())
+            let mode = if desired.bit_perfect {
+                TransitionMode::Gapless
+            } else {
+                s.transition_mode
+            };
+            (mode, s.device.clone())
         };
         let promote_window = Duration::from_secs_f32(
             (mode.effective_window_secs() + PROMOTE_EXTRA_SECS).max(PROMOTE_FLOOR_SECS),

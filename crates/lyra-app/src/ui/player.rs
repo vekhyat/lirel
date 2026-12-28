@@ -1381,7 +1381,8 @@ pub(super) fn volume_slider(
     fill_color: Color,
     dark: bool,
 ) -> El {
-    let v = s.volume;
+    let bit_perfect = s.bit_perfect_enabled();
+    let v = if bit_perfect { 1.0 } else { s.volume };
     let icon_ = if v <= 0.0 {
         &icons::VOLUME_MUTED
     } else if v < 0.5 {
@@ -1413,6 +1414,7 @@ pub(super) fn volume_slider(
                 },
             )
             .hover(track_color)
+            .disabled(bit_perfect)
             .on_press(|s: &mut Lyra| s.toggle_mute())
             .child(ic(icon_, 14.0, icon_color)),
         )
@@ -1425,6 +1427,7 @@ pub(super) fn volume_slider(
                 .role("slider")
                 .label(tr!("player.volume"))
                 .range_value((v * 100.0) as f64, 0.0, 100.0)
+                .disabled(bit_perfect)
                 .focusable(true)
                 .on_step(|s: &mut Lyra, delta: i32, _tx: &mut rune::Tx| {
                     s.nudge_volume(delta as f32 * 0.05);

@@ -812,6 +812,8 @@
   "sound.automix_blend": "像 Apple Music 一样按节拍融合歌曲。",
   "sound.automix_note": "使用 Apple Music 对两首歌曲的分析来匹配速度，并按节拍切换低音。不适合的歌曲会保留原有结尾。专辑会无缝播放。",
   "sound.band": "{{frequency}} Hz",
+  "sound.bit_perfect": "位完美音频",
+  "sound.bit_perfect_note": "以曲目的原始格式独占输出。请在设备上调整音量。Lyra 会跳过内部音量、音量平衡、均衡器、跟唱和曲目混音。",
   "sound.bits_rate": " {{bits}} 位/{{rate}}",
   "sound.check": "音量平衡",
   "sound.check_note": "调整播放响度，使各首歌曲音量一致。",

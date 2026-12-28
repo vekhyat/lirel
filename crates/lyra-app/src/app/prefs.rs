@@ -199,6 +199,8 @@ pub struct Saved {
     pub library_sort: LibrarySort,
     /// Selected audio output sink id (`None` = system default).
     pub output_device: Option<String>,
+    /// Output decoded PCM through an exclusive stream without processing.
+    pub bit_perfect: bool,
     /// 10-band graphic equalizer state and preset.
     pub equalizer: EqualizerSettings,
     /// Track transition mode (gapless, crossfade, or AutoMix).
@@ -262,6 +264,7 @@ impl Default for Saved {
             search_suggestions_popup: false,
             library_sort: LibrarySort::default(),
             output_device: None,
+            bit_perfect: false,
             equalizer: EqualizerSettings::default(),
             transition_mode: TransitionMode::Gapless,
             loudness_norm: LoudnessSettings::default(),
@@ -338,6 +341,7 @@ impl Lyra {
             search_suggestions_popup: self.search_suggestions_popup,
             library_sort: self.library_sort,
             output_device: self.output_device.clone(),
+            bit_perfect: self.bit_perfect,
             equalizer: self.equalizer.clone(),
             transition_mode: self.transition_mode,
             loudness_norm: self.loudness_norm,
@@ -471,6 +475,7 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         search_suggestions_popup: field!(search_suggestions_popup),
         library_sort: field!(library_sort),
         output_device: field!(output_device),
+        bit_perfect: field!(bit_perfect),
         equalizer: field!(equalizer),
         transition_mode: field!(transition_mode).normalized(),
         loudness_norm: field!(loudness_norm).normalized(),
