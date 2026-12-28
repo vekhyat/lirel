@@ -36,6 +36,9 @@ for f in install.sh scripts/*.sh android/*.sh; do
     esac
 done
 
+section "AppImage launcher routing"
+check sh scripts/test-apprun.sh
+
 section "Android linker runs on older processors"
 check bash scripts/check-cpu.sh android
 
