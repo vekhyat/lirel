@@ -971,8 +971,9 @@ impl Lyra {
             |be, k| be.catalog.playlist(k),
             Self::on_playlist_ready,
             |s| {
-                s.restore_favorites_copy();
+                // Play that waited for new songs doesn't start the old ones.
                 s.resume_pending_play();
+                s.restore_favorites_copy();
             },
         );
         self.restore_favorites_copy();
@@ -994,6 +995,7 @@ impl Lyra {
         match self.playlists.get(&copy.id) {
             Some(Load::Ready(_)) => {}
             Some(Load::Failed(_)) => {
+                self.favorites_retry = Some(copy.id.clone());
                 self.playlists.insert(copy.id.clone(), Load::Ready(copy));
             }
             _ => self.favorites_copy = Some(copy),
@@ -1002,6 +1004,7 @@ impl Lyra {
 
     fn on_playlist_ready(&mut self, id: &str, p: &mut Playlist) {
         self.favorites_stale.remove(id);
+        self.favorites_retry.take_if(|retry| retry == id);
         p.is_favorites |= self.marked_favorites() == Some(id);
         self.apply_saved_playlist_order(id, p);
         if self.lists_favorites(p) {
@@ -1137,6 +1140,11 @@ impl Lyra {
         if !fav.tracks.is_empty() {
             self.seed_favorites_from_playlist(&fav);
         }
+        let online = !self.offline_mode && self.can_spawn();
+        // The copy that came back after a failure is only there until it can be asked for again.
+        if online && self.favorites_retry.take_if(|id| *id == fav.id).is_some() {
+            self.drop_favorites_copy(&fav.id);
+        }
         if let Some(Load::Ready(loaded)) = self.playlists.get(&fav.id).cloned() {
             self.seed_favorites_from_playlist(&loaded);
             return;
@@ -1144,7 +1152,7 @@ impl Lyra {
         if self.playlists.get(&fav.id).is_some_and(load_kept) {
             return;
         }
-        if !self.offline_mode && (self.sync || self.handle.is_some()) {
+        if online {
             self.load_playlist(&fav.id);
         }
     }
@@ -2584,6 +2592,52 @@ mod tests {
         assert!(matches!(app.playlists["p.06aW3b8"], Load::Loading));
         app.deferred_spawns.pop().unwrap()(&mut app);
         assert!(app.playlists["p.06aW3b8"].ready().is_some());
+    }
+
+    #[test]
+    fn a_failed_reload_of_favorite_songs_is_tried_again_and_starts_nothing() {
+        let mut app = player();
+        let playlist = Playlist {
+            id: "p.06aW3b8".into(),
+            title: "Lieblingstitel".into(),
+            is_library: true,
+            is_favorites: true,
+            tracks: vec![song("real", 1000)],
+            ..Playlist::default()
+        };
+        app.lib_playlists = Load::Ready(vec![playlist.clone()]);
+        deliver(&mut app, playlist);
+        app.page = Page::Home;
+        app.defer_spawns = true;
+        app.refresh();
+        app.deferred_spawns.clear();
+        app.maybe_load_favorite_songs_playlist();
+        assert!(matches!(app.playlists["p.06aW3b8"], Load::Loading));
+        app.play_playlist("p.06aW3b8", crate::queue::Start::Track(0));
+        assert!(app.pending_play.is_some());
+        // It fails while Lyra is offline.
+        app.offline_mode = true;
+        app.toast = None;
+        app.deferred_spawns.pop().unwrap()(&mut app);
+        assert!(
+            app.pending_play.is_none() && app.now.is_none(),
+            "no old songs"
+        );
+        assert!(app.toast.is_some(), "says why");
+        assert!(app.playlists["p.06aW3b8"].ready().is_some());
+        app.deferred_spawns.clear();
+        app.maybe_load_favorite_songs_playlist();
+        assert!(app.deferred_spawns.is_empty() && app.playlists["p.06aW3b8"].ready().is_some());
+        // Online again.
+        app.offline_mode = false;
+        app.maybe_load_favorite_songs_playlist();
+        assert!(matches!(app.playlists["p.06aW3b8"], Load::Loading));
+        assert_eq!(app.deferred_spawns.len(), 1);
+        // Still nothing, so the copy is back and the next occasion is used too.
+        app.deferred_spawns.remove(0)(&mut app);
+        assert!(app.playlists["p.06aW3b8"].ready().is_some() && app.favorites.contains("real"));
+        app.maybe_load_favorite_songs_playlist();
+        assert_eq!(app.deferred_spawns.len(), 1);
     }
 
     #[test]

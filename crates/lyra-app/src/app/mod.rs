@@ -515,6 +515,8 @@ pub struct Lyra {
     favorites_stale: HashSet<String>,
     /// Favorite Songs as it was before it was asked for again.
     favorites_copy: Option<Playlist>,
+    /// Its ID when asking failed and that copy came back.
+    favorites_retry: Option<String>,
     /// How many times each song's favourite mark was toggled. A failed request only
     /// reverts the mark when it is still the latest toggle.
     /// Resources added this session (`album:id`, `song:id`, …). Combined with
@@ -845,6 +847,7 @@ impl Lyra {
             favorites_from: HashSet::new(),
             favorites_stale: HashSet::new(),
             favorites_copy: None,
+            favorites_retry: None,
             old_sound: None,
             library_added: HashSet::new(),
             library_epoch: 0,
