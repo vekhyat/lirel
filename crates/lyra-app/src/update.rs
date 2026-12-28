@@ -398,7 +398,7 @@ pub fn apply(release: &Release, install: &Install, progress: &Progress) -> Resul
                 .prefix(".lyra-update-")
                 .tempfile_in(dir)
                 .map_err(|_| tr!("update.appimage_write").to_string())?;
-            download(url, part.as_file_mut(), &expected, progress)?;
+            download(url, part.as_file_mut(), &expected, MAX_PACKAGE, progress)?;
             set_executable(part.path())?;
             part.persist(path)
                 .map_err(|_| tr!("update.appimage_replace").to_string())?;
@@ -412,7 +412,7 @@ pub fn apply(release: &Release, install: &Install, progress: &Progress) -> Resul
             let tarball = work.path().join(&name);
             let mut file =
                 File::create(&tarball).map_err(|_| tr!("update.cant_save").to_string())?;
-            download(url, &mut file, &expected, progress)?;
+            download(url, &mut file, &expected, MAX_PACKAGE, progress)?;
             drop(file);
             let unpack_dir = work.path().join("unpack");
             fs::create_dir(&unpack_dir).map_err(|_| tr!("update.unpack").to_string())?;
@@ -437,6 +437,39 @@ pub fn apply(release: &Release, install: &Install, progress: &Progress) -> Resul
         }
         Install::Unmanaged => Err(tr!("update.cant_self").into()),
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "real"))]
+pub(crate) fn fetch_cover_codecs(work: &Path, unpack: &Path) -> Result<(), String> {
+    let release = format!("{DOWNLOAD_PREFIX}v{CURRENT}");
+    let arch = std::env::consts::ARCH;
+    let name = format!("Lyra-{CURRENT}-{arch}-cover-codecs.tar.gz");
+    let sums = fetch_small(&format!("{release}/SHA256SUMS"))?;
+    let expected = expected_hash(&sums, &name).ok_or(tr!("update.not_listed"))?;
+    let mut archive =
+        File::create(work.join(&name)).map_err(|_| tr!("update.cant_save").to_string())?;
+    download(
+        &format!("{release}/{name}"),
+        &mut archive,
+        &expected,
+        32 << 20,
+        &Progress::default(),
+    )?;
+    drop(archive);
+    let reader = File::open(work.join(name)).map_err(|_| tr!("update.unpack"))?;
+    extract_tar_gz_reader(
+        reader,
+        unpack,
+        ExtractLimits {
+            max_total_bytes: 64 << 20,
+            max_entry_bytes: 16 << 20,
+            max_entries: 128,
+        },
+    )
+    .map_err(|why| {
+        log::warn!("cover codecs: rejected archive: {why}");
+        tr!("update.unpack").to_string()
+    })
 }
 
 // ── Hardened pure-Rust `.tar.gz` extraction ──────────────────────────────────
@@ -955,7 +988,13 @@ fn expected_hash(sums: &str, name: &str) -> Option<String> {
     })
 }
 
-fn download(url: &str, out: &mut File, expected: &str, progress: &Progress) -> Result<(), String> {
+fn download(
+    url: &str,
+    out: &mut File,
+    expected: &str,
+    limit: u64,
+    progress: &Progress,
+) -> Result<(), String> {
     let failed = || tr!("update.download_failed").to_string();
     let mut response = get_release_asset(url).map_err(|_| failed())?;
     if response.status() != 200 {
@@ -966,21 +1005,14 @@ fn download(url: &str, out: &mut File, expected: &str, progress: &Progress) -> R
     }
     let mut body = response.body_mut().as_reader();
     let mut kept = 0u64;
-    stream_verified(
-        &mut body,
-        out,
-        expected,
-        MAX_PACKAGE,
-        progress,
-        false,
-        &mut kept,
-    )
-    .map_err(|err| match err {
-        CopyError::Cancelled => tr!("update.cancelled").into(),
-        CopyError::Read | CopyError::Limit => failed(),
-        CopyError::Write => tr!("update.save_full").into(),
-        CopyError::Sync => tr!("update.save_failed").into(),
-        CopyError::Checksum => tr!("update.checksum_wrong").into(),
+    stream_verified(&mut body, out, expected, limit, progress, false, &mut kept).map_err(|err| {
+        match err {
+            CopyError::Cancelled => tr!("update.cancelled").into(),
+            CopyError::Read | CopyError::Limit => failed(),
+            CopyError::Write => tr!("update.save_full").into(),
+            CopyError::Sync => tr!("update.save_failed").into(),
+            CopyError::Checksum => tr!("update.checksum_wrong").into(),
+        }
     })
 }
 
@@ -992,7 +1024,33 @@ pub fn start_updated(install: &Install) -> Result<(), String> {
         Install::Prefix(prefix) => prefix.join("lib/lyra/lyra"),
         Install::Unmanaged => return Err(tr!("update.finish").into()),
     };
-    let mut cmd = Command::new(&program);
+    start_replacement(&program)
+}
+
+#[cfg(all(target_os = "linux", feature = "real"))]
+static RESTART_PROGRAM: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+#[cfg(all(target_os = "linux", feature = "real"))]
+pub(crate) fn record_restart_program() {
+    RESTART_PROGRAM.get_or_init(|| {
+        std::env::var_os("APPIMAGE")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .or_else(|| std::env::current_exe().ok())
+    });
+}
+
+#[cfg(all(target_os = "linux", feature = "real"))]
+pub(crate) fn restart_current() -> Result<(), String> {
+    let program = RESTART_PROGRAM
+        .get()
+        .and_then(Option::as_deref)
+        .ok_or(tr!("update.restart_failed"))?;
+    start_replacement(program)
+}
+
+fn start_replacement(program: &Path) -> Result<(), String> {
+    let mut cmd = Command::new(program);
     cmd.args(std::env::args_os().skip(1))
         .env("RUNE_RELAUNCH_AFTER", std::process::id().to_string())
         .stdin(Stdio::null())

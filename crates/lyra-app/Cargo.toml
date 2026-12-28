@@ -18,7 +18,7 @@ default = ["real"]
 # Real backends (Apple Music catalog + native Rust playback). Disable with
 # `--no-default-features` to build a mock-only binary; at runtime `lyra --mock`
 # also uses `lyra_core::mock`.
-real = ["dep:lyra-apple", "dep:lyra-player"]
+real = ["dep:libloading", "dep:lyra-apple", "dep:lyra-player"]
 
 [dependencies]
 lyra-core = { workspace = true }
@@ -43,6 +43,7 @@ flate2 = "1"
 rustix = { version = "1", features = ["net", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libloading = { version = "0.8.9", optional = true }
 zbus = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

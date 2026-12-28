@@ -527,7 +527,6 @@ pub struct Lyra {
     pub limit_ambient_fps: bool,
     pub reduce_transparency: bool,
     pub appearance: Appearance,
-    pub language: Option<String>,
     pub custom_theme: Option<String>,
     pub available_themes: Vec<crate::custom_theme::CustomTheme>,
     pub accent: crate::theme::Accent,
@@ -571,6 +570,10 @@ pub struct Lyra {
     tray: Option<TrayController>,
     /// Software Update: the latest release and any install in progress.
     pub update: updates::UpdateState,
+    #[cfg(all(target_os = "linux", feature = "real"))]
+    pub cover_codec_setup: crate::motion::CodecSetup,
+    #[cfg(all(target_os = "linux", feature = "real"))]
+    pub cover_codecs_checked_at_startup: bool,
     /// Check GitHub for a newer Lyra at launch and twice a day.
     pub auto_update_check: bool,
     /// Settings choice: who draws the window frame (next launch).
@@ -851,7 +854,6 @@ impl Lyra {
             limit_ambient_fps: saved.limit_ambient_fps,
             reduce_transparency: saved.reduce_transparency,
             appearance: saved.appearance,
-            language: saved.language.clone(),
             custom_theme: saved.custom_theme.clone(),
             available_themes,
             accent: saved.accent,
@@ -903,6 +905,10 @@ impl Lyra {
             last_window_title: "Lyra".into(),
             tray: None,
             update: updates::UpdateState::default(),
+            #[cfg(all(target_os = "linux", feature = "real"))]
+            cover_codec_setup: crate::motion::CodecSetup::default(),
+            #[cfg(all(target_os = "linux", feature = "real"))]
+            cover_codecs_checked_at_startup: false,
         }
     }
 
@@ -1146,13 +1152,6 @@ impl Lyra {
         self.save_soon();
     }
 
-    /// Shows Lyra in the language `id` (`None` follows the system).
-    pub fn select_language(&mut self, id: Option<&str>) {
-        self.language = id.map(str::to_owned);
-        crate::i18n::apply(id);
-        self.save_soon();
-    }
-
     /// Selects a built-in or user custom theme (`None` returns to standard appearance).
     pub fn select_custom_theme(&mut self, id: Option<String>, tx: &mut rune::Tx) {
         let chosen = id.filter(|target| self.available_themes.iter().any(|t| t.id == *target));
@@ -1367,6 +1366,10 @@ impl Lyra {
     /// slot it might have left `Loading` as `Failed` so the page can be retried.
     fn fail_inflight(&mut self, msg: &str) {
         self.films.reset();
+        #[cfg(all(target_os = "linux", feature = "real"))]
+        if matches!(self.cover_codec_setup, crate::motion::CodecSetup::Preparing) {
+            self.cover_codec_setup = crate::motion::CodecSetup::Failed(msg.to_string());
+        }
         fail_slot(&mut self.home, msg);
         fail_slot(&mut self.browse, msg);
         fail_slot(&mut self.genres, msg);

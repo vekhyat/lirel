@@ -163,10 +163,11 @@ to enable them on supported albums. Offline Mode plays cached loops only. Reduce
 motion or disabling the media cache keeps covers still. Use **Clear cache** to
 remove loops along with cached audio.
 
-Windows uses Media Foundation. Linux needs GStreamer with MP4 and H.264 support
-(`gstreamer1.0-plugins-base`, `gstreamer1.0-plugins-good` and `gstreamer1.0-libav`
-on Ubuntu, or `gst-plugins-base`, `gst-plugins-good` and `gst-libav` on Arch).
-Restart Lyra after installing codecs.
+Windows uses Media Foundation. Linux release builds use a system H.264 decoder
+if available. When you enable animated covers and Lyra needs a decoder, it
+downloads the codec pack and prompts you to restart. Source builds can use the
+GStreamer base and good plugins and an H.264 decoder such as
+`gstreamer1.0-libav` on Ubuntu or `gst-libav` on Arch.
 
 ### Library, playlists and discovery
 

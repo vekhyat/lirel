@@ -2,6 +2,11 @@
 #[cfg(feature = "real")]
 mod hls;
 
+#[cfg(all(target_os = "linux", feature = "real"))]
+mod codecs;
+#[cfg(all(target_os = "linux", feature = "real"))]
+pub(crate) use codecs::{CodecSetup, check_linux_video, init_linux_video};
+
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -16,7 +21,7 @@ static DECODER: OnceLock<bool> = OnceLock::new();
 // A silent, two-frame 64x64 H.264 clip. Use the same native file path as real loops:
 // GStreamer can reject a fragmented MP4 when fed through a memory stream.
 #[cfg(feature = "real")]
-fn decoder_available() -> Option<bool> {
+pub(crate) fn decoder_available() -> Option<bool> {
     if let Some(&available) = DECODER.get() {
         return Some(available);
     }
@@ -28,7 +33,10 @@ fn decoder_available() -> Option<bool> {
         for _ in 0..100 {
             player.preload();
             match player.state() {
-                PlayerState::Failed(_) => return false,
+                PlayerState::Failed(error) => {
+                    log::debug!("animated cover decoder: {error}");
+                    return false;
+                }
                 PlayerState::Loading => (),
                 _ if player.natural_size().is_some() => return true,
                 _ => (),

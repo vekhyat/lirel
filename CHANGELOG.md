@@ -7,6 +7,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.5] - 2026-12-28
+
+### Changed
+- On Linux release builds, turning on animated covers downloads MP4 and H.264 support if the system needs it.
+
+### Fixed
+- Press Escape or click the selected Lyrics button to close the lyrics in full-screen Now Playing. In a narrow window, the cover then grows.
+
 ## [0.7.4] - 2026-12-28
 
 ### Added

@@ -155,6 +155,7 @@ impl Lyra {
 
     /// Starts the installed release and quits this one.
     pub fn restart_for_update(&mut self, tx: &mut Tx) {
+        self.flush_prefs();
         match update::start_updated(&self.update.install) {
             Ok(()) => tx.quit(),
             Err(msg) => self.update.ui = UpdateUi::Failed(msg),

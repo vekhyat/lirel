@@ -59,20 +59,43 @@ use backend::Backend;
 use ui::mini::MiniStyle;
 
 fn main() {
-    rune::set_app_id(lyra_core::DESKTOP_ID);
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    theme::add_bundled_fonts();
+    #[cfg(all(target_os = "linux", feature = "real"))]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--check-animated-cover-decoder")
+    {
+        if motion::check_linux_video() {
+            std::process::exit(0);
+        }
+        eprintln!("Lyra could not decode the animated-cover test clip.");
+        std::process::exit(1);
+    }
+
+    rune::set_app_id(lyra_core::DESKTOP_ID);
     let headless = rune::is_headless();
+    let extra = rune::extra_args();
+    let mock =
+        extra.iter().any(|a| a == "--mock") || (headless && !extra.iter().any(|a| a == "--real"));
+    #[cfg(all(target_os = "linux", feature = "real"))]
+    {
+        update::record_restart_program();
+        // Configure GStreamer before single_instance can start threads. This
+        // read only decides whether to load codecs.
+        if !headless && !mock && app::load_saved().animated_artwork_px != 0 {
+            motion::init_linux_video();
+        }
+    }
     #[cfg(windows)]
     if !headless {
         notify::register();
     }
-    let extra = rune::extra_args();
-    let mock =
-        extra.iter().any(|a| a == "--mock") || (headless && !extra.iter().any(|a| a == "--real"));
+    theme::add_bundled_fonts();
     if !headless && !mock && !rune::single_instance(&instance_id()) {
         return;
     }
+    // On restart, single_instance waits for the previous process to exit and
+    // finish writing its settings.
     let saved = if headless {
         app::Saved::default()
     } else {
@@ -82,7 +105,7 @@ fn main() {
         let asked = extra.iter().find_map(|a| a.strip_prefix("--lang="));
         Some(asked.unwrap_or(i18n::SOURCE))
     } else {
-        saved.language.as_deref()
+        None
     };
     i18n::apply(language);
     let launch_mini = !headless && saved.miniplayer;
@@ -246,6 +269,11 @@ fn setup(s: &mut Lyra, waker: rune::Waker) {
 
 fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {
     let shown = s.shown();
+    #[cfg(all(target_os = "linux", feature = "real"))]
+    if !s.cover_codecs_checked_at_startup && rune::media::video::playback_enabled() {
+        s.cover_codecs_checked_at_startup = true;
+        s.ensure_cover_codecs();
+    }
     let mut changed = std::mem::take(&mut s.dirty);
     if !s.custom_fonts_loaded && !s.sync && !s.be.mock {
         s.load_custom_fonts(tx, false);
