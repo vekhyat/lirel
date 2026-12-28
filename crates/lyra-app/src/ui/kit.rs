@@ -1035,7 +1035,7 @@ pub fn artwork(s: &Lyra, art: Option<&Artwork>, w: f32, h: f32, radius: f32, t: 
 
 /// Whether `p` should display the signature Favorite Songs gradient star cover when artwork is absent.
 pub fn is_favorite_playlist_art(p: &Playlist) -> bool {
-    crate::app::is_favorite_songs(p) || p.id == "p.favorites"
+    crate::app::is_favorite_songs(p)
 }
 
 /// Signature Apple Music-style Favorite Songs cover art: warm-to-deep accent gradient,

@@ -60,7 +60,9 @@ pub fn is_favorite_songs(p: &Playlist) -> bool {
         return false;
     }
     let title = p.title.trim();
-    title.eq_ignore_ascii_case("Favorite Songs") || title.eq_ignore_ascii_case("Favourite Songs")
+    p.id == "p.favorites"
+        || title.eq_ignore_ascii_case("Favorite Songs")
+        || title.eq_ignore_ascii_case("Favourite Songs")
 }
 
 /// Puts `tracks` in a saved order of ids. Each id claims the next unclaimed copy of that song,
@@ -446,6 +448,13 @@ mod tests {
         s.move_playlist_track("p.fav", 0, 2);
         assert_eq!(ids(&s, "p.fav"), ["1", "2", "1"]);
         assert!(!s.has_custom_order("p.fav"));
+
+        mine.id = "p.favorites".into();
+        mine.title = "喜爱的歌曲".into();
+        s.playlists.insert(mine.id.clone(), Load::Ready(mine));
+        s.move_playlist_track("p.favorites", 0, 2);
+        assert_eq!(ids(&s, "p.favorites"), ["1", "2", "1"]);
+        assert!(!s.has_custom_order("p.favorites"));
     }
 
     fn sample_playlist(id: &str, title: &str) -> Playlist {
