@@ -229,6 +229,8 @@ fn quality_tier_label(q: &StreamQuality) -> Cow<'static, str> {
         }
     } else if q.is_atmos() {
         Cow::Borrowed(tr!("label.atmos"))
+    } else if q.is_dolby_audio() {
+        Cow::Borrowed(tr!("label.dolby_audio"))
     } else if q.codec.eq_ignore_ascii_case("aac") {
         Cow::Borrowed(tr!("sound.high_quality"))
     } else if q.codec.is_empty() {
@@ -243,6 +245,8 @@ fn quality_codec_label(q: &StreamQuality) -> Cow<'static, str> {
         Cow::Borrowed(tr!("sound.codec_alac"))
     } else if q.is_atmos() {
         Cow::Borrowed("Dolby Digital Plus JOC")
+    } else if q.is_dolby_audio() {
+        Cow::Borrowed("Dolby Digital")
     } else if q.codec.eq_ignore_ascii_case("aac") {
         Cow::Borrowed("AAC")
     } else if q.codec.is_empty() {
@@ -255,6 +259,9 @@ fn quality_codec_label(q: &StreamQuality) -> Cow<'static, str> {
 fn quality_pref_short(pref: QualityPref, atmos: bool, q: &StreamQuality) -> &'static str {
     if atmos && q.is_atmos() {
         return tr!("label.atmos_short");
+    }
+    if atmos && q.is_dolby_audio() {
+        return tr!("label.dolby_audio");
     }
     match pref {
         QualityPref::HiResLossless => tr!("label.hi_res"),
@@ -287,7 +294,7 @@ pub fn quality_popover(s: &Lyra, t: Theme) -> El {
     let summary = kit::format_stream_quality(q);
     let (badge_icon, accented) = if q.is_lossless() {
         (&icons::WAVE, true)
-    } else if q.is_atmos() {
+    } else if q.is_dolby() {
         (&icons::DOLBY, true)
     } else {
         (&icons::NOTE, false)

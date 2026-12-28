@@ -529,6 +529,7 @@ fn compact_quality_badges(tr: &Track, index: usize, t: Theme) -> El {
         lossless,
         hi_res_lossless,
         atmos,
+        dolby_audio,
     } = tr.traits;
     let tier = if hi_res_lossless {
         Some((&icons::WAVE, tr!("label.hi_res")))
@@ -573,7 +574,15 @@ fn compact_quality_badges(tr: &Track, index: usize, t: Theme) -> El {
             t.badge_border,
         ));
     }
-    if tier.is_none() && !atmos {
+    if dolby_audio {
+        r = r.child(small_pill(
+            Some(&icons::DOLBY),
+            tr!("label.dolby_audio"),
+            t.text2,
+            t.badge_border,
+        ));
+    }
+    if tier.is_none() && !atmos && !dolby_audio {
         r = r.child(small_pill(None, "AAC", t.text3, t.sep));
     }
     if !tr.playable() {
@@ -611,6 +620,7 @@ mod tests {
                 lossless: hi_res,
                 hi_res_lossless: hi_res,
                 atmos: false,
+                dolby_audio: false,
             },
             ..Track::default()
         }

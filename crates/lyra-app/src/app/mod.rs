@@ -49,6 +49,7 @@ mod station;
 mod updates;
 
 pub use account::{AccountUi, DrmUi, SettingsState};
+pub(crate) use catalog::has_audio_traits;
 pub use desktop::FrameLaunch;
 pub use duplicates::DuplicateState;
 pub use playlists::{PlaylistDrag, PlaylistMenu, apply_track_order, is_favorite_songs};

@@ -1,5 +1,6 @@
 use lyra_stream::hls::{
-    AacVariant, AlacVariant, AtmosVariant, CbcsMedia, Master, PREFETCH_KEY, Variant, key_adam_id,
+    AacVariant, AlacVariant, AtmosVariant, CbcsMedia, DolbyAudioVariant, Master, PREFETCH_KEY,
+    Variant, key_adam_id,
 };
 use url::Url;
 
@@ -7,6 +8,7 @@ const MASTER_AUDIO: &str = include_str!("fixtures/master_audio.m3u8");
 const MASTER_VIDEO: &str = include_str!("fixtures/master_video.m3u8");
 const MASTER_ENHANCED: &str = include_str!("fixtures/master_enhanced.m3u8");
 const MASTER_SPATIAL: &str = include_str!("fixtures/master_enhanced_spatial.m3u8");
+const MASTER_DOLBY_AUDIO: &str = include_str!("fixtures/master_enhanced_dolby_audio.m3u8");
 const CBCS_ALAC: &str = include_str!("fixtures/media_cbcs_alac.m3u8");
 const CBCS_MIXED: &str = include_str!("fixtures/media_cbcs_mixed_keys.m3u8");
 const MEDIA_ENCRYPTED: &str = include_str!("fixtures/media_encrypted.m3u8");
@@ -247,6 +249,46 @@ fn real_spatial_master_selects_highest_atmos_variant() {
     // Non-spatial master has no Atmos variant.
     let plain = Master::parse(&url(APPLE_BASE), MASTER_ENHANCED).unwrap();
     assert_eq!(plain.select_atmos(), None);
+}
+
+#[test]
+fn real_dolby_audio_master_has_ac3_and_no_atmos() {
+    let m = Master::parse(&url(APPLE_BASE), MASTER_DOLBY_AUDIO).unwrap();
+    assert_eq!(m.select_atmos(), None);
+    let dolby = m.select_dolby_audio().unwrap();
+    assert!(dolby.url.ends_with("_gr448_mp4a-A5.m3u8"), "{}", dolby.url);
+    assert_eq!(dolby.bitrate_kbps, 448);
+    assert_eq!(m.select_aac().unwrap().bitrate_kbps, 256);
+    assert!(m.select_alac(false).is_some());
+    for other in [MASTER_ENHANCED, MASTER_SPATIAL] {
+        let m = Master::parse(&url(APPLE_BASE), other).unwrap();
+        assert_eq!(m.select_dolby_audio(), None);
+    }
+}
+
+#[test]
+fn dolby_audio_selection_rules() {
+    let pick = |variants: Vec<Variant>| Master { variants }.select_dolby_audio();
+    assert_eq!(
+        pick(vec![
+            variant("u", "ac-3", "", 900_000),
+            variant("low", "ac-3", "audio-ac3-384", 460_000),
+            variant("high", "AC-3", "AUDIO-AC3-448", 450_000),
+            variant("odd", "ac-3", "audio-ac3-99999", 990_000),
+        ]),
+        Some(DolbyAudioVariant {
+            url: "high".into(),
+            bitrate_kbps: 448,
+        })
+    );
+    assert_eq!(
+        pick(vec![
+            variant("atmos", "ec-3", "audio-atmos-2768", 770_000),
+            variant("aac", "mp4a.40.2", "audio-stereo-256", 270_000),
+            variant("vid", "avc1.640028,ac-3", "audio-ac3-448", 5_000_000),
+        ]),
+        None
+    );
 }
 
 #[test]
@@ -689,6 +731,7 @@ fn truncated_and_mutated_playlists_never_panic() {
                     m.select_alac(false),
                     m.select_aac(),
                     m.select_atmos(),
+                    m.select_dolby_audio(),
                 );
             }
         }

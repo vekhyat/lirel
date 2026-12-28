@@ -148,6 +148,9 @@ pub struct AudioTraits {
     pub lossless: bool,
     pub hi_res_lossless: bool,
     pub atmos: bool,
+    /// Apple's "Dolby Audio": a 5.1 mix that is not Atmos.
+    #[serde(default)]
+    pub dolby_audio: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -683,8 +686,9 @@ pub enum SpatialMode {
 
 /// Requested streaming quality, Dolby Atmos, and binaural Spatial Audio preference.
 ///
-/// When `dolby_atmos` is true, [`Playback`] prefers the Dolby Atmos (`ec-3`) rendition and
-/// falls back to `quality` (and then AAC) for tracks without Atmos.
+/// When `dolby_atmos` is true, [`Playback`] prefers the Dolby Atmos (`ec-3`) rendition, or the
+/// Dolby Audio (`ac-3`) one of songs that have that instead. It falls back to `quality` (and
+/// then AAC) for tracks with neither.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct PlaybackPref {
     pub quality: QualityPref,
@@ -695,6 +699,10 @@ pub struct PlaybackPref {
     /// Ask for Dolby Atmos only while it plays in surround or as binaural Spatial Audio.
     #[serde(default)]
     pub spatial_only: bool,
+    /// Leave out Dolby Audio, which the output would only mix to stereo: there is no binaural
+    /// rendering of it. Set by [`Self::for_output`].
+    #[serde(skip)]
+    pub skip_dolby_audio: bool,
 }
 
 impl PlaybackPref {
@@ -704,6 +712,7 @@ impl PlaybackPref {
             dolby_atmos,
             spatial: SpatialMode::Auto,
             spatial_only: false,
+            skip_dolby_audio: false,
         }
     }
 
@@ -717,6 +726,7 @@ impl PlaybackPref {
             dolby_atmos,
             spatial,
             spatial_only: false,
+            skip_dolby_audio: false,
         }
     }
 
@@ -725,9 +735,11 @@ impl PlaybackPref {
         self.dolby_atmos && self.spatial_only
     }
 
-    /// What to ask for on an output that plays Atmos spatially, or only mixes it to stereo.
-    pub const fn for_output(mut self, spatial: bool) -> Self {
+    /// What to ask for on an output. It plays Atmos in `surround`, as binaural Spatial Audio
+    /// (then only `spatial`), or only mixes it to stereo.
+    pub const fn for_output(mut self, spatial: bool, surround: bool) -> Self {
         self.dolby_atmos &= spatial || !self.spatial_only;
+        self.skip_dolby_audio = self.dolby_atmos && self.spatial_only && !surround;
         self.spatial_only = false;
         self
     }
@@ -745,6 +757,7 @@ impl From<QualityPref> for PlaybackPref {
             dolby_atmos: false,
             spatial: SpatialMode::Auto,
             spatial_only: false,
+            skip_dolby_audio: false,
         }
     }
 }
@@ -757,7 +770,7 @@ pub fn is_library_song_id(id: &str) -> bool {
 /// What actually plays, for the quality badge.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StreamQuality {
-    /// "alac", "aac", "atmos", …
+    /// "alac", "aac", "atmos", "dolby-audio", …
     pub codec: String,
     pub sample_rate: Option<u32>,
     pub bit_depth: Option<u32>,
@@ -777,6 +790,14 @@ impl StreamQuality {
     pub fn is_atmos(&self) -> bool {
         self.codec.eq_ignore_ascii_case("atmos") || self.codec.to_ascii_lowercase().contains("ec-3")
     }
+    /// Apple's "Dolby Audio" (AC-3 5.1).
+    pub fn is_dolby_audio(&self) -> bool {
+        self.codec.eq_ignore_ascii_case("dolby-audio")
+    }
+    /// Whether this is a song's Dolby mix, not the stereo one.
+    pub fn is_dolby(&self) -> bool {
+        self.is_atmos() || self.is_dolby_audio()
+    }
     /// Short human label for [`Self::channels`], e.g. `"5.1"`, `"7.1"`, `"Stereo"`,
     /// `"Atmos → Stereo"`, or `"7.1.4 → Binaural"`.
     pub fn channels_label(&self) -> Option<&'static str> {
@@ -790,6 +811,9 @@ impl StreamQuality {
                 Some(8) => Some("7.1"),
                 _ => None,
             };
+        }
+        if self.is_dolby_audio() && self.channels == Some(2) {
+            return Some("Dolby Audio → Stereo");
         }
         match self.channels {
             Some(1) => Some("Mono"),
@@ -809,6 +833,12 @@ impl StreamQuality {
                 Some(6) => "Dolby Atmos 5.1".into(),
                 Some(8) => "Dolby Atmos 7.1".into(),
                 _ => "Dolby Atmos".into(),
+            };
+        }
+        if self.is_dolby_audio() {
+            return match self.channels {
+                Some(6) => "Dolby Audio 5.1".into(),
+                _ => "Dolby Audio".into(),
             };
         }
         use std::fmt::Write;
@@ -1673,6 +1703,19 @@ mod tests {
             ..Default::default()
         };
         assert!(atmos_71.is_atmos());
+        let dolby_audio = |channels| StreamQuality {
+            codec: "dolby-audio".into(),
+            channels: Some(channels),
+            ..Default::default()
+        };
+        assert!(dolby_audio(6).is_dolby() && !dolby_audio(6).is_atmos());
+        assert_eq!(dolby_audio(6).label(), "Dolby Audio 5.1");
+        assert_eq!(dolby_audio(6).channels_label(), Some("5.1"));
+        assert_eq!(dolby_audio(2).label(), "Dolby Audio");
+        assert_eq!(
+            dolby_audio(2).channels_label(),
+            Some("Dolby Audio → Stereo")
+        );
         assert_eq!(atmos_71.label(), "Dolby Atmos 7.1");
     }
 

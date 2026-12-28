@@ -33,10 +33,26 @@ pub struct Format {
 }
 
 impl Format {
-    /// Dolby Atmos is a mix of its own, at its own level.
-    pub fn is_atmos(&self) -> bool {
-        self.codec == "atmos"
+    /// Which of the song's mixes this is.
+    pub fn mix(&self) -> Mix {
+        match self.codec {
+            "atmos" => Mix::Atmos,
+            "dolby-audio" if self.channels > 2 => Mix::DolbyAudio,
+            "dolby-audio" => Mix::DolbyAudioInStereo,
+            _ => Mix::Stereo,
+        }
     }
+}
+
+/// The mixes of a song. Each has a level of its own, which can differ by many dB.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mix {
+    #[default]
+    Stereo,
+    Atmos,
+    DolbyAudio,
+    /// Dolby Audio mixed down to two channels, which lowers it so that it can't clip.
+    DolbyAudioInStereo,
 }
 
 /// Compressed packets from outside a container file, e.g. a decrypted Apple Music stream.
@@ -116,8 +132,8 @@ pub struct Block<'a> {
     pub rate: u32,
     /// Number of interleaved channels per frame (2 for stereo, 6 for 5.1, 8 for 7.1).
     pub channels: u8,
-    /// Whether they come from the song's Dolby Atmos mix.
-    pub atmos: bool,
+    /// Which of the song's mixes they come from.
+    pub mix: Mix,
     pub(crate) loudness: Option<Loudness>,
     /// Interleaved full-scale signed 32-bit PCM.
     pub samples: &'a [i32],
@@ -320,15 +336,29 @@ impl Decoder {
     /// Decodes raw E-AC-3 / Dolby Atmos JOC access units from `source`. `dec3` is
     /// the MP4 'dec3' (`EC3SpecificBox`) payload (or empty for 48 kHz default).
     pub fn eac3(dec3: &[u8], layout: ChannelLayout, source: Box<dyn PacketSource>) -> Result<Self> {
-        let eac3 = Eac3Decoder::new(dec3, layout)?;
+        Ok(Self::dolby(
+            "atmos",
+            Eac3Decoder::new(dec3, layout)?,
+            source,
+        ))
+    }
+
+    /// Decodes raw AC-3 syncframes (Apple's "Dolby Audio") from `source`. `dac3` is the MP4
+    /// 'dac3' (`AC3SpecificBox`) payload.
+    pub fn ac3(dac3: &[u8], layout: ChannelLayout, source: Box<dyn PacketSource>) -> Result<Self> {
+        let ac3 = Eac3Decoder::new_ac3(dac3, layout)?;
+        Ok(Self::dolby("dolby-audio", ac3, source))
+    }
+
+    fn dolby(codec: &'static str, decoder: Eac3Decoder, source: Box<dyn PacketSource>) -> Self {
         let format = Format {
-            codec: "atmos",
-            rate: eac3.rate(),
-            channels: eac3.channels(),
+            codec,
+            rate: decoder.rate(),
+            channels: decoder.channels(),
         };
-        Ok(Self {
+        Self {
             packets: Packets::Source(source),
-            decoder: CodecBackend::Eac3(Box::new(eac3)),
+            decoder: CodecBackend::Eac3(Box::new(decoder)),
             format,
             samples: Vec::new(),
             discard: None,
@@ -339,7 +369,7 @@ impl Decoder {
             handoff: None,
             damage: FileDamage::default(),
             loudness: None,
-        })
+        }
     }
 
     fn new(packets: Packets, decoder: Box<dyn AudioDecoder>) -> Result<Self> {
@@ -574,7 +604,7 @@ impl Decoder {
             return Ok(Some(Block {
                 rate: self.format.rate,
                 channels: self.format.channels,
-                atmos: self.format.is_atmos(),
+                mix: self.format.mix(),
                 loudness: self.loudness,
                 samples: &self.samples[drop * channels..end * channels],
             }));

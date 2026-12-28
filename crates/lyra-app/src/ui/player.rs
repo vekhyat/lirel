@@ -830,7 +830,7 @@ fn bar_quality_badge(q: &StreamQuality, active: bool, compact: bool, t: Theme) -
     let title = kit::format_stream_quality(q);
     let glyph = if q.is_lossless() {
         Some(&icons::WAVE)
-    } else if q.is_atmos() {
+    } else if q.is_dolby() {
         Some(&icons::DOLBY)
     } else {
         None
@@ -2192,7 +2192,7 @@ fn fs_quality(s: &Lyra, q: &StreamQuality) -> El {
     let title = kit::format_stream_quality(q);
     let glyph = if q.is_lossless() {
         Some(&icons::WAVE)
-    } else if q.is_atmos() {
+    } else if q.is_dolby() {
         Some(&icons::DOLBY)
     } else {
         None

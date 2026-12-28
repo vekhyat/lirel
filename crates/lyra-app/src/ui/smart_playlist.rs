@@ -198,7 +198,7 @@ fn smart_hero(
         .flex_wrap()
         .child(text(meta_text).font(theme::SMALL_STRONG).color(t.text2))
         .child_opt(
-            (traits.lossless || traits.hi_res_lossless || traits.atmos)
+            crate::app::has_audio_traits(traits)
                 .then(|| kit::trait_badges("sp-hero-badges", traits, t)),
         );
 
@@ -428,15 +428,18 @@ fn summarize_traits(tracks: &[Track]) -> AudioTraits {
     let mut lossless = !tracks.is_empty();
     let mut hi_res = lossless;
     let mut atmos = lossless;
+    let mut dolby_audio = lossless;
     for tr in tracks {
         lossless &= tr.traits.lossless;
         hi_res &= tr.traits.hi_res_lossless;
         atmos &= tr.traits.atmos;
+        dolby_audio &= tr.traits.dolby_audio;
     }
     AudioTraits {
         lossless,
         hi_res_lossless: hi_res,
         atmos,
+        dolby_audio,
     }
 }
 

@@ -99,7 +99,7 @@ impl Renditions {
     }
 
     fn is_high_bitrate(&self) -> bool {
-        matches!(self.want, Want::Alac { .. } | Want::Atmos)
+        self.want != Want::Aac
     }
 
     /// Whether this play can move between lossless/Atmos and AAC.
@@ -165,6 +165,7 @@ pub(super) fn bitrate(track: &StreamTrack) -> f64 {
     };
     match format.codec {
         Codec::Atmos => f64::from(format.bitrate_kbps.unwrap_or(768)) * 1000.0,
+        Codec::DolbyAudio => f64::from(format.bitrate_kbps.unwrap_or(448)) * 1000.0,
         Codec::Aac => f64::from(format.bitrate_kbps.unwrap_or(256)) * 1000.0,
         // ALAC compresses to roughly 60 % of PCM.
         Codec::Alac => {
@@ -265,7 +266,7 @@ pub(crate) struct Supervisor {
     duration: Duration,
     /// The download of the stream playing now.
     download: Canceller,
-    /// Output channel layout for Dolby Atmos (`ec-3`) streams.
+    /// Output channel layout for Dolby Atmos and Dolby Audio streams.
     layout: ChannelLayout,
     last_switch: Instant,
     retry_at: Instant,
@@ -349,7 +350,7 @@ impl Supervisor {
         let (on_primary, bps_now, lossless_bps, adaptive) = {
             let live = lock(&ctx.live);
             (
-                matches!(live.want, Want::Alac { .. } | Want::Atmos),
+                live.want != Want::Aac,
                 bitrate(live.track()),
                 live.renditions.lossless_bps(),
                 live.renditions.adaptive(),
@@ -440,7 +441,7 @@ impl Supervisor {
         let loudness = resolve_known_loudness(
             &ctx.loudness_cache,
             &ctx.current_meta.id,
-            decoder.format().is_atmos(),
+            decoder.format().mix(),
             sound_check,
         );
         let before = ctx.decoded.switches();
@@ -585,6 +586,7 @@ fn secs(s: f64) -> Duration {
 fn codec_name(want: Want) -> &'static str {
     match want {
         Want::Atmos => "Dolby Atmos",
+        Want::DolbyAudio => "Dolby Audio",
         Want::Alac { .. } => "lossless",
         Want::Aac => "AAC",
     }

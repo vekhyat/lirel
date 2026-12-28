@@ -911,6 +911,7 @@ mod tests {
                     lossless: true,
                     hi_res_lossless: true,
                     atmos: true,
+                    dolby_audio: false,
                 },
                 ..Track::default()
             },
@@ -928,6 +929,7 @@ mod tests {
                     lossless: true,
                     hi_res_lossless: false,
                     atmos: false,
+                    dolby_audio: false,
                 },
                 ..Track::default()
             },
@@ -945,6 +947,7 @@ mod tests {
                     lossless: false,
                     hi_res_lossless: false,
                     atmos: true,
+                    dolby_audio: false,
                 },
                 ..Track::default()
             },
@@ -962,6 +965,7 @@ mod tests {
                     lossless: false,
                     hi_res_lossless: false,
                     atmos: false,
+                    dolby_audio: false,
                 },
                 ..Track::default()
             },

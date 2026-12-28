@@ -31,7 +31,19 @@ impl Song {
     }
 
     pub fn atmos(&self) -> bool {
-        self.has_trait("atmos") || self.has_trait("spatial") || self.has_trait("dolby-atmos")
+        self.has_trait("atmos")
+            || self.has_trait("dolby-atmos")
+            || (self.has_trait("spatial") && !self.dolby_audio())
+    }
+
+    /// Apple's "Dolby Audio": a 5.1 mix in AC-3. Its traits are `spatial` and `surround`.
+    pub fn dolby_audio(&self) -> bool {
+        self.has_trait("surround")
+    }
+
+    /// Whether there is a Dolby mix besides the stereo one.
+    pub fn dolby(&self) -> bool {
+        self.atmos() || self.dolby_audio()
     }
 
     fn has_trait(&self, name: &str) -> bool {
@@ -397,6 +409,12 @@ mod tests {
         assert!(with(&["spatial"]).atmos());
         assert!(with(&["dolby-atmos"]).atmos());
         assert!(!with(&["lossless"]).atmos());
+        let dolby_audio = with(&["lossless", "lossy-stereo", "spatial", "surround"]);
+        assert!(dolby_audio.dolby_audio() && dolby_audio.dolby() && !dolby_audio.atmos());
+        let both = with(&["atmos", "spatial", "surround"]);
+        assert!(both.atmos() && both.dolby_audio());
+        assert!(!with(&["lossless", "atmos"]).dolby_audio());
+        assert!(!with(&["lossless"]).dolby());
         assert!(!with(&[]).lossless());
     }
 
