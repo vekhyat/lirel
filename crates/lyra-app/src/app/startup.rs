@@ -16,6 +16,8 @@ use super::{LibTab, Load, Lyra, Page};
 
 /// Time between refreshing one library tab and the next after launch.
 const REFRESH_STEP: Duration = Duration::from_millis(400);
+/// Where [`Loaded::favorites_id`] is saved.
+pub(super) const FAVORITES_ID: &str = "favorites-id";
 
 #[derive(Default)]
 pub(super) struct Loaded {
@@ -27,6 +29,8 @@ pub(super) struct Loaded {
     pub made_for_you: Load<Vec<Playlist>>,
     pub heavy_rotation: Vec<Item>,
     pub recent: Load<Vec<Item>>,
+    /// The playlist that Apple marks as Favorite Songs.
+    pub favorites_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -80,6 +84,7 @@ impl Snapshots {
                     .cloned()
                     .unwrap_or_default(),
                 recent: self.read("recent"),
+                favorites_id: self.read(FAVORITES_ID).ready().cloned(),
                 albums: albums.join().unwrap_or_default(),
                 songs: songs.join().unwrap_or_default(),
                 playlists: playlists.join().unwrap_or_default(),
@@ -317,6 +322,57 @@ mod tests {
         cache.clear();
         expired.write(&vec!["obsolete account"]).unwrap();
         assert!(reopened.read::<Vec<String>>("songs").is_idle());
+    }
+
+    #[test]
+    fn the_marked_favorites_outlast_a_saved_list_without_the_mark() {
+        let temp = tempfile::tempdir().unwrap();
+        let snapshots = || Snapshots {
+            directory: Some(temp.path().to_owned()),
+            ..Snapshots::default()
+        };
+        let start = || {
+            let loaded = snapshots().load_all();
+            let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+            app.sync = true;
+            app.startup = snapshots();
+            app.lib_playlists = loaded.playlists;
+            app.favorites_id = loaded.favorites_id;
+            app
+        };
+        let playlist = |id: &str, title: &str| Playlist {
+            id: id.into(),
+            title: title.into(),
+            is_library: true,
+            ..Playlist::default()
+        };
+        let mut list = vec![
+            playlist("p.mine", "Favorite Songs"),
+            playlist("p.06aW3b8", "Lieblingstitel"),
+        ];
+        list[1].is_favorites = true;
+        snapshots()
+            .ticket("playlists")
+            .unwrap()
+            .write(&list)
+            .unwrap();
+        start().learn_favorites_id();
+        // The next list comes without the mark, and Lyra starts again.
+        list[1].is_favorites = false;
+        snapshots()
+            .ticket("playlists")
+            .unwrap()
+            .write(&list)
+            .unwrap();
+        let mut app = start();
+        assert_eq!(app.favorite_songs_id().as_deref(), Some("p.06aW3b8"));
+        // It belongs to the account. The next one, the mock's, has another.
+        app.reload_for_account();
+        let saved = snapshots().load_all().favorites_id;
+        assert_eq!(
+            (saved.as_deref(), app.favorites_id.as_deref()),
+            (Some("pl-fav"), Some("pl-fav"))
+        );
     }
 
     #[test]

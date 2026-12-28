@@ -373,13 +373,15 @@ impl Playlist {
             || title.eq_ignore_ascii_case("Favourite Songs")
     }
 
-    /// Apple's Favorite Songs among `playlists`. The one with Apple's mark wins over a playlist
-    /// that only has the title.
+    /// Apple's Favorite Songs among `playlists`: the one with Apple's mark, else with the ID that
+    /// only it has, else with its title.
     pub fn find_favorite_songs(playlists: &[Playlist]) -> Option<&Playlist> {
-        playlists
-            .iter()
-            .find(|p| p.is_library && p.is_favorites)
-            .or_else(|| playlists.iter().find(|p| p.is_favorite_songs()))
+        let mut library = playlists.iter().filter(|p| p.is_library);
+        library
+            .clone()
+            .find(|p| p.is_favorites)
+            .or_else(|| library.clone().find(|p| p.id == "p.favorites"))
+            .or_else(|| library.find(|p| p.is_favorite_songs()))
     }
 }
 
@@ -1744,6 +1746,27 @@ mod tests {
             Some("Dolby Audio → Stereo")
         );
         assert_eq!(atmos_71.label(), "Dolby Atmos 7.1");
+    }
+
+    #[test]
+    fn favorite_songs_goes_by_mark_then_id_then_title() {
+        let playlist = |id: &str, title: &str| Playlist {
+            id: id.into(),
+            title: title.into(),
+            is_library: true,
+            ..Playlist::default()
+        };
+        let mut list = vec![
+            playlist("p.mine", "Favorite Songs"),
+            playlist("p.favorites", "Canciones favoritas"),
+            playlist("p.06aW3b8", "Lieblingstitel"),
+        ];
+        let found = |list: &[Playlist]| Playlist::find_favorite_songs(list).map(|p| p.id.clone());
+        assert_eq!(found(&list[..1]).as_deref(), Some("p.mine"));
+        assert_eq!(found(&list).as_deref(), Some("p.favorites"));
+        list[2].is_favorites = true;
+        assert_eq!(found(&list).as_deref(), Some("p.06aW3b8"));
+        assert_eq!(found(&list[1..1]), None);
     }
 
     #[test]

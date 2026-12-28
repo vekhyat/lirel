@@ -18,7 +18,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Turning off listening history also deletes the recovery copy of the plays waiting for Apple Music. Disconnecting Last.fm does the same for its queue.
 - When you stop refreshing a downloaded playlist, the songs it has already downloaded stay and play offline.
 - A playlist that is still being saved when you sign out or switch accounts can't add songs to the next account.
-- Lyra recognizes Apple's Favorite Songs playlist in every language, by Apple's own mark. It relied on the English title. In other languages, favorites had no star, Favorite Songs (Smart) stayed empty, and the playlist could keep an old order of Lyra's own. (#113)
+- Lyra recognizes Apple's Favorite Songs playlist by the mark Apple gives it, whatever the language of its title. Lyra mostly relied on the English title. In other languages, songs you had marked as favorites elsewhere could lack their star and be missing from Favorite Songs (Smart), and the playlist could keep an order of Lyra's own. (#113)
 - The AppImage starts the terminal player with options such as `--help`, `--version` and `--mock search`. They used to open the window.
 
 ## [0.7.3] - 2026-12-28
