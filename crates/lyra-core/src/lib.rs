@@ -363,12 +363,16 @@ pub struct Playlist {
 impl Playlist {
     /// Whether this is Apple's Favorite Songs. Without Apple's mark, its English titles count.
     pub fn is_favorite_songs(&self) -> bool {
+        (self.is_library && self.is_favorites) || self.looks_like_favorite_songs()
+    }
+
+    /// Whether this has the ID or an English title of Favorite Songs, whatever Apple's mark says.
+    pub fn looks_like_favorite_songs(&self) -> bool {
         if !self.is_library {
             return false;
         }
         let title = self.title.trim();
-        self.is_favorites
-            || self.id == "p.favorites"
+        self.id == "p.favorites"
             || title.eq_ignore_ascii_case("Favorite Songs")
             || title.eq_ignore_ascii_case("Favourite Songs")
     }

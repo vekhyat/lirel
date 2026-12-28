@@ -505,6 +505,9 @@ pub struct Lyra {
     /// Those of them that were chosen here and that Apple's playlist did not have yet, with the
     /// `clock` they were chosen at.
     favorited_here: HashMap<String, f64>,
+    /// Those that a playlist with only the title of Favorite Songs was seen to have, and when
+    /// they were made.
+    favorited_unsure: HashMap<String, f64>,
     /// The IDs of the playlists that `favorites` came from.
     favorites_from: HashSet<String>,
     /// How many times each song's favourite mark was toggled. A failed request only
@@ -833,6 +836,7 @@ impl Lyra {
             lossless_upgrade_pending: false,
             favorites: HashSet::new(),
             favorited_here: HashMap::new(),
+            favorited_unsure: HashMap::new(),
             favorites_from: HashSet::new(),
             old_sound: None,
             library_added: HashSet::new(),
