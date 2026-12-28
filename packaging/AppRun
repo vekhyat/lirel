@@ -1,0 +1,36 @@
+#!/bin/sh
+set -eu
+
+SELF="$0"
+if command -v readlink >/dev/null 2>&1; then
+    RESOLVED="$(readlink -f "$SELF" 2>/dev/null || true)"
+    if [ -n "$RESOLVED" ]; then
+        SELF="$RESOLVED"
+    fi
+fi
+HERE="$(CDPATH='' cd -- "$(dirname -- "$SELF")" && pwd)"
+LYRA_DIR="$HERE/usr/lib/lyra"
+
+export LD_LIBRARY_PATH="$LYRA_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export PATH="$LYRA_DIR${PATH:+:$PATH}"
+
+# Bare --mock starts the desktop with sample data; a following CLI command or
+# CLI-only option selects the terminal. Leave desktop options and their values
+# to Rune, and forward every argument unchanged to the selected executable.
+is_cli() {
+    while [ "${1:-}" = --mock ]; do shift; done
+    case "${1:-}" in
+        --json|--remote|--standalone|--type|--type=*|--limit|--limit=*|-h|--help|-V|--version)
+            return 0 ;;
+        --) shift ;;
+    esac
+    case "${1:-}" in
+        tui|play|pause|toggle|next|prev|previous|stop|seek|vol|volume|status|queue|search|library|album|playlist|artist|lyrics|help|version)
+            return 0 ;;
+        *) return 1 ;;
+    esac
+}
+if is_cli "$@"; then
+    exec "$LYRA_DIR/lyra-cli" "$@"
+fi
+exec "$LYRA_DIR/lyra" "$@"

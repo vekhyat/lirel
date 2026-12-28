@@ -54,6 +54,8 @@ jobs:
           for f in install.sh scripts/*.sh android/*.sh; do
             case "$(head -n 1 "$f")" in *bash*) bash -n "$f" ;; *) sh -n "$f" ;; esac
           done
+      - name: AppImage launcher routing
+        run: sh scripts/test-apprun.sh
       - name: Android linker runs on older processors
         run: bash scripts/check-cpu.sh android
 
