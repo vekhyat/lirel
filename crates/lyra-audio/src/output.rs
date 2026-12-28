@@ -230,7 +230,29 @@ pub(crate) fn rescale_frames(frames: u64, from_rate: u32, to_rate: u32) -> u64 {
     u64::try_from(scaled).unwrap_or(u64::MAX)
 }
 
-pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) -> Result<()> {
+/// The device that `output` plays bit-perfect sound to. A new session starts on the system default
+/// while the chosen device is unplugged, like other playback.
+#[cfg(windows)]
+fn session_device(output: &Output) -> Result<String> {
+    let chosen = output.target.clone();
+    output.session.device(|| {
+        chosen
+            .filter(|id| crate::devices::is_active(id))
+            .map_or_else(crate::devices::default_id, Ok)
+    })
+}
+
+#[cfg(not(windows))]
+fn session_device(_: &Output) -> Result<String> {
+    Err(Error::Output("bit-perfect audio needs Windows".into()))
+}
+
+/// Plays `decoder`, and the songs queued after it, to the end.
+pub(super) fn play(mut decoder: Decoder, mut output: Output, controls: &Controls) -> Result<()> {
+    if output.bit_perfect {
+        let device = session_device(&output).map_err(|err| output.session.refuse(err))?;
+        output.target = Some(device);
+    }
     // Samples of a new rate or channel layout that arrived with the switch to it (see `Fed::Format`).
     let mut carry = Vec::new();
     let mut first = true;
@@ -258,7 +280,11 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
             format.rate,
             format.channels,
         );
-        let fed = fed?;
+        // Of two failures the output's counts: after any other the app opens the song again.
+        let fed = match fed {
+            Err(_) if output.bit_perfect && result.is_err() => return result,
+            fed => fed?,
+        };
         if matches!(fed, Fed::End) {
             return result;
         }
@@ -398,6 +424,7 @@ fn play_at_format(
     rate: u32,
     channels: u8,
 ) -> (Result<Fed>, Result<()>) {
+    let precision = decoder.pcm_precision();
     let ch = usize::from(channels).max(1);
     // Four seconds of interleaved frames, independent of track duration. Capacity is an
     // exact multiple of `ch`, and both sides transfer whole frames, preserving alignment.
@@ -442,15 +469,23 @@ fn play_at_format(
             drop(gain_sched_rx);
             Ok(())
         } else {
+            let session = output.bit_perfect.then(|| output.session.clone());
             render(
                 rate,
                 channels,
+                precision,
                 output,
                 reader,
                 gain_sched_rx,
                 sync,
                 controls,
             )
+            // Before waiting for the decoder below, which may be downloading: until then another
+            // player could start.
+            .map_err(|err| match &session {
+                Some(session) => session.refuse(err),
+                None => err,
+            })
         };
         // The consumer is gone. Wake a full-ring producer immediately on skip.
         worker.thread().unpark();
@@ -549,6 +584,7 @@ fn feed(
     channels: u8,
     sync: &FeedSync,
 ) -> Result<Fed> {
+    let precision = decoder.pcm_precision();
     let ch = usize::from(channels).max(1);
     let ring_cap_samples = rate as usize * BUFFER_SECONDS * ch;
     let min_ring_samples = rate as usize * ch;
@@ -597,7 +633,10 @@ fn feed(
         let mut planned: Option<(QueuedTrack, MixPlan, Vec<i32>)> = None;
         while let Some(block) = decoder.next_pcm()? {
             any = true;
-            if block.rate != rate || block.channels != channels {
+            if block.rate != rate
+                || block.channels != channels
+                || (controls.bit_perfect && block.precision != precision)
+            {
                 if let Some(lufs) = meter.integrated_lufs() {
                     controls.update_measurement(
                         decode_track_gen,
@@ -806,7 +845,9 @@ fn feed(
         let next_gen = decode_track_gen + 1;
         let need_overlap = plan.is_some() || join.is_some_and(|join| join != Join::Gapless);
 
-        let same_format = next_fmt.rate == rate && next_fmt.channels == channels;
+        let same_format = next_fmt.rate == rate
+            && next_fmt.channels == channels
+            && (!controls.bit_perfect || next.decoder.pcm_precision() == precision);
         if !need_overlap || !same_format {
             // Ended early for a song at another rate: it goes out fading, and the next one
             // comes in at its first sound.
@@ -1285,23 +1326,38 @@ impl Routes {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render(
     rate: u32,
     channels: u8,
+    precision: Option<u16>,
     output: Output,
     mut reader: Consumer<i32>,
     mut gain_sched_rx: Consumer<ScheduledGain>,
     sync: Arc<FeedSync>,
     controls: &Controls,
 ) -> Result<()> {
+    #[cfg(unix)]
+    let _ = precision;
     let mut current = output.clone();
     let mut pending_gains = PendingGains::default();
     let mut vocal_reducer = VocalReducer::new(rate, controls.sing_along());
     let mut eq = EqFilter::with_settings(rate, controls.equalizer().as_ref());
     loop {
+        while output.bit_perfect
+            && controls.paused.load(Ordering::Acquire)
+            && !controls.stopped.load(Ordering::Acquire)
+        {
+            thread::park_timeout(Duration::from_millis(20));
+        }
+        if controls.stopped.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let Some((description, remaining)) = render_stream(
             rate,
             channels,
+            #[cfg(windows)]
+            precision,
             current,
             reader,
             gain_sched_rx,
@@ -1315,9 +1371,14 @@ fn render(
             return Ok(());
         };
         (reader, gain_sched_rx, pending_gains, vocal_reducer, eq) = remaining;
-        *lock(&controls.disconnected) = Some(description);
-        controls.paused.store(true, Ordering::Release);
-        (controls.notify)();
+        if let Some(description) = description {
+            if output.bit_perfect {
+                output.session.end(format!("{description} disconnected"));
+            }
+            *lock(&controls.disconnected) = Some(description);
+            controls.paused.store(true, Ordering::Release);
+            (controls.notify)();
+        }
         while controls.paused.load(Ordering::Acquire) && !controls.stopped.load(Ordering::Acquire) {
             if controls.waiting.load(Ordering::Acquire) {
                 controls.stopped.store(true, Ordering::Release);
@@ -1342,6 +1403,9 @@ fn still_connected(output: Output) -> Output {
 }
 
 fn without_missing(mut output: Output, devices: &[crate::OutputDevice]) -> Output {
+    if output.bit_perfect {
+        return output;
+    }
     let gone = output.target.take_if(|target| {
         !devices
             .iter()
@@ -1353,7 +1417,7 @@ fn without_missing(mut output: Output, devices: &[crate::OutputDevice]) -> Outpu
     output
 }
 
-type Interrupted = (String, ReturnedRt);
+type Interrupted = (Option<String>, ReturnedRt);
 
 #[cfg(unix)]
 fn connect_pipewire() -> Result<(
@@ -1807,7 +1871,7 @@ fn render_stream(
             drop(_rt_listener);
             shared.report_progress(controls, &mut underruns_seen, rate);
             let reader = returned.take().expect("listener returned the reader");
-            return Ok(Some((description.clone(), reader)));
+            return Ok(Some((Some(description.clone()), reader)));
         }
         if devices_known {
             routes.borrow().devices.sync_cache();
@@ -2156,6 +2220,47 @@ fn format_pod(rate: u32, channels: u8, surround_rear_51: bool) -> Result<Vec<u8>
 mod tests {
     use super::*;
     use crate::Mix;
+
+    #[test]
+    fn bit_perfect_device_failures_are_output_errors() {
+        let refuse = |err| {
+            let output = Output::default();
+            let shown = output.session.refuse(err).to_string();
+            // What follows by itself gets the same answer.
+            let next = output.session.device(|| Ok("dac".into())).unwrap_err();
+            assert_eq!(next.to_string(), shown);
+            shown
+        };
+        let io = std::io::Error::other("no threads left");
+        assert_eq!(refuse(io.into()), "output: file: no threads left");
+        assert_eq!(refuse(Error::Output("busy".into())), "output: busy");
+    }
+
+    #[test]
+    fn a_bit_perfect_session_keeps_its_device_until_that_is_lost() {
+        let first = Output::default();
+        let device = |output: &Output, now: &str| {
+            let found = output.session.device(|| Ok(now.to_owned()));
+            found.map_err(|err| err.to_string())
+        };
+        // Finding none keeps none.
+        let none = || Err(Error::Output("no output".into()));
+        assert!(first.session.device(none).is_err());
+        assert_eq!(device(&first, "dac").unwrap(), "dac");
+        // The next song, after the system default changed.
+        let next = first.clone();
+        assert_eq!(device(&next, "speakers").unwrap(), "dac");
+        assert_eq!(next.session.current().as_deref(), Some("dac"));
+        assert!(!next.session.has_ended());
+
+        first.session.end("DAC disconnected".into());
+        assert!(next.session.has_ended());
+        first.session.end("something after it".into());
+        let refused = device(&next, "speakers").unwrap_err();
+        assert_eq!(refused, "output: DAC disconnected");
+        // One that the user starts.
+        assert_eq!(device(&Output::default(), "speakers").unwrap(), "speakers");
+    }
 
     #[test]
     fn a_chosen_device_that_is_gone_is_left_for_the_default() {
@@ -2684,6 +2789,44 @@ mod tests {
             Box::new(Eac3(FRAMES.chunks(FRAMES.len() / 16))),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn bit_perfect_playback_keeps_source_pcm_with_processing_requested() {
+        let mut reference = tone(44_100, 8);
+        let mut expected = Vec::new();
+        while let Some(samples) = reference.next_block().unwrap() {
+            expected.extend(samples.as_chunks::<2>().0.iter().map(|frame| frame[0]));
+        }
+
+        let output = Output {
+            bit_perfect: true,
+            volume: 0.15,
+            loudness_norm: crate::LoudnessSettings {
+                enabled: true,
+                target_lufs: -10.0,
+            },
+            sing_along: SingAlongSettings {
+                enabled: true,
+                vocal_level: 0.0,
+            },
+            ..Output::default()
+        }
+        .without_processing();
+        let mut source = tone(44_100, 8);
+        source.preserve_pcm();
+        let controls = Controls::new(&output, source.format(), None, None);
+        controls.set_loudness_norm(true, -10.0);
+        controls.set_sing_along(SingAlongSettings {
+            enabled: true,
+            vocal_level: 0.0,
+        });
+        assert!(output.exclusive);
+        assert_eq!(controls.volume(), 1.0);
+        assert!(!controls.sing_along().enabled);
+        let (fed, reader, gains) = feed_short(source, &controls);
+        assert!(matches!(fed, Fed::End));
+        assert_eq!(hear(&controls, reader, gains, |_| {}), expected);
     }
 
     #[test]

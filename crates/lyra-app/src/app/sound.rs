@@ -88,6 +88,15 @@ impl Lyra {
 
     // ── Audio output, transitions, equalizer & Get Info ─────────────────────
 
+    #[cfg(windows)]
+    pub fn toggle_bit_perfect(&mut self) {
+        self.bit_perfect = !self.bit_perfect;
+        self.sync_mpris();
+        self.save_soon();
+        self.reopen_for_new_sound();
+        self.prefetch();
+    }
+
     /// Applies saved output device, transition mode & equalizer state on launch.
     pub(super) fn restore_audio_prefs(&mut self) {
         let dev = self

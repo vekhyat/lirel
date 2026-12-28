@@ -221,7 +221,7 @@ impl Lyra {
             self.want_arts(upcoming.iter().map(Some), crate::art::SMALL, 8);
             self.sync_mpris();
             if advance && self.status.state == PlayerState::Ended {
-                self.next();
+                self.go_on();
             } else {
                 self.prefetch();
             }

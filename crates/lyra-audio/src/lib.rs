@@ -179,11 +179,75 @@ pub(crate) fn frames_time(frames: u64, rate: u32) -> std::time::Duration {
     std::time::Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
 }
 
+/// What bit-perfect players have in common from when the user starts one until they start another.
+/// It plays at full level, so what follows by itself must neither move to other speakers nor
+/// start again after the output was lost or refused.
+#[derive(Debug, Clone, Default)]
+pub struct BitPerfectSession(Arc<Mutex<Session>>);
+
+#[derive(Debug, Default)]
+struct Session {
+    /// Where the first player went.
+    device: Option<String>,
+    /// Why nothing plays there anymore.
+    ended: Option<String>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl BitPerfectSession {
+    /// The session's device, which is `find`'s if there is none yet.
+    fn device(&self, find: impl FnOnce() -> Result<String>) -> Result<String> {
+        let mut session = lock(&self.0);
+        if let Some(why) = &session.ended {
+            return Err(Error::Output(why.clone()));
+        }
+        if let Some(id) = &session.device {
+            return Ok(id.clone());
+        }
+        Ok(session.device.insert(find()?).clone())
+    }
+
+    /// The device it plays on, once a player opened one.
+    pub fn current(&self) -> Option<String> {
+        lock(&self.0).device.clone()
+    }
+
+    /// Whether that device was unplugged. A paused player has let go of it and cannot tell.
+    pub fn device_gone(&self) -> bool {
+        #[cfg(windows)]
+        return self.current().is_some_and(|id| !devices::is_active(&id));
+        #[cfg(not(windows))]
+        false
+    }
+
+    /// Whether its output was lost or refused, so that only a new session plays again.
+    pub fn has_ended(&self) -> bool {
+        lock(&self.0).ended.is_some()
+    }
+
+    fn end(&self, why: String) {
+        lock(&self.0).ended.get_or_insert(why);
+    }
+
+    /// Ends the session because of `err`, which becomes an output error whatever it was: after any
+    /// other one, the app opens the song again by itself.
+    fn refuse(&self, err: Error) -> Error {
+        let why = match err {
+            Error::Output(why) => why,
+            err => err.to_string(),
+        };
+        self.end(why.clone());
+        Error::Output(why)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Output {
     /// PipeWire node name ([`OutputDevice::node_name`]) or object serial.
     /// None follows the system default throughout playback.
     pub target: Option<String>,
+    /// Shared by the players that follow each other in bit-perfect mode.
+    pub session: BitPerfectSession,
     /// Request an exclusive link. Implies `strict_rate`. Neither this nor matching
     /// rates proves bit identity.
     pub exclusive: bool,
@@ -193,6 +257,9 @@ pub struct Output {
     /// while fixed-rate devices (e.g. 48 kHz laptop speakers) or shared sinks fall
     /// back to resampling instead of refusing playback.
     pub strict_rate: bool,
+    /// Send decoded PCM at its native rate and precision, without software gain and
+    /// effects. Windows only, and implies `exclusive`.
+    pub bit_perfect: bool,
     /// Initial volume slider position, 0.0..=1.0 (see [`volume_gain`]).
     /// 1.0, the default, leaves samples untouched.
     pub volume: f32,
@@ -216,8 +283,10 @@ impl Default for Output {
     fn default() -> Self {
         Self {
             target: None,
+            session: BitPerfectSession::default(),
             exclusive: false,
             strict_rate: false,
+            bit_perfect: false,
             volume: 1.0,
             equalizer: None,
             loudness_norm: LoudnessSettings::default(),
@@ -226,6 +295,21 @@ impl Default for Output {
             surround_rear_51: true,
             start_offset: Duration::ZERO,
         }
+    }
+}
+
+impl Output {
+    fn without_processing(mut self) -> Self {
+        if self.bit_perfect {
+            self.exclusive = true;
+            self.strict_rate = true;
+            self.volume = 1.0;
+            self.equalizer = None;
+            self.loudness_norm = LoudnessSettings::default();
+            self.loudness = None;
+            self.sing_along = SingAlongSettings::default();
+        }
+        self
     }
 }
 
@@ -395,6 +479,7 @@ impl TrackClock {
 /// Shared between the handle, the PipeWire thread and the decode thread.
 /// Locks for settings, track transitions, and disconnects are only taken off the realtime thread.
 struct Controls {
+    bit_perfect: bool,
     paused: AtomicBool,
     disconnected: Mutex<Option<String>>,
     notify: Box<dyn Fn() + Send + Sync>,
@@ -565,6 +650,7 @@ impl Controls {
         duration: Option<Duration>,
     ) -> Self {
         Self {
+            bit_perfect: output.bit_perfect,
             paused: AtomicBool::new(false),
             disconnected: Mutex::new(None),
             notify: Box::new(|| {}),
@@ -860,7 +946,12 @@ impl Controls {
     }
 
     pub(crate) fn queue_next(&self, mut next: QueuedTrack) {
-        next.mode = next.mode.normalized();
+        next.mode = if self.bit_perfect {
+            next.decoder.preserve_pcm();
+            TransitionMode::Gapless
+        } else {
+            next.mode.normalized()
+        };
         *lock(&self.next_track) = Some(Queued {
             track: next,
             planned: None,
@@ -879,6 +970,9 @@ impl Controls {
     }
 
     pub(crate) fn set_transition_mode(&self, mode: TransitionMode) {
+        if self.bit_perfect {
+            return;
+        }
         let mode = mode.normalized();
         if let Some(next) = lock(&self.next_track).as_mut() {
             next.track.mode = mode;
@@ -999,6 +1093,9 @@ impl Controls {
     }
 
     pub(crate) fn set_loudness_norm(&self, enabled: bool, target_lufs: f32) {
+        if self.bit_perfect {
+            return;
+        }
         let settings = LoudnessSettings {
             enabled,
             target_lufs,
@@ -1021,6 +1118,9 @@ impl Controls {
     }
 
     pub(crate) fn set_sing_along(&self, settings: SingAlongSettings) {
+        if self.bit_perfect {
+            return;
+        }
         let settings = settings.normalized();
         *lock(&self.sing_along) = settings;
         if !settings.enabled {
@@ -1230,11 +1330,15 @@ impl Player {
     pub fn open_track_notifying(
         track_id: Option<String>,
         duration: Option<Duration>,
-        decoder: Decoder,
+        mut decoder: Decoder,
         output: Output,
         paused: bool,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
+        let output = output.without_processing();
+        if output.bit_perfect {
+            decoder.preserve_pcm();
+        }
         let format = decoder.format();
         let track_id = track_id.filter(|id| !id.is_empty());
         let controls = Arc::new(Controls {
@@ -1359,6 +1463,9 @@ impl Player {
     /// channel volumes through [`volume_gain`] within one loop cycle (≤ 20 ms).
     /// Out-of-range values are clamped; NaN and infinities are ignored.
     pub fn set_volume(&self, volume: f32) {
+        if self.controls.bit_perfect {
+            return;
+        }
         if let Some(volume) = volume::slider(volume) {
             self.controls
                 .volume
@@ -1374,6 +1481,9 @@ impl Player {
     /// Glides to the new settings from the next PipeWire buffer. None (or a flat equalizer)
     /// ends in an exact bypass. Boosts that would clip are limited instead.
     pub fn set_equalizer(&self, eq: Option<Equalizer>) {
+        if self.controls.bit_perfect {
+            return;
+        }
         *lock(&self.controls.equalizer) = eq;
         self.controls
             .equalizer_version

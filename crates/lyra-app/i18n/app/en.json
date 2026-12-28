@@ -836,6 +836,8 @@
   "sound.automix_blend": "Blends songs on the beat, as Apple Music does.",
   "sound.automix_note": "Uses Apple Music's analysis of both songs to match their tempo and swap the bass on the beat. Songs that do not fit keep their ending. Albums play without a gap.",
   "sound.band": "{{frequency}} Hz",
+  "sound.bit_perfect": "Bit-perfect audio",
+  "sound.bit_perfect_note": "Uses exclusive output at the track’s native format. Set volume on your device. Lyra bypasses its volume, Sound Check, EQ, Sing-Along, and mixing between tracks.",
   "sound.bits_rate": " {{bits}}-bit/{{rate}}",
   "sound.check": "Sound Check",
   "sound.check_note": "Adjusts playback loudness so songs play at a consistent volume.",

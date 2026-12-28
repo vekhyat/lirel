@@ -421,6 +421,7 @@ pub struct Lyra {
     pub eq_preset_menu_open: bool,
     pub equalizer: EqualizerSettings,
     pub transition_mode: TransitionMode,
+    pub bit_perfect: bool,
     pub loudness_norm: LoudnessSettings,
     pub sing_along: SingAlongSettings,
     pub vocals_live: crate::ui::lyrics_options::VocalsLive,
@@ -481,6 +482,9 @@ pub struct Lyra {
     transport_seq: u64,
     /// Where the current song was last reopened after its stream died, in milliseconds.
     reopened_at: Option<f64>,
+    /// The output was refused or lost, and only the user may start the song shown. The player may
+    /// still have another one, so what it reports until then does not count.
+    awaits_play: bool,
     /// The last song was given up on, and none has played since.
     gave_up: bool,
     play_seq: u64,
@@ -799,6 +803,7 @@ impl Lyra {
             eq_preset_menu_open: false,
             equalizer: saved.equalizer.clone(),
             transition_mode,
+            bit_perfect: saved.bit_perfect,
             loudness_norm,
             sing_along,
             vocals_live: Default::default(),
@@ -836,6 +841,7 @@ impl Lyra {
             seek_seq: 0,
             transport_seq: 0,
             reopened_at: None,
+            awaits_play: false,
             gave_up: false,
             play_seq: 0,
             last_transition_seq: None,
@@ -924,6 +930,12 @@ impl Lyra {
             spatial_only: self.atmos_spatial_only,
             ..PlaybackPref::with_spatial(self.pref, self.dolby_atmos, self.spatial_audio)
         }
+        .with_bit_perfect(self.bit_perfect_enabled())
+    }
+
+    pub fn bit_perfect_enabled(&self) -> bool {
+        // Tests cover what the app does with it on every system.
+        cfg!(any(windows, test)) && self.bit_perfect
     }
 
     // ── Appearance & custom themes ───────────────────────────────────────────

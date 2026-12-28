@@ -1015,6 +1015,29 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
         }
         out_col = out_col.child(list);
     }
+    #[cfg(windows)]
+    {
+        out_col = out_col.child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    flex_col()
+                        .gap(2.0)
+                        .child(kit::label(tr!("sound.bit_perfect"), theme::BODY, t.text))
+                        .child(kit::label_wrap(
+                            tr!("sound.bit_perfect_note"),
+                            theme::SMALL,
+                            t.text3,
+                        )),
+                )
+                .child(
+                    switch("bit-perfect", tr!("sound.bit_perfect"), s.bit_perfect, t)
+                        .on_press(Lyra::toggle_bit_perfect),
+                ),
+        );
+    }
     let eq_sub: Cow<'_, str> = if s.equalizer.enabled {
         Cow::Owned(tr!(
             "sound.eq_on",

@@ -726,6 +726,8 @@ pub enum SpatialMode {
 pub struct PlaybackPref {
     pub quality: QualityPref,
     #[serde(default)]
+    pub bit_perfect: bool,
+    #[serde(default)]
     pub dolby_atmos: bool,
     #[serde(default)]
     pub spatial: SpatialMode,
@@ -742,6 +744,7 @@ impl PlaybackPref {
     pub const fn new(quality: QualityPref, dolby_atmos: bool) -> Self {
         Self {
             quality,
+            bit_perfect: false,
             dolby_atmos,
             spatial: SpatialMode::Auto,
             spatial_only: false,
@@ -756,11 +759,23 @@ impl PlaybackPref {
     ) -> Self {
         Self {
             quality,
+            bit_perfect: false,
             dolby_atmos,
             spatial,
             spatial_only: false,
             skip_dolby_audio: false,
         }
+    }
+
+    /// Use the unprocessed stereo rendition at its native PCM format.
+    pub const fn with_bit_perfect(mut self, enabled: bool) -> Self {
+        self.bit_perfect = enabled;
+        if enabled {
+            self.dolby_atmos = false;
+            self.spatial = SpatialMode::Off;
+            self.spatial_only = false;
+        }
+        self
     }
 
     /// Whether what to ask for depends on the output.
@@ -785,13 +800,7 @@ impl PlaybackPref {
 
 impl From<QualityPref> for PlaybackPref {
     fn from(quality: QualityPref) -> Self {
-        Self {
-            quality,
-            dolby_atmos: false,
-            spatial: SpatialMode::Auto,
-            spatial_only: false,
-            skip_dolby_audio: false,
-        }
+        Self::new(quality, false)
     }
 }
 
@@ -1557,8 +1566,23 @@ impl EqualizerSettings {
 pub trait Playback: Send + Sync {
     /// Opens a session for `track` and starts playing at `start_ms`.
     fn play(&self, track: &Track, pref: PlaybackPref, start_ms: u64) -> Result<StreamQuality>;
+    /// [`Self::play`] for a song the user starts. Bit-perfect sound is at full level, so only this
+    /// may play it on a new system default, or again after its output was lost or refused.
+    fn play_chosen(
+        &self,
+        track: &Track,
+        pref: PlaybackPref,
+        start_ms: u64,
+    ) -> Result<StreamQuality> {
+        self.play(track, pref, start_ms)
+    }
     fn pause(&self) -> Result<()>;
     fn resume(&self) -> Result<()>;
+    /// [`Self::resume`] for Play. If bit-perfect sound lost its output, only this goes on, on what
+    /// is the output now.
+    fn resume_chosen(&self) -> Result<()> {
+        self.resume()
+    }
     fn stop(&self) -> Result<()>;
     fn seek(&self, position_ms: u64) -> Result<()>;
     /// 0–100.
