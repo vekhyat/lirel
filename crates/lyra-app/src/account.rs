@@ -184,6 +184,30 @@ pub fn change_session<T>(
     is_current().then(change)
 }
 
+/// Requests that must not go out with the credentials of another account.
+static REQUESTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Makes a request for the account it began with, and only while `is_current`. Another account's
+/// credentials wait for it in [`install_session`]. Signing out does not, so that the saved
+/// credentials are gone at once.
+pub fn request_in_session<T>(
+    is_current: impl FnOnce() -> bool,
+    request: impl FnOnce() -> T,
+) -> Option<T> {
+    let _requests = REQUESTS.read().unwrap_or_else(|e| e.into_inner());
+    is_current().then(request)
+}
+
+/// Like [`change_session`], for credentials that requests can be made with. Waits for the requests
+/// of [`request_in_session`] first, without keeping other changes from being made meanwhile.
+pub fn install_session<T>(
+    is_current: impl FnOnce() -> bool,
+    install: impl FnOnce() -> T,
+) -> Option<T> {
+    let _requests = REQUESTS.write().unwrap_or_else(|e| e.into_inner());
+    change_session(is_current, install)
+}
+
 pub fn store(creds: &Credentials) {
     store_in(
         &SystemVault,
@@ -480,6 +504,40 @@ mod tests {
             wait.recv().unwrap();
             let late = change_session(|| epoch.load(Ordering::Acquire) == 1, || ());
             assert!(late.is_none(), "the new sign-in stays");
+        });
+    }
+
+    #[test]
+    fn new_credentials_wait_for_a_request_but_signing_out_does_not() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        let answered = AtomicBool::new(false);
+        let (started, wait) = mpsc::channel();
+        let (answer, answers) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                request_in_session(
+                    || true,
+                    move || {
+                        started.send(()).unwrap();
+                        // Fails instead of hanging when signing out waits.
+                        let released = answers
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .is_ok();
+                        assert!(released, "signing out waited for the request");
+                    },
+                );
+                answered.store(true, Ordering::Release);
+            });
+            wait.recv().unwrap();
+            let install = scope.spawn(|| install_session(|| true, || ()));
+            // Also while another sign-in already waits for the request.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!install.is_finished());
+            assert!(change_session(|| true, || ()).is_some());
+            assert!(!answered.load(Ordering::Acquire));
+            answer.send(()).unwrap();
+            assert!(install.join().unwrap().is_some());
         });
     }
 

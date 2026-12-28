@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use lyra_core::{Error, Playlist, Track};
 
+use super::account::AccountEpoch;
 use super::{Load, Lyra, Toast, ToastAction, ToastKind};
 use crate::backend::Backend;
 
@@ -32,14 +33,14 @@ type Missing = Option<(Unfinished, Error)>;
 /// Creates a library playlist with all of `tracks`, or with the first ones and what is missing.
 pub(super) fn create(
     be: &Backend,
+    epoch: &AccountEpoch,
     name: &str,
     description: Option<&str>,
     tracks: &[Track],
 ) -> lyra_core::Result<(Playlist, Missing)> {
     let (first, left) = tracks.split_at(tracks.len().min(BATCH));
-    let mut created = be
-        .catalog
-        .create_library_playlist(name, description, first)?;
+    let mut created =
+        epoch.request(|| be.catalog.create_library_playlist(name, description, first))?;
     if created.id.trim().is_empty() {
         return Err(Error::Other("missing playlist id".into()));
     }
@@ -48,6 +49,7 @@ pub(super) fn create(
     }
     let missing = add(
         be,
+        epoch,
         Unfinished {
             id: created.id.clone(),
             title: name.into(),
@@ -63,10 +65,12 @@ pub(super) fn create(
     Ok((created, missing))
 }
 
-fn add(be: &Backend, mut list: Unfinished) -> Missing {
+fn add(be: &Backend, epoch: &AccountEpoch, mut list: Unfinished) -> Missing {
     while !list.left.is_empty() {
         let next = list.left.len().min(BATCH);
-        if let Err(err) = be.catalog.add_playlist_tracks(&list.id, &list.left[..next]) {
+        if let Err(err) =
+            epoch.request(|| be.catalog.add_playlist_tracks(&list.id, &list.left[..next]))
+        {
             log::warn!(
                 "{} songs of a playlist not confirmed: {err}",
                 list.left.len()
@@ -80,8 +84,8 @@ fn add(be: &Backend, mut list: Unfinished) -> Missing {
 }
 
 /// Adds the songs that the playlist doesn't show. Call it `SETTLE` after the failure.
-fn finish(be: &Backend, mut list: Unfinished) -> Missing {
-    let shown = match be.catalog.playlist(&list.id) {
+fn finish(be: &Backend, epoch: &AccountEpoch, mut list: Unfinished) -> Missing {
+    let shown = match epoch.request(|| be.catalog.playlist(&list.id)) {
         Ok(playlist) => playlist.tracks,
         Err(err) => return Some((list, err)),
     };
@@ -97,7 +101,7 @@ fn finish(be: &Backend, mut list: Unfinished) -> Missing {
     let (arrived, left) = list.left.into_iter().partition(|t| arrived.take(t));
     list.left = left;
     list.confirmed.extend::<Vec<Track>>(arrived);
-    add(be, list)
+    add(be, epoch, list)
 }
 
 /// The copies of each song in a list, found by either ID and counted once.
@@ -144,15 +148,57 @@ fn ids(track: &Track) -> impl Iterator<Item = &str> {
 }
 
 impl Lyra {
+    /// Account-bound playlist creation: neither success nor failure from a previous
+    /// session should write to the current library or present an Add Rest action.
+    pub(super) fn spawn_playlist_create<T: Send + 'static>(
+        &mut self,
+        name: &'static str,
+        failed: &'static str,
+        work: impl FnOnce(&Backend, &AccountEpoch) -> lyra_core::Result<T> + Send + 'static,
+        done: impl FnOnce(&mut Lyra, T) + Send + 'static,
+        undo: impl FnOnce(&mut Lyra) + Send + 'static,
+    ) {
+        // The old backend credentials can still exist while sign-out or linking
+        // runs off thread. Work begun during that transition must not use them.
+        if !self.be.mock && !self.settings.creds.signed_in() {
+            undo(self);
+            self.report_failure(failed, &Error::Unauthorized);
+            return;
+        }
+        let epoch = self.settings.epoch();
+        let worker_epoch = epoch.clone();
+        self.spawn(
+            name,
+            move |be| work(be, &worker_epoch),
+            move |s, result| {
+                if !epoch.current() {
+                    return false;
+                }
+                match result {
+                    Ok(value) => done(s, value),
+                    Err(err) => {
+                        undo(s);
+                        s.report_failure(failed, &err);
+                    }
+                }
+                true
+            },
+        );
+    }
+
     /// Whether songs are missing in this playlist. Its menu offers to add them, also after the
     /// message is gone.
     pub fn can_add_rest(&self, id: &str) -> bool {
         self.unfinished_playlists.iter().any(|list| list.id == id)
     }
 
-    /// Says that a playlist is incomplete and why, with a button that adds the rest.
+    /// Says that a playlist is incomplete and why, with a button that adds the rest unless the
+    /// error ended the session.
     pub(super) fn offer_rest(&mut self, list: Unfinished, err: &Error) {
+        let epoch = self.settings.epoch();
         self.note_session_error(err);
+        // The rest can only be added in the session that made the playlist.
+        let can_add = epoch.current();
         self.toast = Some(Toast {
             text: tr!(
                 "playlist.confirmed_only",
@@ -163,9 +209,11 @@ impl Lyra {
             ),
             kind: ToastKind::Error,
             until: self.clock + 20.0,
-            action: Some(ToastAction::AddRest),
+            action: can_add.then_some(ToastAction::AddRest),
         });
-        self.unfinished_playlists.push(list);
+        if can_add {
+            self.unfinished_playlists.push(list);
+        }
     }
 
     /// For the button in the message.
@@ -189,10 +237,14 @@ impl Lyra {
         if let Some(toast) = &mut self.toast {
             toast.until += wait.as_secs_f64();
         }
+        let epoch = self.settings.epoch();
         self.spawn(
             "wait for Apple Music",
             move |_| std::thread::sleep(wait),
             move |s, ()| {
+                if !epoch.current() {
+                    return false;
+                }
                 if s.offline_mode {
                     s.offer_rest(list, &Error::Other(tr!("playlist.offline_on").into()));
                 } else {
@@ -207,10 +259,15 @@ impl Lyra {
         let before = list.confirmed.len();
         let (id, title) = (list.id.clone(), list.title.clone());
         let all: Vec<Track> = list.confirmed.iter().chain(&list.left).cloned().collect();
+        let epoch = self.settings.epoch();
+        let worker_epoch = epoch.clone();
         self.spawn(
             "add the rest of a playlist",
-            move |be| finish(be, list),
+            move |be| finish(be, &worker_epoch, list),
             move |s, missing| {
+                if !epoch.current() {
+                    return false;
+                }
                 let now = missing.as_ref().map_or(&all, |(list, _)| &list.confirmed);
                 let mut added = now[before..].to_vec();
                 // The user may have added some of them here in the meantime.
@@ -270,7 +327,7 @@ mod tests {
             wanted[110] = wanted[10].clone();
             let list = cut_off(&be, wanted.clone(), arrived);
             let id = list.id.clone();
-            assert!(finish(&be, list).is_none());
+            assert!(finish(&be, &AccountEpoch::default(), list).is_none());
             assert_eq!(be.catalog.playlist(&id).unwrap().tracks, wanted);
         }
     }
@@ -307,17 +364,146 @@ mod tests {
     }
 
     #[test]
+    fn sign_out_discards_pending_add_rest_and_its_action() {
+        let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+        app.sync = true;
+        app.boot();
+        let list = cut_off(&app.be, songs(0..250), 100);
+        let id = list.id.clone();
+        app.offer_rest(list, &Error::NotFound);
+        assert!(app.can_add_rest(&id));
+        app.sign_out();
+        assert!(!app.can_add_rest(&id));
+        assert!(
+            !app.toast
+                .as_ref()
+                .is_some_and(|t| t.action == Some(ToastAction::AddRest))
+        );
+    }
+
+    #[test]
+    fn a_session_that_ends_while_saving_still_says_what_is_missing() {
+        let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+        app.sync = true;
+        app.boot();
+        app.settings.account = super::super::AccountUi::SignedIn {
+            storefront: "us".into(),
+        };
+        let list = cut_off(&app.be, songs(0..250), 100);
+        let id = list.id.clone();
+        app.offer_rest(list, &Error::SessionExpired);
+        let toast = app.toast.as_ref().expect("the playlist is incomplete");
+        assert!(toast.text.contains("100 of 250"), "{}", toast.text);
+        assert_eq!(toast.action, None);
+        assert!(!app.can_add_rest(&id));
+    }
+
+    #[test]
+    fn sign_out_during_settle_does_not_add_tracks_or_restore_action() {
+        let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+        app.sync = true;
+        app.boot();
+        let list = cut_off(&app.be, songs(0..250), 100);
+        let id = list.id.clone();
+        app.offer_rest(list, &Error::NotFound);
+        app.defer_spawns = true;
+        app.add_rest_of_playlist(&id);
+        let wait = app.deferred_spawns.remove(0);
+        app.sign_out();
+        let outstanding = app.deferred_spawns.len();
+        wait(&mut app);
+        assert_eq!(app.deferred_spawns.len(), outstanding);
+        assert_eq!(app.be.catalog.playlist(&id).unwrap().tracks.len(), 100);
+        assert!(!app.can_add_rest(&id));
+    }
+
+    #[test]
+    fn old_epoch_refuses_remote_playlist_requests() {
+        let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+        app.sync = true;
+        app.boot();
+        let list = cut_off(&app.be, songs(0..250), 100);
+        let id = list.id.clone();
+        let epoch = app.settings.epoch();
+        app.sign_out();
+        assert!(matches!(
+            finish(&app.be, &epoch, list),
+            Some((_, Error::Unauthorized))
+        ));
+        assert!(matches!(
+            create(&app.be, &epoch, "Old account", None, &songs(0..250)),
+            Err(Error::Unauthorized)
+        ));
+        assert_eq!(app.be.catalog.playlist(&id).unwrap().tracks.len(), 100);
+    }
+
+    #[test]
+    fn stale_finish_result_does_not_restore_state_on_new_account() {
+        let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+        app.sync = true;
+        app.boot();
+        let mut tracks = songs(0..250);
+        tracks[220].id = "fail-track".into();
+        let list = cut_off(&app.be, tracks, 100);
+        let id = list.id.clone();
+        app.defer_spawns = true;
+        app.finish_playlist(list);
+        let callback = app.deferred_spawns.remove(0);
+        app.sign_out();
+        let toast_before = app.toast.clone();
+        callback(&mut app);
+        assert!(!app.can_add_rest(&id));
+        assert_eq!(app.toast, toast_before);
+    }
+
+    #[test]
+    fn account_transition_discards_duplicate_save_modal_without_waiting_for_reload() {
+        let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+        app.sync = true;
+        app.boot();
+        app.open_library_duplicates();
+        app.duplicates.as_mut().unwrap().busy = true;
+        app.export_busy = true;
+        // Deliver no callbacks from the linking job yet; there may be no reload
+        // if linking fails. Neither stale saving indicator should survive.
+        app.defer_spawns = true;
+        app.link_drm_account();
+        assert!(app.duplicates.is_none());
+        assert!(!app.export_busy);
+    }
+
+    #[test]
+    fn stale_create_callbacks_are_not_applied() {
+        for failed in [false, true] {
+            let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+            app.sync = true;
+            app.boot();
+            app.defer_spawns = true;
+            app.spawn_playlist_create(
+                "create playlist test",
+                "create failed",
+                move |_, _| if failed { Err(Error::NotFound) } else { Ok(()) },
+                |_, ()| panic!("stale success callback"),
+                |_| panic!("stale failure callback"),
+            );
+            let callback = app.deferred_spawns.remove(0);
+            app.sign_out();
+            callback(&mut app);
+        }
+    }
+
+    #[test]
     fn a_rest_that_fails_again_keeps_what_is_left() {
         let be = Backend::mock();
         let mut tracks = songs(0..250);
         tracks[220].id = "fail-track".into();
-        let (list, _) = finish(&be, cut_off(&be, tracks, 100)).unwrap();
+        let (list, _) = finish(&be, &AccountEpoch::default(), cut_off(&be, tracks, 100)).unwrap();
         assert_eq!(list.left.len(), 50);
 
         // Apple doesn't show the new playlist yet, so nothing can be told about it.
         let mut unseen = cut_off(&be, songs(0..250), 100);
         unseen.id = "p.not-yet".into();
-        let (list, _) = finish(&be, unseen).unwrap();
+        let (list, _) = finish(&be, &AccountEpoch::default(), unseen).unwrap();
         assert_eq!(list.left.len(), 150);
     }
 }

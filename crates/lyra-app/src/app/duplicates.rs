@@ -363,10 +363,12 @@ impl Lyra {
         let work_name = name.clone();
         let work_desc = description.clone();
         let work_tracks = kept_tracks.clone();
-        self.spawn_change(
+        self.spawn_playlist_create(
             "create deduplicated playlist",
             tr!("playlist.create_failed"),
-            move |be| playlist_save::create(be, &work_name, work_desc.as_deref(), &work_tracks),
+            move |be, epoch| {
+                playlist_save::create(be, epoch, &work_name, work_desc.as_deref(), &work_tracks)
+            },
             move |s, (created, missing)| {
                 s.finish_clean_playlist_created(created, name, description, kept_tracks);
                 if let Some((list, err)) = missing {
