@@ -506,6 +506,10 @@ pub struct Lyra {
     favorited_here: HashMap<String, f64>,
     /// The ID of the playlist that `favorites` came from.
     favorites_from: Option<String>,
+    /// The ID of the playlist that Apple marked as Favorite Songs for this account.
+    favorites_id: Option<String>,
+    /// The opened copy of Favorite Songs has an order of Lyra's own, not Apple's.
+    favorites_order_due: bool,
     /// How many times each song's favourite mark was toggled. A failed request only
     /// reverts the mark when it is still the latest toggle.
     /// Resources added this session (`album:id`, `song:id`, …). Combined with
@@ -833,6 +837,8 @@ impl Lyra {
             favorites: HashSet::new(),
             favorited_here: HashMap::new(),
             favorites_from: None,
+            favorites_id: None,
+            favorites_order_due: false,
             old_sound: None,
             library_added: HashSet::new(),
             library_epoch: 0,

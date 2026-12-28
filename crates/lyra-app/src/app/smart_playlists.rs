@@ -803,6 +803,14 @@ impl Lyra {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use lyra_core::{
+        Album, Artist, BrowseHome, Catalog, Genre, GenreDetail, Item, LibraryAdd, Lyrics, Playlist,
+        RadioHome, SearchResults, Shelf,
+    };
+
     use super::*;
     use crate::app::Saved;
     use crate::backend::Backend;
@@ -1040,117 +1048,141 @@ mod tests {
         );
     }
 
+    struct FavTestCatalog {
+        inner: lyra_core::mock::MockCatalog,
+        fav_playlist: Playlist,
+        library_songs: Vec<Track>,
+        fav_fetches: AtomicUsize,
+        /// Whether the playlist itself has Apple's mark, as the list has.
+        detail_marked: bool,
+        /// What the library's list is in place of the mock's.
+        list: Mutex<Option<Vec<Playlist>>>,
+        list_fails: AtomicBool,
+        fails: AtomicBool,
+    }
+
+    impl FavTestCatalog {
+        fn new(fav_playlist: Playlist, library_songs: Vec<Track>) -> Self {
+            Self {
+                inner: lyra_core::mock::MockCatalog::default(),
+                fav_playlist,
+                library_songs,
+                fav_fetches: AtomicUsize::new(0),
+                detail_marked: false,
+                list: Mutex::new(None),
+                list_fails: AtomicBool::new(false),
+                fails: AtomicBool::new(false),
+            }
+        }
+
+        fn fetches(&self) -> usize {
+            self.fav_fetches.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Catalog for FavTestCatalog {
+        fn home(&self) -> lyra_core::Result<Vec<Shelf>> {
+            self.inner.home()
+        }
+        fn browse(&self) -> lyra_core::Result<BrowseHome> {
+            self.inner.browse()
+        }
+        fn genres(&self) -> lyra_core::Result<Vec<Genre>> {
+            self.inner.genres()
+        }
+        fn genre(&self, id: &str) -> lyra_core::Result<GenreDetail> {
+            self.inner.genre(id)
+        }
+        fn search(&self, q: &str) -> lyra_core::Result<SearchResults> {
+            self.inner.search(q)
+        }
+        fn suggestions(&self, q: &str) -> lyra_core::Result<Vec<String>> {
+            self.inner.suggestions(q)
+        }
+        fn add_to_library(&self, kind: LibraryAdd, id: &str) -> lyra_core::Result<()> {
+            self.inner.add_to_library(kind, id)
+        }
+        fn image(&self, url: &str) -> lyra_core::Result<Vec<u8>> {
+            self.inner.image(url)
+        }
+        fn album(&self, id: &str) -> lyra_core::Result<Album> {
+            self.inner.album(id)
+        }
+        fn playlist(&self, id: &str) -> lyra_core::Result<Playlist> {
+            if id == self.fav_playlist.id {
+                self.fav_fetches.fetch_add(1, Ordering::SeqCst);
+                if self.fails.load(Ordering::SeqCst) {
+                    return Err(lyra_core::Error::Network("HTTP 503".into()));
+                }
+                return Ok(Playlist {
+                    is_favorites: self.detail_marked,
+                    ..self.fav_playlist.clone()
+                });
+            }
+            self.inner.playlist(id)
+        }
+        fn artist(&self, id: &str) -> lyra_core::Result<Artist> {
+            self.inner.artist(id)
+        }
+        fn lyrics(&self, track_id: &str) -> lyra_core::Result<Lyrics> {
+            self.inner.lyrics(track_id)
+        }
+        fn library_playlists(&self) -> lyra_core::Result<Vec<Playlist>> {
+            if self.list_fails.load(Ordering::SeqCst) {
+                return Err(lyra_core::Error::Network("HTTP 503".into()));
+            }
+            if let Some(list) = &*self.list.lock().unwrap() {
+                return Ok(list.clone());
+            }
+            let mut list = self.inner.library_playlists()?;
+            list.retain(|p| p.id != "pl-fav");
+            // Header without embedded tracks, matching Apple's /v1/me/library/playlists.
+            let mut header = self.fav_playlist.clone();
+            header.tracks.clear();
+            list.push(header);
+            Ok(list)
+        }
+        fn library_albums(&self) -> lyra_core::Result<Vec<Album>> {
+            self.inner.library_albums()
+        }
+        fn library_songs(&self, offset: usize) -> lyra_core::Result<Vec<Track>> {
+            if offset == 0 && !self.library_songs.is_empty() {
+                return Ok(self.library_songs.clone());
+            }
+            self.inner.library_songs(offset)
+        }
+        fn recently_played(&self) -> lyra_core::Result<Vec<Item>> {
+            self.inner.recently_played()
+        }
+        fn recently_added(&self) -> lyra_core::Result<Vec<Item>> {
+            self.inner.recently_added()
+        }
+        fn library_artists(&self) -> lyra_core::Result<Vec<Artist>> {
+            self.inner.library_artists()
+        }
+        fn library_artist(&self, id: &str) -> lyra_core::Result<Artist> {
+            self.inner.library_artist(id)
+        }
+        fn made_for_you(&self) -> lyra_core::Result<Vec<Playlist>> {
+            self.inner.made_for_you()
+        }
+        fn heavy_rotation(&self) -> lyra_core::Result<Vec<Item>> {
+            self.inner.heavy_rotation()
+        }
+        fn radio(&self) -> lyra_core::Result<RadioHome> {
+            self.inner.radio()
+        }
+    }
+
     #[test]
     fn favorite_songs_playlist_seeds_favorites_and_populates_smart_favorites() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use lyra_core::{
-            Album, Artist, BrowseHome, Catalog, Genre, GenreDetail, Item, LibraryAdd, Lyrics,
-            Playlist, RadioHome, SearchResults, Shelf,
-        };
-
-        struct FavTestCatalog {
-            inner: lyra_core::mock::MockCatalog,
-            fav_playlist: Playlist,
-            library_songs: Vec<Track>,
-            fav_fetches: AtomicUsize,
-        }
-
-        impl Catalog for FavTestCatalog {
-            fn home(&self) -> lyra_core::Result<Vec<Shelf>> {
-                self.inner.home()
-            }
-            fn browse(&self) -> lyra_core::Result<BrowseHome> {
-                self.inner.browse()
-            }
-            fn genres(&self) -> lyra_core::Result<Vec<Genre>> {
-                self.inner.genres()
-            }
-            fn genre(&self, id: &str) -> lyra_core::Result<GenreDetail> {
-                self.inner.genre(id)
-            }
-            fn search(&self, q: &str) -> lyra_core::Result<SearchResults> {
-                self.inner.search(q)
-            }
-            fn suggestions(&self, q: &str) -> lyra_core::Result<Vec<String>> {
-                self.inner.suggestions(q)
-            }
-            fn add_to_library(&self, kind: LibraryAdd, id: &str) -> lyra_core::Result<()> {
-                self.inner.add_to_library(kind, id)
-            }
-            fn image(&self, url: &str) -> lyra_core::Result<Vec<u8>> {
-                self.inner.image(url)
-            }
-            fn album(&self, id: &str) -> lyra_core::Result<Album> {
-                self.inner.album(id)
-            }
-            fn playlist(&self, id: &str) -> lyra_core::Result<Playlist> {
-                if id == self.fav_playlist.id {
-                    self.fav_fetches.fetch_add(1, Ordering::SeqCst);
-                    // Apple's mark in the list is enough.
-                    return Ok(Playlist {
-                        is_favorites: false,
-                        ..self.fav_playlist.clone()
-                    });
-                }
-                self.inner.playlist(id)
-            }
-            fn artist(&self, id: &str) -> lyra_core::Result<Artist> {
-                self.inner.artist(id)
-            }
-            fn lyrics(&self, track_id: &str) -> lyra_core::Result<Lyrics> {
-                self.inner.lyrics(track_id)
-            }
-            fn library_playlists(&self) -> lyra_core::Result<Vec<Playlist>> {
-                let mut list = self.inner.library_playlists()?;
-                list.retain(|p| p.id != "pl-fav");
-                // Header without embedded tracks, matching Apple's /v1/me/library/playlists.
-                let mut header = self.fav_playlist.clone();
-                header.tracks.clear();
-                list.push(header);
-                Ok(list)
-            }
-            fn library_albums(&self) -> lyra_core::Result<Vec<Album>> {
-                self.inner.library_albums()
-            }
-            fn library_songs(&self, offset: usize) -> lyra_core::Result<Vec<Track>> {
-                if offset == 0 && !self.library_songs.is_empty() {
-                    return Ok(self.library_songs.clone());
-                }
-                self.inner.library_songs(offset)
-            }
-            fn recently_played(&self) -> lyra_core::Result<Vec<Item>> {
-                self.inner.recently_played()
-            }
-            fn recently_added(&self) -> lyra_core::Result<Vec<Item>> {
-                self.inner.recently_added()
-            }
-            fn library_artists(&self) -> lyra_core::Result<Vec<Artist>> {
-                self.inner.library_artists()
-            }
-            fn library_artist(&self, id: &str) -> lyra_core::Result<Artist> {
-                self.inner.library_artist(id)
-            }
-            fn made_for_you(&self) -> lyra_core::Result<Vec<Playlist>> {
-                self.inner.made_for_you()
-            }
-            fn heavy_rotation(&self) -> lyra_core::Result<Vec<Item>> {
-                self.inner.heavy_rotation()
-            }
-            fn radio(&self) -> lyra_core::Result<RadioHome> {
-                self.inner.radio()
-            }
-        }
-
         // 1. Mock-shaped Favorite Songs playlist (`pl-fav`, "Favorite Songs") seeds favorites
         //    automatically when `lib_playlists` loads and guards against redundant fetches.
         let mock_cat = lyra_core::mock::MockCatalog::default();
         let mock_songs = mock_cat.library_songs(0).unwrap();
         let mock_fav_tracks = vec![mock_songs[0].clone(), mock_songs[1].clone()];
-        let cat1 = Arc::new(FavTestCatalog {
-            inner: mock_cat,
-            fav_playlist: Playlist {
+        let cat1 = Arc::new(FavTestCatalog::new(
+            Playlist {
                 id: "pl-fav".into(),
                 title: "Favorite Songs".into(),
                 is_library: true,
@@ -1158,9 +1190,8 @@ mod tests {
                 tracks: mock_fav_tracks.clone(),
                 ..Playlist::default()
             },
-            library_songs: Vec::new(),
-            fav_fetches: AtomicUsize::new(0),
-        });
+            Vec::new(),
+        ));
         let mut be1 = Backend::mock();
         be1.catalog = cat1.clone();
         let mut app1 = Lyra::new(be1, Saved::default());
@@ -1207,9 +1238,8 @@ mod tests {
             in_library: true,
             ..Track::default()
         };
-        let cat2 = Arc::new(FavTestCatalog {
-            inner: lyra_core::mock::MockCatalog::default(),
-            fav_playlist: Playlist {
+        let cat2 = Arc::new(FavTestCatalog::new(
+            Playlist {
                 id: "p.06aW3b8".into(),
                 title: "Favourite Songs".into(),
                 is_library: true,
@@ -1217,13 +1247,12 @@ mod tests {
                 tracks: vec![live_track_a.clone(), live_track_b.clone()],
                 ..Playlist::default()
             },
-            library_songs: vec![
+            vec![
                 live_track_a.clone(),
                 live_track_b.clone(),
                 unfav_track.clone(),
             ],
-            fav_fetches: AtomicUsize::new(0),
-        });
+        ));
         let mut be2 = Backend::mock();
         be2.catalog = cat2.clone();
         let mut app2 = Lyra::new(be2, Saved::default());
@@ -1254,9 +1283,8 @@ mod tests {
 
         // 3. Apple's mark does it in any language, and a playlist that only has the title
         //    doesn't replace what it says.
-        let cat4 = Arc::new(FavTestCatalog {
-            inner: lyra_core::mock::MockCatalog::default(),
-            fav_playlist: Playlist {
+        let cat4 = Arc::new(FavTestCatalog::new(
+            Playlist {
                 id: "p.06aW3b8".into(),
                 title: "Lieblingstitel".into(),
                 is_library: true,
@@ -1264,9 +1292,8 @@ mod tests {
                 tracks: vec![live_track_a.clone(), live_track_b.clone()],
                 ..Playlist::default()
             },
-            library_songs: vec![live_track_a.clone(), unfav_track.clone()],
-            fav_fetches: AtomicUsize::new(0),
-        });
+            vec![live_track_a.clone(), unfav_track.clone()],
+        ));
         let mut be4 = Backend::mock();
         be4.catalog = cat4.clone();
         let mut app4 = Lyra::new(be4, Saved::default());
@@ -1304,5 +1331,101 @@ mod tests {
         });
         assert!(app3.favorites.contains("999111"));
         assert!(app3.favorites.contains("i.esFav"));
+    }
+
+    /// Apple's playlist under a German title, a playlist of the user's own with the English one,
+    /// and a list of both that an older version saved.
+    fn signed_in_with_old_list(detail_marked: bool) -> (Lyra, Arc<FavTestCatalog>) {
+        let track = |id: &str| Track {
+            id: id.into(),
+            title: id.into(),
+            ..Track::default()
+        };
+        let apples = Playlist {
+            id: "p.06aW3b8".into(),
+            title: "Lieblingstitel".into(),
+            is_library: true,
+            tracks: vec![track("b"), track("a")],
+            ..Playlist::default()
+        };
+        let mine = Playlist {
+            id: "p.created".into(),
+            title: "Favorite Songs".into(),
+            tracks: vec![track("false")],
+            ..apples.clone()
+        };
+        let list = vec![mine, apples.clone()];
+        let mut catalog = FavTestCatalog::new(apples, Vec::new());
+        catalog.detail_marked = detail_marked;
+        catalog.list = Mutex::new(Some(list.clone()));
+        let catalog = Arc::new(catalog);
+        let mut be = Backend::mock();
+        be.catalog = catalog.clone();
+        let mut app = Lyra::new(be, Saved::default());
+        app.sync = true;
+        app.settings.account = crate::app::AccountUi::SignedIn {
+            storefront: "us".into(),
+        };
+        app.settings.creds = lyra_core::Credentials {
+            developer_token: "dev".into(),
+            media_user_token: "user".into(),
+            storefront: "us".into(),
+        };
+        app.lib_playlists = Load::Ready(list);
+        (app, catalog)
+    }
+
+    #[test]
+    fn a_refresh_asks_for_the_playlist_that_was_marked_before() {
+        for fails in [false, true] {
+            let (mut app, catalog) = signed_in_with_old_list(true);
+            app.load_playlist("p.06aW3b8");
+            assert!(app.favorites.contains("a"));
+            // Its page left the cache, and the list doesn't have the mark or can't be loaded.
+            app.playlists.clear();
+            catalog.list_fails.store(fails, Ordering::SeqCst);
+            app.go(Page::Home);
+            let before = catalog.fetches();
+            app.refresh();
+            assert!(catalog.fetches() > before, "asked for Apple's playlist");
+            assert!(app.playlists["p.06aW3b8"].ready().is_some());
+            assert!(!app.playlists.contains_key("p.created"));
+            assert!(app.favorites.contains("a") && !app.favorites.contains("false"));
+        }
+    }
+
+    #[test]
+    fn apples_order_is_asked_for_until_it_arrives() {
+        let (mut app, catalog) = signed_in_with_old_list(false);
+        app.track_order
+            .insert("p.06aW3b8".into(), vec!["a".into(), "b".into()]);
+        app.load_playlist("p.06aW3b8");
+        let order = |app: &Lyra| -> Vec<String> {
+            let playlist = app.playlists["p.06aW3b8"].ready().expect("still there");
+            playlist.tracks.iter().map(|t| t.id.clone()).collect()
+        };
+        assert_eq!(order(&app), ["a", "b"], "Lyra's own");
+        if let Load::Ready(list) = &mut app.lib_playlists {
+            list[1].is_favorites = true;
+        }
+        // Offline, then without an answer: the copy stays.
+        app.offline_mode = true;
+        app.adopt_marked_favorites();
+        assert_eq!(
+            (order(&app), catalog.fetches()),
+            (vec!["a".into(), "b".into()], 1)
+        );
+        app.offline_mode = false;
+        catalog.fails.store(true, Ordering::SeqCst);
+        app.adopt_marked_favorites();
+        assert_eq!(
+            (order(&app), catalog.fetches()),
+            (vec!["a".into(), "b".into()], 2)
+        );
+        catalog.fails.store(false, Ordering::SeqCst);
+        app.adopt_marked_favorites();
+        assert_eq!(order(&app), ["b", "a"], "Apple's");
+        app.adopt_marked_favorites();
+        assert_eq!(catalog.fetches(), 3, "only until then");
     }
 }

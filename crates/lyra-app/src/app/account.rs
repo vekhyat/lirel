@@ -984,6 +984,8 @@ impl Lyra {
         self.favorites.clear();
         self.favorited_here.clear();
         self.favorites_from = None;
+        self.favorites_id = None;
+        self.favorites_order_due = false;
         self.library_added.clear();
         self.popular_track_ids.clear();
         self.popular_track_keys.clear();
