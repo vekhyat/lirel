@@ -299,6 +299,7 @@ impl Lyra {
             move |s| {
                 s.favorites.remove(&id);
                 s.favorited_here.remove(&id);
+                s.favorited_unsure.remove(&id);
             },
         );
     }
@@ -619,10 +620,7 @@ impl Lyra {
             _ => {}
         }
         // Favourites taken back on another device are found by loading their playlist again.
-        let list = self.lib_playlists.ready();
-        if let Some(favorites) = list.and_then(|list| Playlist::find_favorite_songs(list)) {
-            self.playlists.remove(&favorites.id);
-        }
+        self.favorites_stale = true;
         self.be.forget_catalog_cache();
         let play = self.pending_play.take();
         self.refresh_startup_catalog();
@@ -974,19 +972,23 @@ impl Lyra {
             self.favorites_from.clear();
             self.seed_favorites_from_playlist(p);
             let recent = self.clock - FAVORITE_SYNC_SECS;
-            let marked = self.marked_favorites().is_some();
-            let arrived = |id: &String| self.favorites.contains(id);
-            self.favorited_unsure
-                .retain(|id, at| *at > recent && arrived(id));
-            self.favorited_here.retain(|id, at| {
-                if *at <= recent {
-                    return false;
+            let (favorites, unsure) = (&self.favorites, &mut self.favorited_unsure);
+            if self
+                .lib_playlists
+                .ready()
+                .is_none_or(|list| !list.iter().any(|p| p.is_favorites))
+            {
+                for (song, at) in &self.favorited_here {
+                    unsure.entry(song.clone()).or_insert((*at, HashSet::new()));
                 }
-                if arrived(id) && !marked {
-                    self.favorited_unsure.insert(id.clone(), *at);
+                for (song, (_, had_by)) in unsure {
+                    if favorites.contains(song) {
+                        had_by.insert(id.to_owned());
+                    }
                 }
-                !arrived(id)
-            });
+            }
+            self.favorited_here
+                .retain(|song, at| *at > recent && !favorites.contains(song));
             self.favorites.extend(self.favorited_here.keys().cloned());
         }
         if self.sync || matches!(&self.page, Page::Playlist(cur) if cur == id) {
@@ -1025,20 +1027,21 @@ impl Lyra {
         if let Some(Load::Ready(opened)) = self.playlists.get_mut(&id) {
             opened.is_favorites = true;
         }
+        // Another playlist had a favourite made here, which says nothing about Apple's.
+        let recent = self.clock - FAVORITE_SYNC_SECS;
+        for (song, (at, had_by)) in self.favorited_unsure.drain() {
+            if at > recent && !had_by.contains(&id) {
+                self.favorited_here.entry(song).or_insert(at);
+            }
+        }
         if self.favorites_from.iter().any(|from| *from != id) {
             self.favorites.clear();
             self.favorites_from.clear();
-            // The other playlist had these, which says nothing about Apple's.
-            let recent = self.clock - FAVORITE_SYNC_SECS;
-            let unsure = self.favorited_unsure.drain();
-            self.favorited_here
-                .extend(unsure.filter(|(_, at)| *at > recent));
-            self.favorites.extend(self.favorited_here.keys().cloned());
             if let Some(Load::Ready(opened)) = self.playlists.get(&id).cloned() {
                 self.seed_favorites_from_playlist(&opened);
             }
         }
-        self.favorited_unsure.clear();
+        self.favorites.extend(self.favorited_here.keys().cloned());
         if self.track_order.remove(&id).is_some() {
             self.save_soon();
         }
@@ -1089,11 +1092,15 @@ impl Lyra {
         let Some(fav) = found else {
             return;
         };
+        let stale = std::mem::take(&mut self.favorites_stale);
         if !fav.tracks.is_empty() {
             self.seed_favorites_from_playlist(&fav);
         }
         if let Some(Load::Ready(loaded)) = self.playlists.get(&fav.id).cloned() {
             self.seed_favorites_from_playlist(&loaded);
+            if stale && !self.offline_mode && self.can_spawn() {
+                self.reload_favorites(fav.id);
+            }
             return;
         }
         if self.playlists.get(&fav.id).is_some_and(load_kept) {
@@ -1102,6 +1109,34 @@ impl Lyra {
         if !self.offline_mode && (self.sync || self.handle.is_some()) {
             self.load_playlist(&fav.id);
         }
+    }
+
+    /// Loads the opened Favorite Songs `id` again. The copy stays until a new one has arrived.
+    fn reload_favorites(&mut self, id: String) {
+        let epoch = self.catalog_gen;
+        self.spawn(
+            "favorite songs",
+            move |be| {
+                let found = be.catalog.playlist(&id);
+                (id, found)
+            },
+            move |s, (id, found)| {
+                if epoch != s.catalog_gen {
+                    return false;
+                }
+                if let Err(err) = &found {
+                    s.note_session_error(err);
+                    return false;
+                }
+                s.finish_cached(
+                    epoch,
+                    id,
+                    found,
+                    page_slot!(playlists, playlists),
+                    Self::on_playlist_ready,
+                )
+            },
+        );
     }
 
     /// Seeds `self.favorites` from any already-loaded Favorite Songs playlist, or triggers
@@ -2424,44 +2459,108 @@ mod tests {
         assert_eq!(apples.tracks[0].id, "b");
     }
 
-    #[test]
-    fn a_favourite_just_made_outlasts_a_playlist_that_only_has_the_title() {
-        let mut app = opened_before_the_mark();
-        app.favorites.insert("just-chosen".into());
-        app.favorited_here.insert("just-chosen".into(), app.clock);
-        // Without a mark, the playlist with the title has it, and that is that.
-        let mut mine = app.playlists["p.mine"].ready().unwrap().clone();
-        mine.tracks.push(song("just-chosen", 1000));
-        let ready = |app: &mut Lyra, playlist: Playlist| {
-            let id = playlist.id.clone();
-            let epoch = app.catalog_gen;
-            app.finish_cached(
-                epoch,
-                id,
-                Ok(playlist),
-                |s| {
-                    (
-                        &mut s.playlists,
-                        &mut s.lrus.playlists,
-                        &s.page,
-                        &s.back,
-                        None,
-                    )
-                },
-                Lyra::on_playlist_ready,
-            );
-        };
-        ready(&mut app, mine);
-        assert!(app.favorites.contains("just-chosen") && app.favorited_here.is_empty());
-        // Apple's one, known by its mark now, doesn't have it yet.
+    fn deliver(app: &mut Lyra, playlist: Playlist) {
+        let (epoch, id) = (app.catalog_gen, playlist.id.clone());
+        app.finish_cached(
+            epoch,
+            id,
+            Ok(playlist),
+            |s| {
+                (
+                    &mut s.playlists,
+                    &mut s.lrus.playlists,
+                    &s.page,
+                    &s.back,
+                    None,
+                )
+            },
+            Lyra::on_playlist_ready,
+        );
+    }
+
+    fn list_with_the_mark_arrives(app: &mut Lyra) {
         app.startup.force_refresh = true;
         app.load_library_playlists();
         app.startup.force_refresh = false;
-        assert!(app.favorites.contains("just-chosen") && !app.favorites.contains("false"));
-        assert!(app.favorited_here.contains_key("just-chosen"));
-        let apples = app.be.catalog.playlist("pl-fav").unwrap();
-        ready(&mut app, apples);
-        assert!(app.favorites.contains("just-chosen"), "for five minutes");
+        assert_eq!(app.marked_favorites(), Some("pl-fav"));
+    }
+
+    #[test]
+    fn a_favourite_just_made_outlasts_a_playlist_that_only_has_the_title() {
+        // Apple's playlist, which doesn't have it yet, comes after the list or before it.
+        for before in [false, true] {
+            let mut app = opened_before_the_mark();
+            app.favorites.insert("just-chosen".into());
+            app.favorited_here.insert("just-chosen".into(), app.clock);
+            let mut mine = app.playlists["p.mine"].ready().unwrap().clone();
+            let apples = app.playlists["pl-fav"].ready().unwrap().clone();
+            mine.tracks.push(song("just-chosen", 1000));
+            deliver(&mut app, mine);
+            assert!(app.favorites.contains("just-chosen") && app.favorited_here.is_empty());
+            if before {
+                deliver(&mut app, apples.clone());
+            }
+            list_with_the_mark_arrives(&mut app);
+            assert!(app.favorites.contains("just-chosen") && !app.favorites.contains("false"));
+            deliver(&mut app, apples.clone());
+            assert!(app.favorites.contains("just-chosen"), "for five minutes");
+            app.clock += FAVORITE_SYNC_SECS + 1.0;
+            deliver(&mut app, apples);
+            assert!(!app.favorites.contains("just-chosen"));
+        }
+    }
+
+    #[test]
+    fn a_favourite_that_apples_playlist_had_is_not_kept_for_it() {
+        let mut app = opened_before_the_mark();
+        app.favorites.insert("just-chosen".into());
+        app.favorited_here.insert("just-chosen".into(), app.clock);
+        let apples = app.playlists["pl-fav"].ready().unwrap().clone();
+        let mut with = apples.clone();
+        with.tracks.push(song("just-chosen", 1000));
+        deliver(&mut app, with);
+        // Taken back on another device before the mark is known.
+        deliver(&mut app, apples);
+        list_with_the_mark_arrives(&mut app);
+        assert!(!app.favorites.contains("just-chosen"));
+    }
+
+    #[test]
+    fn a_favourite_that_apple_refused_does_not_come_back_with_the_mark() {
+        let mut app = opened_before_the_mark();
+        let refused = song("907242702", 1000);
+        app.defer_spawns = true;
+        app.favorite(&refused);
+        let answer = app.deferred_spawns.remove(0);
+        let mut mine = app.playlists["p.mine"].ready().unwrap().clone();
+        mine.tracks.push(refused.clone());
+        deliver(&mut app, mine);
+        answer(&mut app);
+        assert!(!app.is_favorite(&refused));
+        app.defer_spawns = false;
+        list_with_the_mark_arrives(&mut app);
+        assert!(!app.is_favorite(&refused));
+    }
+
+    #[test]
+    fn favorite_songs_stays_open_when_a_refresh_of_another_page_fails() {
+        let mut app = player();
+        let playlist = Playlist {
+            id: "p.06aW3b8".into(),
+            title: "Lieblingstitel".into(),
+            is_library: true,
+            is_favorites: true,
+            tracks: vec![song("real", 1000)],
+            ..Playlist::default()
+        };
+        app.lib_playlists = Load::Ready(vec![playlist.clone()]);
+        deliver(&mut app, playlist);
+        assert!(app.be.catalog.playlist("p.06aW3b8").is_err());
+        app.page = Page::Home;
+        app.refresh();
+        app.maybe_load_favorite_songs_playlist();
+        assert!(app.playlists["p.06aW3b8"].ready().is_some());
+        assert!(app.favorites.contains("real") && !app.favorites_stale);
     }
 
     #[test]
