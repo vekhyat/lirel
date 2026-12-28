@@ -1647,7 +1647,7 @@ impl Lyra {
             ("library playlists", "playlists", true),
             |s| &mut s.lib_playlists,
             |be| be.catalog.library_playlists(),
-            Some(startup::keep_favorites_mark),
+            Some(|list: &mut Vec<Playlist>, saved| startup::keep_favorites_mark(list, saved)),
             |s, list| {
                 // The list is whole. An ID that it lacks is of another account, or gone.
                 let listed = |id: &String| list.iter().any(|p| p.id == *id);

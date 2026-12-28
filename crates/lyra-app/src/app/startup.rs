@@ -185,7 +185,7 @@ pub(super) fn remember_with<T: Serialize + DeserializeOwned>(
 
 /// Keeps Apple's mark on Favorite Songs when a new list comes without any. The playlist has to be
 /// in it: the saved list can be of the account before.
-pub(super) fn keep_favorites_mark(list: &mut Vec<Playlist>, saved: Vec<Playlist>) {
+pub(super) fn keep_favorites_mark(list: &mut [Playlist], saved: Vec<Playlist>) {
     let marked = |p: &Playlist| p.is_library && p.is_favorites;
     if list.iter().any(marked) {
         return;
