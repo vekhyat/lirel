@@ -18,7 +18,7 @@ use analysis::{Analyses, Lookup};
 pub use downloads::{OFFLINE_LEASE_TTL_SECS, OfflineStatus, download_store, media_cache};
 use loudness_cache::{CacheSaver, LoudnessCache};
 use lyra_audio::{
-    ChannelLayout, Decoder, Equalizer, Handoff, Loudness, Output, Player,
+    ChannelLayout, Decoder, Equalizer, Handoff, Loudness, Mix, Output, Player,
     PlayerState as AudioState, QueueHandle,
 };
 use lyra_core::{
@@ -230,10 +230,10 @@ pub(crate) struct LiveUpdate {
 pub(crate) fn resolve_known_loudness(
     cache: &Mutex<LoudnessCache>,
     track_id: &str,
-    atmos: bool,
+    mix: Mix,
     sound_check: Option<SoundCheck>,
 ) -> Option<Loudness> {
-    if let Some((integrated_lufs, peak)) = lock(cache).get(&loudness_cache::key(track_id, atmos)) {
+    if let Some((integrated_lufs, peak)) = lock(cache).get(&loudness_cache::key(track_id, mix)) {
         return Some(Loudness {
             integrated_lufs,
             peak: Some(peak),
@@ -292,7 +292,7 @@ pub(crate) fn eligible_loudness_coverage(
 pub(crate) fn record_measurement_if_eligible(
     cache: &Mutex<LoudnessCache>,
     track_id: &str,
-    atmos: bool,
+    mix: Mix,
     integrated_lufs: f32,
     peak: f32,
     start: Duration,
@@ -306,7 +306,7 @@ pub(crate) fn record_measurement_if_eligible(
     else {
         return false;
     };
-    let key = loudness_cache::key(track_id, atmos);
+    let key = loudness_cache::key(track_id, mix);
     lock(cache).record_with_coverage(key, integrated_lufs, peak, coverage)
 }
 
@@ -318,7 +318,7 @@ pub(crate) fn record_completed_if_eligible(
     record_measurement_if_eligible(
         cache,
         &m.track_id,
-        m.atmos,
+        m.mix,
         m.integrated_lufs,
         m.peak,
         m.start_offset,
@@ -508,7 +508,7 @@ impl Current {
             if record_measurement_if_eligible(
                 cache,
                 &self.id,
-                m.atmos,
+                m.mix,
                 m.integrated_lufs,
                 m.peak,
                 self.offset,
@@ -1143,7 +1143,7 @@ impl NativePlayback {
         let known_loudness = resolve_known_loudness(
             &self.loudness_cache,
             id,
-            decoder.format().is_dolby(),
+            decoder.format().mix(),
             sound_check,
         );
         // Start only once every retired player is gone. New players retire only under the
@@ -4368,10 +4368,10 @@ mod tests {
             peak: Some(0.95),
         };
         assert_eq!(
-            resolve_known_loudness(&pb.loudness_cache, "t1", false, None),
+            resolve_known_loudness(&pb.loudness_cache, "t1", Mix::Stereo, None),
             None
         );
-        let from_sc = resolve_known_loudness(&pb.loudness_cache, "t1", false, Some(sc))
+        let from_sc = resolve_known_loudness(&pb.loudness_cache, "t1", Mix::Stereo, Some(sc))
             .expect("uses iTunNORM when uncached");
         assert!((from_sc.integrated_lufs - (-12.0)).abs() < 1e-4);
         // At target -14 LUFS, a -12 LUFS track wants -2 dB.
@@ -4379,7 +4379,7 @@ mod tests {
 
         // Recording a cached measurement overrides iTunNORM on subsequent plays.
         lock(&pb.loudness_cache).record("t1", -10.0, 0.99);
-        let from_cache = resolve_known_loudness(&pb.loudness_cache, "t1", false, Some(sc))
+        let from_cache = resolve_known_loudness(&pb.loudness_cache, "t1", Mix::Stereo, Some(sc))
             .expect("uses cached LUFS over iTunNORM");
         assert!((from_cache.integrated_lufs - (-10.0)).abs() < 1e-4);
         assert!((from_cache.gain_db(-16.0) - (-6.0)).abs() < 0.01);
@@ -4393,7 +4393,7 @@ mod tests {
             integrated_lufs: -18.0,
             peak: 0.5,
             measured_secs: 200.0,
-            atmos: true,
+            mix: Mix::Atmos,
             start_offset: Duration::ZERO,
             duration: Some(Duration::from_secs(200)),
         };
@@ -4403,12 +4403,22 @@ mod tests {
             gain_db: -8.0,
             peak: Some(0.99),
         });
-        let gain = |atmos| {
-            let known = resolve_known_loudness(&cache, "1", atmos, apple).unwrap();
+        let gain = |mix| {
+            let known = resolve_known_loudness(&cache, "1", mix, apple).unwrap();
             known.gain_db(-16.0)
         };
-        assert!((gain(false) + 8.0).abs() < 0.01, "{}", gain(false));
-        assert!((gain(true) - 2.0).abs() < 0.01, "{}", gain(true));
+        let near = |mix, want: f32| assert!((gain(mix) - want).abs() < 0.01, "{}", gain(mix));
+        near(Mix::Stereo, -8.0);
+        near(Mix::Atmos, 2.0);
+        // Dolby Audio is lower on headphones than on a surround output, which hears it as it is.
+        let in_stereo = lyra_audio::CompletedMeasurement {
+            integrated_lufs: -20.0,
+            mix: Mix::DolbyAudioInStereo,
+            ..atmos
+        };
+        assert!(record_completed_if_eligible(&cache, &in_stereo, true));
+        near(Mix::DolbyAudioInStereo, 4.0);
+        near(Mix::DolbyAudio, -8.0);
     }
 
     #[test]
@@ -4420,7 +4430,7 @@ mod tests {
         assert!(!record_measurement_if_eligible(
             &cache,
             "seeked-outro",
-            false,
+            Mix::Stereo,
             -31.0,
             0.12,
             Duration::from_secs(160),
@@ -4435,7 +4445,7 @@ mod tests {
         assert!(!record_measurement_if_eligible(
             &cache,
             "short-skip",
-            false,
+            Mix::Stereo,
             -22.0,
             0.4,
             Duration::ZERO,
@@ -4450,7 +4460,7 @@ mod tests {
         assert!(!record_measurement_if_eligible(
             &cache,
             "has-sc",
-            false,
+            Mix::Stereo,
             -18.0,
             0.7,
             Duration::ZERO,
@@ -4465,7 +4475,7 @@ mod tests {
         assert!(record_measurement_if_eligible(
             &cache,
             "full-play",
-            false,
+            Mix::Stereo,
             -14.2,
             0.95,
             Duration::from_millis(1_500),
@@ -4482,7 +4492,7 @@ mod tests {
             integrated_lufs: -29.0,
             peak: 0.15,
             measured_secs: 15.0,
-            atmos: false,
+            mix: Mix::Stereo,
             start_offset: Duration::from_secs(165),
             duration: Some(dur),
         };
@@ -4499,7 +4509,7 @@ mod tests {
             integrated_lufs: -13.5,
             peak: 0.97,
             measured_secs: 179.0,
-            atmos: false,
+            mix: Mix::Stereo,
             start_offset: Duration::ZERO,
             duration: Some(dur),
         };

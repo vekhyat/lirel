@@ -447,6 +447,21 @@ impl Ac3 {
     }
 }
 
+/// Gives a single surround channel, which the 2/1 and 3/1 modes have, to the `pair` of surround
+/// speakers at 3 dB less each.
+fn spread_centre_surround(
+    slots: &mut [Option<(usize, f64)>],
+    pair: [usize; 2],
+    locations: &[ChannelLocation],
+) {
+    let centre = |at: &ChannelLocation| *at == ChannelLocation::Other(3);
+    if let Some(idx) = locations.iter().position(centre) {
+        for slot in pair {
+            slots[slot].get_or_insert((idx, std::f64::consts::FRAC_1_SQRT_2));
+        }
+    }
+}
+
 /// The channels of a decoded frame.
 struct Planes<'a> {
     channels: &'a [Vec<f64>],
@@ -501,7 +516,7 @@ impl Planes<'_> {
             ChannelLayout::Surround51 => {
                 // [FL, FR, FC, LFE, Ls, Rs]
                 out.reserve(sample_count * 6);
-                let mut slots = [None::<usize>; 6];
+                let mut slots = [None::<(usize, f64)>; 6];
                 for (idx, loc) in pcm.locations.iter().enumerate() {
                     let slot = match loc {
                         ChannelLocation::Left => Some(0),
@@ -512,9 +527,10 @@ impl Planes<'_> {
                         _ => None,
                     };
                     if let Some(s) = slot {
-                        slots[s].get_or_insert(idx);
+                        slots[s].get_or_insert((idx, 1.0));
                     }
                 }
+                spread_centre_surround(&mut slots, [4, 5], pcm.locations);
                 let lfe = pcm.lfe;
                 for i in 0..sample_count {
                     for (slot, &ch_idx) in slots.iter().enumerate() {
@@ -522,9 +538,7 @@ impl Planes<'_> {
                             lfe.and_then(|p| p.get(i)).copied().unwrap_or(0.0)
                         } else {
                             ch_idx
-                                .and_then(|c| pcm.channels.get(c))
-                                .and_then(|p| p.get(i))
-                                .copied()
+                                .and_then(|(c, gain)| Some(pcm.channels.get(c)?.get(i)? * gain))
                                 .unwrap_or(0.0)
                         };
                         out.push(f64_to_i32(sample));
@@ -534,7 +548,7 @@ impl Planes<'_> {
             ChannelLayout::Surround71 => {
                 // [FL, FR, FC, LFE, Lb, Rb, Ls, Rs]
                 out.reserve(sample_count * 8);
-                let mut slots = [None::<usize>; 8];
+                let mut slots = [None::<(usize, f64)>; 8];
                 for (idx, loc) in pcm.locations.iter().enumerate() {
                     let slot = match loc {
                         ChannelLocation::Left => Some(0),
@@ -547,9 +561,10 @@ impl Planes<'_> {
                         _ => None,
                     };
                     if let Some(s) = slot {
-                        slots[s].get_or_insert(idx);
+                        slots[s].get_or_insert((idx, 1.0));
                     }
                 }
+                spread_centre_surround(&mut slots, [6, 7], pcm.locations);
                 let lfe = pcm.lfe;
                 for i in 0..sample_count {
                     for (slot, &ch_idx) in slots.iter().enumerate() {
@@ -557,9 +572,7 @@ impl Planes<'_> {
                             lfe.and_then(|p| p.get(i)).copied().unwrap_or(0.0)
                         } else {
                             ch_idx
-                                .and_then(|c| pcm.channels.get(c))
-                                .and_then(|p| p.get(i))
-                                .copied()
+                                .and_then(|(c, gain)| Some(pcm.channels.get(c)?.get(i)? * gain))
                                 .unwrap_or(0.0)
                         };
                         out.push(f64_to_i32(sample));

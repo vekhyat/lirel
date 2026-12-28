@@ -1471,7 +1471,8 @@ fn parses_encrypted_ac3_dac3() {
     assert_eq!(init.codec_config, dac3);
     assert!(init.tenc.is_some());
     for (config, what) in [
-        (bx(b"dac3", &dac3[..1]), "cut short"),
+        (bx(b"dac3", &dac3[..1]), "cut to 1 byte"),
+        (bx(b"dac3", &dac3[..2]), "cut to 2 bytes"),
         (bx(b"dac3", &[0xcc, 0x3d, 0xe0]), "reserved rate"),
         (Vec::new(), "missing"),
     ] {

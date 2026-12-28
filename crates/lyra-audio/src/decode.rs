@@ -33,10 +33,26 @@ pub struct Format {
 }
 
 impl Format {
-    /// Dolby Atmos and Dolby Audio are mixes of their own, at their own level.
-    pub fn is_dolby(&self) -> bool {
-        matches!(self.codec, "atmos" | "dolby-audio")
+    /// Which of the song's mixes this is.
+    pub fn mix(&self) -> Mix {
+        match self.codec {
+            "atmos" => Mix::Atmos,
+            "dolby-audio" if self.channels > 2 => Mix::DolbyAudio,
+            "dolby-audio" => Mix::DolbyAudioInStereo,
+            _ => Mix::Stereo,
+        }
     }
+}
+
+/// The mixes of a song. Each has a level of its own, which can differ by many dB.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mix {
+    #[default]
+    Stereo,
+    Atmos,
+    DolbyAudio,
+    /// Dolby Audio mixed down to two channels, which lowers it so that it can't clip.
+    DolbyAudioInStereo,
 }
 
 /// Compressed packets from outside a container file, e.g. a decrypted Apple Music stream.
@@ -116,8 +132,8 @@ pub struct Block<'a> {
     pub rate: u32,
     /// Number of interleaved channels per frame (2 for stereo, 6 for 5.1, 8 for 7.1).
     pub channels: u8,
-    /// Whether they come from the song's Dolby Atmos or Dolby Audio mix.
-    pub atmos: bool,
+    /// Which of the song's mixes they come from.
+    pub mix: Mix,
     pub(crate) loudness: Option<Loudness>,
     /// Interleaved full-scale signed 32-bit PCM.
     pub samples: &'a [i32],
@@ -588,7 +604,7 @@ impl Decoder {
             return Ok(Some(Block {
                 rate: self.format.rate,
                 channels: self.format.channels,
-                atmos: self.format.is_dolby(),
+                mix: self.format.mix(),
                 loudness: self.loudness,
                 samples: &self.samples[drop * channels..end * channels],
             }));

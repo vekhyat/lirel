@@ -1176,6 +1176,7 @@ fn ac3_format(dac3: &[u8]) -> Result<(u32, u8, u8)> {
     let _bsmod = bits.take(3)?;
     let acmod = bits.take(3)? as usize;
     let lfeon = bits.take(1)? as u8;
+    let _bit_rate_code = bits.take(5)?;
     let rate = EC3_RATES
         .get(fscod)
         .copied()

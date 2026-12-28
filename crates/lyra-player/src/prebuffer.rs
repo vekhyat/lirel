@@ -391,7 +391,7 @@ impl Prebuffer {
         let loudness = resolve_known_loudness(
             &self.loudness_cache,
             &id,
-            decoder.format().is_dolby(),
+            decoder.format().mix(),
             opened.sound_check,
         );
         let live_update = LiveUpdate {

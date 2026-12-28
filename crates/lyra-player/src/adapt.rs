@@ -441,7 +441,7 @@ impl Supervisor {
         let loudness = resolve_known_loudness(
             &ctx.loudness_cache,
             &ctx.current_meta.id,
-            decoder.format().is_dolby(),
+            decoder.format().mix(),
             sound_check,
         );
         let before = ctx.decoded.switches();

@@ -291,7 +291,7 @@ pub(super) fn play(mut decoder: Decoder, output: Output, controls: &Controls) ->
                 );
                 controls.next_segment(next_format.rate, next_format.channels);
                 if measured.is_none() {
-                    controls.change_mix(next.loudness, next_format.is_dolby());
+                    controls.change_mix(next.loudness, next_format.mix());
                 }
                 decoder = next;
                 carry = samples;
@@ -558,7 +558,7 @@ fn feed(
         || LoudnessMeter::new(rate, channels),
         |meter| meter.at_rate(rate),
     );
-    let mut atmos = decoder.format().is_dolby();
+    let mut mix = decoder.format().mix();
     let meter_publish_step = (u64::from(rate) * 4 / 10).max(1);
     let mut next_meter_publish = meter.measured_frames() + meter_publish_step;
     let eq_lookahead = match controls.equalizer() {
@@ -604,7 +604,7 @@ fn feed(
                         lufs,
                         meter.peak(),
                         meter.measured_secs(),
-                        atmos,
+                        mix,
                     );
                 }
                 if !flush_deque(
@@ -618,7 +618,7 @@ fn feed(
                     return Ok(Fed::End);
                 }
                 let samples = block.samples.to_vec();
-                let meter = (block.atmos == atmos).then(|| Box::new(meter));
+                let meter = (block.mix == mix).then(|| Box::new(meter));
                 return Ok(Fed::Format {
                     decoder,
                     carry: samples,
@@ -631,9 +631,9 @@ fn feed(
                 });
             }
 
-            if block.atmos != atmos {
+            if block.mix != mix {
                 // The network changed the rendition, and the other mix has another level.
-                atmos = block.atmos;
+                mix = block.mix;
                 meter = LoudnessMeter::new(rate, channels);
                 next_meter_publish = meter_publish_step;
                 let at_frame = segment_produced + (tail_a.len() / ch) as u64;
@@ -645,7 +645,7 @@ fn feed(
                         song_db: Some(controls.gain_of(block.loudness)),
                     });
                 }
-                controls.push_mix_change(at_frame, block.loudness, atmos);
+                controls.push_mix_change(at_frame, block.loudness, mix);
             }
             meter.add_frames(block.samples);
             if meter.measured_frames() >= next_meter_publish {
@@ -656,7 +656,7 @@ fn feed(
                         lufs,
                         meter.peak(),
                         meter.measured_secs(),
-                        atmos,
+                        mix,
                     );
                 }
             }
@@ -758,7 +758,7 @@ fn feed(
                 lufs,
                 meter.peak(),
                 meter.measured_secs(),
-                atmos,
+                mix,
             );
         }
         // A song left early is only over once the blend with the next one is ready.
@@ -766,7 +766,7 @@ fn feed(
             controls.record_completed_measurement(
                 current_track_id.as_deref(),
                 meter,
-                atmos,
+                mix,
                 current_start_offset,
                 current_duration,
             );
@@ -866,7 +866,7 @@ fn feed(
                 current_start_offset = Duration::ZERO;
                 current_duration = next_duration;
                 meter = LoudnessMeter::new(rate, channels);
-                atmos = next_fmt.is_dolby();
+                mix = next_fmt.mix();
                 next_meter_publish = meter_publish_step;
                 any = true;
                 continue;
@@ -1013,7 +1013,7 @@ fn feed(
                 lufs,
                 meter_b.peak(),
                 meter_b.measured_secs(),
-                next_fmt.is_dolby(),
+                next_fmt.mix(),
             );
         }
         if !prepared.b_remainder.is_empty()
@@ -1035,7 +1035,7 @@ fn feed(
         current_start_offset = Duration::ZERO;
         current_duration = next_duration;
         meter = meter_b;
-        atmos = next_fmt.is_dolby();
+        mix = next_fmt.mix();
         next_meter_publish = meter.measured_frames() + meter_publish_step;
         any = true;
     }
@@ -2155,6 +2155,7 @@ fn format_pod(rate: u32, channels: u8, surround_rear_51: bool) -> Result<Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Mix;
 
     #[test]
     fn a_chosen_device_that_is_gone_is_left_for_the_default() {
@@ -2736,11 +2737,11 @@ mod tests {
                     };
                     assert!(meter.is_none());
                     controls.next_segment(rate, 2);
-                    controls.change_mix(decoder.loudness, false);
+                    controls.change_mix(decoder.loudness, Mix::Stereo);
                     if known.is_none() {
                         // Not measured yet.
                         gain(0.0);
-                        controls.update_measurement(0, -12.7, 0.23, 1.0, false);
+                        controls.update_measurement(0, -12.7, 0.23, 1.0, Mix::Stereo);
                     }
                 }
                 gain(gain_db as f32);
@@ -2757,7 +2758,7 @@ mod tests {
         assert!(matches!(feed_short(stereo, &controls).0, Fed::End));
         let measured = controls.take_completed_measurements();
         assert_eq!(measured.len(), 1);
-        assert!(measured[0].atmos);
+        assert_eq!(measured[0].mix, Mix::Atmos);
         assert!(measured[0].measured_secs < 0.6, "{measured:?}");
     }
 
@@ -3274,7 +3275,7 @@ mod tests {
             Some(Duration::from_secs(60)),
         );
         // Track A (gen 0) is measured at -10 LUFS (peak 0.9) -> adaptive gain -6 dB.
-        controls.update_measurement(0, -10.0, 0.9, 10.0, false);
+        controls.update_measurement(0, -10.0, 0.9, 10.0, Mix::Stereo);
         let (_, gain_a) = controls.effective_loudness();
         assert!((gain_a - (-6.0)).abs() < 0.05, "gain_a={gain_a}");
 
@@ -3291,7 +3292,7 @@ mod tests {
 
         // Track B (gen 1) decodes ahead and measures -20 LUFS (very quiet, wants +4 dB):
         // this MUST stay staged and MUST NOT affect Track A's audible gain or active measurement!
-        controls.update_measurement(1, -20.0, 0.2, 5.0, false);
+        controls.update_measurement(1, -20.0, 0.2, 5.0, Mix::Stereo);
         assert_eq!(
             controls.loudness_version.load(Ordering::Acquire),
             ver_before

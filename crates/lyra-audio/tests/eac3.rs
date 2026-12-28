@@ -1,7 +1,7 @@
 //! E-AC-3 / Dolby Atmos and AC-3 / Dolby Audio decoder tests over raw access units.
 //! Fixture: ffmpeg 5.1 E-AC-3 48 kHz 448 kbps (0.5 s, six distinct tones on FL/FR/FC/LFE/SL/SR).
 
-use lyra_audio::{ChannelLayout, Decoder, Format, PacketSource};
+use lyra_audio::{ChannelLayout, Decoder, Format, Mix, PacketSource};
 use std::{collections::VecDeque, time::Duration};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/eac3-51-48000.eac3");
@@ -223,7 +223,7 @@ fn ac3_puts_every_channel_in_its_place() {
         let (format, pcm) = decode_ac3(layout);
         let channels = usize::from(layout.channels());
         assert_eq!((format.codec, format.rate), ("dolby-audio", 48_000));
-        assert!(format.is_dolby());
+        assert_eq!(format.mix(), Mix::DolbyAudio);
         assert_eq!(usize::from(format.channels), channels);
         assert_eq!(pcm.len(), 16 * 1536 * channels);
         for ch in 0..channels {
@@ -243,6 +243,7 @@ fn ac3_puts_every_channel_in_its_place() {
 fn ac3_mixes_to_stereo_without_a_binaural_rendering() {
     let (format, pcm) = decode_ac3(ChannelLayout::Stereo);
     assert_eq!((format.codec, format.channels), ("dolby-audio", 2));
+    assert_eq!(format.mix(), Mix::DolbyAudioInStereo);
     for (ch, own, other) in [(0, [440.0, 1320.0], 660.0), (1, [660.0, 1760.0], 440.0)] {
         for hz in own.into_iter().chain([880.0]) {
             assert!(tone(&pcm, 2, ch, hz) > 0.1, "channel {ch} lacks {hz} Hz");
@@ -251,6 +252,36 @@ fn ac3_mixes_to_stereo_without_a_binaural_rendering() {
     }
     assert!(pcm.iter().all(|s| s.abs() < 1.0), "clipped");
     assert_eq!(decode_ac3(ChannelLayout::Binaural), (format, pcm));
+}
+
+/// ffmpeg 3/1 AC-3, 48 kHz 192 kbps, 0.5 s: FL 440, FR 660, FC 880 and one surround channel of
+/// 1320 Hz, each at half of full scale.
+#[test]
+fn ac3_gives_a_single_surround_channel_to_both_speakers() {
+    const FIXTURE: &[u8] = include_bytes!("fixtures/ac3-40-48000.ac3");
+    for (layout, pair) in [
+        (ChannelLayout::Surround51, [4, 5]),
+        (ChannelLayout::Surround71, [6, 7]),
+    ] {
+        let packets = Box::new(Ac3Packets(FIXTURE.chunks(768)));
+        // 48 kHz, bsid 8, 3/1 without LFE, 192 kbps.
+        let mut decoder = Decoder::ac3(&[0x10, 0x29, 0x40], layout, packets).unwrap();
+        let mut pcm = Vec::new();
+        while let Some(block) = decoder.next_pcm().unwrap() {
+            pcm.extend(block.samples.iter().map(|&s| f64::from(s) / 2f64.powi(31)));
+        }
+        let channels = usize::from(layout.channels());
+        for ch in 0..channels {
+            let level = tone(&pcm, channels, ch, 1320.0);
+            let want = if pair.contains(&ch) {
+                0.5 / 2f64.sqrt()
+            } else {
+                0.0
+            };
+            assert!((level - want).abs() < 0.01, "{layout:?} {ch}: {level}");
+        }
+        assert!((tone(&pcm, channels, 2, 880.0) - 0.5).abs() < 0.01);
+    }
 }
 
 #[test]
