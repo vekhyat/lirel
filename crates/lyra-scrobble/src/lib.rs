@@ -266,10 +266,7 @@ impl Scrobbler {
 
     /// Disconnect a saved account when this build lacks its API key and cannot open a session.
     pub fn forget_queue() -> std::io::Result<()> {
-        match std::fs::remove_file(default_queue_path()) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        }
+        StateFile::forget_at(&default_queue_path())
     }
 
     /// Returns the configured Last.fm API credentials (`Debug` redacts both fields).

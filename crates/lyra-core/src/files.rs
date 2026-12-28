@@ -165,16 +165,32 @@ impl StateFile {
         self.target()?.map_or(Ok(()), delete)
     }
 
-    /// Deletes the file because the user wants what is in it gone, whether or not it could be
-    /// read. Later values are saved again.
+    /// Deletes the file and its recovery copy because the user wants what is in them gone,
+    /// whether or not they could be read. Later values are saved again.
     pub fn forget(&self) -> io::Result<()> {
         let _writing = lock(&self.0.writing);
         lock(&self.0.queued).take();
         if let Some(path) = &self.0.path {
-            delete(path)?;
+            Self::forget_at(path)?;
         }
         lock(&self.0.refused).take();
         Ok(())
+    }
+
+    /// Deletes a state file and its recovery copy without opening them. Use only when no
+    /// live StateFile owns this path; otherwise use [Self::forget] to synchronize writes.
+    pub fn forget_at(path: &Path) -> io::Result<()> {
+        let primary = delete(path);
+        let backup = backup(path);
+        // Attempt both deletions even if one fails. A directory or unreadable file is
+        // not silently treated as success, and ordinary remove/save retain recovery copies.
+        let recovery = delete(&backup).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("couldn't delete {}: {err}", backup.display()),
+            )
+        });
+        primary.and(recovery)
     }
 
     /// Leaves `value` for the next [`Self::write_queued`], in place of one still waiting.
@@ -253,6 +269,49 @@ mod tests {
         file.save(&vec![3]).unwrap();
         assert_eq!(std::fs::read(backup(&path)).unwrap(), b"{half");
         assert_eq!(StateFile::open(path).0, Some(vec![3]));
+    }
+
+    #[test]
+    fn forgetting_removes_both_recovery_copy_and_current_state() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("activity.json");
+        std::fs::write(&path, b"{half").unwrap();
+        let (_, file) = StateFile::open::<Vec<u32>>(path.clone());
+        file.save(&vec![3]).unwrap();
+        file.queue(vec![4]);
+        file.forget().unwrap();
+        file.write_queued().unwrap();
+        assert!(!path.exists());
+        assert!(!backup(&path).exists());
+        file.forget().unwrap();
+        file.save(&vec![5]).unwrap();
+        assert_eq!(StateFile::open(path).0, Some(vec![5]));
+    }
+
+    #[test]
+    fn removing_empty_state_preserves_recovery_until_explicit_forget() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("queue.json");
+        std::fs::write(&path, b"{half").unwrap();
+        let (_, file) = StateFile::open::<Vec<u32>>(path.clone());
+        file.remove().unwrap();
+        assert!(backup(&path).exists());
+        drop(file);
+        StateFile::forget_at(&path).unwrap();
+        assert!(!backup(&path).exists());
+    }
+
+    #[test]
+    fn forgetting_reports_backup_removal_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("activity.json");
+        let (_, file) = StateFile::open::<Vec<u32>>(path.clone());
+        file.save(&vec![1]).unwrap();
+        std::fs::create_dir(backup(&path)).unwrap();
+        assert!(file.forget().is_err());
+        assert!(!path.exists());
+        std::fs::remove_dir(backup(&path)).unwrap();
+        file.forget().unwrap();
     }
 
     /// A link to itself can't be read by anyone, root included, but a rename still replaces it.
