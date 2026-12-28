@@ -288,6 +288,7 @@ impl Lyra {
         let id = track.id.trim().to_owned();
         self.favorites.insert(id.clone());
         self.favorited_here.insert(id.clone(), self.clock);
+        self.favorited_seen.remove(&id);
         self.recommender.note_favorite(track, true);
         self.persist_recommender();
         self.spawn_change(
@@ -971,6 +972,7 @@ impl Lyra {
         {
             self.favorites_id = Some(id.to_owned());
         }
+        self.learn_favorites_id();
         // Apple may leave its mark out here. The library's list or an earlier answer is enough.
         p.is_favorites = self.marked_favorites() == Some(id);
         self.apply_saved_playlist_order(id, p);
@@ -981,12 +983,26 @@ impl Lyra {
             log::info!("Favorite Songs has {} songs", p.tracks.len());
             // The whole list, so what it lacks is no favourite any more.
             self.favorites.clear();
+            self.favorites_from = Some(id.to_owned());
             self.seed_favorites_from_playlist(p);
-            // Only Apple's own list says that a favourite made here has arrived.
             let recent = self.clock - FAVORITE_SYNC_SECS;
-            let arrived = |id: &String| p.is_favorites && self.favorites.contains(id);
-            self.favorited_here
-                .retain(|id, at| *at > recent && !arrived(id));
+            let (favorites, seen) = (&self.favorites, &mut self.favorited_seen);
+            self.favorited_here.retain(|song, at| {
+                if *at <= recent {
+                    return false;
+                }
+                if favorites.contains(song) {
+                    // Only a marked playlist says that Apple has it. Another one can turn out
+                    // not to be Apple's.
+                    seen.insert(song.clone(), id.to_owned());
+                    return !p.is_favorites;
+                }
+                // One that was in this playlist before was taken back on another device.
+                seen.get(song).is_none_or(|from| from.as_str() != id)
+            });
+            let here = &self.favorited_here;
+            self.favorited_seen
+                .retain(|song, _| here.contains_key(song));
             self.favorites.extend(self.favorited_here.keys().cloned());
         }
         if self.sync || matches!(&self.page, Page::Playlist(cur) if cur == id) {
@@ -1012,6 +1028,14 @@ impl Lyra {
             .or_else(|| listed(|p| p.id == APPLE_FAVORITES))
     }
 
+    /// Keeps what the library's list says before another one takes its place. That one may lack
+    /// Apple's mark.
+    fn learn_favorites_id(&mut self) {
+        if let Some(id) = self.marked_favorites() {
+            self.favorites_id = Some(id.to_owned());
+        }
+    }
+
     /// [`Self::marked_favorites`], else the library's playlist that has the title.
     fn favorite_songs_id(&self) -> Option<String> {
         let titled = || Playlist::find_favorite_songs(self.lib_playlists.ready()?);
@@ -1034,10 +1058,10 @@ impl Lyra {
     /// opened copy is enough for the first. Only Apple has the order, so that copy stays until
     /// a new one has arrived. Each list from Apple is a chance to ask for it again.
     pub(super) fn adopt_marked_favorites(&mut self) {
-        let Some(id) = self.marked_favorites().map(str::to_owned) else {
+        self.learn_favorites_id();
+        let Some(id) = self.favorites_id.clone() else {
             return;
         };
-        self.favorites_id = Some(id.clone());
         let opened = match self.playlists.get_mut(&id) {
             Some(Load::Ready(playlist)) => {
                 playlist.is_favorites = true;
@@ -1045,14 +1069,9 @@ impl Lyra {
             }
             _ => None,
         };
-        if self.favorites_from.as_ref().is_some_and(|from| *from != id) {
-            self.favorites.clear();
-            if let Some(playlist) = &opened {
-                self.seed_favorites_from_playlist(playlist);
-            }
-            // However old they are, that copy can be older.
-            self.favorites.extend(self.favorited_here.keys().cloned());
-            self.favorites_from = Some(id.clone());
+        self.take_favorites_from(&id);
+        if let Some(playlist) = &opened {
+            self.seed_favorites_from_playlist(playlist);
         }
         if self.track_order.remove(&id).is_some() {
             self.favorites_order_due = true;
@@ -1095,13 +1114,24 @@ impl Lyra {
         }
     }
 
+    /// Makes `id` the playlist that the favourites come from. Those from another one go, so that
+    /// two are never mixed. Those made here stay, however old they are: a copy of the playlist
+    /// can be older.
+    fn take_favorites_from(&mut self, id: &str) {
+        let before = self.favorites_from.replace(id.to_owned());
+        if before.is_some_and(|from| from != id) {
+            self.favorites.clear();
+            self.favorites.extend(self.favorited_here.keys().cloned());
+        }
+    }
+
     /// Seeds `self.favorites` from the user's Apple-managed Favorite Songs playlist so
     /// favorite indicators and Smart Playlists (`RuleField::Favorite`) reflect synced favorites.
     pub(super) fn seed_favorites_from_playlist(&mut self, playlist: &Playlist) -> bool {
         if !self.lists_favorites(playlist) {
             return false;
         }
-        self.favorites_from = Some(playlist.id.clone());
+        self.take_favorites_from(&playlist.id);
         let mut added = false;
         for tr in &playlist.tracks {
             let id = tr.id.trim();
@@ -1146,15 +1176,13 @@ impl Lyra {
     /// Seeds `self.favorites` from any already-loaded Favorite Songs playlist, or triggers
     /// loading it via `lib_playlists` when not yet loaded.
     pub(super) fn ensure_favorites_seeded(&mut self) {
-        let loaded_favs: Vec<Playlist> = self
-            .playlists
-            .values()
-            .filter_map(Load::ready)
-            .filter(|p| self.lists_favorites(p))
-            .cloned()
-            .collect();
-        for fav in &loaded_favs {
-            self.seed_favorites_from_playlist(fav);
+        // The library's list decides between several. Without it, any one will do.
+        let opened = self.playlists.values().filter_map(Load::ready);
+        let opened = opened.filter(|p| self.lists_favorites(p));
+        if self.lib_playlists.ready().is_none()
+            && let Some(favorites) = opened.min_by(|a, b| a.id.cmp(&b.id)).cloned()
+        {
+            self.seed_favorites_from_playlist(&favorites);
         }
         if self.lib_playlists.ready().is_some() {
             self.maybe_load_favorite_songs_playlist();
@@ -1586,6 +1614,7 @@ impl Lyra {
     }
 
     pub fn load_library_playlists(&mut self) {
+        self.learn_favorites_id();
         if self.lib_playlists.ready().is_some() {
             self.maybe_load_favorite_songs_playlist();
         }
@@ -2486,6 +2515,38 @@ mod tests {
         apples.tracks.push(song("just-chosen", 1000));
         open_playlist(&mut app, &apples);
         assert!(app.favorites.contains("just-chosen") && app.favorited_here.is_empty());
+    }
+
+    #[test]
+    fn without_a_mark_a_favourite_taken_back_elsewhere_goes_at_once() {
+        let (mut app, _, mut mine) = unmarked_favorites();
+        app.favorites.insert("just-chosen".into());
+        app.favorited_here.insert("just-chosen".into(), app.clock);
+        open_playlist(&mut app, &mine);
+        assert!(app.favorites.contains("just-chosen"), "not there yet");
+        mine.tracks.push(song("just-chosen", 1000));
+        open_playlist(&mut app, &mine);
+        mine.tracks.pop();
+        open_playlist(&mut app, &mine);
+        assert!(!app.favorites.contains("just-chosen"));
+        assert!(app.favorited_here.is_empty() && app.favorited_seen.is_empty());
+    }
+
+    #[test]
+    fn favourites_of_two_playlists_with_the_title_are_never_mixed() {
+        let (mut app, mut apples, mine) = unmarked_favorites();
+        apples.title = "Favorite Songs".into();
+        app.lib_playlists = Load::Ready(vec![apples.clone(), mine.clone()]);
+        open_playlist(&mut app, &apples);
+        open_playlist(&mut app, &mine);
+        assert!(app.favorites.iter().eq(["false"]));
+        app.maybe_load_favorite_songs_playlist();
+        assert!(app.favorites.iter().eq(["real"]));
+        if let Load::Ready(list) = &mut app.lib_playlists {
+            list[0].is_favorites = true;
+        }
+        app.adopt_marked_favorites();
+        assert!(app.favorites.iter().eq(["real"]));
     }
 
     #[test]

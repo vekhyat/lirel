@@ -1119,6 +1119,10 @@ mod tests {
                     ..self.fav_playlist.clone()
                 });
             }
+            let list = self.list.lock().unwrap();
+            if let Some(found) = list.iter().flatten().find(|p| p.id == id) {
+                return Ok(found.clone());
+            }
             self.inner.playlist(id)
         }
         fn artist(&self, id: &str) -> lyra_core::Result<Artist> {
@@ -1391,6 +1395,48 @@ mod tests {
             assert!(app.playlists["p.06aW3b8"].ready().is_some());
             assert!(!app.playlists.contains_key("p.created"));
             assert!(app.favorites.contains("a") && !app.favorites.contains("false"));
+        }
+    }
+
+    #[test]
+    fn a_saved_list_with_the_mark_is_enough_whatever_comes_after_it() {
+        for list_first in [false, true] {
+            // Neither the new list nor the playlist has the mark that the saved list has.
+            let (mut app, _catalog) = signed_in_with_old_list(false);
+            if let Load::Ready(list) = &mut app.lib_playlists {
+                list[1].is_favorites = true;
+            }
+            app.track_order
+                .insert("p.06aW3b8".into(), vec!["a".into(), "b".into()]);
+            app.defer_spawns = true;
+            app.startup.force_refresh = true;
+            app.load_library_playlists();
+            app.startup.force_refresh = false;
+            assert_eq!(app.deferred_spawns.len(), 2, "the playlist and the list");
+            if list_first {
+                app.deferred_spawns.swap(0, 1);
+            }
+            let drain = |app: &mut Lyra| {
+                while !app.deferred_spawns.is_empty() {
+                    app.deferred_spawns.remove(0)(app);
+                }
+            };
+            drain(&mut app);
+            assert!(
+                app.lib_playlists
+                    .ready()
+                    .unwrap()
+                    .iter()
+                    .all(|p| !p.is_favorites)
+            );
+            app.load_playlist("p.created");
+            drain(&mut app);
+            assert!(app.playlists["p.created"].ready().is_some());
+            assert!(app.favorites.contains("a") && !app.favorites.contains("false"));
+            let apples = app.playlists["p.06aW3b8"].ready().unwrap();
+            let order: Vec<_> = apples.tracks.iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(order, ["b", "a"], "Apple's order");
+            assert!(!app.has_custom_order("p.06aW3b8"));
         }
     }
 

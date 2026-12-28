@@ -983,6 +983,7 @@ impl Lyra {
         }
         self.favorites.clear();
         self.favorited_here.clear();
+        self.favorited_seen.clear();
         self.favorites_from = None;
         self.favorites_id = None;
         self.favorites_order_due = false;
