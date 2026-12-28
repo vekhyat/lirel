@@ -7,7 +7,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.7.5] - 2026-12-28
+## [0.7.6] - 2026-12-28
+
+### Added
+- On Windows, Settings → Playback has Bit-perfect audio. It sends lossless stereo music to your device in exclusive mode, at the song's own sample rate and with its full bit depth, but without Lyra's volume or effects. Set the volume on your device. It is off by default.
 
 ### Changed
 - On Linux release builds, turning on animated covers downloads MP4 and H.264 support if the system needs it.
@@ -16,6 +19,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - Press Escape or click the selected Lyrics button to close the lyrics in full-screen Now Playing. In a narrow window, the cover then grows.
 - On COSMIC, the minimize, maximize, and close buttons appear in Lyra's top bar by default.
+- When the next song fails just as it starts, the error and Play are about that song. They could be about the one before.
 
 ## [0.7.4] - 2026-12-28
 
