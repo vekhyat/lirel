@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use lyra_audio::Mix;
 use lyra_core::files;
 use serde::{Deserialize, Serialize};
 
@@ -18,12 +19,13 @@ pub const DEFAULT_CAPACITY: usize = 5_000;
 /// contain partial-seek snippets, and v2 did not say which mix of a song it had measured.
 pub const CACHE_SCHEMA_VERSION: u32 = 3;
 
-/// The key of a song's Dolby Atmos or stereo mix. Their levels can differ by many dB.
-pub(crate) fn key(track_id: &str, atmos: bool) -> String {
-    if atmos {
-        format!("{track_id}:atmos")
-    } else {
-        track_id.to_owned()
+/// The key of one of a song's mixes. Their levels can differ by many dB.
+pub(crate) fn key(track_id: &str, mix: Mix) -> String {
+    match mix {
+        Mix::Stereo => track_id.to_owned(),
+        Mix::Atmos => format!("{track_id}:atmos"),
+        Mix::DolbyAudio => format!("{track_id}:dolby-audio"),
+        Mix::DolbyAudioInStereo => format!("{track_id}:dolby-audio-stereo"),
     }
 }
 

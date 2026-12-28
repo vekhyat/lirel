@@ -22,8 +22,8 @@ fn artist_top_songs_marker(artist_id: &str) -> String {
     format!("top-songs:{artist_id}")
 }
 
-fn has_audio_traits(traits: lyra_core::AudioTraits) -> bool {
-    traits.lossless || traits.hi_res_lossless || traits.atmos
+pub(crate) fn has_audio_traits(traits: lyra_core::AudioTraits) -> bool {
+    traits.lossless || traits.hi_res_lossless || traits.atmos || traits.dolby_audio
 }
 
 fn merge_audio_traits(
@@ -34,6 +34,7 @@ fn merge_audio_traits(
         lossless: a.lossless || b.lossless,
         hi_res_lossless: a.hi_res_lossless || b.hi_res_lossless,
         atmos: a.atmos || b.atmos,
+        dolby_audio: a.dolby_audio || b.dolby_audio,
     }
 }
 
@@ -2834,6 +2835,7 @@ mod tests {
                     lossless: true,
                     hi_res_lossless: true,
                     atmos: true,
+                    dolby_audio: false,
                 },
                 ..Album::default()
             },
@@ -2845,6 +2847,7 @@ mod tests {
                     lossless: true,
                     hi_res_lossless: false,
                     atmos: false,
+                    dolby_audio: false,
                 },
                 ..Album::default()
             },
@@ -2886,6 +2889,7 @@ mod tests {
                     lossless: true,
                     hi_res_lossless: false,
                     atmos: false,
+                    dolby_audio: false,
                 },
                 ..Track::default()
             },

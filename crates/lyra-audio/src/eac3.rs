@@ -5,7 +5,7 @@
 //! surround PCM. Streams without JOC metadata (plain Dolby Digital Plus
 //! 5.1 / stereo) fall back seamlessly to `openjoc-eac3`'s ETSI TS 102 366
 //! base decoder with overload-protected stereo downmix or direct surround
-//! channel mapping.
+//! channel mapping. So does AC-3, which Apple calls Dolby Audio.
 
 use crate::{DeviceKind, Error, Result};
 use lyra_core::SpatialMode;
@@ -14,9 +14,10 @@ use openjoc_api::{
     OpenJocPacket, OpenJocSession, RenderMode, ValidationProfile,
 };
 use openjoc_eac3::{
-    ChannelLocation, DynamicRangeControl, InternalBasePolicy, JocAccessUnitPcmDecoder,
-    StereoDownmixMode, group_access_units, index_syncframes, parse_joc_access_unit,
-    stereo_downmix_matrix,
+    AudioPcmSynthesizer, ChannelLocation, DownmixMetadata, DynamicRangeControl, InternalBasePolicy,
+    JocAccessUnitPcmDecoder, StereoDownmixMode, decode_audio_frame_pcm_with_policy,
+    group_access_units, index_syncframes, inspect_channel_locations, parse_bsi,
+    parse_joc_access_unit, stereo_downmix_matrix,
 };
 
 /// Compact 11-direction 7.1.4 virtual-speaker HRIR subset extracted from the
@@ -101,11 +102,23 @@ pub(crate) fn dec3_sample_rate(dec3: &[u8]) -> Result<u32> {
         return Err(Error::Source("E-AC-3 dec3 config shorter than 3 bytes"));
     }
     let fscod = (dec3[2] >> 6) & 0x03;
+    sample_rate(fscod)
+}
+
+/// The sample rate in an AC-3 `dac3` (`AC3SpecificBox`) payload.
+fn dac3_sample_rate(dac3: &[u8]) -> Result<u32> {
+    let [first, _, _, ..] = dac3 else {
+        return Err(Error::Source("AC-3 dac3 config shorter than 3 bytes"));
+    };
+    sample_rate(first >> 6)
+}
+
+fn sample_rate(fscod: u8) -> Result<u32> {
     match fscod {
         0 => Ok(48_000),
         1 => Ok(44_100),
         2 => Ok(32_000),
-        _ => Err(Error::Source("unsupported E-AC-3 sample rate code")),
+        _ => Err(Error::Source("unsupported Dolby sample rate code")),
     }
 }
 
@@ -113,6 +126,7 @@ enum Mode {
     Probe,
     Joc(Box<OpenJocSession>),
     Base(Box<BaseEac3>),
+    Ac3(Box<Ac3>),
 }
 
 pub(crate) struct Eac3Decoder {
@@ -137,6 +151,16 @@ impl Eac3Decoder {
         })
     }
 
+    pub(crate) fn new_ac3(dac3: &[u8], layout: ChannelLayout) -> Result<Self> {
+        Ok(Self {
+            layout,
+            rate: dac3_sample_rate(dac3)?,
+            mode: Mode::Ac3(Box::new(Ac3::new(layout))),
+            latency_trim: None,
+            drained: false,
+        })
+    }
+
     pub(crate) fn rate(&self) -> u32 {
         self.rate
     }
@@ -145,7 +169,7 @@ impl Eac3Decoder {
         self.layout.channels()
     }
 
-    /// Decodes one complete E-AC-3 access unit into interleaved full-scale `i32` PCM.
+    /// Decodes one complete E-AC-3 access unit or AC-3 syncframe into interleaved full-scale `i32` PCM.
     /// Returns the number of decoded PCM frames written into `out`.
     pub(crate) fn decode(&mut self, packet: &[u8], out: &mut Vec<i32>) -> Result<usize> {
         out.clear();
@@ -168,6 +192,7 @@ impl Eac3Decoder {
             Mode::Base(base) => {
                 base.decode(packet, self.rate, out)?;
             }
+            Mode::Ac3(ac3) => ac3.decode(packet, self.rate, out)?,
             Mode::Probe => unreachable!("probed above"),
         }
         Ok(out.len() / usize::from(self.channels()))
@@ -361,15 +386,102 @@ impl BaseEac3 {
                 "E-AC-3 sample rate changed unexpectedly mid-stream",
             ));
         }
+        Planes {
+            channels: &pcm.channels,
+            locations: &pcm.channel_locations,
+            lfe: pcm.lfe.as_deref(),
+            downmix: pcm.downmix,
+        }
+        .mix(self.layout, out)
+    }
+}
+
+/// AC-3 syncframes. The access unit decoder takes these only as the core of an E-AC-3 stream.
+struct Ac3 {
+    synthesizer: AudioPcmSynthesizer,
+    dither: Vec<f64>,
+    layout: ChannelLayout,
+}
+
+impl Ac3 {
+    fn new(layout: ChannelLayout) -> Self {
+        Self {
+            synthesizer: AudioPcmSynthesizer::new(),
+            dither: dither_table(),
+            layout,
+        }
+    }
+
+    fn decode(&mut self, packet: &[u8], expected_rate: u32, out: &mut Vec<i32>) -> Result<()> {
+        let error = |e: openjoc_eac3::Eac3Error| Error::Eac3(e.to_string());
+        for entry in index_syncframes(packet).map_err(error)? {
+            if entry.header.sample_rate != expected_rate {
+                return Err(Error::Source(
+                    "AC-3 stream sample rate does not match container",
+                ));
+            }
+            let frame = &packet[entry.offset..entry.offset + entry.header.frame_size];
+            let info = parse_bsi(frame).map_err(error)?;
+            if info.audio_coding_mode == 0 {
+                return Err(Error::Source("AC-3 with two separate programmes"));
+            }
+            let mut locations = inspect_channel_locations(&info).map_err(error)?;
+            locations.retain(|at| !matches!(at, ChannelLocation::Lfe(_)));
+            // Without dialogue normalization and range compression, as for E-AC-3.
+            let pcm = decode_audio_frame_pcm_with_policy(
+                frame,
+                &self.dither,
+                &mut self.synthesizer,
+                InternalBasePolicy::DynamicRange(DynamicRangeControl::Disabled),
+            )
+            .map_err(error)?;
+            Planes {
+                channels: &pcm.channels,
+                locations: &locations,
+                lfe: pcm.lfe.as_deref(),
+                downmix: info.downmix,
+            }
+            .mix(self.layout, out)?;
+        }
+        Ok(())
+    }
+}
+
+/// Gives a single surround channel, which the 2/1 and 3/1 modes have, to the `pair` of surround
+/// speakers at 3 dB less each.
+fn spread_centre_surround(
+    slots: &mut [Option<(usize, f64)>],
+    pair: [usize; 2],
+    locations: &[ChannelLocation],
+) {
+    let centre = |at: &ChannelLocation| *at == ChannelLocation::Other(3);
+    if let Some(idx) = locations.iter().position(centre) {
+        for slot in pair {
+            slots[slot].get_or_insert((idx, std::f64::consts::FRAC_1_SQRT_2));
+        }
+    }
+}
+
+/// The channels of a decoded frame.
+struct Planes<'a> {
+    channels: &'a [Vec<f64>],
+    locations: &'a [ChannelLocation],
+    lfe: Option<&'a [f64]>,
+    downmix: DownmixMetadata,
+}
+
+impl Planes<'_> {
+    /// Appends the frame to `out`, interleaved for `layout`.
+    fn mix(&self, layout: ChannelLayout, out: &mut Vec<i32>) -> Result<()> {
+        let pcm = self;
         let sample_count = pcm.channels.iter().map(Vec::len).min().unwrap_or(0);
         if sample_count == 0 {
             return Ok(());
         }
-        match self.layout {
+        match layout {
             ChannelLayout::Stereo | ChannelLayout::Binaural => {
                 out.reserve(sample_count * 2);
-                if pcm.channel_locations.as_slice()
-                    == [ChannelLocation::Left, ChannelLocation::Right]
+                if pcm.locations == [ChannelLocation::Left, ChannelLocation::Right]
                     && pcm.channels.len() == 2
                     && pcm.lfe.is_none()
                 {
@@ -379,16 +491,13 @@ impl BaseEac3 {
                         out.push(f64_to_i32(right[i]));
                     }
                 } else {
-                    let matrix = stereo_downmix_matrix(
-                        StereoDownmixMode::Auto,
-                        pcm.downmix,
-                        &pcm.channel_locations,
-                    )
-                    .map_err(|e| Error::Eac3(e.to_string()))?;
-                    let lfe = matrix.lfe_coefficient().zip(pcm.lfe.as_deref());
+                    let matrix =
+                        stereo_downmix_matrix(StereoDownmixMode::Auto, pcm.downmix, pcm.locations)
+                            .map_err(|e| Error::Eac3(e.to_string()))?;
+                    let lfe = matrix.lfe_coefficient().zip(pcm.lfe);
                     for i in 0..sample_count {
                         let (mut left, mut right) = (0.0_f64, 0.0_f64);
-                        for (row, ch) in matrix.rows().iter().zip(&pcm.channels) {
+                        for (row, ch) in matrix.rows().iter().zip(pcm.channels) {
                             let s = ch[i];
                             left += row.left() * s;
                             right += row.right() * s;
@@ -407,8 +516,8 @@ impl BaseEac3 {
             ChannelLayout::Surround51 => {
                 // [FL, FR, FC, LFE, Ls, Rs]
                 out.reserve(sample_count * 6);
-                let mut slots = [None::<usize>; 6];
-                for (idx, loc) in pcm.channel_locations.iter().enumerate() {
+                let mut slots = [None::<(usize, f64)>; 6];
+                for (idx, loc) in pcm.locations.iter().enumerate() {
                     let slot = match loc {
                         ChannelLocation::Left => Some(0),
                         ChannelLocation::Right => Some(1),
@@ -418,19 +527,18 @@ impl BaseEac3 {
                         _ => None,
                     };
                     if let Some(s) = slot {
-                        slots[s].get_or_insert(idx);
+                        slots[s].get_or_insert((idx, 1.0));
                     }
                 }
-                let lfe = pcm.lfe.as_deref();
+                spread_centre_surround(&mut slots, [4, 5], pcm.locations);
+                let lfe = pcm.lfe;
                 for i in 0..sample_count {
                     for (slot, &ch_idx) in slots.iter().enumerate() {
                         let sample = if slot == 3 {
                             lfe.and_then(|p| p.get(i)).copied().unwrap_or(0.0)
                         } else {
                             ch_idx
-                                .and_then(|c| pcm.channels.get(c))
-                                .and_then(|p| p.get(i))
-                                .copied()
+                                .and_then(|(c, gain)| Some(pcm.channels.get(c)?.get(i)? * gain))
                                 .unwrap_or(0.0)
                         };
                         out.push(f64_to_i32(sample));
@@ -440,8 +548,8 @@ impl BaseEac3 {
             ChannelLayout::Surround71 => {
                 // [FL, FR, FC, LFE, Lb, Rb, Ls, Rs]
                 out.reserve(sample_count * 8);
-                let mut slots = [None::<usize>; 8];
-                for (idx, loc) in pcm.channel_locations.iter().enumerate() {
+                let mut slots = [None::<(usize, f64)>; 8];
+                for (idx, loc) in pcm.locations.iter().enumerate() {
                     let slot = match loc {
                         ChannelLocation::Left => Some(0),
                         ChannelLocation::Right => Some(1),
@@ -453,19 +561,18 @@ impl BaseEac3 {
                         _ => None,
                     };
                     if let Some(s) = slot {
-                        slots[s].get_or_insert(idx);
+                        slots[s].get_or_insert((idx, 1.0));
                     }
                 }
-                let lfe = pcm.lfe.as_deref();
+                spread_centre_surround(&mut slots, [6, 7], pcm.locations);
+                let lfe = pcm.lfe;
                 for i in 0..sample_count {
                     for (slot, &ch_idx) in slots.iter().enumerate() {
                         let sample = if slot == 3 {
                             lfe.and_then(|p| p.get(i)).copied().unwrap_or(0.0)
                         } else {
                             ch_idx
-                                .and_then(|c| pcm.channels.get(c))
-                                .and_then(|p| p.get(i))
-                                .copied()
+                                .and_then(|(c, gain)| Some(pcm.channels.get(c)?.get(i)? * gain))
                                 .unwrap_or(0.0)
                         };
                         out.push(f64_to_i32(sample));
@@ -525,6 +632,10 @@ mod tests {
         // fscod=3 (reserved)
         assert!(dec3_sample_rate(&[0x00, 0x00, 0xc0]).is_err());
         assert!(dec3_sample_rate(&[0x00, 0x00]).is_err());
+        // As in Apple's files: 48 kHz, bsid 6, 3/2 with LFE, 448 kbps.
+        assert_eq!(dac3_sample_rate(&[0x0c, 0x3d, 0xe0]).unwrap(), 48_000);
+        assert!(dac3_sample_rate(&[0xcc, 0x3d, 0xe0]).is_err());
+        assert!(dac3_sample_rate(&[0x0c, 0x3d]).is_err());
 
         // Auto enables binaural on Headphones, Bluetooth & USB DACs, stereo on Speakers/Display.
         assert_eq!(

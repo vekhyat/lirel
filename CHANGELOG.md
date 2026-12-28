@@ -12,6 +12,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 - Lyra is available in Simplified Chinese. It follows the system's language, and Settings → Appearance has a choice of language. Titles from Apple Music are not affected. No native speaker has checked the text yet, so corrections are welcome in #79.
 - Settings → Appearance lets you choose Immersive or Classic for full-screen Now Playing. Classic brings back the separate square album cover, controls below it, and the original lyrics layout, while keeping the latest lyrics timing and playback improvements.
+- Songs that Apple Music has in Dolby Audio play in it when Dolby Atmos is on in Settings, for example on Outkast's *Stankonia*. They have a 5.1 mix without Atmos, and only their stereo version used to play. Their badge says Dolby Audio. It used to say Dolby Atmos. (#120)
 
 ### Fixed
 - Turning off listening history also deletes the recovery copy of the plays waiting for Apple Music. Disconnecting Last.fm does the same for its queue.

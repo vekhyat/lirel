@@ -395,6 +395,9 @@ pub fn format_album_detail_human(album: &Album) -> String {
     if album.traits.atmos {
         meta.push("Dolby Atmos".into());
     }
+    if album.traits.dolby_audio {
+        meta.push("Dolby Audio".into());
+    }
     if !meta.is_empty() {
         let _ = writeln!(out, "{}", meta.join(" · "));
     }

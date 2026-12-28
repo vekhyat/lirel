@@ -684,6 +684,7 @@ pub fn channels_label(q: &StreamQuality) -> Option<&'static str> {
         "Stereo" => tr!("sound.stereo"),
         "Atmos → Stereo" => tr!("sound.atmos_stereo"),
         "7.1.4 → Binaural" => tr!("sound.atmos_binaural"),
+        "Dolby Audio → Stereo" => tr!("sound.dolby_audio_stereo"),
         layout => layout,
     })
 }
@@ -699,6 +700,12 @@ pub fn format_stream_quality(q: &StreamQuality) -> String {
             Some(6) => tr!("label.atmos_5_1").into(),
             Some(8) => tr!("label.atmos_7_1").into(),
             _ => tr!("label.atmos").into(),
+        };
+    }
+    if q.is_dolby_audio() {
+        return match q.channels {
+            Some(6) => tr!("label.dolby_audio_5_1").into(),
+            _ => tr!("label.dolby_audio").into(),
         };
     }
     let mut out = String::with_capacity(24);
@@ -723,7 +730,7 @@ pub fn stream_readout(key: &str, q: &StreamQuality, color: Color) -> El {
     let title = format_stream_quality(q);
     let glyph = if q.is_lossless() {
         Some(&icons::WAVE)
-    } else if q.is_atmos() {
+    } else if q.is_dolby() {
         Some(&icons::DOLBY)
     } else {
         None
@@ -793,6 +800,14 @@ pub fn trait_badges(key: &str, traits: AudioTraits, t: Theme) -> El {
                 &format!("{key}-atmos"),
                 &icons::DOLBY,
                 tr!("label.atmos"),
+                t,
+            )
+        }))
+        .child_opt(traits.dolby_audio.then(|| {
+            monochrome_badge(
+                &format!("{key}-dolby-audio"),
+                &icons::DOLBY,
+                tr!("label.dolby_audio"),
                 t,
             )
         }))
@@ -1681,5 +1696,20 @@ mod tests {
             }),
             "Dolby Atmos 7.1"
         );
+        for (channels, title, layout) in [
+            (6, "Dolby Audio 5.1", "5.1"),
+            (2, "Dolby Audio", "Dolby Audio → Stereo"),
+        ] {
+            let quality = StreamQuality {
+                codec: "dolby-audio".into(),
+                sample_rate: Some(48_000),
+                bit_depth: None,
+                bitrate_kbps: Some(448),
+                channels: Some(channels),
+                spatial: false,
+            };
+            assert_eq!(format_stream_quality(&quality), title);
+            assert_eq!(channels_label(&quality), Some(layout));
+        }
     }
 }

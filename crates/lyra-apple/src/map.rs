@@ -183,6 +183,7 @@ pub(crate) fn into_album(mut res: RawResource, include_full: bool) -> Option<Alb
                         if !album.traits.lossless
                             && !album.traits.hi_res_lossless
                             && !album.traits.atmos
+                            && !album.traits.dolby_audio
                             && !outer_attrs.audio_traits.is_empty()
                         {
                             album.traits = map_traits_slice(&outer_attrs.audio_traits);
@@ -833,14 +834,19 @@ fn dedupe_shelf_ids(shelves: &mut [Shelf]) {
 
 fn map_traits_slice(items: &[String]) -> AudioTraits {
     let mut traits = AudioTraits::default();
+    let mut spatial = false;
     for item in items {
         match item.as_str() {
             "lossless" => traits.lossless = true,
             "hi-res-lossless" => traits.hi_res_lossless = true,
-            "atmos" | "spatial" | "dolby-atmos" => traits.atmos = true,
+            "atmos" | "dolby-atmos" => traits.atmos = true,
+            "spatial" => spatial = true,
+            "surround" => traits.dolby_audio = true,
             _ => {}
         }
     }
+    // Dolby Audio songs are `spatial` and `surround`, Atmos ones `spatial` and `atmos`.
+    traits.atmos |= spatial && !traits.dolby_audio;
     traits
 }
 
@@ -1797,6 +1803,23 @@ mod tests {
         assert_eq!(results.artists[0].genre.as_deref(), Some("Dance"));
         assert_eq!(results.playlists[0].curator, "Apple Music");
         assert!(!results.playlists[0].is_library);
+    }
+
+    #[test]
+    fn dolby_audio_is_not_atmos() {
+        let traits = |items: &[&str]| {
+            map_traits_slice(&items.iter().map(|t| t.to_string()).collect::<Vec<_>>())
+        };
+        // As Apple lists 255836699, in either order.
+        for items in [
+            ["lossless", "lossy-stereo", "spatial", "surround"],
+            ["surround", "spatial", "lossy-stereo", "lossless"],
+        ] {
+            let found = traits(&items);
+            assert!(found.dolby_audio && found.lossless && !found.atmos);
+        }
+        let atmos = traits(&["atmos", "lossless", "lossy-stereo", "spatial"]);
+        assert!(atmos.atmos && !atmos.dolby_audio);
     }
 
     #[test]

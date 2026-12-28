@@ -533,7 +533,7 @@ pub fn quality_score(track: &Track) -> i32 {
     };
     let audio = match (
         track.traits.hi_res_lossless,
-        track.traits.atmos,
+        track.traits.atmos || track.traits.dolby_audio,
         track.traits.lossless,
     ) {
         (true, true, _) => 320,
@@ -1021,6 +1021,7 @@ mod tests {
             lossless: true,
             hi_res_lossless: false,
             atmos: false,
+            dolby_audio: false,
         }
     }
 
@@ -1029,6 +1030,7 @@ mod tests {
             lossless: true,
             hi_res_lossless: true,
             atmos: false,
+            dolby_audio: false,
         }
     }
 
@@ -1037,6 +1039,7 @@ mod tests {
             lossless: false,
             hi_res_lossless: false,
             atmos: true,
+            dolby_audio: false,
         }
     }
 

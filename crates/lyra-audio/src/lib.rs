@@ -21,7 +21,7 @@ pub mod sing_along;
 mod volume;
 
 pub use automix::{AutoMixPlan, IntroAnalysis, OutroAnalysis, TempoEstimate};
-pub use decode::{Block, Decoder, Format, Handoff, PacketSource};
+pub use decode::{Block, Decoder, Format, Handoff, Mix, PacketSource};
 pub use devices::{DeviceKind, OutputDevice, output_devices, output_devices_cached};
 pub use eac3::ChannelLayout;
 pub use eq::{EQ_BANDS_HZ, EqFilter, Equalizer};
@@ -44,14 +44,15 @@ impl<D: lyra_stream::SampleDecryptor + Send> PacketSource for lyra_stream::strea
 }
 
 impl Decoder {
-    /// Decode a decrypted Apple Music stream (ALAC, AAC, or Dolby Atmos in stereo).
+    /// Decode a decrypted Apple Music stream (ALAC, AAC, or a Dolby mix in stereo).
     pub fn apple<D: lyra_stream::SampleDecryptor + Send + 'static>(
         stream: lyra_stream::stream::AudioStream<D>,
     ) -> Result<Self> {
         Self::apple_with_layout(stream, ChannelLayout::Stereo)
     }
 
-    /// Decode a decrypted Apple Music stream, rendering Dolby Atmos (`ec-3`) to `layout`.
+    /// Decode a decrypted Apple Music stream, rendering Dolby Atmos (`ec-3`) and
+    /// Dolby Audio (`ac-3`) to `layout`.
     pub fn apple_with_layout<D: lyra_stream::SampleDecryptor + Send + 'static>(
         stream: lyra_stream::stream::AudioStream<D>,
         layout: ChannelLayout,
@@ -59,6 +60,9 @@ impl Decoder {
         let config = stream.init().codec_config.clone();
         match stream.codec() {
             lyra_stream::stream::Codec::Atmos => Decoder::eac3(&config, layout, Box::new(stream)),
+            lyra_stream::stream::Codec::DolbyAudio => {
+                Decoder::ac3(&config, layout, Box::new(stream))
+            }
             lyra_stream::stream::Codec::Alac => Decoder::alac(&config, Box::new(stream)),
             lyra_stream::stream::Codec::Aac => Decoder::aac(&config, Box::new(stream)),
         }
@@ -327,8 +331,8 @@ pub struct CompletedMeasurement {
     pub integrated_lufs: f32,
     pub peak: f32,
     pub measured_secs: f32,
-    /// Whether this is the level of the song's Dolby Atmos mix.
-    pub atmos: bool,
+    /// The mix that has this level.
+    pub mix: Mix,
     /// Where playback started inside this track (non-zero on seeks).
     pub start_offset: Duration,
     /// Known total duration of this track, if available.
@@ -341,8 +345,8 @@ pub struct LiveMeasurement {
     pub integrated_lufs: f32,
     pub peak: f32,
     pub measured_secs: f32,
-    /// Whether this is the level of the song's Dolby Atmos mix.
-    pub atmos: bool,
+    /// The mix that has this level.
+    pub mix: Mix,
 }
 
 /// Audible track transition point inside the current PipeWire format segment.
@@ -370,9 +374,9 @@ struct TrackClock {
     segment_start_frame: u64,
     /// Pending audible track boundaries in monotonic `at_frame` order.
     boundaries: VecDeque<TrackBoundary>,
-    /// Segment frame at which the song goes on in its other mix (Dolby Atmos or stereo), with
+    /// Segment frame at which the song goes on in another mix, with
     /// what [`Controls::change_mix`] takes. The next song is only queued behind it.
-    mix_change: Option<(u64, Option<Loudness>, bool)>,
+    mix_change: Option<(u64, Option<Loudness>, Mix)>,
     /// Mixed overlaps in this segment that have not finished playing.
     overlaps: Overlaps,
 }
@@ -623,14 +627,14 @@ impl Controls {
     }
 
     /// Queues a switch to the song's other mix.
-    pub(crate) fn push_mix_change(&self, at_frame: u64, loudness: Option<Loudness>, atmos: bool) {
-        lock(&self.clock).mix_change = Some((at_frame, loudness, atmos));
+    pub(crate) fn push_mix_change(&self, at_frame: u64, loudness: Option<Loudness>, mix: Mix) {
+        lock(&self.clock).mix_change = Some((at_frame, loudness, mix));
         self.next_boundary_frame.store(at_frame, Ordering::Release);
     }
 
     /// Goes on with the level of the song's other mix, known or as measured since the switch.
-    pub(crate) fn change_mix(&self, loudness: Option<Loudness>, atmos: bool) {
-        let measured = lock(&self.measured).filter(|m| m.atmos == atmos);
+    pub(crate) fn change_mix(&self, loudness: Option<Loudness>, mix: Mix) {
+        let measured = lock(&self.measured).filter(|m| m.mix == mix);
         self.use_loudness(loudness, measured);
     }
 
@@ -685,11 +689,11 @@ impl Controls {
         }
         let mut flipped = false;
         let mut last_boundary: Option<(u64, Option<Loudness>)> = None;
-        let mix = lock(&self.clock)
+        let change = lock(&self.clock)
             .mix_change
             .take_if(|(at_frame, ..)| frames >= *at_frame);
-        if let Some((_, loudness, atmos)) = mix {
-            self.change_mix(loudness, atmos);
+        if let Some((_, loudness, mix)) = change {
+            self.change_mix(loudness, mix);
         }
         {
             let mut clock = lock(&self.clock);
@@ -1052,7 +1056,7 @@ impl Controls {
         integrated_lufs: f32,
         peak: f32,
         measured_secs: f32,
-        atmos: bool,
+        mix: Mix,
     ) {
         if !integrated_lufs.is_finite() || !peak.is_finite() {
             return;
@@ -1061,7 +1065,7 @@ impl Controls {
             integrated_lufs,
             peak,
             measured_secs,
-            atmos,
+            mix,
         };
         let audible_gen = self.transitions.load(Ordering::Acquire);
         if track_gen > audible_gen {
@@ -1094,7 +1098,7 @@ impl Controls {
         &self,
         track_id: Option<&str>,
         meter: &LoudnessMeter,
-        atmos: bool,
+        mix: Mix,
         start_offset: Duration,
         duration: Option<Duration>,
     ) {
@@ -1113,7 +1117,7 @@ impl Controls {
             integrated_lufs,
             peak: meter.peak(),
             measured_secs,
-            atmos,
+            mix,
             start_offset,
             duration,
         });

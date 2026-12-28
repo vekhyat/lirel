@@ -595,6 +595,7 @@ mod tests {
                 lossless: hi_res,
                 hi_res_lossless: hi_res,
                 atmos: false,
+                dolby_audio: false,
             },
             ..Track::default()
         }

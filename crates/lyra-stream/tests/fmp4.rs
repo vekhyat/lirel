@@ -721,10 +721,10 @@ fn non_lc_aac_and_other_codecs_are_unavailable() {
     // MP3 in MP4 (objectTypeIndication 0x6b).
     let file = init_with_entries(&[aac_entry(&esds(0x6b, &[0x12, 0x10]), None)], 1, 0);
     assert!(matches!(Reader::new(&file[..]), Err(Error::Unavailable(_))));
-    // An AC-3 sample entry.
-    let mut ac3 = aac_entry(&[], None);
-    ac3[4..8].copy_from_slice(b"ac-3");
-    let file = init_with_entries(&[ac3], 1, 0);
+    // An AC-4 sample entry.
+    let mut ac4 = aac_entry(&[], None);
+    ac4[4..8].copy_from_slice(b"ac-4");
+    let file = init_with_entries(&[ac4], 1, 0);
     assert!(matches!(Reader::new(&file[..]), Err(Error::Unavailable(_))));
 }
 
@@ -1429,20 +1429,17 @@ fn aac_seek_keeps_preroll_across_batches_and_detects_a_truncated_tail() {
     assert!(matches!(stream.next_packet(), Err(Error::Mp4(_))));
 }
 
-/// Synthetic encrypted E-AC-3 ('enca' with frma='ec-3' and 7-byte Apple Atmos 'dec3').
-fn apple_ec3_init() -> Vec<u8> {
-    // 768 kbps (0x300 << 3 = 0x1800), num_ind_sub=0, fscod=0 (48kHz), bsid=16, acmod=7 (5ch),
-    // lfeon=1 (6ch total), num_dep_sub=0, plus 2-byte Atmos JOC extension (flag=1, complexity=16).
-    let dec3 = [0x18u8, 0x00, 0x20, 0x0f, 0x00, 0x01, 0x10];
+/// Synthetic encrypted Dolby init ('enca' with the original format in 'frma').
+fn dolby_init(config: &[u8], format: &[u8; 4]) -> Vec<u8> {
     let mut b = vec![0u8; 6];
     b.extend_from_slice(&1u16.to_be_bytes());
     b.extend_from_slice(&[0; 8]);
-    // Apple sets channels=2 in the sample entry; real channel count comes from dec3.
+    // Apple sets channels=2 in the sample entry; the real channel count is in the config.
     b.extend_from_slice(&2u16.to_be_bytes());
     b.extend_from_slice(&16u16.to_be_bytes());
     b.extend_from_slice(&[0; 4]);
     b.extend_from_slice(&be32(48000 << 16));
-    b.extend_from_slice(&bx(b"dec3", &dec3));
+    b.extend_from_slice(config);
     let mut t = vec![0, 0, 1, 0];
     t.extend_from_slice(&KID);
     t.push(16);
@@ -1450,7 +1447,7 @@ fn apple_ec3_init() -> Vec<u8> {
     let sinf = bx(
         b"sinf",
         &cat(&[
-            &bx(b"frma", b"ec-3"),
+            &bx(b"frma", format),
             &full(b"schm", 0, 0, &cat(&[b"cbcs", &be32(0x10000)])),
             &bx(b"schi", &full(b"tenc", 1, 0, &t)),
         ]),
@@ -1461,8 +1458,35 @@ fn apple_ec3_init() -> Vec<u8> {
 }
 
 #[test]
+fn parses_encrypted_ac3_dac3() {
+    // Apple's own: 48 kHz, bsid 6, 3/2 with LFE, 448 kbps.
+    let dac3 = [0x0c, 0x3d, 0xe0];
+    let file = dolby_init(&bx(b"dac3", &dac3), b"ac-3");
+    let (_, init) = Reader::new(file.as_slice()).unwrap();
+    assert_eq!(&init.codec, b"ac-3");
+    assert_eq!(
+        (init.sample_rate, init.channels, init.bits),
+        (48_000, 6, 16)
+    );
+    assert_eq!(init.codec_config, dac3);
+    assert!(init.tenc.is_some());
+    for (config, what) in [
+        (bx(b"dac3", &dac3[..1]), "cut to 1 byte"),
+        (bx(b"dac3", &dac3[..2]), "cut to 2 bytes"),
+        (bx(b"dac3", &[0xcc, 0x3d, 0xe0]), "reserved rate"),
+        (Vec::new(), "missing"),
+    ] {
+        let file = dolby_init(&config, b"ac-3");
+        assert!(Reader::new(file.as_slice()).is_err(), "{what}");
+    }
+}
+
+#[test]
 fn parses_encrypted_ec3_dec3_and_bitrate() {
-    let init_bytes = apple_ec3_init();
+    // 768 kbps (0x300 << 3 = 0x1800), num_ind_sub=0, fscod=0 (48kHz), bsid=16, acmod=7 (5ch),
+    // lfeon=1 (6ch total), num_dep_sub=0, plus 2-byte Atmos JOC extension (flag=1, complexity=16).
+    let dec3 = [0x18u8, 0x00, 0x20, 0x0f, 0x00, 0x01, 0x10];
+    let init_bytes = dolby_init(&bx(b"dec3", &dec3), b"ec-3");
     let (_, init) = Reader::new(init_bytes.as_slice()).unwrap();
     assert_eq!(&init.codec, b"ec-3");
     assert_eq!(init.sample_rate, 48_000);
