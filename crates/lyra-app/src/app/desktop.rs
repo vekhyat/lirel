@@ -380,6 +380,7 @@ impl Lyra {
 
     pub fn sync_lyrics_display_awake(&mut self, tx: &mut Tx) {
         let want = !self.sync
+            && tx.window_visible()
             && self.fullscreen
             && !self.mini.active
             && self.fs_panel == Panel::Lyrics
@@ -389,8 +390,8 @@ impl Lyra {
             self.lyrics_display_awake = want;
             tx.set_keep_awake(want);
         }
-        // Rune manages the visible window's native hold. The session-bus fallback
-        // has no window lifetime, so take it only while the lyrics have focus.
+        // Rune applies the native hold. Limit the session-bus fallback to the
+        // focused window because the desktop lease has no window lifetime.
         #[cfg(target_os = "linux")]
         self.lyrics_display_fallback
             .set(want && self.window_focused);
@@ -645,6 +646,35 @@ mod tests {
     use super::*;
     use crate::app::Saved;
     use crate::backend::Backend;
+
+    #[test]
+    fn hiding_fullscreen_lyrics_releases_the_display_hold_until_shown() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.fullscreen = true;
+        app.fs_panel = Panel::Lyrics;
+        app.now = Some(Track::default());
+        app.window_focused = true;
+        let mut rt =
+            rune::Runtime::new(app, |_, _| rune::el(), (700.0, 800.0), rune::Env::default());
+        rt.poll = Some(|s, _, tx| {
+            s.sync_lyrics_display_awake(tx);
+            false
+        });
+        rt.frame(0.0);
+        assert!(rt.state.lyrics_display_awake);
+        #[cfg(target_os = "linux")]
+        assert!(rt.state.lyrics_display_fallback.held());
+
+        rt.set_live_visible(false);
+        rt.covered_wake();
+        assert!(!rt.state.lyrics_display_awake);
+        #[cfg(target_os = "linux")]
+        assert!(!rt.state.lyrics_display_fallback.held());
+
+        rt.set_live_visible(true);
+        rt.frame(0.1);
+        assert!(rt.state.lyrics_display_awake);
+    }
 
     #[test]
     fn mpris_set_volume_and_nudge_volume_schedule_prefs_saving() {
