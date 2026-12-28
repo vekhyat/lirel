@@ -363,6 +363,7 @@ wire_struct!(
         pub is_popular: bool = "de_bool",
         pub genre_names: Vec<String> = "de_str_vec",
         pub audio_traits: Vec<String> = "de_str_vec",
+        pub tags: Vec<String> = "de_str_vec",
         pub play_params: Option<RawPlayParams> = "de_opt_map",
         pub artwork: Option<RawArtwork> = "de_opt_map",
         pub editorial_artwork: Vec<(String, RawArtwork)> = "de_editorial_artwork",

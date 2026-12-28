@@ -538,6 +538,7 @@ fn favorite_songs() -> Playlist {
         is_library: true,
         in_library: true,
         date_added: Some("2019-01-01T00:00:00Z".into()),
+        is_favorites: true,
         ..Playlist::default()
     }
 }
@@ -1114,6 +1115,7 @@ impl Catalog for MockCatalog {
             in_library: true,
             can_edit: true,
             date_added: Some(format!("2026-12-14T18:{:02}:00Z", seq.min(59))),
+            is_favorites: false,
             tracks: tracks.to_vec(),
         };
         edits.created.insert(0, pl.clone());

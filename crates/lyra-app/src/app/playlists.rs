@@ -54,15 +54,9 @@ pub struct PlaylistDrag {
     pub dy: f32,
 }
 
-/// Apple-managed Favourite/Favorite Songs: library flag plus either spelling. Not a user playlist.
+/// See [`Playlist::is_favorite_songs`].
 pub fn is_favorite_songs(p: &Playlist) -> bool {
-    if !p.is_library {
-        return false;
-    }
-    let title = p.title.trim();
-    p.id == "p.favorites"
-        || title.eq_ignore_ascii_case("Favorite Songs")
-        || title.eq_ignore_ascii_case("Favourite Songs")
+    p.is_favorite_songs()
 }
 
 /// Puts `tracks` in a saved order of ids. Each id claims the next unclaimed copy of that song,

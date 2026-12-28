@@ -343,24 +343,16 @@ pub fn fetch_library_songs(catalog: &dyn Catalog) -> Result<Vec<Track>, String> 
     Ok(all)
 }
 
-/// Resolves the user's Apple-managed "Favorite Songs" / "Favourite Songs" library playlist.
+/// The songs of Apple's Favorite Songs playlist.
 pub fn fetch_favorites(catalog: &dyn Catalog) -> Result<Vec<Track>, String> {
     let playlists = catalog.library_playlists().map_err(format_core_err)?;
-    let Some(fav) = playlists.iter().find(|p| is_favorite_songs_playlist(p)) else {
+    let Some(fav) = Playlist::find_favorite_songs(&playlists) else {
         return Ok(Vec::new());
     };
     match catalog.playlist(&fav.id) {
         Ok(full) => Ok(full.tracks),
         Err(_) => Ok(fav.tracks.clone()),
     }
-}
-
-pub fn is_favorite_songs_playlist(p: &Playlist) -> bool {
-    if !p.is_library {
-        return false;
-    }
-    let title = p.title.trim();
-    title.eq_ignore_ascii_case("Favorite Songs") || title.eq_ignore_ascii_case("Favourite Songs")
 }
 
 /// Resolves a track, album, or playlist ID into `(display_label, playable_tracks)`.
