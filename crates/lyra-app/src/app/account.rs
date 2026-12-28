@@ -192,7 +192,7 @@ impl crate::account::AccountServices for Linking<'_> {
         self.be.developer_token()
     }
     fn apply_credentials(&self, creds: &Credentials) -> lyra_core::Result<()> {
-        crate::account::change_session(self.is_current, || self.be.apply_credentials(creds))
+        crate::account::install_session(self.is_current, || self.be.apply_credentials(creds))
             .unwrap_or_else(|| {
                 Err(lyra_core::Error::Other(
                     "another sign-in replaced it".into(),
@@ -207,9 +207,9 @@ impl crate::account::AccountServices for Linking<'_> {
     }
 }
 
-/// A worker's originating library session. The session-change mutex prevents a new
-/// account's credentials from being installed between checking the epoch and making
-/// a request. Already dispatched requests can finish against the old credentials.
+/// A worker's originating library session. A new account's credentials cannot be installed
+/// between checking the epoch and making a request. Already dispatched requests can finish
+/// against the old credentials.
 #[derive(Clone)]
 #[cfg_attr(test, derive(Default))]
 pub(super) struct AccountEpoch {
@@ -226,7 +226,7 @@ impl AccountEpoch {
         &self,
         work: impl FnOnce() -> lyra_core::Result<T>,
     ) -> lyra_core::Result<T> {
-        crate::account::change_session(|| self.current(), work)
+        crate::account::request_in_session(|| self.current(), work)
             .unwrap_or(Err(lyra_core::Error::Unauthorized))
     }
 }
@@ -891,7 +891,7 @@ impl Lyra {
                         ..Default::default()
                     },
                 };
-                let applied = crate::account::change_session(
+                let applied = crate::account::install_session(
                     || guard.load(Ordering::Acquire) == epoch,
                     || be.apply_credentials(&creds),
                 );

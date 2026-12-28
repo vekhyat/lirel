@@ -192,13 +192,13 @@ impl Lyra {
         self.unfinished_playlists.iter().any(|list| list.id == id)
     }
 
-    /// Says that a playlist is incomplete and why, with a button that adds the rest.
+    /// Says that a playlist is incomplete and why, with a button that adds the rest unless the
+    /// error ended the session.
     pub(super) fn offer_rest(&mut self, list: Unfinished, err: &Error) {
         let epoch = self.settings.epoch();
         self.note_session_error(err);
-        if !epoch.current() {
-            return;
-        }
+        // The rest can only be added in the session that made the playlist.
+        let can_add = epoch.current();
         self.toast = Some(Toast {
             text: tr!(
                 "playlist.confirmed_only",
@@ -209,9 +209,11 @@ impl Lyra {
             ),
             kind: ToastKind::Error,
             until: self.clock + 20.0,
-            action: Some(ToastAction::AddRest),
+            action: can_add.then_some(ToastAction::AddRest),
         });
-        self.unfinished_playlists.push(list);
+        if can_add {
+            self.unfinished_playlists.push(list);
+        }
     }
 
     /// For the button in the message.
@@ -377,6 +379,23 @@ mod tests {
                 .as_ref()
                 .is_some_and(|t| t.action == Some(ToastAction::AddRest))
         );
+    }
+
+    #[test]
+    fn a_session_that_ends_while_saving_still_says_what_is_missing() {
+        let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+        app.sync = true;
+        app.boot();
+        app.settings.account = super::super::AccountUi::SignedIn {
+            storefront: "us".into(),
+        };
+        let list = cut_off(&app.be, songs(0..250), 100);
+        let id = list.id.clone();
+        app.offer_rest(list, &Error::SessionExpired);
+        let toast = app.toast.as_ref().expect("the playlist is incomplete");
+        assert!(toast.text.contains("100 of 250"), "{}", toast.text);
+        assert_eq!(toast.action, None);
+        assert!(!app.can_add_rest(&id));
     }
 
     #[test]
