@@ -231,6 +231,9 @@ pub struct Lyra {
     pub mpris: Option<lyra_mpris::Mpris>,
     /// Keeps the computer from suspending on its own while a song plays.
     pub keep_awake: crate::keep_awake::KeepAwake,
+    lyrics_display_awake: bool,
+    #[cfg(target_os = "linux")]
+    lyrics_display_fallback: crate::keep_awake::KeepAwake,
     /// Headless renders run backend calls inline so snapshots are deterministic.
     pub sync: bool,
     /// Unit-test hook: capture `spawn()` completion closures so tests can drive arbitrary
@@ -674,6 +677,9 @@ impl Lyra {
             handle: None,
             mpris: None,
             keep_awake: Default::default(),
+            lyrics_display_awake: false,
+            #[cfg(target_os = "linux")]
+            lyrics_display_fallback: crate::keep_awake::display_fallback(),
             sync: false,
             #[cfg(test)]
             defer_spawns: false,

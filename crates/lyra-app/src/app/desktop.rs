@@ -374,7 +374,26 @@ impl Lyra {
         }
         self.sync_tray();
         self.sync_keep_awake();
+        self.sync_lyrics_display_awake(tx);
         self.sync_discord();
+    }
+
+    pub fn sync_lyrics_display_awake(&mut self, tx: &mut Tx) {
+        let want = !self.sync
+            && self.fullscreen
+            && !self.mini.active
+            && self.fs_panel == Panel::Lyrics
+            && self.now.is_some()
+            && !crate::ui::first_run::shows(self);
+        if self.lyrics_display_awake != want {
+            self.lyrics_display_awake = want;
+            tx.set_keep_awake(want);
+        }
+        // Rune manages the visible window's native hold. The session-bus fallback
+        // has no window lifetime, so take it only while the lyrics have focus.
+        #[cfg(target_os = "linux")]
+        self.lyrics_display_fallback
+            .set(want && self.window_focused);
     }
 
     pub fn toggle_discord(&mut self) {

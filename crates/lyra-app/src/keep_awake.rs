@@ -57,9 +57,9 @@ impl KeepAwake {
             Ok(hold) => self.hold = Some(hold),
             Err(e) if !self.warned => {
                 self.warned = true;
-                log::warn!("can't keep the computer awake during playback: {e}");
+                log::warn!("can't inhibit idle sleep: {e}");
             }
-            Err(e) => log::debug!("can't keep the computer awake during playback: {e}"),
+            Err(e) => log::debug!("can't inhibit idle sleep: {e}"),
         }
     }
 
@@ -67,6 +67,21 @@ impl KeepAwake {
     pub fn held(&self) -> bool {
         self.hold.is_some()
     }
+}
+
+/// A session-bus fallback for Linux desktops whose compositor lacks window idle inhibition.
+#[cfg(target_os = "linux")]
+pub fn display_fallback() -> KeepAwake {
+    #[cfg(test)]
+    let acquire = || Ok(Box::new(()) as Hold);
+
+    #[cfg(not(test))]
+    let acquire = || {
+        rune::KeepAwakeGuard::display(tr!("system.lyrics_reason"))
+            .map(|guard| Box::new(guard) as Hold)
+            .map_err(|e| e.to_string())
+    };
+    KeepAwake::new(acquire)
 }
 
 /// The real system hold, or a stand-in under `cargo test` so tests never take one.

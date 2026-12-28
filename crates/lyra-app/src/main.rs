@@ -296,9 +296,10 @@ fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn on_focus(s: &mut Lyra, focused: bool, _tx: &mut Tx) {
+fn on_focus(s: &mut Lyra, focused: bool, tx: &mut Tx) {
     s.window_focused = focused;
     s.films.focus(focused);
+    s.sync_lyrics_display_awake(tx);
 }
 
 fn on_placement(s: &mut Lyra, p: WindowPlacement, tx: &mut Tx) -> bool {

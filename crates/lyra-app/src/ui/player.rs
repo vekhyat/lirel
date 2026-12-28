@@ -2843,6 +2843,56 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_lyrics_request_display_awake_until_dismissed() {
+        let mut s = fullscreen_player();
+        s.sync = false;
+        s.fs_panel = Panel::None;
+        let mut rt = Runtime::new(
+            s,
+            |s, cx| {
+                let awake = cx.keep_awake();
+                crate::ui::view(s, cx).child(
+                    el().key(if awake {
+                        "display-awake"
+                    } else {
+                        "display-idle"
+                    })
+                    .size(1.0, 1.0)
+                    .a11y_hidden(),
+                )
+            },
+            (700.0, 800.0),
+            Env::default(),
+        );
+        rt.poll = Some(|s, _, tx| {
+            s.sync_desktop(tx);
+            false
+        });
+        rt.on_key = Some(crate::keys::on_key);
+        rt.frame(0.0);
+        assert!(rt.find("display-idle").is_some());
+
+        rt.click("fs-tab-lyrics");
+        rt.frame(0.1);
+        assert!(rt.find("display-awake").is_some());
+
+        rt.click("fs-tab-lyrics");
+        rt.frame(0.1);
+        assert!(rt.find("display-idle").is_some());
+
+        rt.click("fs-tab-lyrics");
+        rt.frame(0.1);
+        assert!(rt.find("display-awake").is_some());
+
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.1);
+        assert!(rt.find("display-idle").is_some());
+    }
+
+    #[test]
     fn classic_now_playing_restores_square_art_and_separate_controls() {
         for panel in [Panel::None, Panel::Lyrics, Panel::Queue] {
             let mut s = fullscreen_player();

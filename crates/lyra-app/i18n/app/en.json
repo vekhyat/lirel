@@ -889,6 +889,7 @@
   "sound.vocal_level": "Vocal level",
   "sound.vocal_level_note": "0% maximum reduction · 100% full vocals",
 
+  "system.lyrics_reason": "Reading fullscreen lyrics in Lyra",
   "system.playing_reason": "Playing music",
 
   "theme.bad_hex": "Enter a valid hex color like #3B82F6 or #F0A.",

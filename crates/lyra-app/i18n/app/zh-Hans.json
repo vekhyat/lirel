@@ -865,6 +865,7 @@
   "sound.vocal_level": "人声音量",
   "sound.vocal_level_note": "0% 最大程度减弱 · 100% 完整人声",
 
+  "system.lyrics_reason": "正在 Lyra 中全屏查看歌词",
   "system.playing_reason": "正在播放音乐",
 
   "theme.bad_hex": "请输入有效的十六进制颜色，例如 #3B82F6 或 #F0A。",
