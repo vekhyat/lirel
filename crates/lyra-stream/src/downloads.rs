@@ -539,8 +539,13 @@ impl Store {
             self.save_art(art, &mut fetch_art);
         }
 
-        // Build the visible order from the original album or playlist, including repeats.
-        pinned.tracks.clear();
+        // Keep the previously published occurrences until this attempt finishes. A stopped
+        // refresh must not drop old pins just because the new list changed or grew.
+        let previous = std::mem::take(&mut pinned.tracks);
+        let mut pending = HashMap::new();
+        for song in &tracks {
+            *pending.entry(song.id.clone()).or_insert(0usize) += 1;
+        }
         let mut skipped = 0usize;
         let mut failed = Vec::new();
         let mut first_error = None;
@@ -562,6 +567,7 @@ impl Store {
                 );
                 skipped += 1;
                 pinned.expected = expected.saturating_sub(skipped);
+                *pending.get_mut(&song.id).expect("requested song") -= 1;
                 continue;
             }
             if let Some(art) = &song.artwork {
@@ -613,6 +619,7 @@ impl Store {
                             // Trying again cannot help: the collection is complete without it.
                             skipped += 1;
                             pinned.expected = expected.saturating_sub(skipped);
+                            *pending.get_mut(&song.id).expect("requested song") -= 1;
                         }
                         continue;
                     };
@@ -664,31 +671,20 @@ impl Store {
                 true
             })?;
 
+            *pending.get_mut(&song.id).expect("requested song") -= 1;
             pinned.tracks.push(song);
-            // Keep the existing index until at least as much of this collection is ready.
-            if let Some(existing) = index.iter_mut().find(|c| c.pin == pin) {
-                if pinned.tracks.len() < existing.tracks.len()
-                    && pinned.tracks.len() != pinned.expected
-                {
-                    continue;
-                }
-                existing.clone_from(&pinned);
-            } else {
-                index.push(pinned.clone());
+            let visible = refresh_progress(&pinned, &previous, &pending);
+            if replace_collection(&mut index, visible) {
+                self.write_index(&index)?;
             }
-            self.write_index(&index)?;
         }
         if pinned.tracks.is_empty() {
             return Err(first_error.unwrap_or_else(|| {
                 Error::Unavailable("There are no downloadable songs here.".into())
             }));
         }
-        if skipped > 0 || !failed.is_empty() {
-            if let Some(existing) = index.iter_mut().find(|c| c.pin == pin) {
-                existing.clone_from(&pinned);
-            } else {
-                index.push(pinned);
-            }
+        // Only a finished attempt adopts the new order exactly and releases old ownership.
+        if replace_collection(&mut index, pinned) {
             self.write_index(&index)?;
         }
         progress(Progress {
@@ -747,6 +743,53 @@ impl Store {
             });
         }
     }
+}
+
+/// Publish completed occurrences in the new order while retaining the old collection's
+/// unmatched occurrences in their original order. Count the union as a multiset rather than
+/// deduplicating by song ID: playlists can legitimately contain repetitions.
+fn refresh_progress(
+    completed: &Collection,
+    previous: &[lyra_core::Track],
+    pending: &HashMap<String, usize>,
+) -> Collection {
+    let mut consumed = HashMap::new();
+    for track in &completed.tracks {
+        *consumed.entry(track.id.as_str()).or_insert(0usize) += 1;
+    }
+    let mut visible = completed.clone();
+    let mut retained = HashMap::new();
+    for track in previous {
+        if let Some(count) = consumed.get_mut(track.id.as_str())
+            && *count > 0
+        {
+            *count -= 1;
+        } else {
+            *retained.entry(track.id.as_str()).or_insert(0usize) += 1;
+            visible.tracks.push(track.clone());
+        }
+    }
+    // Old occurrences which already satisfy a pending request count only once. Extra old
+    // occurrences remain pinned until the final authoritative index is written.
+    visible.expected += retained
+        .into_iter()
+        .map(|(id, count)| count.saturating_sub(pending.get(id).copied().unwrap_or(0)))
+        .sum::<usize>();
+    visible
+}
+
+/// Only write the index if its visible contents changed. On a retry of an unchanged
+/// playlist, the old occurrences can already exactly match the progressive snapshot.
+fn replace_collection(index: &mut Vec<Collection>, collection: Collection) -> bool {
+    if let Some(existing) = index.iter_mut().find(|c| c.pin == collection.pin) {
+        if *existing == collection {
+            return false;
+        }
+        *existing = collection;
+    } else {
+        index.push(collection);
+    }
+    true
 }
 
 fn fill_song_metadata(song: &mut Song, meta: &lyra_core::Track) {
@@ -1244,6 +1287,18 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_collection_needs_no_index_write() {
+        let (_dir, _store, song) = fixture();
+        let original = collection(Kind::Playlist, "p.1", vec![song]);
+        let mut index = vec![original.clone()];
+        assert!(!replace_collection(&mut index, original.clone()));
+        let mut edited = original;
+        edited.tracks[0].title = "New title".into();
+        assert!(replace_collection(&mut index, edited.clone()));
+        assert_eq!(index, [edited]);
+    }
+
+    #[test]
     fn shared_pins_survive_reopen_and_remove_only_unreferenced_media() {
         let (_dir, store, song) = fixture();
         let single = collection(Kind::Song, &song.id, vec![song.clone()]);
@@ -1317,8 +1372,8 @@ mod tests {
             id: id.into(),
             ..song.clone()
         };
-        // An interrupted download of a playlist that got new first songs since: "42" is on disk,
-        // and the shorter new order was not saved over the old one.
+        // A pack left behind before the index was written (or by older Lyra): "42" is
+        // on disk, but the saved playlist still has an older order.
         let old = collection(Kind::Playlist, "p.1", vec![missing("7"), missing("8")]);
         store.write_index(std::slice::from_ref(&old)).unwrap();
         let mut asked = Vec::new();
@@ -1475,6 +1530,98 @@ mod tests {
         fs::write(staged.join("new"), b"new").unwrap();
         replace_pack(&staged, &pack).unwrap();
         assert!(pack.join("new").is_file() && !replaced(&pack).exists());
+    }
+
+    #[test]
+    fn stopped_refresh_publishes_new_songs_and_keeps_previous_occurrences() {
+        let (dir, store, song) = fixture();
+        let old = collection(Kind::Playlist, "p.1", vec![song.clone(); 3]);
+        store.write_index(std::slice::from_ref(&old)).unwrap();
+
+        let new_song = |id: &str| lyra_core::Track {
+            id: id.into(),
+            ..song.clone()
+        };
+        let edited = collection(
+            Kind::Playlist,
+            "p.1",
+            vec![new_song("i.new"), song.clone(), new_song("i.other")],
+        );
+        let source = dir.path().join("upload.m4a");
+        fs::write(&source, b"synthetic library file fixture").unwrap();
+        let url: String = Url::from_file_path(source).unwrap().into();
+        let resolve = |id: &str| {
+            let mut track = load_pack(&store.pack("42")).unwrap();
+            track.song.id = id.into();
+            track.variant = Selected::File { url: url.clone() };
+            track.media = None;
+            Ok((track, None))
+        };
+        let result = store.pin(
+            &crate::agent(),
+            edited.clone(),
+            resolve,
+            |_| None,
+            |p| p.done == 0,
+        );
+        assert!(matches!(result, Err(Error::Stopped)));
+
+        let reopened = Store::in_dir(store.root.clone());
+        let saved = reopened.list().unwrap();
+        let ids: Vec<_> = saved[0].tracks.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["i.new", "42", "42", "42"]);
+        assert_eq!(saved[0].expected, 5);
+        assert!(!saved[0].complete());
+        assert!(reopened.contains("i.new"));
+
+        // Subsequent, unrelated collection work must not prune the completed upload.
+        reopened
+            .remove(&Pin {
+                kind: Kind::Playlist,
+                id: "unrelated".into(),
+            })
+            .unwrap();
+        assert!(reopened.track("i.new").unwrap().is_some());
+        assert_eq!(reopened.offline_status("i.new"), OfflineStatus::Ready);
+        assert!(reopened.track("42").unwrap().is_some());
+
+        // A completed retry adopts the new order and drops obsolete repetitions.
+        reopened
+            .pin(
+                &crate::agent(),
+                edited,
+                |id| {
+                    assert_eq!(id, "i.other", "already completed songs are reused");
+                    resolve(id)
+                },
+                |_| None,
+                |_| true,
+            )
+            .unwrap();
+        let saved = reopened.list().unwrap();
+        let ids: Vec<_> = saved[0].tracks.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["i.new", "42", "i.other"]);
+        assert_eq!(saved[0].expected, 3);
+        assert!(saved[0].complete());
+
+        reopened
+            .pin(
+                &crate::agent(),
+                collection(
+                    Kind::Playlist,
+                    "p.1",
+                    vec![new_song("i.other"), new_song("i.new")],
+                ),
+                |_| panic!("both songs are already pinned"),
+                |_| None,
+                |_| true,
+            )
+            .unwrap();
+        assert!(!reopened.contains("42"));
+        assert!(
+            !reopened.pack("42").exists(),
+            "only a finished refresh releases old ownership"
+        );
     }
 
     #[test]
