@@ -618,8 +618,8 @@ impl Lyra {
             _ => {}
         }
         // Favourites taken back on another device are found by loading their playlist again.
-        let lists = self.lib_playlists.ready().into_iter().flatten();
-        if let Some(favorites) = lists.into_iter().find(|p| super::is_favorite_songs(p)) {
+        let lists = self.lib_playlists.ready();
+        if let Some(favorites) = lists.and_then(|list| Playlist::find_favorite_songs(list)) {
             self.playlists.remove(&favorites.id);
         }
         self.be.forget_catalog_cache();
@@ -960,7 +960,8 @@ impl Lyra {
             |be, k| be.catalog.playlist(k),
             |s, id, p| {
                 s.apply_saved_playlist_order(id, p);
-                if super::is_favorite_songs(p) {
+                if s.lists_favorites(p) {
+                    log::info!("Favorite Songs has {} songs", p.tracks.len());
                     // The whole list, so what it lacks is no favourite any more.
                     s.favorites.clear();
                     s.seed_favorites_from_playlist(p);
@@ -982,10 +983,18 @@ impl Lyra {
         );
     }
 
-    /// Apple owns the order of Favorite Songs. Discard any previous locally saved order
-    /// only for its canonical ID; a title match alone could be a user-named playlist.
+    /// Whether `playlist` says which songs are favourites. One that only has the title doesn't
+    /// while the library has the one with Apple's mark.
+    fn lists_favorites(&self, playlist: &Playlist) -> bool {
+        let marked = |list: &Vec<Playlist>| list.iter().any(|p| p.is_library && p.is_favorites);
+        playlist.is_favorite_songs()
+            && (playlist.is_favorites || !self.lib_playlists.ready().is_some_and(marked))
+    }
+
+    /// Apple owns the order of Favorite Songs. Discard any previous locally saved order only
+    /// with Apple's mark or ID; a title match alone could be a user-named playlist.
     fn apply_saved_playlist_order(&mut self, id: &str, playlist: &mut Playlist) {
-        if playlist.is_library && playlist.id == "p.favorites" {
+        if playlist.is_library && (playlist.is_favorites || playlist.id == "p.favorites") {
             if self.track_order.remove(id).is_some() {
                 self.save_soon();
             }
@@ -997,7 +1006,7 @@ impl Lyra {
     /// Seeds `self.favorites` from the user's Apple-managed Favorite Songs playlist so
     /// favorite indicators and Smart Playlists (`RuleField::Favorite`) reflect synced favorites.
     pub(super) fn seed_favorites_from_playlist(&mut self, playlist: &Playlist) -> bool {
-        if !super::is_favorite_songs(playlist) {
+        if !self.lists_favorites(playlist) {
             return false;
         }
         let mut added = false;
@@ -1022,7 +1031,7 @@ impl Lyra {
         let found = self
             .lib_playlists
             .ready()
-            .and_then(|list| list.iter().find(|p| super::is_favorite_songs(p)).cloned());
+            .and_then(|list| Playlist::find_favorite_songs(list).cloned());
         let Some(fav) = found else {
             return;
         };
@@ -1048,7 +1057,7 @@ impl Lyra {
             .playlists
             .values()
             .filter_map(Load::ready)
-            .filter(|p| super::is_favorite_songs(p))
+            .filter(|p| self.lists_favorites(p))
             .cloned()
             .collect();
         for fav in &loaded_favs {
@@ -2233,17 +2242,16 @@ mod tests {
     fn apple_managed_favorites_ignore_stale_custom_order() {
         let mut app = player();
         let mut playlist = Playlist {
-            id: "p.favorites".into(),
+            id: "p.06aW3b8".into(),
             title: "喜爱的歌曲".into(),
             is_library: true,
+            is_favorites: true,
             tracks: vec![song("3", 1000), song("1", 1000), song("2", 1000)],
             ..Playlist::default()
         };
-        app.track_order.insert(
-            "p.favorites".into(),
-            vec!["1".into(), "2".into(), "3".into()],
-        );
-        app.apply_saved_playlist_order("p.favorites", &mut playlist);
+        app.track_order
+            .insert("p.06aW3b8".into(), vec!["1".into(), "2".into(), "3".into()]);
+        app.apply_saved_playlist_order("p.06aW3b8", &mut playlist);
         assert_eq!(
             playlist
                 .tracks
@@ -2252,7 +2260,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["3", "1", "2"]
         );
-        assert!(!app.has_custom_order("p.favorites"));
+        assert!(!app.has_custom_order("p.06aW3b8"));
     }
 
     #[test]

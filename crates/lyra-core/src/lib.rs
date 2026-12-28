@@ -350,7 +350,34 @@ pub struct Playlist {
     /// Add to Playlist lists the newest first. Absent when the resource has none.
     #[serde(default)]
     pub date_added: Option<String>,
+    /// Apple's own mark on the Favorite Songs playlist. Its title is in the account's language
+    /// and its ID differs per account. Missing on data saved before this field existed.
+    #[serde(default)]
+    pub is_favorites: bool,
     pub tracks: Vec<Track>,
+}
+
+impl Playlist {
+    /// Whether this is Apple's Favorite Songs. Without Apple's mark, its English titles count.
+    pub fn is_favorite_songs(&self) -> bool {
+        if !self.is_library {
+            return false;
+        }
+        let title = self.title.trim();
+        self.is_favorites
+            || self.id == "p.favorites"
+            || title.eq_ignore_ascii_case("Favorite Songs")
+            || title.eq_ignore_ascii_case("Favourite Songs")
+    }
+
+    /// Apple's Favorite Songs among `playlists`. The one with Apple's mark wins over a playlist
+    /// that only has the title.
+    pub fn find_favorite_songs(playlists: &[Playlist]) -> Option<&Playlist> {
+        playlists
+            .iter()
+            .find(|p| p.is_library && p.is_favorites)
+            .or_else(|| playlists.iter().find(|p| p.is_favorite_songs()))
+    }
 }
 
 /// How Apple delivers a station (`playParams.format`).

@@ -75,6 +75,8 @@ const PLAYLIST_INCLUDE: &str = "tracks,library";
 const PLAYLIST_SONG_INCLUDE: &str = "albums,artists,library";
 /// Enough for 100,000 songs, the most Apple keeps in one library.
 const MAX_PAGES: usize = 1000;
+/// Apple sends `tags` only when asked. They mark Favorite Songs, whatever its title.
+const PLAYLIST_TAGS: (&str, &str) = ("extend[library-playlists]", "tags");
 const MAX_ATTEMPTS: u32 = 3;
 const RETRY_CAP: Duration = Duration::from_secs(30);
 /// How long a connection is kept open for the next request.
@@ -1631,7 +1633,7 @@ impl Catalog for AppleMusic {
             self.require_user()?;
             self.get_query_typed(
                 &format!("/v1/me/library/playlists/{encoded}"),
-                &[("include", "tracks,catalog")],
+                &[("include", "tracks,catalog"), PLAYLIST_TAGS],
             )?
         } else {
             let sf = self.storefront()?;
@@ -1841,9 +1843,11 @@ impl Catalog for AppleMusic {
 
     fn library_playlists(&self) -> lyra_core::Result<Vec<Playlist>> {
         self.require_user()?;
-        self.collect_typed("/v1/me/library/playlists", &[("limit", "100")], |r| {
-            map::into_playlist(r, Vec::new())
-        })
+        self.collect_typed(
+            "/v1/me/library/playlists",
+            &[("limit", "100"), PLAYLIST_TAGS],
+            |r| map::into_playlist(r, Vec::new()),
+        )
     }
 
     fn library_albums(&self) -> lyra_core::Result<Vec<Album>> {
@@ -3689,9 +3693,54 @@ mod network_and_cache_tests {
         });
         let client = test_client(&server.base, "us");
         let found = client.playlist("p.favorites").unwrap();
+        assert!(!found.is_favorites, "no mark from Apple");
         let ids: Vec<_> = found.tracks.iter().map(|track| track.id.as_str()).collect();
         assert_eq!(ids, ["103", "101", "102", "101", "104"]);
         assert_eq!(server.count_matching("/tracks?offset="), 2);
+    }
+
+    #[test]
+    fn favorite_songs_is_known_by_apples_tag_in_any_language() {
+        let marked = serde_json::json!({
+            "id": "p.06aW3b8", "type": "library-playlists",
+            "attributes": {"name": "Lieblingstitel", "tags": ["favorited"]},
+        });
+        let page = |playlists: serde_json::Value, next: Option<&str>| {
+            serde_json::json!({ "data": playlists, "next": next }).to_string()
+        };
+        let detail = page(serde_json::json!([marked]), None);
+        let first = page(
+            serde_json::json!([{
+                "id": "p.mine", "type": "library-playlists",
+                "attributes": {"name": "Favorite Songs", "canEdit": true},
+            }]),
+            Some("/v1/me/library/playlists?offset=1"),
+        );
+        let server = FakeAmp::start(move |_, path, _| {
+            // Apple leaves the tags out unless they are asked for, on every page.
+            if !path.contains("extend%5Blibrary-playlists%5D=tags")
+                && !path.contains("extend[library-playlists]=tags")
+            {
+                return Some((400, "{}".into()));
+            }
+            Some((
+                200,
+                if path.contains("offset=1") || path.starts_with("/v1/me/library/playlists/") {
+                    detail.clone()
+                } else {
+                    first.clone()
+                },
+            ))
+        });
+        let client = test_client(&server.base, "us");
+        let list = client.library_playlists().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            Playlist::find_favorite_songs(&list).map(|p| p.id.as_str()),
+            Some("p.06aW3b8")
+        );
+        let found = client.playlist("p.06aW3b8").unwrap();
+        assert!(found.is_favorites && found.is_favorite_songs());
     }
 
     #[test]

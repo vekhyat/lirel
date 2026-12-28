@@ -1248,7 +1248,43 @@ mod tests {
         assert!(matched2.iter().any(|t| t.id == "617154368"));
         assert!(!matched2.iter().any(|t| t.id == "617154369"));
 
-        // 3. `p.favorites` ID also seeds favorites even with a localized title.
+        // 3. Apple's mark does it in any language, and a playlist that only has the title
+        //    doesn't replace what it says.
+        let cat4 = Arc::new(FavTestCatalog {
+            inner: lyra_core::mock::MockCatalog::default(),
+            fav_playlist: Playlist {
+                id: "p.06aW3b8".into(),
+                title: "Lieblingstitel".into(),
+                is_library: true,
+                is_favorites: true,
+                tracks: vec![live_track_a.clone(), live_track_b.clone()],
+                ..Playlist::default()
+            },
+            library_songs: vec![live_track_a.clone(), unfav_track.clone()],
+            fav_fetches: AtomicUsize::new(0),
+        });
+        let mut be4 = Backend::mock();
+        be4.catalog = cat4.clone();
+        let mut app4 = Lyra::new(be4, Saved::default());
+        app4.sync = true;
+        app4.load_library_songs();
+        app4.load_library_playlists();
+        assert_eq!(cat4.fav_fetches.load(Ordering::SeqCst), 1);
+        assert!(!app4.can_reorder("p.06aW3b8"));
+        let sp4 = app4.smart_playlist("smart-favorites").unwrap().clone();
+        // Also the favourite that isn't in the library.
+        assert_eq!(app4.evaluate_smart_playlist(&sp4).len(), 2);
+        let mine = Playlist {
+            id: "p.mine".into(),
+            title: "Favorite Songs".into(),
+            is_library: true,
+            tracks: vec![unfav_track.clone()],
+            ..Playlist::default()
+        };
+        assert!(!app4.seed_favorites_from_playlist(&mine));
+        assert!(!app4.favorites.contains("617154369"));
+
+        // 4. `p.favorites` ID also seeds favorites even with a localized title.
         let mut app3 = Lyra::new(Backend::mock(), Saved::default());
         app3.sync = true;
         app3.seed_favorites_from_playlist(&Playlist {
