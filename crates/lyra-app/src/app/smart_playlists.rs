@@ -812,7 +812,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::app::Saved;
+    use crate::app::{Saved, startup};
     use crate::backend::Backend;
 
     #[test]
@@ -1438,6 +1438,46 @@ mod tests {
             assert_eq!(order, ["b", "a"], "Apple's order");
             assert!(!app.has_custom_order("p.06aW3b8"));
         }
+    }
+
+    #[test]
+    fn the_mark_stays_in_the_saved_list_until_apple_marks_another() {
+        let temp = tempfile::tempdir().unwrap();
+        // Starts as after a restart, and loads the list that Apple has now.
+        let start = |now: &[(&str, bool)]| {
+            let (mut app, catalog) = signed_in_with_old_list(false);
+            app.startup = startup::Snapshots::in_dir(temp.path());
+            app.lib_playlists = app.startup.read("playlists");
+            let playlist = |&(id, is_favorites): &(&str, bool)| Playlist {
+                id: id.into(),
+                title: if id == "p.created" {
+                    "Favorite Songs"
+                } else {
+                    "Lieblingstitel"
+                }
+                .into(),
+                is_library: true,
+                is_favorites,
+                ..Playlist::default()
+            };
+            *catalog.list.lock().unwrap() = Some(now.iter().map(playlist).collect());
+            app.startup.force_refresh = true;
+            app.load_library_playlists();
+            app.favorite_songs_id()
+        };
+        let marked = [("p.created", false), ("p.06aW3b8", true)];
+        let unmarked = [("p.created", false), ("p.06aW3b8", false)];
+        assert_eq!(start(&marked).as_deref(), Some("p.06aW3b8"));
+        for _ in 0..2 {
+            assert_eq!(start(&unmarked).as_deref(), Some("p.06aW3b8"));
+        }
+        // Another account's list doesn't have that playlist.
+        let other = [("p.created", false), ("p.other", false)];
+        for _ in 0..2 {
+            assert_eq!(start(&other).as_deref(), Some("p.created"));
+        }
+        let other = [("p.created", false), ("p.other", true)];
+        assert_eq!(start(&other).as_deref(), Some("p.other"));
     }
 
     #[test]

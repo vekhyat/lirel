@@ -971,7 +971,7 @@ impl Lyra {
         if p.is_library
             && (p.is_favorites || (p.id == APPLE_FAVORITES && self.favorites_id.is_none()))
         {
-            self.set_favorites_id(id.to_owned());
+            self.favorites_id = Some(id.to_owned());
         }
         self.learn_favorites_id();
         // Apple may leave its mark out here. The library's list or an earlier answer is enough.
@@ -986,27 +986,9 @@ impl Lyra {
         if self.lists_favorites(p) {
             log::info!("Favorite Songs has {} songs", p.tracks.len());
             // The whole list, so what it lacks is no favourite any more.
-            self.favorites.clear();
-            self.favorites_from = Some(id.to_owned());
-            self.seed_favorites_from_playlist(p);
             let recent = self.clock - FAVORITE_SYNC_SECS;
-            let (favorites, seen) = (&self.favorites, &self.favorited_seen);
-            self.favorited_here.retain(|song, at| {
-                if *at <= recent {
-                    return false;
-                }
-                if favorites.contains(song) {
-                    // Only a marked playlist says that Apple has it. Another one can turn out
-                    // not to be Apple's.
-                    return !p.is_favorites;
-                }
-                // One that was in this playlist before was taken back on another device.
-                !seen.get(song).is_some_and(|lists| lists.contains(id))
-            });
-            let here = &self.favorited_here;
-            self.favorited_seen
-                .retain(|song, _| here.contains_key(song));
-            self.favorites.extend(self.favorited_here.keys().cloned());
+            self.favorited_here.retain(|_, at| *at > recent);
+            self.replace_favorites(p);
         }
         if self.sync || matches!(&self.page, Page::Playlist(cur) if cur == id) {
             self.want_art(p.artwork.as_ref(), crate::art::LARGE);
@@ -1033,38 +1015,47 @@ impl Lyra {
 
     /// Keeps what the library's list says before another one takes its place. That one may lack
     /// Apple's mark.
-    pub(super) fn learn_favorites_id(&mut self) {
+    fn learn_favorites_id(&mut self) {
         if let Some(id) = self.marked_favorites() {
-            self.set_favorites_id(id.to_owned());
+            self.favorites_id = Some(id.to_owned());
         }
     }
 
-    /// Also saves it for the next start, since the saved list may come without the mark.
-    fn set_favorites_id(&mut self, id: String) {
-        if self.favorites_id.as_ref() == Some(&id) {
-            return;
-        }
-        self.favorites_id = Some(id.clone());
-        if let Some(ticket) = self.startup.ticket(super::startup::FAVORITES_ID) {
-            self.spawn(
-                "save favorites ID",
-                move |_| drop(super::startup::remember(Some(ticket), Ok(id))),
-                |_, ()| false,
-            );
-        }
-    }
-
-    /// Notes which favourites made here are in the library playlist `id`, whether or not it is
-    /// known yet to be Apple's.
+    /// Notes which favourites made here the library playlist `id` has, or had before, whether or
+    /// not it is known yet to be Apple's.
     fn note_favorites_in(&mut self, id: &str, playlist: &Playlist) {
         for song in self.favorited_here.keys() {
             let is_it = |found: &str| found.trim() == song;
             let mut tracks = playlist.tracks.iter();
-            if tracks.any(|t| is_it(&t.id) || t.cloud_id.as_deref().is_some_and(is_it)) {
-                let lists = self.favorited_seen.entry(song.clone()).or_default();
-                lists.insert(id.to_owned());
+            let there = tracks.any(|t| is_it(&t.id) || t.cloud_id.as_deref().is_some_and(is_it));
+            let lists = self.favorited_seen.entry(song.clone()).or_default();
+            if there || lists.contains_key(id) {
+                lists.insert(id.to_owned(), there);
             }
         }
+    }
+
+    /// Takes the favourites from `playlist`, the whole list, so what it lacks is none any more.
+    /// Those made here stay until Apple has them.
+    fn replace_favorites(&mut self, playlist: &Playlist) {
+        let seen = &self.favorited_seen;
+        self.favorited_here.retain(|song, _| {
+            match seen.get(song).and_then(|lists| lists.get(&playlist.id)) {
+                // Only a marked playlist says that Apple has it. Another one can turn out not to
+                // be Apple's.
+                Some(true) => !playlist.is_favorites,
+                // It was there before, and was taken back on another device.
+                Some(false) => false,
+                None => true,
+            }
+        });
+        let here = &self.favorited_here;
+        self.favorited_seen
+            .retain(|song, _| here.contains_key(song));
+        self.favorites.clear();
+        self.favorites.extend(here.keys().cloned());
+        self.favorites_from = Some(playlist.id.clone());
+        self.seed_favorites_from_playlist(playlist);
     }
 
     /// [`Self::marked_favorites`], else the library's playlist that has the title.
@@ -1100,9 +1091,9 @@ impl Lyra {
             }
             _ => None,
         };
-        self.take_favorites_from(&id);
-        if let Some(playlist) = &opened {
-            self.seed_favorites_from_playlist(playlist);
+        match &opened {
+            Some(playlist) => self.replace_favorites(playlist),
+            None => self.take_favorites_from(&id),
         }
         if self.track_order.remove(&id).is_some() {
             self.favorites_order_due = true;
@@ -1384,11 +1375,12 @@ impl Lyra {
         }
     }
 
-    fn spawn_startup_load<T: serde::Serialize + Send + 'static>(
+    fn spawn_startup_load<T: serde::Serialize + serde::de::DeserializeOwned + Send + 'static>(
         &mut self,
         (name, snapshot, check_lib_epoch): (&'static str, &'static str, bool),
         slot: fn(&mut Self) -> &mut Load<T>,
         fetch: fn(&crate::backend::Backend) -> lyra_core::Result<T>,
+        keep: Option<fn(&mut T, T)>,
         on_ready: fn(&mut Self, &T),
         after: fn(&mut Self),
     ) {
@@ -1407,7 +1399,7 @@ impl Lyra {
         let (catalog_epoch, library_epoch) = (self.catalog_gen, self.library_epoch);
         self.spawn(
             name,
-            move |be| startup::remember(ticket, fetch(be)),
+            move |be| startup::remember_with(ticket, fetch(be), keep),
             move |s, r| {
                 if catalog_epoch != s.catalog_gen
                     || (check_lib_epoch && library_epoch != s.library_epoch)
@@ -1429,6 +1421,7 @@ impl Lyra {
             ("library albums", "albums", true),
             |s| &mut s.lib_albums,
             |be| be.catalog.library_albums(),
+            None,
             |s, list| {
                 if s.on_library_tab(LibTab::Albums) {
                     s.want_arts(
@@ -1451,6 +1444,7 @@ impl Lyra {
             ("library songs", "songs", true),
             |s| &mut s.lib_songs,
             |be| be.catalog.library_songs(0),
+            None,
             |s, songs| {
                 if s.on_library_tab(LibTab::Songs) {
                     s.want_arts(
@@ -1653,7 +1647,11 @@ impl Lyra {
             ("library playlists", "playlists", true),
             |s| &mut s.lib_playlists,
             |be| be.catalog.library_playlists(),
+            Some(startup::keep_favorites_mark),
             |s, list| {
+                // The list is whole. An ID that it lacks is of another account, or gone.
+                let listed = |id: &String| list.iter().any(|p| p.id == *id);
+                s.favorites_id = s.favorites_id.take().filter(listed);
                 if s.on_library_tab(LibTab::Playlists) {
                     s.want_arts(
                         list.iter().map(|pl| pl.artwork.as_ref()),
@@ -1675,6 +1673,7 @@ impl Lyra {
             ("recently added", "recent", true),
             |s| &mut s.recent,
             |be| be.catalog.recently_added(),
+            None,
             |s, list| {
                 if s.on_library_tab(LibTab::Recent) {
                     s.want_arts(
@@ -1693,6 +1692,7 @@ impl Lyra {
             ("library artists", "artists", true),
             |s| &mut s.lib_artists,
             |be| be.catalog.library_artists(),
+            None,
             |s, list| {
                 if s.on_library_tab(LibTab::Artists) {
                     s.want_arts(
@@ -2576,6 +2576,21 @@ mod tests {
         apples.tracks.pop();
         open_playlist(&mut app, &apples);
         assert!(!app.favorites.contains("just-chosen"));
+    }
+
+    #[test]
+    fn a_favourite_taken_back_before_the_mark_was_known_goes_with_it() {
+        let (mut app, mut apples, _) = unmarked_favorites();
+        app.favorites.insert("just-chosen".into());
+        app.favorited_here.insert("just-chosen".into(), app.clock);
+        apples.tracks.push(song("just-chosen", 1000));
+        open_playlist(&mut app, &apples);
+        apples.tracks.pop();
+        open_playlist(&mut app, &apples);
+        mark_in_list(&mut app);
+        app.adopt_marked_favorites();
+        assert!(app.favorites.iter().eq(["real"]));
+        assert!(app.favorited_here.is_empty() && app.favorited_seen.is_empty());
     }
 
     #[test]

@@ -505,8 +505,8 @@ pub struct Lyra {
     /// Those of them that were chosen here and that Apple's playlist did not have yet, with the
     /// `clock` they were chosen at.
     favorited_here: HashMap<String, f64>,
-    /// The IDs of the library playlists that had them since.
-    favorited_seen: HashMap<String, HashSet<String>>,
+    /// The library playlists that had them since, by ID, and whether they still do.
+    favorited_seen: HashMap<String, HashMap<String, bool>>,
     /// The ID of the playlist that `favorites` came from.
     favorites_from: Option<String>,
     /// The ID of the playlist that Apple marked as Favorite Songs for this account.
@@ -841,7 +841,7 @@ impl Lyra {
             favorited_here: HashMap::new(),
             favorited_seen: HashMap::new(),
             favorites_from: None,
-            favorites_id: loaded.favorites_id,
+            favorites_id: None,
             favorites_order_due: false,
             old_sound: None,
             library_added: HashSet::new(),
