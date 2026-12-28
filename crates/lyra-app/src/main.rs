@@ -146,7 +146,7 @@ fn main() {
     };
     // `own_frame` asks Rune to draw its own frame (caption buttons in the top bar, from the
     // desktop's button layout) on X11 and on Wayland compositors that draw a titlebar
-    // themselves. It is off by default, and Settings can turn it on for any desktop. GNOME
+    // themselves. Lyra requests it by default on COSMIC. Settings can change it. GNOME
     // Wayland gets Rune's frame either way. The frame is fixed when the window is created, and
     // `RUNE_LINUX_FRAME` overrides it. On KDE Plasma, Lyra draws Breeze's window buttons itself
     // (`ui::caption`).

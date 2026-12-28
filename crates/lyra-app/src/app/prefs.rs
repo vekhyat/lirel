@@ -117,7 +117,7 @@ impl Appearance {
 /// Who draws the window's frame on Linux, read when the window opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WindowFrame {
-    /// The default, currently the desktop's frame (`app::desktop::OWN_FRAME_DEFAULT`).
+    /// Use Lyra's default for the current desktop.
     #[default]
     Auto,
     /// Lyra's own frame, with the window buttons in its top bar.

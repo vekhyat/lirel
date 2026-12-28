@@ -14,6 +14,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 - Press Escape or click the selected Lyrics button to close the lyrics in full-screen Now Playing. In a narrow window, the cover then grows.
+- On COSMIC, the minimize, maximize, and close buttons appear in Lyra's top bar by default.
 
 ## [0.7.4] - 2026-12-28
 
