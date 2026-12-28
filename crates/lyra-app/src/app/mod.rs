@@ -1505,6 +1505,11 @@ impl Lyra {
         }
         self.prefetch_startup_art();
         self.boot_downloads();
+        // Retry an explicit opt-out at startup, including recovery files left by older builds.
+        // Do not configure an opted-in history until the account has been restored.
+        if !self.listening_history {
+            self.configure_history();
+        }
         self.restore_account();
         self.boot_scrobble();
         self.boot_updates();

@@ -1004,6 +1004,18 @@ fn shared_tracker_delivers_only_scrobbles_to_lastfm() {
 }
 
 #[test]
+fn disconnect_removes_corrupt_queue_recovery_copy() {
+    let path = temp_queue("forgotten-backup");
+    let backup = path.with_file_name("scrobble-queue.json.bak");
+    std::fs::write(&path, b"{unfinished synthetic queue").unwrap();
+    let scrobbler = Scrobbler::with_queue_path(config(), None, path.clone());
+    assert!(backup.exists());
+    scrobbler.sign_out().unwrap();
+    assert!(!path.exists());
+    assert!(!backup.exists());
+}
+
+#[test]
 fn accessors_sign_out_and_finish_auth() {
     let server = ok_server();
     let path = temp_queue("accessors");
