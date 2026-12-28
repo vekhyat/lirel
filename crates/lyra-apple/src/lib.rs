@@ -3649,6 +3649,52 @@ mod network_and_cache_tests {
     }
 
     #[test]
+    fn favorite_playlist_follows_every_page_in_server_order() {
+        // Synthetic library IDs in a deliberately non-alphabetical sequence. A repeat
+        // must not disappear merely because the mapped catalog IDs are identical.
+        let first = serde_json::json!({
+            "data": [{
+                "id": "p.favorites",
+                "type": "library-playlists",
+                "attributes": {"name": "Favorite Songs"},
+                "relationships": { "tracks": {
+                    "data": [
+                        {"type":"library-songs", "id":"i.three", "attributes":{"name":"C", "playParams":{"id":"i.three","catalogId":"103"}}},
+                        {"type":"library-songs", "id":"i.one", "attributes":{"name":"A", "playParams":{"id":"i.one","catalogId":"101"}}}
+                    ],
+                    "next": "/v1/me/library/playlists/p.favorites/tracks?offset=2"
+                }}
+            }]
+        }).to_string();
+        let second = serde_json::json!({
+            "data": [
+                {"type":"library-songs", "id":"i.two", "attributes":{"name":"B", "playParams":{"id":"i.two","catalogId":"102"}}},
+                {"type":"library-songs", "id":"i.repeat", "attributes":{"name":"A", "playParams":{"id":"i.repeat","catalogId":"101"}}}
+            ],
+            "next": "/v1/me/library/playlists/p.favorites/tracks?offset=4"
+        }).to_string();
+        let third = serde_json::json!({
+            "data": [{"type":"library-songs", "id":"i.four", "attributes":{"name":"D", "playParams":{"id":"i.four","catalogId":"104"}}}]
+        }).to_string();
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/me/library/playlists/p.favorites?") {
+                Some((200, first.clone()))
+            } else if path.contains("/tracks?offset=2") {
+                Some((200, second.clone()))
+            } else if path.contains("/tracks?offset=4") {
+                Some((200, third.clone()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let found = client.playlist("p.favorites").unwrap();
+        let ids: Vec<_> = found.tracks.iter().map(|track| track.id.as_str()).collect();
+        assert_eq!(ids, ["103", "101", "102", "101", "104"]);
+        assert_eq!(server.count_matching("/tracks?offset="), 2);
+    }
+
+    #[test]
     fn account_storefront_caches_language_and_skips_second_storefront_request() {
         let (sf_json, genres_json) = (fixture("storefront.json"), fixture("genres.json"));
         let server = FakeAmp::start(move |_, path, _| {

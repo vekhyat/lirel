@@ -34,12 +34,6 @@ impl Lyra {
     pub fn toggle_listening_history(&mut self) {
         self.listening_history = !self.listening_history;
         self.configure_history();
-        #[cfg(feature = "real")]
-        if let Some(history) = &self.history
-            && !self.listening_history
-        {
-            history.forget();
-        }
         self.save_soon();
     }
 
@@ -52,6 +46,11 @@ impl Lyra {
                 self.play_tracker = Default::default();
             }
             history.configure(self.listening_history, &self.settings.creds);
+            // A persisted opt-out is still the user's request to discard the queue.
+            // Signing out with history enabled is not the same as opting out.
+            if !self.listening_history {
+                history.forget();
+            }
         }
     }
 

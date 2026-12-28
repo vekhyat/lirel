@@ -565,6 +565,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn opting_out_deletes_corrupt_history_recovery_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activity.json");
+        let backup = dir.path().join("activity.json.bak");
+        fs::write(&path, b"{unfinished synthetic history").unwrap();
+        let apple = AppleMusic::new(Credentials::default());
+        let mut history = History {
+            enabled: false,
+            session: Session::default(),
+            delivery: Worker::start(apple, path.clone(), PLAY.into()).unwrap(),
+        };
+        wait_for(|| backup.exists());
+        history.configure(false, &Credentials::default());
+        history.forget();
+        history.close();
+        assert!(!path.exists());
+        assert!(!backup.exists());
+    }
+
     /// A link to itself can't be read by anyone, root included.
     #[cfg(unix)]
     #[test]
