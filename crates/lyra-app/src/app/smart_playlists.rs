@@ -1088,7 +1088,11 @@ mod tests {
             fn playlist(&self, id: &str) -> lyra_core::Result<Playlist> {
                 if id == self.fav_playlist.id {
                     self.fav_fetches.fetch_add(1, Ordering::SeqCst);
-                    return Ok(self.fav_playlist.clone());
+                    // Apple's mark in the list is enough.
+                    return Ok(Playlist {
+                        is_favorites: false,
+                        ..self.fav_playlist.clone()
+                    });
                 }
                 self.inner.playlist(id)
             }

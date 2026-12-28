@@ -958,37 +958,67 @@ impl Lyra {
             id,
             page_slot!(playlists, playlists),
             |be, k| be.catalog.playlist(k),
-            |s, id, p| {
-                s.apply_saved_playlist_order(id, p);
-                if s.lists_favorites(p) {
-                    log::info!("Favorite Songs has {} songs", p.tracks.len());
-                    // The whole list, so what it lacks is no favourite any more.
-                    s.favorites.clear();
-                    s.seed_favorites_from_playlist(p);
-                    let recent = s.clock - FAVORITE_SYNC_SECS;
-                    s.favorited_here
-                        .retain(|id, at| *at > recent && !s.favorites.contains(id));
-                    s.favorites.extend(s.favorited_here.keys().cloned());
-                }
-                if s.sync || matches!(&s.page, Page::Playlist(cur) if cur == id) {
-                    s.want_art(p.artwork.as_ref(), crate::art::LARGE);
-                    s.want_arts(
-                        p.tracks.iter().map(|t| t.artwork.as_ref()),
-                        crate::art::THUMB,
-                        16,
-                    );
-                }
-            },
+            Self::on_playlist_ready,
             Self::resume_pending_play,
         );
     }
 
+    fn on_playlist_ready(&mut self, id: &str, p: &mut Playlist) {
+        // The library's list is enough to know it, should Apple leave its mark out here.
+        p.is_favorites |= self.marked_favorites() == Some(id);
+        self.apply_saved_playlist_order(id, p);
+        if self.lists_favorites(p) {
+            log::info!("Favorite Songs has {} songs", p.tracks.len());
+            // The whole list, so what it lacks is no favourite any more.
+            self.favorites.clear();
+            self.seed_favorites_from_playlist(p);
+            let recent = self.clock - FAVORITE_SYNC_SECS;
+            let favorites = &self.favorites;
+            self.favorited_here
+                .retain(|id, at| *at > recent && !favorites.contains(id));
+            self.favorites.extend(self.favorited_here.keys().cloned());
+        }
+        if self.sync || matches!(&self.page, Page::Playlist(cur) if cur == id) {
+            self.want_art(p.artwork.as_ref(), crate::art::LARGE);
+            self.want_arts(
+                p.tracks.iter().map(|t| t.artwork.as_ref()),
+                crate::art::THUMB,
+                16,
+            );
+        }
+    }
+
+    /// The ID of the playlist with Apple's mark: from the library's list, or from an opened
+    /// playlist while the list is one that an older version saved.
+    fn marked_favorites(&self) -> Option<&str> {
+        let listed = self.lib_playlists.ready().into_iter().flatten();
+        listed
+            .chain(self.playlists.values().filter_map(Load::ready))
+            .find(|p| p.is_library && p.is_favorites)
+            .map(|p| p.id.as_str())
+    }
+
     /// Whether `playlist` says which songs are favourites. One that only has the title doesn't
-    /// while the library has the one with Apple's mark.
+    /// once the one with Apple's mark is known.
     fn lists_favorites(&self, playlist: &Playlist) -> bool {
-        let marked = |list: &Vec<Playlist>| list.iter().any(|p| p.is_library && p.is_favorites);
-        playlist.is_favorite_songs()
-            && (playlist.is_favorites || !self.lib_playlists.ready().is_some_and(marked))
+        match self.marked_favorites() {
+            Some(id) => playlist.is_favorites || playlist.id == id,
+            None => playlist.is_favorite_songs(),
+        }
+    }
+
+    /// Drops the copy of Favorite Songs that was opened before Apple's mark was known. Another
+    /// playlist may have said since which songs are favourites, and this one may have an order
+    /// of Lyra's own. Loading it again puts both right.
+    fn drop_unmarked_favorites(&mut self) {
+        let Some(id) = self.marked_favorites().map(str::to_owned) else {
+            return;
+        };
+        let opened = self.playlists.get(&id).and_then(Load::ready);
+        if opened.is_some_and(|p| !p.is_favorites) {
+            self.playlists.remove(&id);
+            self.lib_view_cache.get_mut().clear();
+        }
     }
 
     /// Apple owns the order of Favorite Songs. Discard any previous locally saved order only
@@ -1511,6 +1541,7 @@ impl Lyra {
             },
             |s| {
                 s.reconcile_library_playlists();
+                s.drop_unmarked_favorites();
                 s.maybe_load_favorite_songs_playlist();
             },
         );
@@ -2285,6 +2316,71 @@ mod tests {
             ["1", "2", "3"]
         );
         assert!(app.has_custom_order("p.mine"));
+    }
+
+    /// Apple's playlist and one of the user's own that has its English title, as a list that an
+    /// older version saved has them.
+    fn unmarked_favorites() -> (Lyra, Playlist, Playlist) {
+        let playlist = |id: &str, title: &str, track: &str| Playlist {
+            id: id.into(),
+            title: title.into(),
+            is_library: true,
+            tracks: vec![song(track, 1000)],
+            ..Playlist::default()
+        };
+        let apples = playlist("p.06aW3b8", "Lieblingstitel", "real");
+        let mine = playlist("p.mine", "Favorite Songs", "false");
+        let mut app = player();
+        app.lib_playlists = Load::Ready(vec![mine.clone(), apples.clone()]);
+        (app, apples, mine)
+    }
+
+    fn open_playlist(app: &mut Lyra, playlist: &Playlist) {
+        let mut playlist = playlist.clone();
+        let id = playlist.id.clone();
+        app.on_playlist_ready(&id, &mut playlist);
+        app.playlists.insert(id, Load::Ready(playlist));
+    }
+
+    #[test]
+    fn a_playlist_with_the_title_never_replaces_the_marked_favorites() {
+        let (mut app, mut apples, mine) = unmarked_favorites();
+        apples.is_favorites = true;
+        open_playlist(&mut app, &apples);
+        open_playlist(&mut app, &mine);
+        assert!(app.favorites.contains("real") && !app.favorites.contains("false"));
+        // The other way round, Apple's one replaces what the other said.
+        let (mut app, _, mine) = unmarked_favorites();
+        open_playlist(&mut app, &mine);
+        assert!(app.favorites.contains("false"));
+        open_playlist(&mut app, &apples);
+        assert!(app.favorites.contains("real") && !app.favorites.contains("false"));
+    }
+
+    #[test]
+    fn favorites_from_before_the_mark_was_known_are_put_right() {
+        let (mut app, apples, mine) = unmarked_favorites();
+        app.track_order
+            .insert(apples.id.clone(), vec!["real".into()]);
+        open_playlist(&mut app, &apples);
+        open_playlist(&mut app, &mine);
+        assert!(app.favorites.contains("false"));
+        app.favorites.insert("just-chosen".into());
+        app.favorited_here.insert("just-chosen".into(), app.clock);
+
+        // The list from Apple has the mark. The playlist itself comes without it.
+        if let Load::Ready(list) = &mut app.lib_playlists {
+            list[1].is_favorites = true;
+        }
+        app.drop_unmarked_favorites();
+        assert!(!app.playlists.contains_key(&apples.id), "loads again");
+        open_playlist(&mut app, &apples);
+        let mut favorites: Vec<_> = app.favorites.iter().map(String::as_str).collect();
+        favorites.sort_unstable();
+        assert_eq!(favorites, ["just-chosen", "real"]);
+        assert!(!app.has_custom_order(&apples.id));
+        app.drop_unmarked_favorites();
+        assert!(app.playlists.contains_key(&apples.id), "only once");
     }
 
     #[test]
