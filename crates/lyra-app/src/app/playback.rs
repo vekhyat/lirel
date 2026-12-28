@@ -227,7 +227,6 @@ impl Lyra {
     /// Plays a playlist, loading it first when its tracks are not here yet.
     pub fn play_playlist(&mut self, id: &str, start: Start) {
         self.queue_seq += 1;
-        self.retry_favorites(id);
         if let Some(p) = self.playlists.get(id).and_then(Load::ready) {
             let tracks = p.tracks.clone();
             self.play_tracks(tracks, start);
@@ -272,18 +271,6 @@ impl Lyra {
         }
         self.after_load.push((target.clone(), Box::new(then)));
         self.run_after_load();
-    }
-
-    /// Turns away what waits for playlist `id`, which couldn't be loaded. The rest keeps waiting.
-    pub(super) fn fail_after_load(&mut self, id: &str) {
-        let before = self.after_load.len();
-        self.after_load
-            .retain(|(target, _)| !matches!(target, MenuTarget::Playlist(of) if of == id));
-        if self.after_load.len() < before
-            && let Some(err) = load_state(self.playlists.get(id)).1
-        {
-            self.show_error_toast(err);
-        }
     }
 
     fn run_after_load(&mut self) {
