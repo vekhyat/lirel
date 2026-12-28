@@ -684,7 +684,7 @@ pub fn channels_label(q: &StreamQuality) -> Option<&'static str> {
         "Stereo" => tr!("sound.stereo"),
         "Atmos → Stereo" => tr!("sound.atmos_stereo"),
         "7.1.4 → Binaural" => tr!("sound.atmos_binaural"),
-        "5.1 → Stereo" => tr!("sound.surround_stereo"),
+        "Dolby Audio → Stereo" => tr!("sound.dolby_audio_stereo"),
         layout => layout,
     })
 }
@@ -1698,7 +1698,7 @@ mod tests {
         );
         for (channels, title, layout) in [
             (6, "Dolby Audio 5.1", "5.1"),
-            (2, "Dolby Audio", "5.1 → Stereo"),
+            (2, "Dolby Audio", "Dolby Audio → Stereo"),
         ] {
             let quality = StreamQuality {
                 codec: "dolby-audio".into(),

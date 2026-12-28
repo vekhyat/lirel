@@ -813,7 +813,7 @@ impl StreamQuality {
             };
         }
         if self.is_dolby_audio() && self.channels == Some(2) {
-            return Some("5.1 → Stereo");
+            return Some("Dolby Audio → Stereo");
         }
         match self.channels {
             Some(1) => Some("Mono"),
@@ -1712,7 +1712,10 @@ mod tests {
         assert_eq!(dolby_audio(6).label(), "Dolby Audio 5.1");
         assert_eq!(dolby_audio(6).channels_label(), Some("5.1"));
         assert_eq!(dolby_audio(2).label(), "Dolby Audio");
-        assert_eq!(dolby_audio(2).channels_label(), Some("5.1 → Stereo"));
+        assert_eq!(
+            dolby_audio(2).channels_label(),
+            Some("Dolby Audio → Stereo")
+        );
         assert_eq!(atmos_71.label(), "Dolby Atmos 7.1");
     }
 
