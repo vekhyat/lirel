@@ -2,11 +2,16 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rune::Tx;
+
 use super::{Load, Lyra, Saved};
 use crate::update::CURRENT;
 
 /// Updates can come days apart. The request does not.
 const ASK_AGAIN: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// How long the envelope lies there closed, in seconds.
+const SEALED: f64 = 0.8;
 
 pub(super) fn now() -> u64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -17,6 +22,10 @@ pub(super) fn now() -> u64 {
 pub(super) struct Request {
     open: bool,
     seen: bool,
+    /// When the envelope came up, on the app's clock.
+    shown: Option<f64>,
+    /// Whether it opens, or has.
+    unsealed: bool,
     /// When one was last on screen, in Unix seconds.
     asked: u64,
     /// The Lyra that ran before this one.
@@ -35,6 +44,8 @@ impl Request {
         Self {
             open: updated && rested,
             seen: false,
+            shown: None,
+            unsealed: false,
             asked: saved.support_asked,
             from,
         }
@@ -56,6 +67,34 @@ impl Lyra {
             self.support.asked = now();
             self.save_soon();
         }
+    }
+
+    /// Opens the envelope a moment after it has come up. True once it does.
+    pub fn tick_support(&mut self, t: f64, tx: &mut Tx) -> bool {
+        self.note_support_prompt();
+        if self.support.unsealed || !self.asks_for_support() {
+            return false;
+        }
+        let left = SEALED - (t - *self.support.shown.get_or_insert(t));
+        if left > 0.0 {
+            tx.wake_after(Duration::from_secs_f64(left));
+            return false;
+        }
+        self.unseal_support_prompt();
+        true
+    }
+
+    pub fn unseal_support_prompt(&mut self) {
+        self.support.unsealed = true;
+    }
+
+    pub fn support_unsealed(&self) -> bool {
+        self.support.unsealed
+    }
+
+    /// Shows the request, for snapshots.
+    pub fn show_support_prompt(&mut self) {
+        self.support.open = true;
     }
 
     pub fn close_support_prompt(&mut self) {
