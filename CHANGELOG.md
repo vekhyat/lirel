@@ -12,6 +12,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 - The equalizer no longer takes about 1 dB off loud songs on top of what your curve needs.
+- Album cards show the explicit mark, also in Other Versions, Latest Release and search results. The clean and explicit versions of an album used to look the same there. (#125)
 
 ## [0.7.6] - 2026-12-28
 

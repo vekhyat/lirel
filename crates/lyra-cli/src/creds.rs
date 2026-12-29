@@ -181,55 +181,63 @@ fn load_audio_defaults_from(dir: &Path) -> AudioDefaults {
 #[cfg(target_os = "linux")]
 fn read_secret_service() -> Option<Vec<u8>> {
     use std::collections::HashMap;
-    use zbus::blocking::{Connection, Proxy};
-    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+    use zbus::{Connection, Proxy, block_on};
+    use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
-    let conn = Connection::session().ok()?;
-    let service = Proxy::new(
-        &conn,
-        "org.freedesktop.secrets",
-        "/org/freedesktop/secrets",
-        "org.freedesktop.Secret.Service",
-    )
-    .ok()?;
-
-    let (_output, session_path): (OwnedValue, OwnedObjectPath) = service
-        .call("OpenSession", &("plain", Value::from("")))
+    block_on(async {
+        let conn = Connection::session().await.ok()?;
+        let service = Proxy::new(
+            &conn,
+            "org.freedesktop.secrets",
+            "/org/freedesktop/secrets",
+            "org.freedesktop.Secret.Service",
+        )
+        .await
         .ok()?;
 
-    let mut attrs: HashMap<&str, &str> = HashMap::with_capacity(1);
-    attrs.insert("service", SECRET_SERVICE_NAME);
-
-    let result = (|| -> Option<Vec<u8>> {
-        let (unlocked, _locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
-            service.call("SearchItems", &(&attrs,)).ok()?;
-        if unlocked.is_empty() {
-            return None;
-        }
-        type RawSecret = (OwnedObjectPath, Vec<u8>, Vec<u8>, String);
-        let secrets: HashMap<OwnedObjectPath, RawSecret> = service
-            .call("GetSecrets", &(&unlocked, &session_path))
+        let (_output, session_path): (OwnedVariant, OwnedObjectPath) = service
+            .call("OpenSession", &("plain", Variant::from("")))
+            .await
             .ok()?;
-        // Pick the newest valid StoredSession among matching unlocked items.
-        secrets
-            .into_values()
-            .filter_map(|(_sess, _params, value, _content_type)| {
-                let generation = decode_session(&value)?.generation;
-                Some((generation, value))
-            })
-            .max_by_key(|(generation, _)| *generation)
-            .map(|(_, value)| value)
-    })();
 
-    if let Ok(sess_proxy) = Proxy::new(
-        &conn,
-        "org.freedesktop.secrets",
-        session_path.as_str(),
-        "org.freedesktop.Secret.Session",
-    ) {
-        let _ = sess_proxy.call_noreply("Close", &());
-    }
-    result
+        let mut attrs: HashMap<&str, &str> = HashMap::with_capacity(1);
+        attrs.insert("service", SECRET_SERVICE_NAME);
+
+        let result = async {
+            let (unlocked, _locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
+                service.call("SearchItems", &(&attrs,)).await.ok()?;
+            if unlocked.is_empty() {
+                return None;
+            }
+            type RawSecret = (OwnedObjectPath, Vec<u8>, Vec<u8>, String);
+            let secrets: HashMap<OwnedObjectPath, RawSecret> = service
+                .call("GetSecrets", &(&unlocked, &session_path))
+                .await
+                .ok()?;
+            // Pick the newest valid StoredSession among matching unlocked items.
+            secrets
+                .into_values()
+                .filter_map(|(_sess, _params, value, _content_type)| {
+                    let generation = decode_session(&value)?.generation;
+                    Some((generation, value))
+                })
+                .max_by_key(|(generation, _)| *generation)
+                .map(|(_, value)| value)
+        }
+        .await;
+
+        if let Ok(sess_proxy) = Proxy::new(
+            &conn,
+            "org.freedesktop.secrets",
+            session_path.as_str(),
+            "org.freedesktop.Secret.Session",
+        )
+        .await
+        {
+            let _ = sess_proxy.call_noreply("Close", &()).await;
+        }
+        result
+    })
 }
 
 /// The window keeps the session as one generic credential named after the service.

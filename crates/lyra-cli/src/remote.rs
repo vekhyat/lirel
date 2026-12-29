@@ -36,32 +36,42 @@ mod platform {
         BUS_NAME, CONTROL_INTERFACE, ControlStatus, OBJECT_PATH, QualitySnapshot, QueueEntry,
         RepeatMode,
     };
-    use zbus::blocking::{Connection, Proxy};
     use zbus::proxy::CacheProperties;
-    use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+    use zbus::{Connection, Proxy, block_on};
+    use zbus::{OwnedObjectPath, OwnedVariant};
 
     use crate::cli::{SeekTarget, VolumeTarget};
 
     const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
 
     fn name_has_owner(conn: &Connection, name: &str) -> Result<bool, String> {
-        let dbus = Proxy::new(
+        let dbus = block_on(Proxy::new(
             conn,
             "org.freedesktop.DBus",
             "/org/freedesktop/DBus",
             "org.freedesktop.DBus",
-        )
+        ))
         .map_err(|e| format!("failed to contact session D-Bus: {e}"))?;
-        dbus.call("NameHasOwner", &(name,))
+        block_on(dbus.call("NameHasOwner", &(name,)))
             .map_err(|e| format!("D-Bus NameHasOwner failed: {e}"))
     }
 
     fn is_unknown_method(err: &zbus::Error) -> bool {
         matches!(
             err,
-            zbus::Error::MethodError(name, _, _)
-                if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
+            zbus::Error::FDO(e) if matches!(e.as_ref(), zbus::fdo::Error::UnknownMethod(_))
         )
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn only_unknown_method_triggers_legacy_fallback() {
+        assert!(is_unknown_method(&zbus::Error::FDO(Box::new(
+            zbus::fdo::Error::UnknownMethod("not supported".into()),
+        ))));
+        assert!(!is_unknown_method(&zbus::Error::FDO(Box::new(
+            zbus::fdo::Error::AccessDenied("denied".into()),
+        ))));
     }
 
     #[derive(Clone)]
@@ -72,26 +82,24 @@ mod platform {
 
     impl RemoteClient {
         fn build_from_conn(conn: &Connection) -> Result<Self, String> {
-            let player_proxy = zbus::blocking::proxy::Builder::<Proxy<'static>>::new(conn)
-                .destination(BUS_NAME)
-                .map_err(|e| e.to_string())?
-                .path(OBJECT_PATH)
-                .map_err(|e| e.to_string())?
-                .interface(PLAYER_INTERFACE)
-                .map_err(|e| e.to_string())?
-                .cache_properties(CacheProperties::No)
-                .build()
-                .map_err(|e| format!("failed to build MPRIS Player proxy: {e}"))?;
-            let control_proxy = zbus::blocking::proxy::Builder::<Proxy<'static>>::new(conn)
-                .destination(BUS_NAME)
-                .map_err(|e| e.to_string())?
-                .path(OBJECT_PATH)
-                .map_err(|e| e.to_string())?
-                .interface(CONTROL_INTERFACE)
-                .map_err(|e| e.to_string())?
-                .cache_properties(CacheProperties::No)
-                .build()
-                .map_err(|e| format!("failed to build {CONTROL_INTERFACE} proxy: {e}"))?;
+            let player_proxy = block_on(
+                zbus::proxy::Builder::<Proxy<'static>>::new(conn)
+                    .destination(BUS_NAME)
+                    .path(OBJECT_PATH)
+                    .interface(PLAYER_INTERFACE)
+                    .cache_properties(CacheProperties::No)
+                    .build(),
+            )
+            .map_err(|e| format!("failed to build MPRIS Player proxy: {e}"))?;
+            let control_proxy = block_on(
+                zbus::proxy::Builder::<Proxy<'static>>::new(conn)
+                    .destination(BUS_NAME)
+                    .path(OBJECT_PATH)
+                    .interface(CONTROL_INTERFACE)
+                    .cache_properties(CacheProperties::No)
+                    .build(),
+            )
+            .map_err(|e| format!("failed to build {CONTROL_INTERFACE} proxy: {e}"))?;
             Ok(Self {
                 player_proxy,
                 control_proxy,
@@ -99,7 +107,7 @@ mod platform {
         }
 
         pub fn connect() -> Result<Self, String> {
-            let conn = Connection::session()
+            let conn = block_on(Connection::session())
                 .map_err(|e| format!("cannot connect to session D-Bus: {e}"))?;
             if !name_has_owner(&conn, BUS_NAME)? {
                 return Err(format!(
@@ -113,7 +121,7 @@ mod platform {
         /// Connects to a running Lyra GUI on the session bus in a single D-Bus handshake,
         /// returning `None` if no session bus is reachable or Lyra is not running.
         pub fn try_connect() -> Option<Self> {
-            let conn = Connection::session().ok()?;
+            let conn = block_on(Connection::session()).ok()?;
             if !name_has_owner(&conn, BUS_NAME).unwrap_or(false) {
                 return None;
             }
@@ -121,15 +129,16 @@ mod platform {
         }
 
         pub fn play(&self) -> Result<(), String> {
-            self.player_proxy
-                .call::<_, _, ()>("Play", &())
+            block_on(self.player_proxy.call::<_, _, ()>("Play", &()))
                 .map_err(|e| format!("MPRIS Play failed: {e}"))
         }
 
         pub fn play_track(&self, track_id: &str) -> Result<(), String> {
-            self.control_proxy
-                .call::<_, _, ()>("PlayTrack", &(track_id,))
-                .map_err(|e| format!("{CONTROL_INTERFACE}.PlayTrack failed: {e}"))
+            block_on(
+                self.control_proxy
+                    .call::<_, _, ()>("PlayTrack", &(track_id,)),
+            )
+            .map_err(|e| format!("{CONTROL_INTERFACE}.PlayTrack failed: {e}"))
         }
 
         pub fn play_tracks(&self, track_ids: &[String], start: usize) -> Result<(), String> {
@@ -141,10 +150,10 @@ mod platform {
             }
             let start_u32 = u32::try_from(start)
                 .map_err(|_| "selected track index exceeds D-Bus u32 limit".to_string())?;
-            match self
-                .control_proxy
-                .call::<_, _, ()>("PlayTracks", &(track_ids, start_u32))
-            {
+            match block_on(
+                self.control_proxy
+                    .call::<_, _, ()>("PlayTracks", &(track_ids, start_u32)),
+            ) {
                 Ok(()) => Ok(()),
                 Err(err) if is_unknown_method(&err) && track_ids.len() == 1 => {
                     // Fallback to legacy PlayTrack only for single-track calls on older daemons.
@@ -159,10 +168,10 @@ mod platform {
         }
 
         pub fn play_queue_item(&self, shown: &[String]) -> Result<(), String> {
-            match self
-                .control_proxy
-                .call::<_, _, ()>("PlayQueueItem", &(shown,))
-            {
+            match block_on(
+                self.control_proxy
+                    .call::<_, _, ()>("PlayQueueItem", &(shown,)),
+            ) {
                 Err(err) if is_unknown_method(&err) => {
                     Err("restart the Lyra window, which is an older version".to_string())
                 }
@@ -173,32 +182,27 @@ mod platform {
         }
 
         pub fn pause(&self) -> Result<(), String> {
-            self.player_proxy
-                .call::<_, _, ()>("Pause", &())
+            block_on(self.player_proxy.call::<_, _, ()>("Pause", &()))
                 .map_err(|e| format!("MPRIS Pause failed: {e}"))
         }
 
         pub fn toggle(&self) -> Result<(), String> {
-            self.player_proxy
-                .call::<_, _, ()>("PlayPause", &())
+            block_on(self.player_proxy.call::<_, _, ()>("PlayPause", &()))
                 .map_err(|e| format!("MPRIS PlayPause failed: {e}"))
         }
 
         pub fn next(&self) -> Result<(), String> {
-            self.player_proxy
-                .call::<_, _, ()>("Next", &())
+            block_on(self.player_proxy.call::<_, _, ()>("Next", &()))
                 .map_err(|e| format!("MPRIS Next failed: {e}"))
         }
 
         pub fn prev(&self) -> Result<(), String> {
-            self.player_proxy
-                .call::<_, _, ()>("Previous", &())
+            block_on(self.player_proxy.call::<_, _, ()>("Previous", &()))
                 .map_err(|e| format!("MPRIS Previous failed: {e}"))
         }
 
         pub fn stop(&self) -> Result<(), String> {
-            self.player_proxy
-                .call::<_, _, ()>("Stop", &())
+            block_on(self.player_proxy.call::<_, _, ()>("Stop", &()))
                 .map_err(|e| format!("MPRIS Stop failed: {e}"))
         }
 
@@ -207,14 +211,13 @@ mod platform {
             match target {
                 SeekTarget::RelativeMs(delta_ms) => {
                     let offset_us = delta_ms.saturating_mul(1_000);
-                    proxy
-                        .call::<_, _, ()>("Seek", &(offset_us,))
+                    block_on(proxy.call::<_, _, ()>("Seek", &(offset_us,)))
                         .map_err(|e| format!("MPRIS Seek failed: {e}"))
                 }
                 SeekTarget::AbsoluteMs(pos_ms) => {
-                    let metadata: HashMap<String, OwnedValue> = proxy
-                        .get_property("Metadata")
-                        .map_err(|e| format!("failed to read MPRIS Metadata: {e}"))?;
+                    let metadata: HashMap<String, OwnedVariant> =
+                        block_on(proxy.get_property("Metadata"))
+                            .map_err(|e| format!("failed to read MPRIS Metadata: {e}"))?;
                     let raw_id = metadata
                         .get("mpris:trackid")
                         .ok_or_else(|| "no track is currently playing".to_string())?;
@@ -226,17 +229,14 @@ mod platform {
                     .map_err(|e| format!("invalid mpris:trackid object path: {e}"))?;
                     let pos_us = i64::try_from(pos_ms.saturating_mul(1_000))
                         .map_err(|_| "seek position out of range".to_string())?;
-                    proxy
-                        .call::<_, _, ()>("SetPosition", &(&track_path, pos_us))
+                    block_on(proxy.call::<_, _, ()>("SetPosition", &(&track_path, pos_us)))
                         .map_err(|e| format!("MPRIS SetPosition failed: {e}"))
                 }
             }
         }
 
         pub fn volume(&self) -> Result<u8, String> {
-            let vol: f64 = self
-                .player_proxy
-                .get_property("Volume")
+            let vol: f64 = block_on(self.player_proxy.get_property("Volume"))
                 .map_err(|e| format!("failed to read MPRIS Volume: {e}"))?;
             Ok((vol.clamp(0.0, 1.0) * 100.0).round() as u8)
         }
@@ -260,13 +260,12 @@ mod platform {
 
         fn write_volume(&self, pct: u8) -> Result<(), String> {
             let val = f64::from(pct.min(100)) / 100.0;
-            self.player_proxy
-                .set_property("Volume", val)
+            block_on(self.player_proxy.set_property("Volume", val))
                 .map_err(|e| format!("failed to set MPRIS Volume: {e}"))
         }
 
         pub fn status(&self) -> Result<ControlStatus, String> {
-            if let Ok(json) = self.control_proxy.call::<_, _, String>("StatusJson", &())
+            if let Ok(json) = block_on(self.control_proxy.call::<_, _, String>("StatusJson", &()))
                 && let Ok(status) = serde_json::from_str::<ControlStatus>(&json)
             {
                 return Ok(status);
@@ -276,15 +275,14 @@ mod platform {
 
         fn status_from_mpris(&self) -> Result<ControlStatus, String> {
             let proxy = &self.player_proxy;
-            let state: String = proxy
-                .get_property("PlaybackStatus")
+            let state: String = block_on(proxy.get_property("PlaybackStatus"))
                 .map_err(|e| format!("failed to read PlaybackStatus: {e}"))?;
-            let volume: f64 = proxy.get_property("Volume").unwrap_or(1.0);
-            let pos_us: i64 = proxy.get_property("Position").unwrap_or(0);
-            let can_next: bool = proxy.get_property("CanGoNext").unwrap_or(false);
-            let can_prev: bool = proxy.get_property("CanGoPrevious").unwrap_or(false);
-            let metadata: HashMap<String, OwnedValue> =
-                proxy.get_property("Metadata").unwrap_or_default();
+            let volume: f64 = block_on(proxy.get_property("Volume")).unwrap_or(1.0);
+            let pos_us: i64 = block_on(proxy.get_property("Position")).unwrap_or(0);
+            let can_next: bool = block_on(proxy.get_property("CanGoNext")).unwrap_or(false);
+            let can_prev: bool = block_on(proxy.get_property("CanGoPrevious")).unwrap_or(false);
+            let metadata: HashMap<String, OwnedVariant> =
+                block_on(proxy.get_property("Metadata")).unwrap_or_default();
 
             let track_id = metadata
                 .get("mpris:trackid")
@@ -343,7 +341,7 @@ mod platform {
         }
 
         pub fn queue(&self) -> Result<Vec<QueueEntry>, String> {
-            if let Ok(json) = self.control_proxy.call::<_, _, String>("QueueJson", &())
+            if let Ok(json) = block_on(self.control_proxy.call::<_, _, String>("QueueJson", &()))
                 && let Ok(entries) = serde_json::from_str::<Vec<QueueEntry>>(&json)
             {
                 return Ok(entries);
