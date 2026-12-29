@@ -472,17 +472,13 @@ impl Lyra {
     }
 
     pub fn set_equalizer_auto_preamp(&mut self, auto: bool) {
-        if !auto {
-            // Start from the level that is playing.
-            self.equalizer.preamp = self.equalizer.preamp_db().max(-12.0);
-        }
-        self.equalizer.auto_preamp = auto;
+        self.equalizer.set_auto_preamp(auto);
         self.commit_equalizer();
     }
 
     pub fn set_equalizer_preamp_preview(&mut self, db: f32) {
         self.equalizer.auto_preamp = false;
-        self.equalizer.preamp = (db.clamp(-12.0, 12.0) * 2.0).round() / 2.0;
+        self.equalizer.preamp = (db.clamp(lyra_core::EQ_PREAMP_MIN_DB, 12.0) * 2.0).round() / 2.0;
     }
 
     pub fn set_equalizer_band_preview(&mut self, band: usize, db: f32) {

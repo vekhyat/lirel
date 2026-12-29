@@ -1425,6 +1425,10 @@ pub const EQ_BAND_LABELS: [&str; 10] = [
 pub const EQ_BANDS_HZ: [f64; 10] = [
     31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
 ];
+/// Lowest manual preamp. Each band response grows monotonically with its gain, so
+/// all ten at +12 dB bounds the automatic headroom for every valid slider setting.
+/// That curve needs less than 24 dB, leaving room for manual takeover.
+pub const EQ_PREAMP_MIN_DB: f32 = -24.0;
 /// Q of every equalizer band: one octave wide at the -3 dB points of the boost.
 pub const EQ_BAND_Q: f64 = std::f64::consts::SQRT_2;
 
@@ -1545,7 +1549,7 @@ pub struct EqualizerSettings {
     pub preset: EqualizerPreset,
     /// Lower the level to make room for the boosts, in place of `preamp`.
     pub auto_preamp: bool,
-    /// Preamp in dB (`[-12.0, +12.0]`) while `auto_preamp` is off.
+    /// Preamp in dB (`[-24.0, +12.0]`) while `auto_preamp` is off.
     pub preamp: f32,
     /// 10 band gains in dB (`[-12.0, +12.0]`).
     pub bands: [f32; 10],
@@ -1596,6 +1600,14 @@ impl EqualizerSettings {
         } else {
             self.preamp
         }
+    }
+
+    /// Take over the automatic level unchanged when switching to manual gain.
+    pub fn set_auto_preamp(&mut self, auto: bool) {
+        if self.auto_preamp && !auto {
+            self.preamp = self.preamp_db();
+        }
+        self.auto_preamp = auto;
     }
 
     pub fn apply_preset(&mut self, preset: EqualizerPreset) {
@@ -1750,6 +1762,21 @@ mod tests {
         assert_eq!(eq.preamp_db(), 0.0);
         eq.auto_preamp = false;
         assert_eq!(eq.preamp_db(), 3.0);
+    }
+
+    #[test]
+    fn manual_gain_preserves_the_maximum_custom_curve_preamp() {
+        let mut eq = EqualizerSettings {
+            bands: [12.0; 10],
+            ..EqualizerSettings::default()
+        };
+        let automatic = eq.preamp_db();
+        assert!((EQ_PREAMP_MIN_DB..-12.0).contains(&automatic));
+        eq.set_auto_preamp(false);
+        assert_eq!(eq.preamp_db(), automatic);
+        let restored: EqualizerSettings =
+            serde_json::from_str(&serde_json::to_string(&eq).unwrap()).unwrap();
+        assert_eq!(restored.preamp_db(), automatic);
     }
 
     #[test]
