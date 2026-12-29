@@ -1805,17 +1805,22 @@ pub trait Playback: Send + Sync {
         }
     }
     /// Tells the backend whether the song is to be paused, also one that has yet to open. No sound
-    /// starts during a pause from then on. One [`Self::pause`] or [`Self::resume`] follows to carry
-    /// it out, and any other is late and does nothing. A caller that never announces can call them
-    /// freely. Called on the UI thread before spawning the worker, so it must not block.
-    fn want_paused(&self, _paused: bool) {}
-    fn pause(&self) -> Result<()>;
-    fn resume(&self) -> Result<()>;
-    /// [`Self::resume`] for Play. If bit-perfect sound lost its output, only this goes on, on what
+    /// starts during a pause from then on. The answer is for the [`Self::pause_for`] or
+    /// [`Self::resume_for`] that carries it out, which does nothing once it is late.
+    /// Called on the UI thread before spawning the worker, so it must not block.
+    fn want_paused(&self, _paused: bool) -> u64 {
+        0
+    }
+    fn pause_for(&self, _wanted: u64) -> Result<()> {
+        self.pause()
+    }
+    /// `chosen` is for Play. If bit-perfect sound lost its output, only this goes on, on what
     /// is the output now.
-    fn resume_chosen(&self) -> Result<()> {
+    fn resume_for(&self, _wanted: u64, _chosen: bool) -> Result<()> {
         self.resume()
     }
+    fn pause(&self) -> Result<()>;
+    fn resume(&self) -> Result<()>;
     fn stop(&self) -> Result<()>;
     /// [`Self::stop`] carrying the caller's monotonic request sequence (starting at 1).
     /// A stop older than a play or stop already seen or applied is ignored.

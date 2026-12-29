@@ -718,8 +718,8 @@ fn play(
                 // The volume may have changed during the pause; there is no sound to ramp from.
                 gain = Gain(volume_gain(controls.volume()));
                 stream.fill(&mut rt, &mut scratch, &mut gain.to(controls.volume()))?;
-                // The device can take a while to open and fill.
-                if controls.is_stopped() {
+                // Pressed while the buffer was filled. The next start finds it still full.
+                if controls.is_stopped() || controls.is_paused() {
                     return Ok(());
                 }
                 // SAFETY: a live client.

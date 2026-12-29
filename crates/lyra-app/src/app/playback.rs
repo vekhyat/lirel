@@ -395,8 +395,12 @@ impl Lyra {
     }
 
     fn pause_player(&mut self) {
-        self.be.playback.want_paused(true);
-        self.spawn("pause", |be| be.playback.pause(), |_, _| false);
+        let wanted = self.be.playback.want_paused(true);
+        self.spawn(
+            "pause",
+            move |be| be.playback.pause_for(wanted),
+            |_, _| false,
+        );
     }
 
     fn open_at(&mut self, start_ms: u64, by: PlayedBy) {
@@ -620,11 +624,11 @@ impl Lyra {
                 self.status.disconnected_output = None;
                 self.last_status = self.clock;
                 self.set_transport_running(true);
-                self.be.playback.want_paused(false);
+                let wanted = self.be.playback.want_paused(false);
                 let play = self.play_seq;
                 self.spawn(
                     "resume",
-                    |be| be.playback.resume_chosen(),
+                    move |be| be.playback.resume_for(wanted, true),
                     move |s, r| match r {
                         // A bit-perfect song opens again if its output was unplugged.
                         Err(e) if play == s.play_seq => {
@@ -838,8 +842,12 @@ impl Lyra {
         let seek_to = ms as u64;
         self.send_seek(seek_to);
         if resume_from_end {
-            self.be.playback.want_paused(false);
-            self.spawn("resume", |be| be.playback.resume(), |_, _| false);
+            let wanted = self.be.playback.want_paused(false);
+            self.spawn(
+                "resume",
+                move |be| be.playback.resume_for(wanted, false),
+                |_, _| false,
+            );
         }
         self.sync_mpris();
     }
@@ -2897,8 +2905,9 @@ mod tests {
         fn supersede_before(&self, seq: u64) {
             self.superseded.lock().unwrap().push(seq);
         }
-        fn want_paused(&self, paused: bool) {
+        fn want_paused(&self, paused: bool) -> u64 {
             self.wanted_paused.lock().unwrap().push(paused);
+            0
         }
         fn play(
             &self,
@@ -2966,9 +2975,9 @@ mod tests {
             self.listed.lock().unwrap().push(songs);
             self.inner.output_devices()
         }
-        fn resume_chosen(&self) -> lyra_core::Result<()> {
+        fn resume_for(&self, _: u64, chosen: bool) -> lyra_core::Result<()> {
             self.resumed
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                .fetch_add(usize::from(chosen), std::sync::atomic::Ordering::SeqCst);
             self.resume()
         }
         fn play_chosen(
