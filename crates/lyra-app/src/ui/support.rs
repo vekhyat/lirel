@@ -2,7 +2,8 @@
 //! code that both open.
 
 use rune::{
-    Align, AnimExt, Color, Curve, Easing, El, Icon, Side, Spring, Transition, Tx, col, el, row,
+    Align, AnimExt, Color, Curve, Easing, El, Gradient, Icon, Side, Spring, TextStyle, Transition,
+    Tx, col, el, row,
 };
 
 use super::settings::{card_head, settings_card};
@@ -289,97 +290,117 @@ fn envelope(key: &str, front: bool, open: bool, win_h: f32) -> El {
 }
 
 /// Asks for a donation after an update, in a letter that comes out of an envelope.
-pub(super) fn prompt(s: &Lyra, win_h: f32, mut t: Theme) -> El {
-    // Paper, not glass.
+pub(super) fn prompt(s: &Lyra, win_h: f32, app: Theme) -> El {
+    // Paper and ink, whatever the app's own theme.
+    let mut t = Theme::resolve(false, 1.0, s.accent);
+    (t.hair, t.reduced_motion) = (app.hair, app.reduced_motion);
+    t.text = Color::srgb(0x2E2440);
     t.glass.solid = true;
+    t.glass.opaque = Color::srgb(0xFFFAF0);
     let sheet = col().w(SHEET_W).items_center();
-    let sheet = if s.upi_open {
-        let done = kit::pill_btn(
-            "ask-done",
-            None,
-            tr!("action.done"),
-            16.0,
-            Color::srgb(PURPLE),
-            Color::WHITE,
-            Color::WHITE.alpha(0.10),
-            Color::BLACK.alpha(0.12),
-            None,
-        )
-        .w_full()
-        .h(36.0)
-        .radius(10.0)
-        .on_press(Lyra::close_support_prompt);
-        sheet
-            .py(20.0)
-            .gap(12.0)
-            .child(kit::label(tr!("support.upi_scan"), theme::H3, t.text))
-            .child(upi_code(t))
-            .child(
-                col()
-                    .w(CODE_SIZE)
-                    .gap(8.0)
-                    .child(upi_details(t))
-                    .child(done),
+    let sheet =
+        if s.upi_open {
+            let done = kit::pill_btn(
+                "ask-done",
+                None,
+                tr!("action.done"),
+                16.0,
+                Color::srgb(PURPLE),
+                Color::WHITE,
+                Color::WHITE.alpha(0.10),
+                Color::BLACK.alpha(0.12),
+                None,
             )
-    } else {
-        let sky = Color::srgb(if t.dark { 0x69368E } else { 0xD9B9FF });
-        let art = el()
             .w_full()
-            .h(64.0)
-            .linear_gradient(std::f32::consts::PI, [(0.0, sky), (1.0, sky.alpha(0.0))])
-            .child(ribbon(LETTER_W, 64.0, LETTER_W))
-            .child(kit::pin_fill(el()).center().child(emblem(48.0)));
-        let paragraph = |text| kit::label_wrap(text, theme::BODY.lh(19.0), t.text);
-        let words = col()
-            .w_full()
-            .gap(10.0)
-            .child(kit::label(tr!("support.ask"), theme::SECTION, t.text))
-            .child(paragraph(tr!("support.letter_story")))
-            .child(paragraph(tr!("support.letter_time")))
-            .child(paragraph(tr!("support.letter_ask")))
-            .child(
-                col()
-                    .child(kit::label(
-                        tr!("support.letter_thanks"),
-                        theme::BODY.lh(19.0),
-                        t.text,
-                    ))
-                    .child(kit::label(
-                        tr!("support.letter_name"),
-                        theme::BODY_STRONG.lh(19.0),
-                        t.text,
-                    )),
-            );
-        let buttons = row()
-            .w_full()
-            .gap(9.0)
-            .child(upi_btn("ask-upi", Color::WHITE, Color::srgb(0x311954)).grow(1.0))
-            .child(
-                coffee_btn("ask-coffee")
-                    .grow(1.0)
-                    .on_press(|s: &mut Lyra, tx: &mut Tx| {
-                        open_coffee(tx);
-                        s.close_support_prompt();
-                    }),
-            )
-            .child(
-                secondary_btn("ask-later", None, tr!("support.later"), t)
-                    .h(38.0)
-                    .fill(Color::TRANSPARENT)
-                    .border(0.0, Color::TRANSPARENT)
-                    .on_press(Lyra::close_support_prompt),
-            );
-        sheet.w(LETTER_W).child(art).child(
-            col()
+            .h(36.0)
+            .radius(10.0)
+            .on_press(Lyra::close_support_prompt);
+            sheet
+                .py(20.0)
+                .gap(12.0)
+                .child(kit::label(tr!("support.upi_scan"), theme::H3, t.text))
+                .child(upi_code(t))
+                .child(
+                    col()
+                        .w(CODE_SIZE)
+                        .gap(8.0)
+                        .child(upi_details(t))
+                        .child(done),
+                )
+        } else {
+            // The smallest window is 520 pt tall. Others have room for a larger letter.
+            let roomy = win_h >= 700.0;
+            let (art_h, icon, text, gap) = if roomy {
+                (
+                    112.0,
+                    76.0,
+                    TextStyle {
+                        size: 14.5,
+                        ..theme::BODY
+                    }
+                    .lh(22.0),
+                    14.0,
+                )
+            } else {
+                (54.0, 44.0, theme::BODY.lh(19.0), 8.0)
+            };
+            let sky = Color::srgb(0xCDA6FF);
+            let art = el()
                 .w_full()
-                .px(26.0)
-                .pt(6.0)
-                .pb(18.0)
-                .gap(18.0)
-                .child(words)
-                .child(buttons),
-        )
-    };
+                .h(art_h)
+                .linear_gradient(std::f32::consts::PI, [(0.0, sky), (1.0, sky.alpha(0.0))])
+                .child(ribbon(LETTER_W, art_h, LETTER_W))
+                .child(kit::pin_fill(el()).center().child(emblem(icon)));
+            let headline = kit::label(tr!("support.ask"), theme::LETTER_TITLE, t.text)
+                .text_gradient(Gradient::linear(
+                    std::f32::consts::FRAC_PI_2,
+                    [(0.0, Color::srgb(PURPLE)), (1.0, Color::srgb(0xE0246F))],
+                ));
+            let paragraph = |words| kit::label_wrap(words, text, t.text);
+            let words = col()
+                .w_full()
+                .gap(gap)
+                .child(paragraph(tr!("support.letter_story")))
+                .child(paragraph(tr!("support.letter_time")))
+                .child(paragraph(tr!("support.letter_ask")))
+                .child(
+                    col()
+                        .child(kit::label(tr!("support.letter_thanks"), text, t.text))
+                        .child(kit::label(
+                            tr!("support.letter_name"),
+                            theme::SIGNATURE,
+                            Color::srgb(PURPLE),
+                        )),
+                );
+            let buttons =
+                row()
+                    .w_full()
+                    .gap(9.0)
+                    .child(upi_btn("ask-upi", Color::srgb(PURPLE), Color::WHITE).grow(1.0))
+                    .child(coffee_btn("ask-coffee").grow(1.0).on_press(
+                        |s: &mut Lyra, tx: &mut Tx| {
+                            open_coffee(tx);
+                            s.close_support_prompt();
+                        },
+                    ))
+                    .child(
+                        secondary_btn("ask-later", None, tr!("support.later"), t)
+                            .h(38.0)
+                            .fill(Color::TRANSPARENT)
+                            .border(0.0, Color::TRANSPARENT)
+                            .on_press(Lyra::close_support_prompt),
+                    );
+            sheet.w(LETTER_W).child(art).child(headline).child(
+                col()
+                    .w_full()
+                    .px(if roomy { 34.0 } else { 26.0 })
+                    .pt(gap)
+                    .pb(if roomy { 24.0 } else { 16.0 })
+                    .gap(gap * 1.7)
+                    .child(words)
+                    .child(buttons),
+            )
+        };
     let title = if s.upi_open {
         tr!("support.upi_scan")
     } else {
@@ -399,7 +420,7 @@ pub(super) fn prompt(s: &Lyra, win_h: f32, mut t: Theme) -> El {
         let open = s.support_unsealed();
         // Small enough to lie inside the envelope.
         let letter = letter
-            .scale(if open { 1.0 } else { 0.4 })
+            .scale(if open { 1.0 } else { 0.33 })
             .scale_motion(Spring::new(0.62, 0.12).delay(LETTER));
         vec![
             envelope("ask-envelope", false, open, win_h),
@@ -407,7 +428,7 @@ pub(super) fn prompt(s: &Lyra, win_h: f32, mut t: Theme) -> El {
             envelope("ask-envelope-front", true, open, win_h),
         ]
     };
-    kit::modal_layers("ask-overlay", "ask-scrim", layers, t)
+    kit::modal_layers("ask-overlay", "ask-scrim", layers, app)
 }
 
 #[cfg(test)]
