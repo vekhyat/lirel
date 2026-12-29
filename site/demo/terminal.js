@@ -61,7 +61,7 @@ export function mountTerminal(host) {
     const body = items.slice(scroll, scroll + ROWS).map((item, k) => `<div data-row="${scroll + k}" class="${scroll + k === selected ? "inv" : ""}">${esc(line(item, scroll + k))}</div>`);
     if (!items.length) body.push(`<div class="dim">  ${empty}</div>`);
     while (body.length < ROWS) body.push("<div> </div>");
-    host.innerHTML = [`<div class="tabs"> <b class="cyan">LYRA</b>  ${tabs}</div><div> ${title}</div><hr>`, ...body,
+    host.innerHTML = [`<div class="tabs"> <b class="cyan">LIREL</b>  ${tabs}</div><div> ${title}</div><hr>`, ...body,
       `<hr><div class="split"><b class="np"></b><span class="green vol"></span></div><div class="progress"></div>`,
       `<div class="help"> ${HELP.map(([key, label, text]) => `<span data-key="${key}">${label} ${text}</span>`).join(" ")}</div>`].join("");
     drawn = "";

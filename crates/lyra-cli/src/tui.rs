@@ -1640,7 +1640,7 @@ impl TuiApp {
             (TuiTab::Queue, "[5] Queue"),
             (TuiTab::Search, "[/] Search"),
         ];
-        let mut header_plain = format!(" LYRA ({})  ", self.mode_label);
+        let mut header_plain = format!(" LIREL ({})  ", self.mode_label);
         out.push_str("\x1b[2K\x1b[1;36m");
         out.push_str(&header_plain);
         out.push_str("\x1b[0m");
@@ -2311,7 +2311,7 @@ mod tests {
         let plain = strip_ansi(&frame);
         let lines: Vec<&str> = plain.lines().collect();
         assert_eq!(lines.len(), 24, "expected exact 24 rendered rows");
-        assert!(lines[0].contains("LYRA (MOCK)"));
+        assert!(lines[0].contains("LIREL (MOCK)"));
         assert!(lines[1].contains("Search: Neon"));
         assert!(plain.contains("[Song]"));
         assert!(plain.contains("24-bit/192 kHz ALAC"));
