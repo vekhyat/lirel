@@ -21,7 +21,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - In full-screen Now Playing, clicking the selected Playing Next button closes the list, like the Lyrics button does.
 - After a device refuses a song in bit-perfect mode, choosing another output waits for you to press Play.
 - Switching Bit-perfect audio, playing, pausing and seeking in quick succession always ends with what you did last. An earlier step could finish late and start the music again, at full volume.
-- On Windows, Bit-perfect audio asks each device which formats and buffer sizes it takes, and recovers better from short delays.
+- On Windows, Bit-perfect audio asks each device which formats and buffer sizes it takes, so it works with more of them.
 - Bit-perfect audio stays lossless on a slow connection. It could change to AAC in the middle of a song.
 - On Windows, the background of Settings and Home no longer turns black while you scroll after changing from a dark theme to a light one.
 - On Windows, Lyra's window gets its earlier size and position back after it was maximized, and when you leave the MiniPlayer.
