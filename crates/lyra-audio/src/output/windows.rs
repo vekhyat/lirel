@@ -339,10 +339,19 @@ impl Stream {
         })
     }
 
-    /// Fails once the device is gone. A device that is gone no longer asks for audio.
-    fn check(&self) -> windows::core::Result<()> {
+    /// An event-driven exclusive endpoint can still accept a whole packet when its
+    /// padding query fails. Device loss must still reach the player, even while paused.
+    fn padding(&self) -> windows::core::Result<Option<u32>> {
         // SAFETY: a live client.
-        unsafe { self.client.GetCurrentPadding() }.map(drop)
+        match unsafe { self.client.GetCurrentPadding() } {
+            Ok(frames) => Ok(Some(frames)),
+            Err(e) if self.exclusive && !is_loss(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn check(&self) -> windows::core::Result<()> {
+        self.padding().map(drop)
     }
 
     /// Presentation delay for a packet of `frames` submitted when `padding_before` frames were
@@ -402,14 +411,7 @@ impl Stream {
         late_wakeups: &mut u32,
     ) -> windows::core::Result<bool> {
         if self.exclusive {
-            // Padding is optional in exclusive event mode: preserve device-loss errors, but never
-            // let an unavailable or implausible padding value suppress a signaled whole-buffer write.
-            // SAFETY: a live stream.
-            let padding = match unsafe { self.client.GetCurrentPadding() } {
-                Ok(p) => Some(p),
-                Err(e) if is_loss(&e) => return Err(e),
-                Err(_) => None,
-            };
+            let padding = self.padding()?;
             let first_delay = self.packet_delay(self.buffer, padding);
             if !self.fill_once(self.buffer, first_delay, rt, scratch, gain)? {
                 return Ok(false);
@@ -898,8 +900,9 @@ impl DefaultWatcher {
     }
 
     fn latest_if_different(&self, current: &str) -> Option<String> {
-        let id = lock(&self.latest).clone()?;
-        (id != current).then_some(id)
+        // Don't block the render thread or allocate a device ID for every packet.
+        let latest = self.latest.try_lock().ok()?;
+        latest.as_ref().filter(|id| id.as_str() != current).cloned()
     }
 }
 
