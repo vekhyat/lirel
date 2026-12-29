@@ -1179,7 +1179,7 @@ impl Controls {
         *lock(&self.measured) = Some(reading);
         // The other mix is measured before it is heard.
         let queued = lock(&self.clock).mix_change.is_some();
-        if !queued && lock(&self.loudness).is_none() {
+        if !self.bit_perfect && !queued && lock(&self.loudness).is_none() {
             let settings = *lock(&self.loudness_norm);
             let adaptive =
                 Self::adaptive_gain(integrated_lufs, peak, measured_secs, settings.target_lufs);
@@ -1187,8 +1187,10 @@ impl Controls {
             if (*slot - adaptive).abs() > 0.15 {
                 *slot = adaptive;
                 drop(slot);
-                self.loudness_version.fetch_add(1, Ordering::Release);
-                self.wake();
+                if settings.enabled {
+                    self.loudness_version.fetch_add(1, Ordering::Release);
+                    self.wake();
+                }
             }
         }
     }
