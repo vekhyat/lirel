@@ -1176,7 +1176,11 @@ impl<'a> ItemRef<'a> {
     }
 
     pub fn action(self, element: El, on_press: impl Fn(&mut Lyra) + 'static) -> El {
-        let element = element.role("button").label(self.title());
+        let element = element.role("button");
+        let element = match self {
+            Self::Album(album) => element.label(album_card_label(album)),
+            _ => element.label(self.title()),
+        };
         if self.disabled() {
             element.disabled(true).opacity(0.5)
         } else {
@@ -1270,13 +1274,45 @@ fn card_hover_btn(key: &str, blurred: bool) -> El {
     }
 }
 
+/// Distinguish album versions in focus/assistive technology as well as visually.
+pub fn album_card_label(album: &Album) -> String {
+    if album.explicit {
+        format!("{} · {}", album.title, tr!("label.explicit"))
+    } else {
+        album.title.clone()
+    }
+}
+
 pub fn card_meta(title: &str, subtitle: &str, w: f32, sub_color: Color, t: Theme) -> El {
+    card_meta_with_explicit(title, subtitle, w, sub_color, false, t)
+}
+
+/// Keep the album rating in the lower right of its card, outside the
+/// truncated subtitle, so two otherwise identical versions are distinct.
+pub fn card_meta_with_explicit(
+    title: &str,
+    subtitle: &str,
+    w: f32,
+    sub_color: Color,
+    explicit: bool,
+    t: Theme,
+) -> El {
+    let subtitle = label(subtitle, theme::CARD_SUB, sub_color).truncate();
     col()
         .w(w)
         .gap(2.0)
         .items_start()
         .child(label(title, theme::CARD_TITLE, t.text).w(w).truncate())
-        .child(label(subtitle, theme::CARD_SUB, sub_color).w(w).truncate())
+        .child(if explicit {
+            row()
+                .w(w)
+                .gap(4.0)
+                .center_y()
+                .child(subtitle.key("card-subtitle").grow(1.0).shrink().min_w(0.0))
+                .child(explicit_mark(t).key("card-explicit"))
+        } else {
+            subtitle.w(w)
+        })
 }
 
 pub fn item_card_ref(
@@ -1343,7 +1379,14 @@ pub fn item_card_ref(
         .gap(7.0)
         .hover_group()
         .child(art_box)
-        .child(card_meta(item.title(), item.subtitle(), w, t.text2, t));
+        .child(card_meta_with_explicit(
+            item.title(),
+            item.subtitle(),
+            w,
+            t.text2,
+            matches!(item, ItemRef::Album(a) if a.explicit),
+            t,
+        ));
     if round {
         c = c.items_center();
     }
@@ -1617,6 +1660,94 @@ pub fn emit_indexed_key(prefix: &str, id: &str, index: usize, emit: &mut dyn FnM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn album_cards_distinguish_explicit_versions_even_with_long_subtitles() {
+        use rune::{Cx, Env, Runtime};
+
+        fn cards(s: &Lyra, _: &mut Cx<Lyra>) -> El {
+            let t = Theme::resolve(true, 1.0, s.accent);
+            let clean = Album {
+                id: "clean".into(),
+                title: "An Album With a Very Long Identical Title".into(),
+                artist: "An artist name too long for the entire card".into(),
+                ..Album::default()
+            };
+            let explicit = Album {
+                id: "explicit".into(),
+                explicit: true,
+                ..clean.clone()
+            };
+            row()
+                .gap(12.0)
+                .child(item_card_ref(
+                    s,
+                    ItemRef::Album(&clean),
+                    "other-versions",
+                    96.0,
+                    None,
+                    t,
+                ))
+                .child(item_card_ref(
+                    s,
+                    ItemRef::Album(&explicit),
+                    "other-versions",
+                    96.0,
+                    None,
+                    t,
+                ))
+        }
+
+        let app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        let mut rt = Runtime::new(app, cards, (560.0, 520.0), Env::default());
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let card = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .rect
+        };
+        let badges: Vec<_> = elements
+            .iter()
+            .filter(|e| e.key.as_deref() == Some("card-explicit"))
+            .collect();
+        assert_eq!(
+            badges.len(),
+            1,
+            "only Apple's explicitly rated album has a badge"
+        );
+        let badge = badges[0];
+        assert_eq!(badge.label.as_deref(), Some(tr!("label.explicit")));
+        let accessible_name = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .accessible_name
+                .as_deref()
+        };
+        let title = "An Album With a Very Long Identical Title";
+        assert_eq!(accessible_name("card-other-versions-clean"), Some(title));
+        let rated_title = format!("{title} · {}", tr!("label.explicit"));
+        assert_eq!(
+            accessible_name("card-other-versions-explicit"),
+            Some(rated_title.as_str())
+        );
+        let clean = card("card-other-versions-clean");
+        let explicit = card("card-other-versions-explicit");
+        let subtitle = card("card-subtitle");
+        assert!(subtitle[2] > 0.0);
+        assert!(subtitle[0] + subtitle[2] <= badge.rect[0] + 1.0);
+        assert!(badge.rect[0] >= clean[0] + clean[2]);
+        assert!((badge.rect[0] + badge.rect[2] - explicit[0] - explicit[2]).abs() < 1.0);
+        assert!(
+            badge.rect[1] >= explicit[1] + explicit[2],
+            "badge below artwork"
+        );
+        assert!(badge.rect[1] + badge.rect[3] <= explicit[1] + explicit[3] + 1.0);
+    }
 
     #[test]
     fn only_a_lost_connection_is_blamed_on_the_connection() {

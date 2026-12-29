@@ -537,12 +537,19 @@ fn latest_card(s: &Lyra, album: &Album, vertical: bool, t: Theme) -> El {
                     .w(side)
                     .gap(8.0)
                     .role("button")
-                    .label(album.title.as_str())
+                    .label(kit::album_card_label(album))
                     .focusable(true)
                     .cursor(Cursor::Pointer)
                     .on_press(open)
                     .child(art)
-                    .child(kit::card_meta(&album.title, &meta, side, t.text2, t)),
+                    .child(kit::card_meta_with_explicit(
+                        &album.title,
+                        &meta,
+                        side,
+                        t.text2,
+                        album.explicit,
+                        t,
+                    )),
             )
     } else {
         col()
@@ -556,7 +563,7 @@ fn latest_card(s: &Lyra, album: &Album, vertical: bool, t: Theme) -> El {
                     .gap(14.0)
                     .center_y()
                     .role("button")
-                    .label(album.title.as_str())
+                    .label(kit::album_card_label(album))
                     .focusable(true)
                     .cursor(Cursor::Pointer)
                     .on_press(open)
@@ -567,7 +574,15 @@ fn latest_card(s: &Lyra, album: &Album, vertical: bool, t: Theme) -> El {
                             .shrink()
                             .min_w(0.0)
                             .gap(3.0)
-                            .child(kit::label_trunc(album.title.as_str(), theme::H3, t.text))
+                            .child(kit::title_with_explicit(
+                                album.title.as_str(),
+                                theme::H3,
+                                t.text,
+                                6.0,
+                                album.explicit,
+                                false,
+                                t,
+                            ))
                             .child(kit::label_trunc(meta, theme::SMALL, t.text2))
                             .child(kit::label_trunc(
                                 album.artist.as_str(),
