@@ -537,12 +537,19 @@ fn latest_card(s: &Lyra, album: &Album, vertical: bool, t: Theme) -> El {
                     .w(side)
                     .gap(8.0)
                     .role("button")
-                    .label(album.title.as_str())
+                    .label(kit::album_card_label(album))
                     .focusable(true)
                     .cursor(Cursor::Pointer)
                     .on_press(open)
                     .child(art)
-                    .child(kit::card_meta(&album.title, &meta, side, t.text2, t)),
+                    .child(kit::card_meta_with_explicit(
+                        &album.title,
+                        &meta,
+                        side,
+                        t.text2,
+                        album.explicit,
+                        t,
+                    )),
             )
     } else {
         col()
@@ -556,7 +563,7 @@ fn latest_card(s: &Lyra, album: &Album, vertical: bool, t: Theme) -> El {
                     .gap(14.0)
                     .center_y()
                     .role("button")
-                    .label(album.title.as_str())
+                    .label(kit::album_card_label(album))
                     .focusable(true)
                     .cursor(Cursor::Pointer)
                     .on_press(open)
@@ -567,7 +574,15 @@ fn latest_card(s: &Lyra, album: &Album, vertical: bool, t: Theme) -> El {
                             .shrink()
                             .min_w(0.0)
                             .gap(3.0)
-                            .child(kit::label_trunc(album.title.as_str(), theme::H3, t.text))
+                            .child(kit::title_with_explicit(
+                                album.title.as_str(),
+                                theme::H3,
+                                t.text,
+                                6.0,
+                                album.explicit,
+                                false,
+                                t,
+                            ))
                             .child(kit::label_trunc(meta, theme::SMALL, t.text2))
                             .child(kit::label_trunc(
                                 album.artist.as_str(),
@@ -1104,5 +1119,64 @@ mod tests {
             rt.find("artist-top-songs-toggle").is_none(),
             "artists with fewer tracks than the collapsed preview must not show See All"
         );
+    }
+
+    #[test]
+    fn latest_release_marks_an_explicit_album_in_both_layouts() {
+        use rune::{Cx, Env, Runtime};
+
+        fn cards(s: &Lyra, vertical: bool) -> El {
+            let t = Theme::resolve(true, 1.0, s.accent);
+            let clean = named("Discovery");
+            let explicit = Album {
+                explicit: true,
+                ..clean.clone()
+            };
+            row()
+                .gap(20.0)
+                .items_start()
+                .child(
+                    col()
+                        .key("clean")
+                        .w(400.0)
+                        .child(latest_card(s, &clean, vertical, t)),
+                )
+                .child(
+                    col()
+                        .key("explicit")
+                        .w(400.0)
+                        .child(latest_card(s, &explicit, vertical, t)),
+                )
+        }
+        fn beside(s: &Lyra, _: &mut Cx<Lyra>) -> El {
+            cards(s, true)
+        }
+        fn stacked(s: &Lyra, _: &mut Cx<Lyra>) -> El {
+            cards(s, false)
+        }
+
+        let views: [fn(&Lyra, &mut Cx<Lyra>) -> El; 2] = [beside, stacked];
+        for view in views {
+            let app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+            let mut rt = Runtime::new(app, view, (900.0, 520.0), Env::default());
+            rt.frame(0.0);
+            let elements = rt.elements();
+            let names: Vec<_> = elements
+                .iter()
+                .filter(|e| e.role == "button")
+                .map(|e| e.accessible_name.as_deref().unwrap_or_default())
+                .collect();
+            let rated = format!("Discovery · {}", tr!("label.explicit"));
+            assert_eq!(names, ["Discovery", rated.as_str()]);
+
+            let badges: Vec<_> = elements
+                .iter()
+                .filter(|e| e.label.as_deref() == Some(tr!("label.explicit")))
+                .map(|e| e.rect)
+                .collect();
+            assert_eq!(badges.len(), 1, "only the explicit album has a badge");
+            let card = rt.presented("explicit").unwrap().0;
+            assert!(badges[0][0] >= card[0] && badges[0][0] + badges[0][2] <= card[0] + card[2]);
+        }
     }
 }

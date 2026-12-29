@@ -199,6 +199,7 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
         let flat_idx = term_count + index;
         let selected = s.suggestion_cursor == Some(flat_idx);
         let saved = item.clone();
+        let label = ItemRef::from(item).accessible_label();
         let disabled = ItemRef::from(item).disabled();
         let round = matches!(item, Item::Artist(_));
         let radius = if round { 18.0 } else { 6.0 };
@@ -220,7 +221,7 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
                 .motion(theme::SNAP)
                 .cursor(Cursor::Pointer)
                 .role("button")
-                .label(tr!("action.play_item", title = item.title()))
+                .label(tr!("action.play_item", title = label))
                 .focusable(false)
                 .preserve_focus_on_press(true)
                 .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| {
@@ -243,7 +244,7 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
             .press(t.press)
             .motion(theme::SNAP)
             .role("option")
-            .label(item.title())
+            .label(label)
             .a11y_selected(selected)
             .preserve_focus_on_press(true)
             .child(artwork(s, item.artwork(), 36.0, 36.0, radius, t))
@@ -401,4 +402,54 @@ fn loading(key: &str, t: Theme) -> El {
 
 fn failed(key: &str, msg: &str, t: Theme) -> El {
     kit::failed_state(key, &icons::CLOSE, tr!("page.load_failed"), msg, true, t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggested_albums_are_named_with_their_explicit_rating() {
+        use lyra_core::Album;
+        use rune::{Cx, Env, Runtime};
+
+        fn panel(s: &Lyra, _: &mut Cx<Lyra>) -> El {
+            suggestion_panel(s, Theme::resolve(true, 1.0, s.accent))
+        }
+
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.suggestions.top = [false, true]
+            .map(|explicit| {
+                Item::Album(Album {
+                    id: format!("album-{explicit}"),
+                    title: "Nights".into(),
+                    explicit,
+                    ..Album::default()
+                })
+            })
+            .into();
+        let mut rt = Runtime::new(app, panel, (560.0, 520.0), Env::default());
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let name = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .accessible_name
+                .clone()
+                .unwrap()
+        };
+        let rated = format!("Nights · {}", tr!("label.explicit"));
+        assert_eq!(name("sug-hit-0"), "Nights");
+        assert_eq!(name("sug-hit-1"), rated);
+        assert_eq!(
+            name("sug-hit-play-0"),
+            tr!("action.play_item", title = "Nights")
+        );
+        assert_eq!(
+            name("sug-hit-play-1"),
+            tr!("action.play_item", title = rated)
+        );
+    }
 }

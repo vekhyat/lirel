@@ -163,7 +163,8 @@ pub(crate) fn into_album(mut res: RawResource, include_full: bool) -> Option<Alb
                 .as_mut()
                 .and_then(|r| r.catalog.data.drain(..).next())
         {
-            if catalog.attributes.is_some() {
+            if let Some(catalog_attrs) = catalog.attributes.as_deref() {
+                let catalog_is_rated = catalog_attrs.content_rating.is_some();
                 if let Some(mut album) = into_album(catalog, include_full) {
                     album.in_library = true;
                     if let Some(outer_attrs) = res.attributes.as_deref_mut() {
@@ -187,6 +188,13 @@ pub(crate) fn into_album(mut res: RawResource, include_full: bool) -> Option<Alb
                             && !outer_attrs.audio_traits.is_empty()
                         {
                             album.traits = map_traits_slice(&outer_attrs.audio_traits);
+                        }
+                        // A "clean" catalog rating is a rating too, so it stays.
+                        if !catalog_is_rated {
+                            album.explicit = outer_attrs
+                                .content_rating
+                                .as_deref()
+                                .is_some_and(|r| r.eq_ignore_ascii_case("explicit"));
                         }
                     }
                     if include_full
@@ -1634,6 +1642,37 @@ mod tests {
         assert!(album.tracks[2].is_music_video);
         assert!(album.tracks[2].explicit);
         assert_eq!(album.tracks[2].album, "Discovery");
+    }
+
+    #[test]
+    fn library_album_rating_falls_back_only_when_the_catalog_has_none() {
+        let album = |catalog_rating: Option<&str>, library_rating: Option<&str>| {
+            let mut value = serde_json::json!({
+                "id": "l.abc",
+                "type": "library-albums",
+                "attributes": { "name": "Album", "artistName": "Artist" },
+                "relationships": { "catalog": { "data": [{
+                    "id": "1",
+                    "type": "albums",
+                    "attributes": { "name": "Album", "artistName": "Artist" }
+                }] } }
+            });
+            if let Some(rating) = library_rating {
+                value["attributes"]["contentRating"] = rating.into();
+            }
+            if let Some(rating) = catalog_rating {
+                value["relationships"]["catalog"]["data"][0]["attributes"]["contentRating"] =
+                    rating.into();
+            }
+            let album = map_album_resource(&value).unwrap();
+            assert_eq!(album.id, "1", "the catalog album is the one that is mapped");
+            album
+        };
+        assert!(album(None, Some("explicit")).explicit);
+        assert!(!album(Some("clean"), Some("explicit")).explicit);
+        assert!(album(Some("explicit"), Some("clean")).explicit);
+        assert!(!album(None, Some("clean")).explicit);
+        assert!(!album(None, None).explicit);
     }
 
     #[test]
