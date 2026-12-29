@@ -454,6 +454,7 @@ impl Lyra {
     pub fn close_equalizer(&mut self) {
         self.eq_open = false;
         self.eq_preset_menu_open = false;
+        self.eq_drag = None;
     }
 
     pub fn set_equalizer_enabled(&mut self, enabled: bool) {
@@ -471,18 +472,33 @@ impl Lyra {
         self.commit_equalizer();
     }
 
-    pub fn set_equalizer_auto_preamp(&mut self, auto: bool) {
-        if !auto {
-            // Start from the level that is playing.
-            self.equalizer.preamp = self.equalizer.preamp_db().max(-12.0);
+    /// Sample rate of the active playback stream, or `None` when no stream is active.
+    fn active_sample_rate(&self) -> Option<u32> {
+        if !matches!(
+            self.status.state,
+            lyra_core::PlayerState::Playing | lyra_core::PlayerState::Paused
+        ) {
+            return None;
         }
-        self.equalizer.auto_preamp = auto;
+        self.quality.as_ref().and_then(|q| q.sample_rate)
+    }
+
+    pub fn equalizer_preamp_db(&self) -> f32 {
+        match self.active_sample_rate() {
+            Some(rate) => self.equalizer.preamp_db_for_rate(rate),
+            None => self.equalizer.preamp_db(),
+        }
+    }
+
+    pub fn set_equalizer_auto_preamp(&mut self, auto: bool) {
+        let rate = self.active_sample_rate();
+        self.equalizer.set_auto_preamp_for_rate(auto, rate);
         self.commit_equalizer();
     }
 
     pub fn set_equalizer_preamp_preview(&mut self, db: f32) {
         self.equalizer.auto_preamp = false;
-        self.equalizer.preamp = (db.clamp(-12.0, 12.0) * 2.0).round() / 2.0;
+        self.equalizer.preamp = (db.clamp(lyra_core::EQ_PREAMP_MIN_DB, 12.0) * 2.0).round() / 2.0;
     }
 
     pub fn set_equalizer_band_preview(&mut self, band: usize, db: f32) {

@@ -1207,7 +1207,7 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
         .child(el().grow(1.0))
         .child(kit::label("0 dB", theme::NUM_TINY, t.text2))
         .child(el().grow(1.0))
-        .child(kit::label("-12 dB", theme::NUM_TINY, t.text3));
+        .child(kit::label(tr!("sound.eq_min"), theme::NUM_TINY, t.text3));
     let mut faders = row()
         .key("eq-fader-row")
         .w_full()
@@ -1217,7 +1217,7 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
             "eq-preamp",
             tr!("sound.preamp_short"),
             EqTarget::Preamp,
-            eq.preamp_db(),
+            s.equalizer_preamp_db(),
             eq.enabled,
             track_h,
             fader_w,
@@ -1315,7 +1315,12 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
                 .fill(t.surface_alt)
                 .border(1.0, t.sep)
                 .opacity(if eq.enabled { 1.0 } else { 0.62 })
-                .child(sliders),
+                .child(
+                    col().w_full().gap(6.0).child(sliders).child(
+                        kit::label_wrap(tr!("sound.eq_ranges"), theme::NUM_TINY, t.text3)
+                            .key("eq-range-legend"),
+                    ),
+                ),
         )
         .child(auto_preamp_row);
     kit::modal_sheet(
@@ -1394,9 +1399,35 @@ enum EqTarget {
 }
 
 impl EqTarget {
+    fn min_db(self) -> f32 {
+        match self {
+            Self::Preamp => lyra_core::EQ_PREAMP_MIN_DB,
+            Self::Band(_) => -12.0,
+        }
+    }
+
+    // Both faders align at 0 dB; the preamp has extra room below zero.
+    fn position(self, db: f32) -> f32 {
+        let db = db.clamp(self.min_db(), 12.0);
+        if db >= 0.0 {
+            0.5 * (1.0 - db / 12.0)
+        } else {
+            0.5 * (1.0 + db / self.min_db())
+        }
+    }
+
+    fn db_at(self, fraction: f32) -> f32 {
+        let fraction = fraction.clamp(0.0, 1.0);
+        if fraction <= 0.5 {
+            12.0 * (1.0 - 2.0 * fraction)
+        } else {
+            self.min_db() * (2.0 * fraction - 1.0)
+        }
+    }
+
     fn get(self, s: &Lyra) -> f32 {
         match self {
-            Self::Preamp => s.equalizer.preamp_db(),
+            Self::Preamp => s.equalizer_preamp_db(),
             Self::Band(i) => s.equalizer.bands[i],
         }
     }
@@ -1424,9 +1455,10 @@ fn eq_fader(
     col_w: f32,
     t: Theme,
 ) -> El {
-    let clamped = db.clamp(-12.0, 12.0);
+    let min_db = target.min_db();
+    let clamped = db.clamp(min_db, 12.0);
     let thumb = 14.0;
-    let thumb_y = (((12.0 - clamped) / 24.0) * (track_h - thumb)).clamp(0.0, track_h - thumb);
+    let thumb_y = target.position(clamped) * (track_h - thumb);
     let mid_y = track_h / 2.0;
     let knob_c = thumb_y + thumb / 2.0;
     let track_x = (col_w - 4.0) / 2.0;
@@ -1439,21 +1471,35 @@ fn eq_fader(
         .size(col_w, track_h)
         .role("slider")
         .label(a11y_label.as_ref())
-        .range_value(f64::from(clamped), -12.0, 12.0)
+        .range_value(f64::from(clamped), f64::from(min_db), 12.0)
         .focusable(true)
         .on_step(move |s: &mut Lyra, delta: i32, _tx: &mut Tx| {
             let next = target.get(s) + delta as f32 * 0.5;
             target.apply(s, next, true);
         })
         .on_step_limit(move |s: &mut Lyra, max: bool, _tx: &mut Tx| {
-            target.apply(s, if max { 12.0 } else { -12.0 }, true);
+            target.apply(s, if max { 12.0 } else { min_db }, true);
         })
         .on_drag(move |s: &mut Lyra, d: &mut Drag, _tx: &mut Tx| {
-            target.apply(
-                s,
-                12.0 - (d.y / d.h.max(1.0)).clamp(0.0, 1.0) * 24.0,
-                d.phase == Phase::Up,
-            );
+            let travel = (d.h - thumb).max(1.0);
+            let current_cy = target.position(target.get(s)) * travel + thumb / 2.0;
+            let (offset, start_y, mut moved) = if d.phase == Phase::Down {
+                let delta = d.y - current_cy;
+                if delta.abs() <= thumb / 2.0 {
+                    (delta, d.y, false)
+                } else {
+                    (0.0, d.y, true)
+                }
+            } else {
+                s.eq_drag.unwrap_or((0.0, d.y, true))
+            };
+            moved |= (d.y - start_y).abs() >= 1.0;
+            s.eq_drag = (d.phase != Phase::Up).then_some((offset, start_y, moved));
+            if !moved {
+                return;
+            }
+            let fraction = ((d.y - offset - thumb / 2.0) / travel).clamp(0.0, 1.0);
+            target.apply(s, target.db_at(fraction), d.phase == Phase::Up);
         })
         .child(
             el().absolute(track_x, 0.0)
@@ -1486,7 +1532,7 @@ fn eq_fader(
                 )
                 .a11y_hidden(),
         );
-    // The automatic preamp can be below the end of the slider.
+    // Show the exact applied gain, including tenths inherited from automatic mode.
     let non_zero = db.abs() >= 0.05;
     let db_str: Cow<'static, str> = if !non_zero {
         Cow::Borrowed("0")
@@ -1514,6 +1560,7 @@ fn eq_fader(
 
 #[cfg(test)]
 mod tests {
+    use super::EqTarget;
     use std::sync::Arc;
 
     use lyra_core::mock::MockPlayback;
@@ -1637,6 +1684,7 @@ mod tests {
             .find(|e| e.key.as_deref() == Some("eq-preamp"))
             .expect("eq-preamp");
         assert_eq!(preamp.label.as_deref(), Some("Preamp"));
+        assert!(rt.find("eq-range-legend").is_some());
 
         rt.update(|s, tx| {
             tx.focus("eq-preamp", true);
@@ -1660,7 +1708,7 @@ mod tests {
             mods: rune::Mods::default(),
         });
         rt.frame(0.05);
-        assert!((rt.state.equalizer.preamp_db() - (-12.0)).abs() < 1e-4);
+        assert!((rt.state.equalizer.preamp_db() - lyra_core::EQ_PREAMP_MIN_DB).abs() < 1e-4);
 
         // The automatic preamp follows the curve. Off again keeps its level, and so does moving
         // the slider, which takes over from it.
@@ -1679,6 +1727,133 @@ mod tests {
         rt.update(|s, _| s.set_equalizer_preamp_preview(-3.0));
         assert!(!rt.state.equalizer.auto_preamp);
         assert_eq!(rt.state.equalizer.preamp_db(), -3.0);
+        rt.update(|s, _| {
+            for band in 0..10 {
+                s.set_equalizer_band_preview(band, 12.0);
+            }
+            s.set_equalizer_auto_preamp(true);
+        });
+        rt.frame(0.1);
+        let automatic = rt.state.equalizer.preamp_db();
+        assert!(automatic < -12.0);
+        rt.click("eq-auto-preamp");
+        rt.frame(0.1);
+        assert!(!rt.state.equalizer.auto_preamp);
+        assert_eq!(rt.state.equalizer.preamp_db(), automatic);
+
+        // Active stream sample rate governs automatic display and manual takeover,
+        // and stopping playback falls back to the rate-independent curve.
+        rt.update(|s, _| {
+            s.equalizer.bands = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0];
+            s.status.state = lyra_core::PlayerState::Playing;
+            s.quality = Some(lyra_core::StreamQuality {
+                codec: "alac".into(),
+                sample_rate: Some(32_000),
+                bit_depth: Some(16),
+                bitrate_kbps: None,
+                channels: Some(2),
+                spatial: false,
+            });
+            s.set_equalizer_auto_preamp(true);
+        });
+        rt.frame(0.1);
+        assert_eq!(rt.state.equalizer_preamp_db(), 0.0);
+        rt.update(|s, _| s.stop_playback());
+        rt.frame(0.1);
+        assert_eq!(rt.state.equalizer_preamp_db(), -12.0);
+        rt.click("eq-auto-preamp");
+        rt.frame(0.1);
+        assert!(!rt.state.equalizer.auto_preamp);
+        assert_eq!(rt.state.equalizer.preamp, -12.0);
+
+        // Active 32 kHz stream takeover preserves the active 32 kHz level.
+        rt.update(|s, _| {
+            s.equalizer.bands = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, -12.0];
+            s.status.state = lyra_core::PlayerState::Playing;
+            s.set_equalizer_auto_preamp(true);
+        });
+        rt.frame(0.1);
+        assert_eq!(rt.state.equalizer_preamp_db(), -12.0);
+        rt.click("eq-auto-preamp");
+        rt.frame(0.1);
+        assert!(!rt.state.equalizer.auto_preamp);
+        assert_eq!(rt.state.equalizer.preamp, -12.0);
+
+        // Clicking the exact center of a slider thumb preserves its value without jumping.
+        let thumb = 14.0;
+        for (key, target, db) in [
+            ("eq-preamp", EqTarget::Preamp, lyra_core::EQ_PREAMP_MIN_DB),
+            ("eq-preamp", EqTarget::Preamp, 0.0),
+            ("eq-preamp", EqTarget::Preamp, 12.0),
+            ("eq-band-0", EqTarget::Band(0), -12.0),
+            ("eq-band-0", EqTarget::Band(0), 12.0),
+        ] {
+            rt.update(|s, _| target.apply(s, db, true));
+            rt.frame(0.05);
+            let rect = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .expect(key)
+                .rect;
+            let cx = rect[0] + rect[2] / 2.0;
+            let cy = rect[1] + target.position(db) * (rect[3] - thumb) + thumb / 2.0;
+            rt.pointer_down(cx, cy);
+            rt.pointer_up(cx, cy);
+            rt.frame(0.05);
+            assert!(
+                (target.get(&rt.state) - db).abs() < 1e-4,
+                "{key} at {db} dB jumped to {}",
+                target.get(&rt.state)
+            );
+        }
+
+        // Clicking the thumb of a fractional inherited preamp (e.g. Dance's -8.8 dB) without
+        // moving preserves the exact tenth-dB value rather than snapping to 0.5 dB steps, and
+        // grabbing off-center inside the thumb preserves the grab offset so dragging down never
+        // jumps upward.
+        rt.update(|s, _| {
+            s.stop_playback();
+            s.select_equalizer_preset(lyra_core::EqualizerPreset::Dance);
+            s.set_equalizer_auto_preamp(true);
+            s.set_equalizer_auto_preamp(false);
+        });
+        rt.frame(0.05);
+        let inherited = rt.state.equalizer.preamp;
+        assert!(
+            ((inherited * 2.0) - (inherited * 2.0).round()).abs() > 0.05,
+            "expected a fractional tenth-dB preamp, got {inherited}"
+        );
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("eq-preamp"))
+            .expect("eq-preamp")
+            .rect;
+        let cx = rect[0] + rect[2] / 2.0;
+        let cy = rect[1] + EqTarget::Preamp.position(inherited) * (rect[3] - thumb) + thumb / 2.0;
+        rt.pointer_down(cx, cy - 6.0);
+        rt.pointer_up(cx, cy - 6.0);
+        rt.frame(0.05);
+        assert_eq!(rt.state.equalizer.preamp, inherited);
+
+        rt.pointer_down(cx, cy - 6.0);
+        rt.pointer_move(cx, cy - 4.0);
+        rt.pointer_up(cx, cy - 4.0);
+        rt.frame(0.05);
+        assert!(
+            rt.state.equalizer.preamp < inherited,
+            "dragging down 2 px from 6 px above thumb center jumped up: {inherited} -> {}",
+            rt.state.equalizer.preamp
+        );
+
+        // Both ranges share a zero line and round-trip their endpoints and midpoint.
+        for target in [EqTarget::Preamp, EqTarget::Band(0)] {
+            assert_eq!(target.position(0.0), 0.5);
+            assert_eq!(target.db_at(0.5), 0.0);
+            assert_eq!(target.db_at(1.0), target.min_db());
+            assert_eq!(target.position(target.min_db()), 1.0);
+        }
 
         // Close EQ and check Settings playback Beta badges & Sing-Along bypass note.
         rt.update(|s, _| s.close_equalizer());
