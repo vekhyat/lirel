@@ -15,8 +15,8 @@ use crate::{
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
@@ -580,8 +580,13 @@ fn exclusive(
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
         client.GetDevicePeriod(Some(&mut default_period), Some(&mut shortest))?;
     }
+    // Every format at 20 ms, and only then the other periods.
     let periods = exclusive_period_candidates(default_period, shortest);
-    for (samples, valid) in exclusive_formats(precision) {
+    let (first, others) = periods.split_at(1);
+    let tries = [first, others]
+        .into_iter()
+        .flat_map(|periods| exclusive_formats(precision).map(move |format| (periods, format)));
+    for (periods, (samples, valid)) in tries {
         let ext = format(rate, channels, samples, valid)?;
         let legacy = (channels <= 2 && matches!(samples, Samples::Short | Samples::Packed))
             .then(|| legacy_pcm_format(rate, channels, samples));
@@ -592,7 +597,7 @@ fn exclusive(
             .chain(legacy.as_ref())
             .chain(rear_51.as_ref().map(|f| &f.Format));
         for fmt in candidates {
-            match try_open_exclusive(device, fmt, rate, &periods)? {
+            match try_open_exclusive(device, fmt, rate, periods)? {
                 Ok((client, period)) => return Ok((client, samples, period)),
                 Err(AUDCLNT_E_DEVICE_IN_USE) => {
                     return Err(Error::Output(
@@ -834,68 +839,6 @@ impl RtState {
     }
 }
 
-/// Polls the system's default output on a background thread so the audio render thread never
-/// stalls on COM RPC calls.
-struct DefaultWatcher {
-    stop: Arc<AtomicBool>,
-    latest: Arc<Mutex<Option<String>>>,
-    thread: Option<thread::Thread>,
-}
-
-impl DefaultWatcher {
-    fn start(initial: String, changed: Arc<Event>) -> Option<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let latest = Arc::new(Mutex::new(Some(initial)));
-        let stop_bg = stop.clone();
-        let latest_bg = latest.clone();
-        let handle = thread::Builder::new()
-            .name("lyra-default-device".into())
-            .spawn(move || {
-                let _com = Com::new();
-                let Ok(all) = devices::enumerator() else {
-                    return;
-                };
-                while !stop_bg.load(Ordering::Acquire) {
-                    thread::park_timeout(DEFAULT_CHECK);
-                    if stop_bg.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let Ok(id) = devices::default_device(&all).and_then(|d| devices::id(&d)) else {
-                        continue;
-                    };
-                    let mut latest = lock(&latest_bg);
-                    if latest.as_ref() != Some(&id) {
-                        *latest = Some(id);
-                        // SAFETY: a live event.
-                        let _ = unsafe { SetEvent(changed.0) };
-                    }
-                }
-            })
-            .ok()?;
-        Some(Self {
-            stop,
-            latest,
-            thread: Some(handle.thread().clone()),
-        })
-    }
-
-    fn latest_if_different(&self, current: &str) -> Option<String> {
-        // Don't block the render thread or allocate a device ID for every packet.
-        let latest = self.latest.try_lock().ok()?;
-        latest.as_ref().filter(|id| id.as_str() != current).cloned()
-    }
-}
-
-impl Drop for DefaultWatcher {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        // Unpark without joining so teardown never blocks on an in-flight COM query.
-        if let Some(thread) = self.thread.take() {
-            thread.unpark();
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_stream(
     rate: u32,
@@ -936,7 +879,7 @@ pub(super) fn render_stream(
         return Ok(None);
     }
     play(
-        rate, channels, precision, &output, rt, settings, returned, changed, controls,
+        rate, channels, precision, &output, rt, settings, returned, &changed, controls,
     )
 }
 
@@ -949,17 +892,12 @@ fn play(
     mut rt: RtState,
     mut settings: Settings,
     returned: Rc<Cell<Option<ReturnedRt>>>,
-    changed: Arc<Event>,
+    changed: &Event,
     controls: &Controls,
 ) -> Result<Option<Interrupted>> {
     let shared = rt.shared.clone();
     let all = devices::enumerator()?;
     let mut stream = Stream::open(&all, output, rate, channels, precision)?;
-    let watcher = output
-        .target
-        .is_none()
-        .then(|| DefaultWatcher::start(stream.id.clone(), changed.clone()))
-        .flatten();
     let _priority = Priority::raise();
     let mut gain = Gain(volume_gain(controls.volume()));
     let mut scratch = Vec::with_capacity(stream.buffer as usize * rt.channels * 4);
@@ -972,54 +910,7 @@ fn play(
     let mut underruns_seen = 0;
     let mut buffer_errors = 0;
     let mut last_progress = Instant::now();
-    let channels_usize = rt.channels;
-    let mut last_switch_try: Option<(String, Instant)> = None;
-    let try_switch_default = |stream: &mut Stream,
-                              scratch: &mut Vec<u8>,
-                              playing: &mut bool,
-                              asked: &mut bool,
-                              last_switch_try: &mut Option<(String, Instant)>|
-     -> bool {
-        let Some(watcher) = &watcher else {
-            return false;
-        };
-        let target = if *playing {
-            watcher.latest_if_different(&stream.id)
-        } else {
-            // Nothing plays that asking Windows could hold up, and it may have changed just now.
-            devices::default_device(&all)
-                .and_then(|d| devices::id(&d))
-                .ok()
-                .filter(|id| *id != stream.id)
-        };
-        let Some(target) = target else {
-            return false;
-        };
-        let retry_due = last_switch_try
-            .as_ref()
-            .is_none_or(|(prev, at)| *prev != target || at.elapsed() >= DEFAULT_CHECK);
-        if !retry_due || stream.check().is_err() {
-            return false;
-        }
-        *last_switch_try = Some((target, Instant::now()));
-        devices::invalidate_cache();
-        // The default can change again while the device opens.
-        if let Ok(next) = Stream::open(&all, output, rate, channels, precision)
-            && Some(&next.id) == last_switch_try.as_ref().map(|(target, _)| target)
-        {
-            log::info!("playing on {} now", next.name);
-            // SAFETY: a live client.
-            let _ = unsafe { stream.client.Stop() };
-            *stream = next;
-            *lock(&watcher.latest) = Some(stream.id.clone());
-            scratch.reserve(stream.buffer as usize * channels_usize * 4);
-            *playing = false;
-            *asked = false;
-            *last_switch_try = None;
-            return true;
-        }
-        false
-    };
+    let mut last_check = Instant::now();
     while !controls.is_stopped() {
         if !output.bit_perfect {
             settings.sync(controls);
@@ -1028,21 +919,33 @@ fn play(
         if paused {
             ended = None;
         }
-        // Before priming/starting a stopped stream, honor any pending default-device switch first
-        // so we don't prime and immediately tear down the old endpoint.
-        if !playing
-            && !paused
+        // Follow the system's choice of output, as other apps do: at once when starting, but not
+        // while the last sound before a pause or the song's end is still coming out.
+        let starting = !playing && !paused;
+        if output.target.is_none()
+            && (starting || last_check.elapsed() >= DEFAULT_CHECK)
+            && !(playing && paused)
             && ended.is_none()
-            && !shared.ended.load(Ordering::Acquire)
-            && try_switch_default(
-                &mut stream,
-                &mut scratch,
-                &mut playing,
-                &mut asked,
-                &mut last_switch_try,
-            )
         {
-            continue;
+            last_check = Instant::now();
+            if let Ok(id) = devices::default_device(&all).and_then(|d| devices::id(&d))
+                && id != stream.id
+                // A device that was unplugged pauses the song, below, instead of moving it.
+                && stream.check().is_ok()
+            {
+                // The next song asks the list what this output can play.
+                devices::invalidate_cache();
+                if let Ok(next) = Stream::open(&all, output, rate, channels, precision) {
+                    log::info!("playing on {} now", next.name);
+                    // SAFETY: a live client.
+                    let _ = unsafe { stream.client.Stop() };
+                    stream = next;
+                    playing = false;
+                    asked = false;
+                    // The song may have been paused or stopped while the device opened.
+                    continue;
+                }
+            }
         }
         let mut waiting_for_prefill = false;
         let mut wrote_packet = false;
@@ -1159,21 +1062,6 @@ fn play(
                 .take()
                 .expect("dropping the state returns the audio");
             return Ok(Some((Some(stream.name), rest)));
-        }
-        // Follow the system's choice of output, off the audio-fill path, when the background
-        // watcher reports a switch and neither pause-drain nor track-end drain is active.
-        if !(playing && paused)
-            && ended.is_none()
-            && !shared.ended.load(Ordering::Acquire)
-            && try_switch_default(
-                &mut stream,
-                &mut scratch,
-                &mut playing,
-                &mut asked,
-                &mut last_switch_try,
-            )
-        {
-            continue;
         }
         if output.bit_perfect && !playing && controls.is_paused() {
             drop(rt);
