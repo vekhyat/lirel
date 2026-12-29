@@ -2330,6 +2330,7 @@ mod tests {
         let input = [[i32::MIN, 11], [27, i32::MAX], [0, -57], [-81, 1]];
         let settings = Equalizer {
             preamp_db: -3.0,
+            auto_preamp: false,
             bands_db: [6.0; 10],
         };
         for active in [false, true] {
@@ -2382,6 +2383,7 @@ mod tests {
         ];
         let settings = Equalizer {
             preamp_db: -2.0,
+            auto_preamp: false,
             bands_db: [4.0; 10],
         };
         for active in [false, true] {
@@ -2438,6 +2440,7 @@ mod tests {
         for active in [false, true] {
             let settings = Equalizer {
                 preamp_db: -6.0,
+                auto_preamp: false,
                 bands_db: [3.0; 10],
             };
             let mut eq = EqFilter::with_settings(192_000, active.then_some(&settings));
@@ -3595,6 +3598,7 @@ mod tests {
     fn switching_the_equalizer_live_neither_skips_nor_repeats_frames() {
         let loud = Equalizer {
             preamp_db: 0.0,
+            auto_preamp: false,
             bands_db: [7.0; 10],
         };
         for channels in [2usize, 6, 8] {
@@ -3664,6 +3668,7 @@ mod tests {
     fn sound_check_and_sing_along_feed_the_equalizer_without_clipping() {
         let dance = Equalizer {
             preamp_db: 0.0,
+            auto_preamp: false,
             bands_db: lyra_core::EqualizerPreset::Dance.bands(),
         };
         // A hot 60 Hz tone, wider than mono so Sing-Along stays on.

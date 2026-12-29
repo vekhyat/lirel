@@ -31,6 +31,9 @@ const TINY: f64 = 1e-20;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Equalizer {
     pub preamp_db: f32,
+    /// Lower the level automatically to fit the curve's boosts at the stream's sample rate,
+    /// in place of `preamp_db`.
+    pub auto_preamp: bool,
     /// Gains for [`EQ_BANDS_HZ`], in dB.
     pub bands_db: [f32; 10],
 }
@@ -38,7 +41,8 @@ pub struct Equalizer {
 impl Equalizer {
     /// True when every gain is 0 dB; such an equalizer leaves samples untouched.
     pub fn is_flat(&self) -> bool {
-        db(self.preamp_db) == 0.0 && self.bands_db.iter().all(|&g| db(g) == 0.0)
+        (self.auto_preamp || db(self.preamp_db) == 0.0)
+            && self.bands_db.iter().all(|&g| db(g) == 0.0)
     }
 }
 
@@ -164,6 +168,7 @@ fn round_i32(x: f64) -> i32 {
 /// no frames at all.
 #[derive(Debug)]
 pub struct EqFilter {
+    rate: u32,
     lookahead: usize,
     speed: f64,
     preamp: Glide,
@@ -200,6 +205,7 @@ impl EqFilter {
     pub fn new(rate: u32) -> Self {
         let lookahead = Self::lookahead_frames(rate);
         Self {
+            rate,
             lookahead,
             speed: smoothing(f64::from(rate), GLIDE_SECS),
             preamp: Glide::at(1.0),
@@ -235,7 +241,12 @@ impl EqFilter {
     /// bypass.
     pub fn set(&mut self, eq: Option<&Equalizer>) {
         let eq = eq.copied().unwrap_or_default();
-        self.preamp.target = 10f64.powf(db(eq.preamp_db) / 20.0);
+        let preamp_db = if eq.auto_preamp {
+            f64::from(lyra_core::auto_preamp_db_for_rate(&eq.bands_db, self.rate))
+        } else {
+            db(eq.preamp_db)
+        };
+        self.preamp.target = 10f64.powf(preamp_db / 20.0);
         self.active_len = 0;
         for (i, (band, &gain)) in self.bands.iter_mut().zip(&eq.bands_db).enumerate() {
             if band.is_identity() {
@@ -458,11 +469,12 @@ impl EqFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lyra_core::{EqualizerPreset, EqualizerSettings};
+    use lyra_core::EqualizerPreset;
 
     fn preset(preset: EqualizerPreset) -> Equalizer {
         Equalizer {
             preamp_db: 0.0,
+            auto_preamp: false,
             bands_db: preset.bands(),
         }
     }
@@ -568,19 +580,21 @@ mod tests {
         const IMPULSE: i32 = 1 << 28;
         let mut curves: Vec<[f32; 10]> = EqualizerPreset::ALL.map(EqualizerPreset::bands).to_vec();
         curves.push([6.0; 10]);
+        curves.push([12.0; 10]);
         curves.push([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -12.0, 12.0, -12.0]);
+        curves.push([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, -12.0]);
+        curves.push([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, -12.0, 12.0, -12.0]);
         for bands_db in curves {
-            let settings = EqualizerSettings {
-                bands: bands_db,
-                ..EqualizerSettings::default()
-            };
             let eq = Equalizer {
-                preamp_db: settings.preamp_db(),
+                auto_preamp: true,
                 bands_db,
+                ..Equalizer::default()
             };
-            let tops = [44_100, 48_000, 88_200, 96_000, 192_000].map(|rate: u32| {
-                // The spectrum of the filter's answer to an impulse is its curve.
-                let mut answer = vec![0; rate as usize / 5];
+            for rate in [
+                8_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400,
+                192_000, 384_000,
+            ] {
+                let mut answer = vec![0; (rate as usize / 5).max(1600)];
                 answer[0] = IMPULSE;
                 EqFilter::with_settings(rate, Some(&eq)).process_channels(&mut answer, 1);
                 let gain = |freq: f64| {
@@ -595,14 +609,46 @@ mod tests {
                             });
                     f64::hypot(re, im) / f64::from(IMPULSE)
                 };
-                (0..60)
-                    .map(|step| gain(20.0 * (f64::from(step) / 6.0 + 1.0 / 24.0).exp2()))
-                    .fold(0.0, f64::max)
-            });
-            // One preamp has to do for every sample rate: none goes more than 0.03 dB over, and
-            // the one with the highest curve gets close.
-            let top = tops.into_iter().fold(0.0, f64::max);
-            assert!((0.95..1.0035).contains(&top), "{bands_db:?}: {tops:?}");
+                let nyquist = f64::from(rate) / 2.0;
+                let max_freq = (nyquist * 0.99).min(20_000.0);
+                let mut top = 0.0f64;
+                for step in 0..80 {
+                    let freq = 20.0 * (max_freq / 20.0).powf(f64::from(step) / 79.0);
+                    top = top.max(gain(freq));
+                }
+                for &centre in &EQ_BANDS_HZ {
+                    if centre * 2.0 < f64::from(rate) {
+                        top = top.max(gain(centre));
+                    }
+                }
+                let has_active_boost = EQ_BANDS_HZ
+                    .iter()
+                    .zip(bands_db)
+                    .any(|(&centre, g)| centre * 2.0 < f64::from(rate) && g > 0.0);
+                assert!(
+                    top <= 1.0035,
+                    "{bands_db:?} @ {rate} Hz exceeded unity: {top}"
+                );
+                if has_active_boost {
+                    assert!(
+                        top >= 0.97,
+                        "{bands_db:?} @ {rate} Hz over-attenuated: {top}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_preamp_bypasses_when_only_above_nyquist_bands_are_boosted() {
+        let mut eq = Equalizer {
+            auto_preamp: true,
+            ..Equalizer::default()
+        };
+        eq.bands_db[9] = 12.0; // 16 kHz is at Nyquist for 32 kHz and above for 8 kHz
+        for rate in [8_000, 16_000, 32_000] {
+            let filter = EqFilter::with_settings(rate, Some(&eq));
+            assert!(filter.is_bypassed(), "{rate} Hz should bypass");
         }
     }
 
@@ -634,6 +680,7 @@ mod tests {
         let rate = 44_100;
         let all = Equalizer {
             preamp_db: 0.0,
+            auto_preamp: false,
             bands_db: [
                 12.0, -12.0, 12.0, -12.0, 12.0, -12.0, 12.0, -12.0, 12.0, -12.0,
             ],

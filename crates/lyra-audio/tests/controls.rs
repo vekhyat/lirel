@@ -102,6 +102,7 @@ fn boost_leaves_distant_frequencies_alone() {
 fn preamp_scales_and_stays_within_full_scale() {
     let eq = Equalizer {
         preamp_db: -6.020_6,
+        auto_preamp: false,
         bands_db: [0.0; 10],
     };
     let mut filter = EqFilter::with_settings(44100, Some(&eq));
@@ -111,6 +112,7 @@ fn preamp_scales_and_stays_within_full_scale() {
 
     let boost = Equalizer {
         preamp_db: 12.0,
+        auto_preamp: false,
         bands_db: [0.0; 10],
     };
     filter.set(Some(&boost));
@@ -225,6 +227,7 @@ fn every_preset_is_clean(rate: u32) {
             scope.spawn(move || {
                 let eq = Equalizer {
                     preamp_db: 0.0,
+                    auto_preamp: false,
                     bands_db: preset.bands(),
                 };
                 let play = |samples: &[i32]| {
@@ -261,6 +264,7 @@ fn audio_with_headroom_gets_the_exact_curve() {
             let mut filter = EqFilter::new(48_000);
             filter.set(Some(&Equalizer {
                 preamp_db,
+                auto_preamp: false,
                 bands_db: preset.bands(),
             }));
             let tones = [(60.0, 0.5), (1000.0, 0.3), (8000.0, 0.2)];
@@ -299,6 +303,7 @@ fn live_changes_keep_the_filter_stable() {
     for (i, chunk) in samples.chunks_mut(2048).enumerate() {
         let eq = Equalizer {
             preamp_db: 0.0,
+            auto_preamp: false,
             bands_db: [(i % 25) as f32 - 12.0; 10],
         };
         filter.set(Some(&eq));

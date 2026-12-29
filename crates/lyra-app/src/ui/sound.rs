@@ -1217,7 +1217,7 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
             "eq-preamp",
             tr!("sound.preamp_short"),
             EqTarget::Preamp,
-            eq.preamp_db(),
+            s.equalizer_preamp_db(),
             eq.enabled,
             track_h,
             fader_w,
@@ -1427,7 +1427,7 @@ impl EqTarget {
 
     fn get(self, s: &Lyra) -> f32 {
         match self {
-            Self::Preamp => s.equalizer.preamp_db(),
+            Self::Preamp => s.equalizer_preamp_db(),
             Self::Band(i) => s.equalizer.bands[i],
         }
     }
@@ -1722,6 +1722,26 @@ mod tests {
         rt.frame(0.1);
         assert!(!rt.state.equalizer.auto_preamp);
         assert_eq!(rt.state.equalizer.preamp_db(), automatic);
+
+        // Active stream sample rate governs automatic display and manual takeover.
+        rt.update(|s, _| {
+            s.equalizer.bands = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, -12.0];
+            s.quality = Some(lyra_core::StreamQuality {
+                codec: "alac".into(),
+                sample_rate: Some(32_000),
+                bit_depth: Some(16),
+                bitrate_kbps: None,
+                channels: Some(2),
+                spatial: false,
+            });
+            s.set_equalizer_auto_preamp(true);
+        });
+        rt.frame(0.1);
+        assert_eq!(rt.state.equalizer_preamp_db(), -12.0);
+        rt.click("eq-auto-preamp");
+        rt.frame(0.1);
+        assert!(!rt.state.equalizer.auto_preamp);
+        assert_eq!(rt.state.equalizer.preamp, -12.0);
 
         // Both ranges share a zero line and round-trip their endpoints and midpoint.
         for target in [EqTarget::Preamp, EqTarget::Band(0)] {

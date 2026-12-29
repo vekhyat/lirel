@@ -471,8 +471,16 @@ impl Lyra {
         self.commit_equalizer();
     }
 
+    pub fn equalizer_preamp_db(&self) -> f32 {
+        match self.quality.as_ref().and_then(|q| q.sample_rate) {
+            Some(rate) => self.equalizer.preamp_db_for_rate(rate),
+            None => self.equalizer.preamp_db(),
+        }
+    }
+
     pub fn set_equalizer_auto_preamp(&mut self, auto: bool) {
-        self.equalizer.set_auto_preamp(auto);
+        let rate = self.quality.as_ref().and_then(|q| q.sample_rate);
+        self.equalizer.set_auto_preamp_for_rate(auto, rate);
         self.commit_equalizer();
     }
 
