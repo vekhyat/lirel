@@ -490,6 +490,8 @@ impl Lyra {
             return false;
         }
         self.opening = None;
+        // Polls already on their way may have found nothing open yet.
+        self.transport_seq += 1;
         // A poll that only says Paused can be older than the last press.
         let paused = self.wants_pause || self.status.disconnected_output.is_some();
         match result {
@@ -3655,6 +3657,19 @@ mod tests {
         app.on_status(app.play_seq, Ok(lost));
         app.finish_play(app.play_seq, 0, Ok(StreamQuality::default()));
         assert_eq!(app.status.state, PlayerState::Paused);
+    }
+
+    #[test]
+    fn a_poll_from_before_the_song_opened_does_not_end_it() {
+        let (mut app, spy) = ending_song(true);
+        app.defer_spawns = true;
+        app.open_current_at(0);
+        *spy.status.lock().unwrap() = Some(PlayerStatus::default());
+        app.poll_status(app.clock);
+        let answer = app.deferred_spawns.pop().unwrap();
+        app.finish_play(app.play_seq, 0, Ok(StreamQuality::default()));
+        answer(&mut app);
+        assert!(app.is_playing());
     }
 
     #[test]
