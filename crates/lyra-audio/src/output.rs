@@ -1464,7 +1464,7 @@ fn render_stream(
     let _wake_guard = ResetOnDrop(&controls.wake_tx);
     let strict_rate = output.strict_rate || output.exclusive;
     // Otherwise an app that already plays keeps the device at its rate, and the song is resampled.
-    let native = rates::allowed(&mainloop, &ctrl_core, rate)?;
+    let native = !output.keeps_rate && rates::allowed(&mainloop, &ctrl_core, rate)?;
     let mut props = properties! {
         "application.name" => "Lirel",
         "node.name" => NODE_NAME,

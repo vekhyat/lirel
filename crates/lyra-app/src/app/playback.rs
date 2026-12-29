@@ -86,6 +86,8 @@ impl Lyra {
     }
 
     pub(crate) fn close_history(&mut self) {
+        #[cfg(feature = "real")]
+        lyra_player::sound::stop();
         self.flush_prefs();
         self.flush_recommender();
         self.flush_play_stats();

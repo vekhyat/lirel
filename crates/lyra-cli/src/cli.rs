@@ -181,7 +181,8 @@ MODE & OUTPUT OPTIONS:
     -h, --help            Print this help message
     -V, --version         Print version information
 
-PLAYBACK COMMANDS (remote when Lirel GUI is running; standalone `play <id>` is Beta):
+PLAYBACK COMMANDS (remote when Lirel GUI is running; standalone `play <id>` is Beta,
+and the only one of these on Windows):
     play [id]             Resume playback (remote) or play track/album/playlist ID
     pause                 Pause playback
     toggle                Toggle play/pause

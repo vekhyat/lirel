@@ -3,9 +3,11 @@
 use std::{
     path::Path,
     sync::{
-        Arc, LazyLock, Mutex,
+        Arc, LazyLock, Mutex, TryLockError,
         atomic::{AtomicU64, Ordering},
     },
+    thread,
+    time::{Duration, Instant},
 };
 
 use lyra_audio::{Output, Player, Request};
@@ -47,10 +49,16 @@ pub fn stop() {
     ENDED.fetch_add(1, Ordering::AcqRel);
 }
 
-/// Ends the sound, and returns once it has let go of the device.
+/// Ends the sound, and returns once it has let go of the device, or after half a second with a
+/// device that does not answer.
 pub(crate) fn stop_and_wait() {
     stop();
-    drop(super::lock(&PLAYING));
+    let begun = Instant::now();
+    while matches!(PLAYING.try_lock(), Err(TryLockError::WouldBlock))
+        && begun.elapsed() < Duration::from_millis(500)
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[cfg(test)]

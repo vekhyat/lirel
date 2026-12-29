@@ -2833,6 +2833,7 @@ impl Playback for NativePlayback {
     }
 
     fn seek(&self, position_ms: u64) -> Result<()> {
+        sound::stop_and_wait();
         let at = Duration::from_millis(position_ms);
         let mut state = lock(&self.state);
         if self.play_is_due() {
