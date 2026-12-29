@@ -597,13 +597,8 @@ fn feed(
     let mut mix = decoder.format().mix();
     let meter_publish_step = (u64::from(rate) * 4 / 10).max(1);
     let mut next_meter_publish = meter.measured_frames() + meter_publish_step;
-    let eq_lookahead = match controls.equalizer() {
-        Some(eq) if !eq.is_flat() => EqFilter::lookahead_frames(rate),
-        _ => 0,
-    };
     let mut prefill = Prefill {
         left: prefill_frames(rate)
-            + eq_lookahead
             + VocalReducer::lookahead_frames(rate, ch, controls.sing_along()),
         sent_any: !carry.is_empty(),
         sync,
@@ -1667,7 +1662,7 @@ fn render_stream(
             let reader = rt.reader.as_mut().expect("reader lives until disconnect");
             let available = reader.slots() / rt.channels;
             let finished = s.sync.done.load(Ordering::Acquire);
-            if available < vocal.frames_needed(eq.frames_needed(n), rt.channels) && !finished {
+            if available < vocal.frames_needed(n, rt.channels) && !finished {
                 // Transient decoder/network stall: output silence without consuming
                 // a partial quantum so we do not glitch mid-buffer or abort the track.
                 dst[..n * stride].fill(0);
@@ -1702,7 +1697,6 @@ fn render_stream(
             if s.sync.done.load(Ordering::Acquire)
                 && reader.slots() < rt.channels
                 && vocal.held_frames() == 0
-                && eq.held_frames() == 0
             {
                 s.ended.store(true, Ordering::Release);
             }
@@ -1904,9 +1898,9 @@ fn render_stream(
     }
 }
 
-/// Renders up to `dst.len() / (channels * 4)` frames through the equalizer, or straight into
-/// `dst` while it is bypassed. `output_frame` is the source position of the first frame of `dst`;
-/// Sing-Along and the equalizer read ahead of it. `finished` means that the reader gets no more frames.
+/// Renders up to `dst.len() / (channels * 4)` frames through Sing-Along and the equalizer.
+/// `output_frame` is the source position of the first frame of `dst`; Sing-Along may read ahead
+/// of it. `finished` means that the reader gets no more frames.
 #[allow(clippy::too_many_arguments)]
 fn render_frames(
     reader: &mut Consumer<i32>,
@@ -1919,52 +1913,19 @@ fn render_frames(
     eq: &mut EqFilter,
     dst: &mut [u8],
 ) -> usize {
+    let source_frame = output_frame + vocal_reducer.held_frames() as u64;
+    let rendered = render_vocals(
+        reader,
+        channels,
+        source_frame,
+        finished,
+        pending_gains,
+        normalizer,
+        vocal_reducer,
+        dst,
+    );
     let stride = channels * size_of::<i32>();
-    let total_frames = dst.len() / stride;
-    let mut block = [0u8; EqFilter::BLOCK * MAX_CHANNELS * size_of::<i32>()];
-    let mut rendered = 0usize;
-    while rendered < total_frames {
-        let source_frame =
-            output_frame + (rendered + eq.held_frames() + vocal_reducer.held_frames()) as u64;
-        let remaining = total_frames - rendered;
-        let bypassed = eq.is_bypassed();
-        let out = if bypassed {
-            &mut dst[rendered * stride..total_frames * stride]
-        } else {
-            &mut block[..eq.frames_wanted(remaining) * stride]
-        };
-        let read = render_vocals(
-            reader,
-            channels,
-            source_frame,
-            finished,
-            pending_gains,
-            normalizer,
-            vocal_reducer,
-            out,
-        );
-        if bypassed {
-            return rendered + read;
-        }
-        let samples = block[..read * stride].as_chunks::<4>().0;
-        eq.push(samples.iter().map(|&s| i32::from_le_bytes(s)), channels);
-        let ended = finished && reader.slots() < channels && vocal_reducer.held_frames() == 0;
-        let slots = dst[rendered * stride..].chunks_exact_mut(stride);
-        let mut popped = 0;
-        for slot in slots {
-            let Some(frame) = eq.pop(ended, channels) else {
-                break;
-            };
-            for (bytes, sample) in slot.as_chunks_mut::<4>().0.iter_mut().zip(frame) {
-                *bytes = sample.to_le_bytes();
-            }
-            popped += 1;
-        }
-        rendered += popped;
-        if read == 0 && popped == 0 {
-            break;
-        }
-    }
+    eq.process_le_bytes(&mut dst[..rendered * stride], channels);
     rendered
 }
 
@@ -1980,12 +1941,13 @@ fn render_vocals(
     vocal: &mut VocalReducer,
     dst: &mut [u8],
 ) -> usize {
+    const BLOCK: usize = 64;
     let mut written = 0;
     if channels == 2 {
-        let mut input = [0u8; EqFilter::BLOCK * 8];
+        let mut input = [0u8; BLOCK * 8];
         let slots = dst.as_chunks_mut::<8>().0;
         while written < slots.len() && vocal.buffering() {
-            let wanted = vocal.frames_wanted().min(EqFilter::BLOCK);
+            let wanted = vocal.frames_wanted().min(BLOCK);
             let read = render_pcm_scheduled(
                 reader,
                 channels,
@@ -2330,6 +2292,7 @@ mod tests {
         let input = [[i32::MIN, 11], [27, i32::MAX], [0, -57], [-81, 1]];
         let settings = Equalizer {
             preamp_db: -3.0,
+            auto_preamp: false,
             bands_db: [6.0; 10],
         };
         for active in [false, true] {
@@ -2382,6 +2345,7 @@ mod tests {
         ];
         let settings = Equalizer {
             preamp_db: -2.0,
+            auto_preamp: false,
             bands_db: [4.0; 10],
         };
         for active in [false, true] {
@@ -2438,6 +2402,7 @@ mod tests {
         for active in [false, true] {
             let settings = Equalizer {
                 preamp_db: -6.0,
+                auto_preamp: false,
                 bands_db: [3.0; 10],
             };
             let mut eq = EqFilter::with_settings(192_000, active.then_some(&settings));
@@ -2469,7 +2434,7 @@ mod tests {
                         &mut eq,
                         &mut dst,
                     );
-                    assert!(n + EqFilter::lookahead_frames(192_000) >= FRAMES);
+                    assert_eq!(n, FRAMES);
                     std::hint::black_box(&dst);
                 }
                 *elapsed = (cpu_ns() - start) as f64 / (1000 * ITERATIONS) as f64;
@@ -3530,8 +3495,7 @@ mod tests {
         let mut frames = 0;
         for callback in 0.. {
             before(callback, eq, vocal);
-            let finished = reader.slots() / channels
-                < vocal.frames_needed(eq.frames_needed(QUANTUM), channels);
+            let finished = reader.slots() / channels < vocal.frames_needed(QUANTUM, channels);
             let mut dst = vec![0; QUANTUM * stride];
             let n = render_frames(
                 &mut reader,
@@ -3551,7 +3515,7 @@ mod tests {
             frames += n as u64;
             let samples = dst[..n * stride].as_chunks::<4>().0;
             played.extend(samples.iter().map(|&b| i32::from_le_bytes(b)));
-            if reader.is_empty() && vocal.held_frames() == 0 && eq.held_frames() == 0 {
+            if reader.is_empty() && vocal.held_frames() == 0 {
                 break;
             }
         }
@@ -3595,6 +3559,7 @@ mod tests {
     fn switching_the_equalizer_live_neither_skips_nor_repeats_frames() {
         let loud = Equalizer {
             preamp_db: 0.0,
+            auto_preamp: false,
             bands_db: [7.0; 10],
         };
         for channels in [2usize, 6, 8] {
@@ -3629,7 +3594,7 @@ mod tests {
     }
 
     #[test]
-    fn scheduled_gain_lands_on_its_frame_while_the_equalizer_reads_ahead() {
+    fn scheduled_gain_lands_on_its_frame_while_the_equalizer_is_active() {
         let source = [100_000i32; 4096 * 2];
         let mut pending = PendingGains::default();
         pending.push(ScheduledGain {
@@ -3664,16 +3629,21 @@ mod tests {
     fn sound_check_and_sing_along_feed_the_equalizer_without_clipping() {
         let dance = Equalizer {
             preamp_db: 0.0,
+            auto_preamp: true,
             bands_db: lyra_core::EqualizerPreset::Dance.bands(),
         };
-        // A hot 60 Hz tone, wider than mono so Sing-Along stays on.
-        let source: Vec<i32> = (0..48_000)
-            .flat_map(|i| {
-                let phase = 2.0 * std::f64::consts::PI * 60.0 * f64::from(i) / 48_000.0;
-                [phase.sin(), phase.cos()].map(|x| (x * f64::from(i32::MAX)) as i32)
-            })
-            .collect();
-        for gain_db in [-9.0, 0.0, 12.0] {
+        // A 60 Hz stereo tone wider than mono so Sing-Along stays on.
+        // At +12 dB Sound Check boost, a track has headroom (compute_gain_db caps boost to
+        // keep peaks under -1 dBFS); driving a 0 dBFS sine +12 dB turns it into a square wave.
+        for (gain_db, amplitude, min_peak) in
+            [(-9.0, 0.999, 0.3), (0.0, 0.999, 0.7), (12.0, 0.22, 0.7)]
+        {
+            let source: Vec<i32> = (0..48_000)
+                .flat_map(|i| {
+                    let phase = 2.0 * std::f64::consts::PI * 60.0 * f64::from(i) / 48_000.0;
+                    [phase.sin(), phase.cos()].map(|x| (x * amplitude * f64::from(i32::MAX)) as i32)
+                })
+                .collect();
             let sing_along = SingAlongSettings {
                 enabled: true,
                 vocal_level: 0.2,
@@ -3688,10 +3658,15 @@ mod tests {
                 |_, _, _| {},
             );
             assert_eq!(played.len(), source.len());
+            let clipped = played[played.len() / 2..]
+                .iter()
+                .filter(|&&s| s == i32::MAX || s == i32::MIN)
+                .count();
+            assert_eq!(clipped, 0, "{gain_db} dB clipped {clipped} samples");
             let peak = played.iter().map(|s| s.unsigned_abs()).max().unwrap();
             let peak = f64::from(peak) / 2_147_483_648.0;
-            assert!(peak <= crate::loudness::CEILING_LINEAR + 1e-8, "{peak}");
-            assert!(peak > 0.7, "{gain_db} dB: only {peak}");
+            assert!(peak <= 1.0, "{peak}");
+            assert!(peak > min_peak, "{gain_db} dB: only {peak}");
         }
     }
     #[test]

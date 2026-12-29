@@ -1,9 +1,9 @@
 //! Drives the player controls for tests/monitor.py, against an isolated PipeWire.
 //!
 //! controls --list
-//! controls [--target NODE] [--volume V] [--eq PREAMP,B1..B10] [--at SECS ACTION]... FILE
+//! controls [--target NODE] [--volume V] [--eq PREAMP|auto,B1..B10] [--at SECS ACTION]... FILE
 //!
-//! ACTION: volume=V | eq=PREAMP,B1..B10 | eq=off | pause | resume | stop
+//! ACTION: volume=V | eq=PREAMP|auto,B1..B10 | eq=off | pause | resume | stop
 use lyra_audio::{Equalizer, Output, Player, PlayerState, output_devices};
 use std::time::{Duration, Instant};
 
@@ -11,15 +11,22 @@ fn equalizer(spec: &str) -> Result<Option<Equalizer>, String> {
     if spec == "off" {
         return Ok(None);
     }
-    let values: Vec<f32> = spec
-        .split(',')
+    let mut parts = spec.split(',');
+    let first = parts.next().ok_or("empty equalizer")?;
+    let (preamp_db, auto_preamp) = if first == "auto" {
+        (0.0, true)
+    } else {
+        (
+            first.parse().map_err(|_| format!("bad gain {first}"))?,
+            false,
+        )
+    };
+    let bands: Vec<f32> = parts
         .map(|v| v.parse().map_err(|_| format!("bad gain {v}")))
         .collect::<Result<_, _>>()?;
-    let [preamp, bands @ ..] = values.as_slice() else {
-        return Err("empty equalizer".into());
-    };
     Ok(Some(Equalizer {
-        preamp_db: *preamp,
+        preamp_db,
+        auto_preamp,
         bands_db: bands.try_into().map_err(|_| "expected 11 gains")?,
     }))
 }

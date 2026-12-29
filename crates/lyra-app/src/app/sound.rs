@@ -454,6 +454,7 @@ impl Lyra {
     pub fn close_equalizer(&mut self) {
         self.eq_open = false;
         self.eq_preset_menu_open = false;
+        self.eq_drag = None;
     }
 
     pub fn set_equalizer_enabled(&mut self, enabled: bool) {
@@ -471,8 +472,33 @@ impl Lyra {
         self.commit_equalizer();
     }
 
+    /// Sample rate of the active playback stream, or `None` when no stream is active.
+    fn active_sample_rate(&self) -> Option<u32> {
+        if !matches!(
+            self.status.state,
+            lyra_core::PlayerState::Playing | lyra_core::PlayerState::Paused
+        ) {
+            return None;
+        }
+        self.quality.as_ref().and_then(|q| q.sample_rate)
+    }
+
+    pub fn equalizer_preamp_db(&self) -> f32 {
+        match self.active_sample_rate() {
+            Some(rate) => self.equalizer.preamp_db_for_rate(rate),
+            None => self.equalizer.preamp_db(),
+        }
+    }
+
+    pub fn set_equalizer_auto_preamp(&mut self, auto: bool) {
+        let rate = self.active_sample_rate();
+        self.equalizer.set_auto_preamp_for_rate(auto, rate);
+        self.commit_equalizer();
+    }
+
     pub fn set_equalizer_preamp_preview(&mut self, db: f32) {
-        self.equalizer.preamp = (db.clamp(-12.0, 12.0) * 2.0).round() / 2.0;
+        self.equalizer.auto_preamp = false;
+        self.equalizer.preamp = (db.clamp(lyra_core::EQ_PREAMP_MIN_DB, 12.0) * 2.0).round() / 2.0;
     }
 
     pub fn set_equalizer_band_preview(&mut self, band: usize, db: f32) {
@@ -483,6 +509,7 @@ impl Lyra {
     }
 
     pub fn reset_equalizer(&mut self) {
+        self.equalizer.auto_preamp = true;
         self.equalizer.preamp = 0.0;
         self.equalizer.apply_preset(EqualizerPreset::Flat);
         self.commit_equalizer();
@@ -667,7 +694,8 @@ mod tests {
         assert_eq!(s.equalizer.preset, EqualizerPreset::Custom);
         assert_eq!(s.equalizer.bands[0], 9.5);
         s.set_equalizer_preamp_preview(18.0);
-        assert_eq!(s.equalizer.preamp, 12.0);
+        assert!(!s.equalizer.auto_preamp);
+        assert_eq!(s.equalizer.preamp_db(), 12.0);
         s.commit_equalizer();
 
         // Round-trip Saved serialization.
@@ -683,7 +711,8 @@ mod tests {
 
         s.reset_equalizer();
         assert_eq!(s.equalizer.preset, EqualizerPreset::Flat);
-        assert_eq!(s.equalizer.preamp, 0.0);
+        assert!(s.equalizer.auto_preamp);
+        assert_eq!(s.equalizer.preamp_db(), 0.0);
         assert_eq!(s.equalizer.bands, [0.0; 10]);
 
         s.set_equalizer_enabled(false);

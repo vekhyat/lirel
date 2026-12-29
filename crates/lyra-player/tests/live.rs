@@ -101,7 +101,6 @@ fn live_native_playback_end_to_end() {
     playback
         .set_equalizer(&EqualizerSettings {
             enabled: true,
-            preamp: 0.0,
             bands: [0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0],
             ..EqualizerSettings::default()
         })
