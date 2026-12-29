@@ -775,9 +775,7 @@ impl Lyra {
     }
 
     fn set_transport_running(&mut self, running: bool) {
-        self.transport_seq += 1;
-        // A poll could still see the song playing before the player gets to pause it.
-        self.status_wake &= running;
+        self.repeat_poll();
         self.status.state = if running {
             PlayerState::Playing
         } else {
@@ -1641,10 +1639,14 @@ impl Lyra {
         if opening && st.state == PlayerState::Idle {
             return false;
         }
-        // The last Play has yet to reach the player. Shown as paused, the next press would be
-        // another Play rather than the Pause it is meant to be.
-        let resuming = self.resuming.is_some_and(|(play, _)| play == self.play_seq);
-        if resuming && st.state == PlayerState::Paused {
+        // The last press has yet to reach the player. If the screen went back to what was before,
+        // the next press would do the opposite of what it is meant to.
+        let late = match st.state {
+            PlayerState::Paused => self.resuming.is_some_and(|(play, _)| play == self.play_seq),
+            PlayerState::Playing | PlayerState::Loading => self.wants_pause,
+            _ => false,
+        };
+        if late {
             return false;
         }
         let pos = st.position.as_millis() as f64;
@@ -3730,28 +3732,38 @@ mod tests {
 
     #[test]
     fn a_lost_output_shows_although_play_and_pause_came_before_it() {
-        let (mut app, spy) = ending_song(true);
-        app.toggle_play();
-        app.defer_spawns = true;
-        app.toggle_play();
-        let lost = PlayerStatus {
-            disconnected_output: Some("DAC".into()),
-            ..polled(PlayerState::Paused, 179_000)
-        };
-        *spy.status.lock().unwrap() = Some(lost.clone());
-        app.on_status(app.play_seq, Ok(lost));
-        app.toggle_play();
-        assert!(app.toast.is_none());
-        app.sync = false;
-        let resumed = app.deferred_spawns.remove(0);
-        resumed(&mut app);
-        let poll = app.deferred_spawns.pop().unwrap();
-        poll(&mut app);
-        assert_eq!(
-            app.toast.take().unwrap().text,
-            "Paused because DAC disconnected"
-        );
-        assert!(!app.is_playing());
+        // Pause comes before the player has answered Play, or after that.
+        for pause_first in [true, false] {
+            let (mut app, spy) = ending_song(true);
+            app.toggle_play();
+            app.defer_spawns = true;
+            app.toggle_play();
+            let lost = PlayerStatus {
+                disconnected_output: Some("DAC".into()),
+                ..polled(PlayerState::Paused, 179_000)
+            };
+            *spy.status.lock().unwrap() = Some(lost.clone());
+            app.on_status(app.play_seq, Ok(lost));
+            if pause_first {
+                app.toggle_play();
+            }
+            app.sync = false;
+            let resumed = app.deferred_spawns.remove(0);
+            resumed(&mut app);
+            let mut poll = app.deferred_spawns.pop().unwrap();
+            if !pause_first {
+                app.toggle_play();
+                poll(&mut app);
+                poll = app.deferred_spawns.pop().unwrap();
+            }
+            assert!(app.toast.is_none());
+            poll(&mut app);
+            assert_eq!(
+                app.toast.take().unwrap().text,
+                "Paused because DAC disconnected"
+            );
+            assert!(!app.is_playing());
+        }
     }
 
     #[test]
