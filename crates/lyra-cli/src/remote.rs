@@ -111,8 +111,8 @@ mod platform {
                 .map_err(|e| format!("cannot connect to session D-Bus: {e}"))?;
             if !name_has_owner(&conn, BUS_NAME)? {
                 return Err(format!(
-                    "Lyra is not running on the session D-Bus ({BUS_NAME}). \
-                     Start Lyra or use `--standalone` / `--mock`."
+                    "Lirel is not running on the session D-Bus ({BUS_NAME}). \
+                     Start Lirel or use `--standalone` / `--mock`."
                 ));
             }
             Self::build_from_conn(&conn)
@@ -160,8 +160,8 @@ mod platform {
                     self.play_track(&track_ids[0])
                 }
                 Err(err) if is_unknown_method(&err) => Err(format!(
-                    "running Lyra GUI does not support {CONTROL_INTERFACE}.PlayTracks \
-                     (update/restart Lyra to play multi-track queues remotely)"
+                    "running Lirel GUI does not support {CONTROL_INTERFACE}.PlayTracks \
+                     (update/restart Lirel to play multi-track queues remotely)"
                 )),
                 Err(err) => Err(format!("{CONTROL_INTERFACE}.PlayTracks failed: {err}")),
             }

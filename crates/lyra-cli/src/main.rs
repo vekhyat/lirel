@@ -201,7 +201,7 @@ fn run_play_command(opts: GlobalOptions, target: Option<&str>) -> (i32, bool) {
     let Some(id) = target else {
         eprintln!(
             "lyra-cli: `play` requires a track, album, or playlist ID in standalone mode \
-             (or start the Lyra GUI to resume over D-Bus)"
+             (or start the Lirel GUI to resume over D-Bus)"
         );
         return (1, false);
     };
@@ -222,8 +222,8 @@ fn run_play_command(opts: GlobalOptions, target: Option<&str>) -> (i32, bool) {
 fn run_transport_command(opts: GlobalOptions, command: &Command) -> (i32, bool) {
     if opts.mode == ModeOverride::Standalone || opts.mock {
         eprintln!(
-            "lyra-cli: transport commands (`status`, `queue`, `pause`, `seek`, `vol`, …) control a running Lyra GUI over D-Bus. \
-             Start Lyra, or use `lyra-cli play <id>` / `lyra-cli tui` for standalone playback."
+            "lyra-cli: transport commands (`status`, `queue`, `pause`, `seek`, `vol`, …) control a running Lirel GUI over D-Bus. \
+             Start Lirel, or use `lyra-cli play <id>` / `lyra-cli tui` for standalone playback."
         );
         return (1, false);
     }

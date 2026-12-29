@@ -162,26 +162,26 @@ impl std::error::Error for CliError {}
 pub const DEFAULT_SEARCH_LIMIT: usize = 10;
 
 pub fn version_string() -> String {
-    format!("lyra-cli {}", env!("CARGO_PKG_VERSION"))
+    format!("lirel {}", env!("CARGO_PKG_VERSION"))
 }
 
 pub fn help_text() -> &'static str {
     "\
-lyra-cli — Command-line controller, headless player, and terminal UI for Lyra
+lirel — Command-line controller, headless player, and terminal UI for Lirel
 
 USAGE:
-    lyra [OPTIONS] [COMMAND]        (`lyra-cli` is the same command)
-    lyra-desktop                    Open the Lyra window
+    lirel [OPTIONS] [COMMAND]       (`lyra` and `lyra-cli` are the same command)
+    lirel-desktop                   Open the Lirel window
 
 MODE & OUTPUT OPTIONS:
-    --remote              Control a running Lyra GUI over session D-Bus
-    --standalone          Run headlessly without connecting to the Lyra GUI (Beta)
+    --remote              Control a running Lirel GUI over session D-Bus
+    --standalone          Run headlessly without connecting to the Lirel GUI (Beta)
     --mock                Use offline mock catalog and playback (implies standalone)
     --json                Output structured JSON where supported
     -h, --help            Print this help message
     -V, --version         Print version information
 
-PLAYBACK COMMANDS (remote when Lyra GUI is running; standalone `play <id>` is Beta):
+PLAYBACK COMMANDS (remote when Lirel GUI is running; standalone `play <id>` is Beta):
     play [id]             Resume playback (remote) or play track/album/playlist ID
     pause                 Pause playback
     toggle                Toggle play/pause

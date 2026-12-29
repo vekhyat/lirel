@@ -15,7 +15,7 @@ lyra-audio [--crossfade SECS | --automix] [--target NODE] [--start SECS] --apple
 --crossfade    join the files with a crossfade instead of playing each on its own
 --automix      join the files with AutoMix
 --strict-rate  disable PipeWire resampling and fail if the graph clock differs
---apple        stream an Apple Music song (needs Lyra's saved sign-in; quit Lyra first)
+--apple        stream an Apple Music song (needs Lirel's saved sign-in; quit Lirel first)
 --standard     cap Apple Music at 48 kHz instead of 192 kHz
 --aac          stream Apple Music's 256 kbps AAC instead of ALAC
 --atmos        stream Apple Music's Dolby Atmos (E-AC-3 JOC) rendition

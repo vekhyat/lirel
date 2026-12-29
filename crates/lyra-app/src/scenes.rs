@@ -142,7 +142,7 @@ pub static SCENES: &[Scene] = &[
     }),
     ("settings-update", |s| {
         s.boot();
-        s.update.install = crate::update::Install::AppImage("/tmp/Lyra.AppImage".into());
+        s.update.install = crate::update::Install::AppImage("/tmp/Lirel.AppImage".into());
         s.update.ui = crate::app::UpdateUi::Available(crate::update::Release::preview("0.3.0"));
         s.go(Page::Settings);
     }),
@@ -200,7 +200,7 @@ pub static SCENES: &[Scene] = &[
         if let Some(Load::Ready(p)) = s.playlists.get_mut("pl-1") {
             p.title = "Late Night Ambient & Analog Synthesisers — Extended Studio Sessions Vol. IV"
                 .into();
-            p.curator = "Lyra Curated Editorial & Spatial Audio Mixes".into();
+            p.curator = "Lirel Curated Editorial & Spatial Audio Mixes".into();
             if let Some(tr) = p.tracks.first_mut() {
                 tr.title =
                     "Midnight Broadcast Across the Harbour (Extended Analog Tape Dub Version)"
