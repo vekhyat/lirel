@@ -7,6 +7,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Album cards show the explicit mark, also in Other Versions, Latest Release and search results. The clean and explicit versions of an album used to look the same there. (#125)
+
 ## [0.7.6] - 2026-12-28
 
 ### Added

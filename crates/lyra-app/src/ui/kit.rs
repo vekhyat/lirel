@@ -1,6 +1,7 @@
 //! Shared UI primitives: flat macOS controls, monochrome audio badges, artwork tiles,
 //! record-sleeve cards, equaliser bars, glass popovers/modals, search inputs, and empty states.
 
+use std::borrow::Cow;
 use std::f32::consts::PI;
 use std::fmt::Write as _;
 use std::rc::Rc;
@@ -1175,12 +1176,16 @@ impl<'a> ItemRef<'a> {
         matches!(self, Self::Track(track) if !track.playable())
     }
 
+    /// The title as assistive technology hears it, with an album's explicit rating.
+    pub fn accessible_label(self) -> Cow<'a, str> {
+        match self {
+            Self::Album(album) => Cow::Owned(album_card_label(album)),
+            _ => Cow::Borrowed(self.title()),
+        }
+    }
+
     pub fn action(self, element: El, on_press: impl Fn(&mut Lyra) + 'static) -> El {
-        let element = element.role("button");
-        let element = match self {
-            Self::Album(album) => element.label(album_card_label(album)),
-            _ => element.label(self.title()),
-        };
+        let element = element.role("button").label(self.accessible_label());
         if self.disabled() {
             element.disabled(true).opacity(0.5)
         } else {
@@ -1299,6 +1304,7 @@ pub fn card_meta_with_explicit(
 ) -> El {
     let subtitle = label(subtitle, theme::CARD_SUB, sub_color).truncate();
     col()
+        .key("card-meta")
         .w(w)
         .gap(2.0)
         .items_start()
@@ -1339,7 +1345,7 @@ pub fn item_card_ref(
         let play_action = Rc::clone(&action);
         card_hover_play(!t.glass.solid)
             .role("button")
-            .label(tr!("action.play_item", title = item.title()))
+            .label(tr!("action.play_item", title = item.accessible_label()))
             .on_press(move |s: &mut Lyra| play_action.play(s))
     });
     let key = key_override
@@ -1352,7 +1358,7 @@ pub fn item_card_ref(
         let anchor = format!("more-{key}");
         look.key(anchor.clone())
             .role("button")
-            .label(tr!("action.options_for", title = item.title()))
+            .label(tr!("action.options_for", title = item.accessible_label()))
             .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| {
                 menu::open(s, tx, (*target).clone(), anchor.clone());
             })
@@ -1734,6 +1740,34 @@ mod tests {
         assert_eq!(
             accessible_name("card-other-versions-explicit"),
             Some(rated_title.as_str())
+        );
+        let names = |keys: &[&str]| -> Vec<_> {
+            elements
+                .iter()
+                .filter(|e| e.key.as_deref().is_some_and(|key| keys.contains(&key)))
+                .map(|e| e.accessible_name.as_deref().unwrap_or_default())
+                .collect()
+        };
+        assert_eq!(
+            names(&["play"]),
+            [title, &rated_title].map(|title| tr!("action.play_item", title = title))
+        );
+        assert_eq!(
+            names(&[
+                "more-card-other-versions-clean",
+                "more-card-other-versions-explicit"
+            ]),
+            [title, &rated_title].map(|title| tr!("action.options_for", title = title))
+        );
+        let meta: Vec<_> = elements
+            .iter()
+            .filter(|e| e.key.as_deref() == Some("card-meta"))
+            .map(|e| e.rect)
+            .collect();
+        assert_eq!(meta.len(), 2);
+        assert!(
+            (meta[0][3] - meta[1][3]).abs() < 0.1,
+            "the badge must not make a card taller: {meta:?}"
         );
         let clean = card("card-other-versions-clean");
         let explicit = card("card-other-versions-explicit");

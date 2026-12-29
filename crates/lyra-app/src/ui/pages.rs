@@ -971,6 +971,11 @@ fn top_companions_row(s: &Lyra, items: &[&Item], w: f32, t: Theme) -> El {
             Item::Station(_) => tr!("label.station"),
             Item::Track(_) => tr!("label.song"),
         };
+        let explicit = match item {
+            Item::Track(tr) => tr.explicit,
+            Item::Album(al) => al.explicit,
+            _ => false,
+        };
         let sub = ItemRef::from(*item).subtitle();
         let meta = if sub.is_empty() || sub.eq_ignore_ascii_case(kind) {
             kind.to_string()
@@ -1011,7 +1016,15 @@ fn top_companions_row(s: &Lyra, items: &[&Item], w: f32, t: Theme) -> El {
                     .shrink()
                     .min_w(0.0)
                     .gap(2.0)
-                    .child(kit::label_trunc(item.title(), theme::BODY_STRONG, t.text))
+                    .child(kit::title_with_explicit(
+                        item.title(),
+                        theme::BODY_STRONG,
+                        t.text,
+                        5.0,
+                        explicit,
+                        false,
+                        t,
+                    ))
                     .child(kit::label_trunc(meta, theme::SMALL, t.text3)),
             );
         r = r.child(card);
@@ -3522,5 +3535,68 @@ mod tests {
         let menu = rt.state.menu.as_ref().expect("an open menu");
         assert_eq!(menu.target, MenuTarget::Album("album-9".into()));
         assert!(rt.find("menu-next").is_some());
+    }
+
+    #[test]
+    fn search_companion_cards_mark_explicit_albums() {
+        use rune::{Env, Runtime, TextEdit};
+
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.boot();
+        app.page = Page::Search;
+        app.query = TextEdit::new("nights");
+        app.results_for = "nights".into();
+        let album = |id: &str, explicit| {
+            Item::Album(Album {
+                id: id.into(),
+                title: "Nights".into(),
+                artist: "The Satellites".into(),
+                explicit,
+                ..Album::default()
+            })
+        };
+        app.results = Load::Ready(lyra_core::SearchResults {
+            top: vec![
+                Item::Track(Track {
+                    id: "song".into(),
+                    title: "Nights".into(),
+                    ..Track::default()
+                }),
+                album("clean", false),
+                album("explicit", true),
+            ],
+            ..Default::default()
+        });
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let card = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+        };
+        let badges = |key: &str| {
+            let [x, y, w, h] = card(key).rect;
+            elements
+                .iter()
+                .filter(|e| e.label.as_deref() == Some(tr!("label.explicit")))
+                .filter(|e| {
+                    let [bx, by, bw, bh] = e.rect;
+                    bx >= x && by >= y && bx + bw <= x + w && by + bh <= y + h
+                })
+                .count()
+        };
+        assert_eq!(badges("top-more-0"), 0);
+        assert_eq!(badges("top-more-1"), 1);
+        assert_eq!(
+            card("top-more-0").accessible_name.as_deref(),
+            Some("Nights")
+        );
+        assert_eq!(
+            card("top-more-1").accessible_name.as_deref(),
+            Some(format!("Nights · {}", tr!("label.explicit")).as_str())
+        );
     }
 }

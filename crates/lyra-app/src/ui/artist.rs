@@ -1120,4 +1120,63 @@ mod tests {
             "artists with fewer tracks than the collapsed preview must not show See All"
         );
     }
+
+    #[test]
+    fn latest_release_marks_an_explicit_album_in_both_layouts() {
+        use rune::{Cx, Env, Runtime};
+
+        fn cards(s: &Lyra, vertical: bool) -> El {
+            let t = Theme::resolve(true, 1.0, s.accent);
+            let clean = named("Discovery");
+            let explicit = Album {
+                explicit: true,
+                ..clean.clone()
+            };
+            row()
+                .gap(20.0)
+                .items_start()
+                .child(
+                    col()
+                        .key("clean")
+                        .w(400.0)
+                        .child(latest_card(s, &clean, vertical, t)),
+                )
+                .child(
+                    col()
+                        .key("explicit")
+                        .w(400.0)
+                        .child(latest_card(s, &explicit, vertical, t)),
+                )
+        }
+        fn beside(s: &Lyra, _: &mut Cx<Lyra>) -> El {
+            cards(s, true)
+        }
+        fn stacked(s: &Lyra, _: &mut Cx<Lyra>) -> El {
+            cards(s, false)
+        }
+
+        let views: [fn(&Lyra, &mut Cx<Lyra>) -> El; 2] = [beside, stacked];
+        for view in views {
+            let app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+            let mut rt = Runtime::new(app, view, (900.0, 520.0), Env::default());
+            rt.frame(0.0);
+            let elements = rt.elements();
+            let names: Vec<_> = elements
+                .iter()
+                .filter(|e| e.role == "button")
+                .map(|e| e.accessible_name.as_deref().unwrap_or_default())
+                .collect();
+            let rated = format!("Discovery · {}", tr!("label.explicit"));
+            assert_eq!(names, ["Discovery", rated.as_str()]);
+
+            let badges: Vec<_> = elements
+                .iter()
+                .filter(|e| e.label.as_deref() == Some(tr!("label.explicit")))
+                .map(|e| e.rect)
+                .collect();
+            assert_eq!(badges.len(), 1, "only the explicit album has a badge");
+            let card = rt.presented("explicit").unwrap().0;
+            assert!(badges[0][0] >= card[0] && badges[0][0] + badges[0][2] <= card[0] + card[2]);
+        }
+    }
 }
