@@ -38,7 +38,7 @@ pub enum Stage {
 pub(super) struct Request {
     open: bool,
     seen: bool,
-    /// When the envelope came up, on the app's clock.
+    /// When the envelope was first drawn, and then when it began to fall, on the app's clock.
     shown: Option<f64>,
     stage: Stage,
     /// When one was last on screen, in Unix seconds.
@@ -98,19 +98,25 @@ impl Lyra {
             #[cfg(feature = "real")]
             self.play_letter_sound();
         }
-        let since = t - *self.support.shown.get_or_insert(t);
         // It has to be drawn above the window once before it can fall.
-        let (stage, next) = match since {
-            0.0 => (Stage::Away, 0.0),
-            ..SEALED => (Stage::Here, SEALED - since),
-            _ => (Stage::Open, 0.0),
+        let Some(shown) = self.support.shown else {
+            self.support.shown = Some(t);
+            tx.wake_after(Duration::ZERO);
+            return false;
         };
-        if stage != Stage::Open {
-            tx.wake_after(Duration::from_secs_f64(next));
+        if self.support.stage == Stage::Away {
+            self.support.stage = Stage::Here;
+            self.support.shown = Some(t);
+            tx.wake_after(Duration::from_secs_f64(SEALED));
+            return true;
         }
-        let moves = stage != self.support.stage;
-        self.support.stage = stage;
-        moves
+        let left = SEALED - (t - shown);
+        if left > 0.0 {
+            tx.wake_after(Duration::from_secs_f64(left));
+            return false;
+        }
+        self.support.stage = Stage::Open;
+        true
     }
 
     /// The sound of the envelope and its letter, from when the envelope comes up. Not over music,
@@ -221,6 +227,26 @@ mod tests {
         // Settings written before Lyra kept its version there.
         let old = saved_from_value(&serde_json::json!({ "volume": 0.5 }));
         assert!(Request::new(&old, 2 * month).open);
+    }
+
+    #[test]
+    fn the_envelope_lies_closed_for_a_moment_however_slow_the_frames_are() {
+        let updated = Saved {
+            last_version: Some("0.0.1".into()),
+            ..Saved::default()
+        };
+        let mut app = Lyra::new(Backend::mock(), updated);
+        app.sync = true;
+        app.boot();
+        let mut tx = Tx::default();
+        let mut stage = |t| {
+            app.tick_support(t, &mut tx);
+            app.support_stage()
+        };
+        assert_eq!(stage(10.0), Stage::Away);
+        assert_eq!(stage(13.0), Stage::Here);
+        assert_eq!(stage(13.5), Stage::Here);
+        assert_eq!(stage(13.9), Stage::Open);
     }
 
     #[test]
