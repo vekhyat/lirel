@@ -2108,6 +2108,7 @@ fn volume_of(volume: u8) -> f32 {
 fn equalizer_of(eq: &EqualizerSettings) -> Option<Equalizer> {
     eq.enabled.then_some(Equalizer {
         preamp_db: eq.preamp,
+        auto_preamp: eq.auto_preamp,
         bands_db: eq.bands,
     })
 }
@@ -3400,6 +3401,7 @@ mod tests {
         assert_eq!([0, 50, 100, 200].map(volume_of), [0.0, 0.5, 1.0, 1.0]);
         let mut eq = EqualizerSettings {
             enabled: false,
+            auto_preamp: false,
             preamp: 3.0,
             bands: [2.0; 10],
             ..EqualizerSettings::default()
@@ -3408,9 +3410,19 @@ mod tests {
         eq.enabled = true;
         let want_eq = Equalizer {
             preamp_db: 3.0,
+            auto_preamp: false,
             bands_db: [2.0; 10],
         };
         assert_eq!(equalizer_of(&eq), Some(want_eq));
+        eq.auto_preamp = true;
+        assert_eq!(
+            equalizer_of(&eq),
+            Some(Equalizer {
+                preamp_db: 3.0,
+                auto_preamp: true,
+                bands_db: [2.0; 10],
+            })
+        );
     }
 
     #[test]

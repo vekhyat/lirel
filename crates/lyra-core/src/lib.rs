@@ -1421,6 +1421,17 @@ pub const EQ_BAND_LABELS: [&str; 10] = [
     "32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K",
 ];
 
+/// Centre frequencies of the equalizer bands, in Hz.
+pub const EQ_BANDS_HZ: [f64; 10] = [
+    31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+];
+/// Lowest manual preamp. Each band response grows monotonically with its gain, so
+/// all ten at +12 dB bounds the automatic headroom for every valid slider setting.
+/// That curve needs less than 24 dB, leaving room for manual takeover.
+pub const EQ_PREAMP_MIN_DB: f32 = -24.0;
+/// Q of every equalizer band: one octave wide at the -3 dB points of the boost.
+pub const EQ_BAND_Q: f64 = std::f64::consts::SQRT_2;
+
 /// What an [`AudioOutputDevice`] plays through, for its icon.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum OutputKind {
@@ -1532,11 +1543,13 @@ impl EqualizerPreset {
 
 /// Persisted and live 10-band equalizer state.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
+#[serde(from = "SavedEqualizer")]
 pub struct EqualizerSettings {
     pub enabled: bool,
     pub preset: EqualizerPreset,
-    /// Preamp in dB (`[-12.0, +12.0]`).
+    /// Lower the level to make room for the boosts, in place of `preamp`.
+    pub auto_preamp: bool,
+    /// Preamp in dB (`[-24.0, +12.0]`) while `auto_preamp` is off.
     pub preamp: f32,
     /// 10 band gains in dB (`[-12.0, +12.0]`).
     pub bands: [f32; 10],
@@ -1547,18 +1560,212 @@ impl Default for EqualizerSettings {
         Self {
             enabled: false,
             preset: EqualizerPreset::Flat,
+            auto_preamp: true,
             preamp: 0.0,
             bands: [0.0; 10],
         }
     }
 }
 
+/// [`EqualizerSettings`] as saved.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SavedEqualizer {
+    enabled: bool,
+    preset: EqualizerPreset,
+    /// Missing before Lyra had an automatic preamp.
+    auto_preamp: Option<bool>,
+    preamp: f32,
+    bands: [f32; 10],
+}
+
+impl From<SavedEqualizer> for EqualizerSettings {
+    fn from(saved: SavedEqualizer) -> Self {
+        Self {
+            enabled: saved.enabled,
+            preset: saved.preset,
+            // A preamp that someone set by hand stays as it is.
+            auto_preamp: saved.auto_preamp.unwrap_or(saved.preamp == 0.0),
+            preamp: saved.preamp,
+            bands: saved.bands,
+        }
+    }
+}
+
 impl EqualizerSettings {
+    /// The preamp that applies when no stream sample rate is active, in dB.
+    pub fn preamp_db(&self) -> f32 {
+        if self.auto_preamp {
+            auto_preamp_db(&self.bands)
+        } else {
+            self.preamp
+        }
+    }
+
+    /// The preamp that applies to a stream at `rate` Hz, in dB.
+    pub fn preamp_db_for_rate(&self, rate: u32) -> f32 {
+        if self.auto_preamp {
+            auto_preamp_db_for_rate(&self.bands, rate)
+        } else {
+            self.preamp
+        }
+    }
+
+    /// Take over the automatic level unchanged when switching to manual gain.
+    pub fn set_auto_preamp(&mut self, auto: bool) {
+        self.set_auto_preamp_for_rate(auto, None);
+    }
+
+    /// Take over the automatic level active at `rate` (or the rate-independent fallback when
+    /// `None`) when switching to manual gain.
+    pub fn set_auto_preamp_for_rate(&mut self, auto: bool, rate: Option<u32>) {
+        if self.auto_preamp && !auto {
+            let current = match rate {
+                Some(rate) => self.preamp_db_for_rate(rate),
+                None => self.preamp_db(),
+            };
+            self.preamp = current.clamp(EQ_PREAMP_MIN_DB, 12.0);
+        }
+        self.auto_preamp = auto;
+    }
+
     pub fn apply_preset(&mut self, preset: EqualizerPreset) {
         self.preset = preset;
         if preset != EqualizerPreset::Custom {
             self.bands = preset.bands();
         }
+    }
+}
+
+/// Sanitizes an equalizer gain in dB the same way `lyra-audio`'s `EqFilter` does.
+fn sanitize_eq_gain(gain: f32) -> f64 {
+    if gain.is_finite() {
+        f64::from(gain.clamp(-24.0, 24.0))
+    } else {
+        0.0
+    }
+}
+
+/// Converts a positive curve peak in dB into a non-positive preamp rounded up to the 0.1 dB slider
+/// resolution so steady-state boosts stay at or below 0 dB.
+fn preamp_for_peak_db(peak: f64) -> f32 {
+    if peak <= 0.0 {
+        return 0.0;
+    }
+    let tenths = (peak * 10.0 - 1e-9).ceil().max(0.0);
+    if tenths == 0.0 {
+        0.0
+    } else {
+        -(tenths / 10.0) as f32
+    }
+}
+
+/// The preamp, in dB, that brings the highest point of the curve of `bands` at `rate` Hz down to
+/// 0 dB, so boosts stay within full scale without clipping.
+///
+/// Matches `lyra-audio`'s trapezoidal SVF peaking bands: any band at or above Nyquist
+/// (`centre * 2 >= rate`) is inactive and contributes 0 dB. Allocates no heap memory so it can be
+/// called directly on the audio thread.
+pub fn auto_preamp_db_for_rate(bands: &[f32; 10], rate: u32) -> f32 {
+    preamp_for_peak_db(eq_peak_db_for_rate(bands, rate))
+}
+
+/// Worst-case automatic preamp across the standard streaming sample rates, used when no stream
+/// rate is active yet.
+fn auto_preamp_db(bands: &[f32; 10]) -> f32 {
+    const RATES: [u32; 4] = [44_100, 48_000, 96_000, 192_000];
+    let peak = RATES
+        .into_iter()
+        .map(|rate| eq_peak_db_for_rate(bands, rate))
+        .fold(0.0, f64::max);
+    preamp_for_peak_db(peak)
+}
+
+/// Maximum steady-state gain in dB of the 10-band SVF cascade across `(0, rate / 2)`, or `0.0`
+/// when the curve never rises above unity.
+fn eq_peak_db_for_rate(bands: &[f32; 10], rate: u32) -> f64 {
+    if rate == 0 {
+        return 0.0;
+    }
+    let rate = f64::from(rate);
+    // `(g, 1/g, (amp/Q)^2, (1/(amp*Q))^2)` for each non-zero band below Nyquist.
+    let mut active = [(0.0f64, 0.0f64, 0.0f64, 0.0f64); 10];
+    let mut len = 0usize;
+    let mut any_boost = false;
+    for (&centre, &raw_gain) in EQ_BANDS_HZ.iter().zip(bands) {
+        if centre * 2.0 >= rate {
+            continue;
+        }
+        let gain = sanitize_eq_gain(raw_gain);
+        let g = (std::f64::consts::PI * centre / rate).tan();
+        if gain == 0.0 || !g.is_finite() || g <= 0.0 {
+            continue;
+        }
+        any_boost |= gain > 0.0;
+        let amp = 10f64.powf(gain / 40.0);
+        active[len] = (
+            g,
+            1.0 / g,
+            (amp / EQ_BAND_Q).powi(2),
+            (1.0 / (amp * EQ_BAND_Q)).powi(2),
+        );
+        len += 1;
+    }
+    if !any_boost || len == 0 {
+        return 0.0;
+    }
+    let active = &active[..len];
+    let power_at = |u: f64| -> f64 {
+        active.iter().fold(1.0, |power, &(_, inv_g, num_c, den_c)| {
+            let w2 = (u * inv_g).powi(2);
+            let off = (1.0 - w2).powi(2);
+            power * (off + w2 * num_c) / (off + w2 * den_c)
+        })
+    };
+
+    const INV_PHI: f64 = 0.618_033_988_749_894_9;
+    let refine = |lo: f64, hi: f64| -> f64 {
+        let (mut a, mut b) = (lo.ln(), hi.ln());
+        let (mut c, mut d) = (b - (b - a) * INV_PHI, a + (b - a) * INV_PHI);
+        let (mut fc, mut fd) = (power_at(c.exp()), power_at(d.exp()));
+        for _ in 0..12 {
+            if fc >= fd {
+                (b, d, fd) = (d, c, fc);
+                c = b - (b - a) * INV_PHI;
+                fc = power_at(c.exp());
+            } else {
+                (a, c, fc) = (c, d, fd);
+                d = a + (b - a) * INV_PHI;
+                fd = power_at(d.exp());
+            }
+        }
+        fc.max(fd)
+    };
+
+    // Sweep logarithmically in warped frequency across [g_min / 8, g_max * 8], refining every
+    // local maximum and around each active band centre (including warped near-Nyquist bands).
+    const STEPS: usize = 256;
+    let (u_lo, u_hi) = (active[0].0 / 8.0, active[len - 1].0 * 8.0);
+    let ratio = (u_hi / u_lo).powf(1.0 / STEPS as f64);
+    let (mut prev_u, mut cur_u) = (u_lo, u_lo * ratio);
+    let (mut prev_p, mut cur_p) = (power_at(prev_u), power_at(cur_u));
+    let mut max_power = 1.0f64.max(prev_p).max(cur_p);
+    for step in 2..=STEPS {
+        let next_u = if step == STEPS { u_hi } else { cur_u * ratio };
+        let next_p = power_at(next_u);
+        max_power = max_power.max(next_p);
+        if cur_p >= prev_p && cur_p >= next_p && cur_p > 1.0 {
+            max_power = max_power.max(refine(prev_u, next_u));
+        }
+        (prev_u, prev_p, cur_u, cur_p) = (cur_u, cur_p, next_u, next_p);
+    }
+    for &(g, ..) in active {
+        max_power = max_power.max(power_at(g)).max(refine(g * 0.85, g * 1.18));
+    }
+    if max_power <= 1.0 {
+        0.0
+    } else {
+        10.0 * max_power.log10()
     }
 }
 
@@ -1643,6 +1850,108 @@ pub trait Playback: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_preamp_makes_room_for_the_whole_curve() {
+        let mut eq = EqualizerSettings {
+            preamp: 3.0,
+            ..EqualizerSettings::default()
+        };
+        assert_eq!(eq.preamp_db(), 0.0);
+        // Neighbouring boosts add up to 8.7 dB with a highest slider of 7 dB.
+        eq.apply_preset(EqualizerPreset::Dance);
+        assert!(
+            (-8.9..=-8.6).contains(&eq.preamp_db()),
+            "{}",
+            eq.preamp_db()
+        );
+        // Cuts alone never raise the level.
+        eq.bands = [-12.0; 10];
+        assert_eq!(eq.preamp_db(), 0.0);
+        eq.auto_preamp = false;
+        assert_eq!(eq.preamp_db(), 3.0);
+    }
+
+    #[test]
+    fn manual_gain_preserves_the_maximum_custom_curve_preamp() {
+        let mut eq = EqualizerSettings {
+            bands: [12.0; 10],
+            ..EqualizerSettings::default()
+        };
+        let automatic = eq.preamp_db();
+        assert!((EQ_PREAMP_MIN_DB..-12.0).contains(&automatic));
+        eq.set_auto_preamp(false);
+        assert_eq!(eq.preamp_db(), automatic);
+        let restored: EqualizerSettings =
+            serde_json::from_str(&serde_json::to_string(&eq).unwrap()).unwrap();
+        assert_eq!(restored.preamp_db(), automatic);
+    }
+
+    #[test]
+    fn automatic_preamp_for_rate_respects_nyquist_cutoff_and_admitted_rates() {
+        // 8 kHz +12 dB with 16 kHz -12 dB: at 44.1 kHz the 16 kHz cut pulls down 8 kHz,
+        // while at 32 kHz the 16 kHz band is at Nyquist and inactive, so 8 kHz needs full -12 dB.
+        let mut eq = EqualizerSettings {
+            bands: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, -12.0],
+            ..EqualizerSettings::default()
+        };
+        assert_eq!(eq.preamp_db_for_rate(32_000), -12.0);
+        // At higher rates the 16 kHz cut is active and pulls down the 8 kHz boost,
+        // so 32 kHz requires strictly more attenuation than 44.1 kHz and 192 kHz.
+        assert!(eq.preamp_db_for_rate(44_100) > eq.preamp_db_for_rate(32_000));
+        assert!(eq.preamp_db_for_rate(192_000) > eq.preamp_db_for_rate(44_100));
+        assert!(eq.preamp_db() > -12.0);
+        // Switching to manual while playing a 32 kHz stream keeps the active 32 kHz gain.
+        eq.set_auto_preamp_for_rate(false, Some(32_000));
+        assert_eq!(eq.preamp_db_for_rate(32_000), -12.0);
+        assert_eq!(eq.preamp_db(), -12.0);
+
+        // Bands at or above Nyquist contribute no boost and require no attenuation.
+        let high_only = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0];
+        assert_eq!(auto_preamp_db_for_rate(&high_only, 8_000), 0.0);
+        assert_eq!(auto_preamp_db_for_rate(&high_only, 32_000), 0.0);
+        assert_eq!(auto_preamp_db_for_rate(&high_only, 32_001), -12.0);
+        assert_eq!(auto_preamp_db_for_rate(&high_only, 384_000), -12.0);
+
+        // Adjacent boosts near Nyquist with a tiny skirt overlap round up strictly so
+        // steady-state gain never exceeds 0 dB, while an isolated boost stays exact.
+        let near_nyquist_pair = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, 12.0, 0.0];
+        assert_eq!(auto_preamp_db_for_rate(&near_nyquist_pair, 16_001), -12.1);
+        let isolated_8k = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, 0.0];
+        assert_eq!(auto_preamp_db_for_rate(&isolated_8k, 16_001), -12.0);
+
+        // Non-finite gains are ignored and zero rate yields 0 dB without panicking.
+        let nan_bands = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        assert_eq!(auto_preamp_db_for_rate(&nan_bands, 48_000), 0.0);
+        assert_eq!(auto_preamp_db_for_rate(&[12.0; 10], 0), 0.0);
+    }
+
+    #[test]
+    fn saved_equalizers_without_automatic_preamp_keep_one_set_by_hand() {
+        let load = |json: &str| serde_json::from_str::<EqualizerSettings>(json).unwrap();
+        assert_eq!(load("{}"), EqualizerSettings::default());
+        assert!(load(r#"{"enabled":true,"preset":"Dance","preamp":0.0}"#).auto_preamp);
+        let by_hand = load(r#"{"enabled":true,"preamp":-4.5}"#);
+        assert!(!by_hand.auto_preamp);
+        assert_eq!(by_hand.preamp_db(), -4.5);
+        // 0 dB set by hand since then stays.
+        let zero = EqualizerSettings {
+            auto_preamp: false,
+            ..EqualizerSettings::default()
+        };
+        assert_eq!(load(&serde_json::to_string(&zero).unwrap()), zero);
+    }
 
     #[test]
     fn release_labels_follow_apple_dates() {

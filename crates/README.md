@@ -28,7 +28,7 @@ lyra-scrobble (Optional Last.fm scrobbling with offline queue)
 | `lyra-fairplay` | FairPlay device setup, Apple ID sign-in, playback leases, account tokens, key contexts, and sample decryption driving Apple's Android libraries through libhybris. |
 | `lyra-apple` | `AppleMusic: Catalog` over Apple's amp-api (Home, Radio, Search, Library, Albums, Artists, Playlists, Favorites, synchronized TTML lyrics) using blocking `ureq`. |
 | `lyra-player` | `NativePlayback: Playback` coordinating streaming, gapless prefetch, adaptive quality switching, offline downloads, output selection, and FairPlay account control. |
-| `lyra-mpris` | Linux MPRIS2 D-Bus media controls (`org.mpris.MediaPlayer2.lyra`) over blocking `zbus`. No-op stub on non-Linux targets. |
+| `lyra-mpris` | Linux MPRIS2 D-Bus media controls (`org.mpris.MediaPlayer2.lyra`) over `zbus` with a synchronous public boundary and the default runtime’s idle helper. No-op stub on non-Linux targets. |
 | `lyra-scrobble` | Optional Last.fm scrobbling over blocking `ureq` with an offline retry queue in `~/.local/state/lyra`. |
 | [`lyra-app`](lyra-app/README.md) | The `lyra` desktop binary and its Rune UI. Talks strictly to `lyra-core` traits; `--mock` runs on `lyra_core::mock`. |
 

@@ -53,7 +53,8 @@ env_logger = "0.11"
 ureq = { version = "~3.6", features = ["json", "socks-proxy"] }
 url = "2"
 dirs = "6"
-zbus = "5"
+# Pinned to 6.9: lyra-mpris calls Interface/DispatchResult, which a minor release may change.
+zbus = "~6.9"
 
 [profile.dev]
 # Keep dev build artifacts compact: line tables are enough for backtraces.

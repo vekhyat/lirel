@@ -151,16 +151,16 @@ def check_controls(controls, root):
         raise RuntimeError(f"equalizer gain {gain:.2f} dB")
     print(f"equalizer: bypass exact, live +6 dB band measured {gain:+.2f} dB")
 
-    # A preset (Dance) on a full-scale bass tone is limited to -1 dBFS instead of clipped.
+    # A preset (Dance) with automatic preamp keeps a full-scale bass tone within full scale.
     # Switched off, playback returns to the source without losing or repeating a frame.
     loud = [(round(math.sin(2 * math.pi * 64 * i / rate + 0.3) * (2**23 - 1)) << 8,) * 2
             for i in range(2 * rate)]
     write_wav(wav, rate, loud)
     out, captured = capture(root, rate, controls, "--target", "lyra.test",
-                            "--eq", "0,4,7,5,0,2,3.5,5,4.5,3.5,0", "--at", "0.75", "eq=off", wav)
+                            "--eq", "auto,4,7,5,0,2,3.5,5,4.5,3.5,0", "--at", "0.75", "eq=off", wav)
     played = audible(captured)[:len(loud)]
     peak = 20 * math.log10(max(abs(l) for l, _ in played[:rate // 2]) / 2**31)
-    if not -1.1 < peak < -0.999:
+    if not -0.3 < peak <= 0:
         raise RuntimeError(f"preset peak {peak:.2f} dBFS")
     if played[-rate // 4:] != loud[-rate // 4:] or f"frames {len(loud)}" not in out:
         raise RuntimeError(f"not exact after switching the equalizer off: {out}")

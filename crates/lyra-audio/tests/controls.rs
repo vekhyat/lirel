@@ -3,8 +3,6 @@ use lyra_audio::{EQ_BANDS_HZ, EqFilter, Equalizer, Output, volume_gain};
 use lyra_core::EqualizerPreset;
 
 const FULL_SCALE: f64 = 2_147_483_648.0;
-/// The limiter's ceiling, -1 dBFS, plus one unit of rounding.
-const CEILING: f64 = 0.891_250_939;
 
 fn sine(rate: u32, freq: f64, amplitude: f64, frames: usize) -> Vec<i32> {
     (0..frames)
@@ -101,9 +99,10 @@ fn boost_leaves_distant_frequencies_alone() {
 }
 
 #[test]
-fn preamp_scales_and_stays_under_the_ceiling() {
+fn preamp_scales_and_clamps_within_full_scale() {
     let eq = Equalizer {
         preamp_db: -6.020_6,
+        auto_preamp: false,
         bands_db: [0.0; 10],
     };
     let mut filter = EqFilter::with_settings(44100, Some(&eq));
@@ -113,13 +112,26 @@ fn preamp_scales_and_stays_under_the_ceiling() {
 
     let boost = Equalizer {
         preamp_db: 12.0,
+        auto_preamp: false,
         bands_db: [0.0; 10],
     };
     filter.set(Some(&boost));
-    let mut samples = sine(44100, 1000.0, 1.0, 44100);
-    filter.process(&mut samples);
-    assert!(peak(&samples) <= CEILING, "{}", peak(&samples));
-    assert!(distortion_db(&samples, 44100, &[1000.0]) < -100.0);
+    let dry = sine(44100, 1000.0, 0.1, 44100);
+    let mut wet = dry.clone();
+    filter.process(&mut wet);
+    assert!((rms_db(&wet)[0] - rms_db(&dry)[0] - 12.0).abs() < 0.05);
+    assert!(distortion_db(&wet, 44100, &[1000.0]) < -100.0);
+
+    // Manual overdrive on full-scale audio saturates cleanly without integer wraparound.
+    let mut hot = sine(44100, 1000.0, 1.0, 44100);
+    let signs: Vec<i32> = hot.iter().map(|s| s.signum()).collect();
+    filter.process(&mut hot);
+    assert!(peak(&hot) <= 1.0, "{}", peak(&hot));
+    for (&s, &sign) in hot.iter().zip(&signs).skip(4410) {
+        if sign != 0 {
+            assert_eq!(s.signum(), sign);
+        }
+    }
 }
 
 fn peak(samples: &[i32]) -> f64 {
@@ -130,7 +142,6 @@ fn peak(samples: &[i32]) -> f64 {
 }
 
 /// Everything in the last quarter second that is not one of `freqs`, relative to those tones.
-/// Each tone may drift evenly in level, as it does while the limiter lets go.
 fn distortion_db(samples: &[i32], rate: u32, freqs: &[f64]) -> f64 {
     let frames = samples.len() / 2;
     let mut rest: Vec<f64> = samples
@@ -215,10 +226,11 @@ fn every_preset_plays_full_scale_audio_without_distortion_at_96_khz() {
 }
 
 fn every_preset_is_clean(rate: u32) {
-    // Long enough for the gain to settle after the onset; distortion is measured at the end.
-    let sines = [40.0, 64.0, 2000.0].map(|freq| (freq, mix(rate, &[(freq, 1.0)], 1.5)));
-    // Bass, mids and treble that reach full scale together.
-    let tones = [(60.0, 0.5), (1000.0, 0.3), (8000.0, 0.2)];
+    // Run at 0.999 full scale so any steady-state clipping shows up as i32 rail hits instead
+    // of hiding behind saturating conversion.
+    let sines = [40.0, 64.0, 2000.0].map(|freq| (freq, mix(rate, &[(freq, 0.999)], 1.5)));
+    // Bass, mids and treble that reach 0.999 full scale together.
+    let tones = [(60.0, 0.4995), (1000.0, 0.2997), (8000.0, 0.1998)];
     let chord = mix(rate, &tones, 2.0);
     let noise = crushed_noise(rate as usize / 10);
     std::thread::scope(|scope| {
@@ -227,25 +239,38 @@ fn every_preset_is_clean(rate: u32) {
             scope.spawn(move || {
                 let eq = Equalizer {
                     preamp_db: 0.0,
+                    auto_preamp: true,
                     bands_db: preset.bands(),
                 };
-                // Flat is a bypass: full scale stays full scale.
-                let ceiling = if eq.is_flat() { 1.0 } else { CEILING };
                 let play = |samples: &[i32]| {
                     let mut samples = samples.to_vec();
                     EqFilter::with_settings(rate, Some(&eq)).process(&mut samples);
                     let peak = peak(&samples);
-                    assert!(peak <= ceiling, "{preset:?} {rate} Hz: {peak}");
+                    assert!(peak <= 1.0, "{preset:?} {rate} Hz: {peak}");
                     samples
                 };
                 for (freq, sine) in sines {
-                    let distortion = distortion_db(&play(sine), rate, &[*freq]);
+                    let out = play(sine);
+                    let tail = &out[out.len() / 2..];
+                    let clipped = tail
+                        .iter()
+                        .filter(|&&s| s == i32::MAX || s == i32::MIN)
+                        .count();
+                    assert_eq!(clipped, 0, "{preset:?} {rate} Hz, {freq} Hz clipped");
+                    let distortion = distortion_db(&out, rate, &[*freq]);
                     assert!(
                         distortion < -80.0,
                         "{preset:?} {rate} Hz, {freq} Hz: {distortion:.1} dB"
                     );
                 }
-                let distortion = distortion_db(&play(chord), rate, &tones.map(|(freq, _)| freq));
+                let out = play(chord);
+                let tail = &out[out.len() / 2..];
+                let clipped = tail
+                    .iter()
+                    .filter(|&&s| s == i32::MAX || s == i32::MIN)
+                    .count();
+                assert_eq!(clipped, 0, "{preset:?} {rate} Hz, three tones clipped");
+                let distortion = distortion_db(&out, rate, &tones.map(|(freq, _)| freq));
                 assert!(
                     distortion < -75.0,
                     "{preset:?} {rate} Hz, three tones: {distortion:.1} dB"
@@ -258,13 +283,14 @@ fn every_preset_is_clean(rate: u32) {
 
 #[test]
 fn audio_with_headroom_gets_the_exact_curve() {
-    // The same music 24 dB down, where no preset can reach the ceiling, scales exactly. That
-    // covers Sound Check and a negative preamp too: both lower the level before the limiter.
+    // The same music 24 dB down, where no preset can reach full scale, scales exactly. That
+    // covers Sound Check and a negative preamp too: both lower the level without clipping.
     for preset in EqualizerPreset::ALL {
         let play = |amplitude: f64, preamp_db: f32| {
             let mut filter = EqFilter::new(48_000);
             filter.set(Some(&Equalizer {
                 preamp_db,
+                auto_preamp: false,
                 bands_db: preset.bands(),
             }));
             let tones = [(60.0, 0.5), (1000.0, 0.3), (8000.0, 0.2)];
@@ -303,6 +329,7 @@ fn live_changes_keep_the_filter_stable() {
     for (i, chunk) in samples.chunks_mut(2048).enumerate() {
         let eq = Equalizer {
             preamp_db: 0.0,
+            auto_preamp: false,
             bands_db: [(i % 25) as f32 - 12.0; 10],
         };
         filter.set(Some(&eq));

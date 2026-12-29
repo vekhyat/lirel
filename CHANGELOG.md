@@ -15,11 +15,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 - While Bit-perfect audio is on, the controls it leaves out are dimmed: Lyra's volume, playback transitions, Sound Check, Sing-Along, the equalizer and Dolby Atmos.
+- The equalizer has an automatic preamp, on by default, in place of the peak limiter. It turns the music down just enough for the boosts of a preset or your own curve, so loud songs keep their full dynamics. Presets with boosts are quieter than before. To set the level yourself, move the Pre slider or turn off Automatic preamp. A preamp you had already set stays as it is.
 
 ### Fixed
 - In full-screen Now Playing, clicking the selected Playing Next button closes the list, like the Lyrics button does.
 - After a device refuses a song in bit-perfect mode, choosing another output waits for you to press Play.
 - Settings changed just before you quit Lyra are no longer lost.
+- The equalizer no longer takes about 1 dB off loud songs on top of what your curve needs.
+- Album cards show the explicit mark, also in Other Versions, Latest Release and search results. The clean and explicit versions of an album used to look the same there. (#125)
 
 ## [0.7.6] - 2026-12-28
 

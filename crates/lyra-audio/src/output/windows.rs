@@ -572,7 +572,7 @@ impl RtState {
         let reader = rt.reader.as_mut().expect("reader lives until disconnect");
         let available = reader.slots() / rt.channels;
         let finished = s.sync.done.load(Ordering::Acquire);
-        if available < vocal.frames_needed(eq.frames_needed(n), rt.channels) && !finished {
+        if available < vocal.frames_needed(n, rt.channels) && !finished {
             // Transient decoder/network stall: output silence without consuming
             // a partial quantum so we do not glitch mid-buffer or abort the track.
             dst.fill(0);
@@ -603,7 +603,6 @@ impl RtState {
         if s.sync.done.load(Ordering::Acquire)
             && reader.slots() < rt.channels
             && vocal.held_frames() == 0
-            && eq.held_frames() == 0
         {
             s.ended.store(true, Ordering::Release);
         }
