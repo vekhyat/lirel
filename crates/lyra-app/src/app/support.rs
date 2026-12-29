@@ -38,8 +38,9 @@ pub enum Stage {
 pub(super) struct Request {
     open: bool,
     seen: bool,
-    /// When the envelope was first drawn, and then when it began to fall, on the app's clock.
-    shown: Option<f64>,
+    /// When the envelope was first drawn, and then when it began to fall: the app's clock and the
+    /// frame.
+    shown: Option<(f64, u64)>,
     stage: Stage,
     /// When one was last on screen, in Unix seconds.
     asked: u64,
@@ -98,25 +99,33 @@ impl Lyra {
             #[cfg(feature = "real")]
             self.play_letter_sound();
         }
-        // It has to be drawn above the window once before it can fall.
-        let Some(shown) = self.support.shown else {
-            self.support.shown = Some(t);
-            tx.wake_after(Duration::ZERO);
-            return false;
-        };
+        match self.move_envelope(t, tx.frame_id()) {
+            Ok(()) => true,
+            Err(left) => {
+                tx.wake_after(Duration::from_secs_f64(left));
+                false
+            }
+        }
+    }
+
+    /// The next stage, or how long it still takes.
+    fn move_envelope(&mut self, t: f64, frame: u64) -> Result<(), f64> {
+        let (shown, drawn) = *self.support.shown.get_or_insert((t, frame));
         if self.support.stage == Stage::Away {
+            // It has to be drawn above the window once before it can fall.
+            if frame == drawn {
+                return Err(0.0);
+            }
+            self.support.shown = Some((t, frame));
             self.support.stage = Stage::Here;
-            self.support.shown = Some(t);
-            tx.wake_after(Duration::from_secs_f64(SEALED));
-            return true;
+            return Ok(());
         }
         let left = SEALED - (t - shown);
         if left > 0.0 {
-            tx.wake_after(Duration::from_secs_f64(left));
-            return false;
+            return Err(left);
         }
         self.support.stage = Stage::Open;
-        true
+        Ok(())
     }
 
     /// The sound of the envelope and its letter, from when the envelope comes up. Not over music,
@@ -238,15 +247,15 @@ mod tests {
         let mut app = Lyra::new(Backend::mock(), updated);
         app.sync = true;
         app.boot();
-        let mut tx = Tx::default();
-        let mut stage = |t| {
-            app.tick_support(t, &mut tx);
+        let mut stage = |t, frame| {
+            let _ = app.move_envelope(t, frame);
             app.support_stage()
         };
-        assert_eq!(stage(10.0), Stage::Away);
-        assert_eq!(stage(13.0), Stage::Here);
-        assert_eq!(stage(13.5), Stage::Here);
-        assert_eq!(stage(13.9), Stage::Open);
+        assert_eq!(stage(10.0, 1), Stage::Away);
+        assert_eq!(stage(10.0, 1), Stage::Away, "a second poll in that frame");
+        assert_eq!(stage(13.0, 2), Stage::Here);
+        assert_eq!(stage(13.5, 3), Stage::Here);
+        assert_eq!(stage(13.9, 4), Stage::Open);
     }
 
     #[test]
