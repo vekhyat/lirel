@@ -672,8 +672,6 @@ fn play(
     let mut gain = Gain(volume_gain(controls.volume()));
     let mut scratch = Vec::new();
     let mut playing = false;
-    // Whether a pause came between filling the first buffer and starting.
-    let mut primed = false;
     let mut hold_since = Instant::now();
     // Whether the device asked for audio, rather than a control ending the wait.
     let mut asked = false;
@@ -716,16 +714,14 @@ fn play(
                 if paused {
                     return stream.check();
                 }
-                shared.hold.store(false, Ordering::Release);
+                // Bit-perfect sound is at full level. It starts with a silent buffer, so that none of
+                // the song is out or used up if a pause comes meanwhile.
+                shared.hold.store(output.bit_perfect, Ordering::Release);
                 // The volume may have changed during the pause; there is no sound to ramp from.
                 gain = Gain(volume_gain(controls.volume()));
-                if !std::mem::take(&mut primed) {
-                    stream.fill(&mut rt, &mut scratch, &mut gain.to(controls.volume()))?;
-                }
-                // Bit-perfect sound is at full level, so it waits with its buffer. Other sound
-                // pauses below, once it plays.
-                if controls.is_stopped() || (output.bit_perfect && controls.is_paused()) {
-                    primed = true;
+                stream.fill(&mut rt, &mut scratch, &mut gain.to(controls.volume()))?;
+                // The device can take a while to open and fill.
+                if controls.is_stopped() {
                     return Ok(());
                 }
                 // SAFETY: a live client.
@@ -775,14 +771,14 @@ fn play(
                 .expect("dropping the state returns the audio");
             return Ok(Some((Some(stream.name), rest)));
         }
-        if output.bit_perfect && !playing && !primed && controls.is_paused() {
+        if output.bit_perfect && !playing && controls.is_paused() {
             drop(rt);
             let rest = returned
                 .take()
                 .expect("dropping the state returns the audio");
             return Ok(Some((None, rest)));
         }
-        if playing && shared.ended.load(Ordering::Acquire) {
+        if shared.ended.load(Ordering::Acquire) {
             let ended = ended.get_or_insert_with(Instant::now);
             if !paused && ended.elapsed() >= stream.drain {
                 break;
