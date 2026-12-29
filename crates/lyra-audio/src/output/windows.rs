@@ -718,8 +718,9 @@ fn play(
                 // The volume may have changed during the pause; there is no sound to ramp from.
                 gain = Gain(volume_gain(controls.volume()));
                 stream.fill(&mut rt, &mut scratch, &mut gain.to(controls.volume()))?;
-                // Pressed while the buffer was filled. The next start finds it still full.
-                if controls.is_stopped() || controls.is_paused() {
+                // Pressed while the buffer was filled. Bit-perfect sound is at full level, and gives
+                // the device back. Other sound pauses below, once it plays.
+                if controls.is_stopped() || (output.bit_perfect && controls.is_paused()) {
                     return Ok(());
                 }
                 // SAFETY: a live client.

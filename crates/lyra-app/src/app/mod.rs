@@ -497,6 +497,8 @@ pub struct Lyra {
     play_seq: u64,
     /// The play (`play_seq`) that the player has yet to answer.
     opening: Option<u64>,
+    /// Whether the user last pressed Pause, rather than anything that plays.
+    wants_pause: bool,
     /// Baseline engine `PlayerStatus::transition_seq` observed for the active play
     /// (`None` until the first `Playing`/`Paused` poll establishes the engine's monotonic counter).
     last_transition_seq: Option<u64>,
@@ -858,6 +860,7 @@ impl Lyra {
             gave_up: false,
             play_seq: 0,
             opening: None,
+            wants_pause: false,
             last_transition_seq: None,
             last_prefetched_ids: Vec::new(),
             catalog_gen: 0,

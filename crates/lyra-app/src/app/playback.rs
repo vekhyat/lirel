@@ -394,13 +394,9 @@ impl Lyra {
         self.spawn("stop", move |be| be.playback.stop_for(seq), |_, _| false);
     }
 
-    fn pause_player(&mut self) {
-        let wanted = self.be.playback.want_paused(true);
-        self.spawn(
-            "pause",
-            move |be| be.playback.pause_for(wanted),
-            |_, _| false,
-        );
+    fn want_paused(&mut self, paused: bool) -> u64 {
+        self.wants_pause = paused;
+        self.be.playback.want_paused(paused)
     }
 
     fn open_at(&mut self, start_ms: u64, by: PlayedBy) {
@@ -415,7 +411,7 @@ impl Lyra {
                 || matches!(self.settings.lossless, Load::Loading | Load::Idle));
         let seq = self.next_play_seq();
         self.opening = Some(seq);
-        self.be.playback.want_paused(false);
+        self.want_paused(false);
         self.awaits_play = false;
         self.last_transition_seq = None;
         self.end_mix();
@@ -470,6 +466,8 @@ impl Lyra {
             return false;
         }
         self.opening = None;
+        // Not from a poll, which can be older than the last press.
+        let paused = self.wants_pause;
         match result {
             Ok(q) => {
                 self.last_status = self.clock;
@@ -484,7 +482,6 @@ impl Lyra {
                 let pos = self.progress.position_ms(self.clock);
                 let moved = (pos - start_ms as f64).abs() > 1.0;
                 let at = if moved { pos } else { start_ms as f64 };
-                let paused = self.status.state == PlayerState::Paused;
                 self.status.position = Duration::from_millis(at.max(0.0) as u64);
                 if paused {
                     self.progress.sync(at, d, false, self.clock);
@@ -534,16 +531,13 @@ impl Lyra {
                     let ms = at.max(0.0) as u64;
                     self.send_seek(ms);
                 }
-                if paused {
-                    self.pause_player();
-                } else if !moved && !self.offline_mode {
+                if !paused && !moved && !self.offline_mode {
                     // FairPlay became ready while this AAC session was opening.
                     self.maybe_upgrade_to_lossless();
                 }
             }
             Err(e @ lyra_core::Error::SongUnavailable) => {
                 self.show_error_toast(crate::i18n::error(&e));
-                let paused = self.status.state == PlayerState::Paused;
                 let next = self.queue.skip_unavailable().cloned();
                 if next.is_some() && !paused {
                     self.start_current(EndReason::SkipForward);
@@ -614,7 +608,12 @@ impl Lyra {
         match self.status.state {
             PlayerState::Playing | PlayerState::Loading => {
                 self.set_transport_running(false);
-                self.pause_player();
+                let wanted = self.want_paused(true);
+                self.spawn(
+                    "pause",
+                    move |be| be.playback.pause_for(wanted),
+                    |_, _| false,
+                );
             }
             PlayerState::Paused if self.old_sound == Some(self.play_seq) => {
                 let pos = self.progress.position_ms(self.clock).max(0.0);
@@ -624,7 +623,7 @@ impl Lyra {
                 self.status.disconnected_output = None;
                 self.last_status = self.clock;
                 self.set_transport_running(true);
-                let wanted = self.be.playback.want_paused(false);
+                let wanted = self.want_paused(false);
                 let play = self.play_seq;
                 self.spawn(
                     "resume",
@@ -842,7 +841,7 @@ impl Lyra {
         let seek_to = ms as u64;
         self.send_seek(seek_to);
         if resume_from_end {
-            let wanted = self.be.playback.want_paused(false);
+            let wanted = self.want_paused(false);
             self.spawn(
                 "resume",
                 move |be| be.playback.resume_for(wanted, false),
@@ -3616,6 +3615,20 @@ mod tests {
         assert_eq!(*spy.wanted_paused.lock().unwrap(), [true, false, true]);
         app.next();
         assert_eq!(spy.wanted_paused.lock().unwrap().last(), Some(&false));
+
+        // While a song opens, the last press counts, and not a poll that is older than it.
+        for pause in [false, true] {
+            app.defer_spawns = true;
+            app.open_current_at(0);
+            app.toggle_play();
+            if !pause {
+                app.toggle_play();
+                app.on_status(app.play_seq, Ok(polled(PlayerState::Paused, 0)));
+            }
+            app.finish_play(app.play_seq, 0, Ok(StreamQuality::default()));
+            assert_eq!(app.is_playing(), !pause);
+            assert_eq!(spy.wanted_paused.lock().unwrap().last(), Some(&pause));
+        }
     }
 
     #[test]
