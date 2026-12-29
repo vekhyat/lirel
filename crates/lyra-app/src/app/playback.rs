@@ -416,8 +416,13 @@ impl Lyra {
             move |s, r| {
                 if s.resuming == Some(press) {
                     s.resuming = None;
-                    // It may have found the player still paused.
+                    // It may have found the player still paused. So may one that was answered and
+                    // not shown, which nothing repeats if the user has paused since.
                     s.repeat_poll();
+                    s.status_wake = true;
+                    if !s.status_in_flight {
+                        s.status_answered();
+                    }
                 }
                 match r {
                     // A bit-perfect song opens again if its output was unplugged.
@@ -3720,6 +3725,32 @@ mod tests {
         app.defer_spawns = false;
         app.toggle_play();
         app.on_status(app.play_seq, Ok(paused()));
+        assert!(!app.is_playing());
+    }
+
+    #[test]
+    fn a_lost_output_shows_although_play_and_pause_came_before_it() {
+        let (mut app, spy) = ending_song(true);
+        app.toggle_play();
+        app.defer_spawns = true;
+        app.toggle_play();
+        let lost = PlayerStatus {
+            disconnected_output: Some("DAC".into()),
+            ..polled(PlayerState::Paused, 179_000)
+        };
+        *spy.status.lock().unwrap() = Some(lost.clone());
+        app.on_status(app.play_seq, Ok(lost));
+        app.toggle_play();
+        assert!(app.toast.is_none());
+        app.sync = false;
+        let resumed = app.deferred_spawns.remove(0);
+        resumed(&mut app);
+        let poll = app.deferred_spawns.pop().unwrap();
+        poll(&mut app);
+        assert_eq!(
+            app.toast.take().unwrap().text,
+            "Paused because DAC disconnected"
+        );
         assert!(!app.is_playing());
     }
 
