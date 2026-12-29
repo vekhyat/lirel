@@ -466,8 +466,8 @@ impl Lyra {
             return false;
         }
         self.opening = None;
-        // Not from a poll, which can be older than the last press.
-        let paused = self.wants_pause;
+        // A poll that only says Paused can be older than the last press.
+        let paused = self.wants_pause || self.status.disconnected_output.is_some();
         match result {
             Ok(q) => {
                 self.last_status = self.clock;
@@ -3629,6 +3629,16 @@ mod tests {
             assert_eq!(app.is_playing(), !pause);
             assert_eq!(spy.wanted_paused.lock().unwrap().last(), Some(&pause));
         }
+
+        // One that tells of a lost output is not.
+        app.open_current_at(0);
+        let lost = PlayerStatus {
+            disconnected_output: Some("DAC".into()),
+            ..polled(PlayerState::Paused, 0)
+        };
+        app.on_status(app.play_seq, Ok(lost));
+        app.finish_play(app.play_seq, 0, Ok(StreamQuality::default()));
+        assert_eq!(app.status.state, PlayerState::Paused);
     }
 
     #[test]

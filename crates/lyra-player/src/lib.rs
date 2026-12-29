@@ -867,9 +867,10 @@ pub struct NativePlayback {
     applied_seq: AtomicU64,
     /// Caller request sequence of the active track (`0` for unnumbered calls).
     track_request_seq: AtomicU64,
-    /// Counts what `want_paused` announces, and once more when that is carried out.
-    wanted: Mutex<u64>,
-    /// Whether the last of it was a pause. No player starts or goes on during one.
+    /// Counts what `want_paused` announces, and once more when that is carried out. With it,
+    /// whether the last of it was a pause.
+    wanted: Mutex<(u64, bool)>,
+    /// Keeps the players silent from a pause being announced until a resume is carried out.
     hold: Arc<AtomicBool>,
     /// Notified whenever `track_gen`, `seek_gen`, or `request_seq` changes so waiters wake immediately.
     signal: Signal,
@@ -942,9 +943,12 @@ impl NativePlayback {
     /// Call with `self.state` held.
     fn claim_wanted(&self, wanted: u64) -> bool {
         let mut newest = lock(&self.wanted);
-        let due = *newest == wanted;
-        *newest += u64::from(due);
-        due
+        if newest.0 != wanted {
+            return false;
+        }
+        newest.0 += 1;
+        self.hold.store(newest.1, Ordering::Release);
+        true
     }
 
     /// Whether a play was announced that has yet to replace what is open. Call with `self.state`
@@ -2348,8 +2352,9 @@ impl NativePlayback {
             // This song opens the way that was announced last, so nothing is left to carry out.
             let paused = request.is_some() && {
                 let mut wanted = lock(&self.wanted);
-                *wanted += 1;
-                self.hold.load(Ordering::Acquire)
+                wanted.0 += 1;
+                self.hold.store(wanted.1, Ordering::Release);
+                wanted.1
             };
             if chosen {
                 // Under the state lock: a song that was still opening is superseded now, and
@@ -2745,9 +2750,11 @@ impl Playback for NativePlayback {
 
     fn want_paused(&self, paused: bool) -> u64 {
         let mut wanted = lock(&self.wanted);
-        self.hold.store(paused, Ordering::Release);
-        *wanted += 1;
-        *wanted
+        if paused {
+            self.hold.store(true, Ordering::Release);
+        }
+        *wanted = (wanted.0 + 1, paused);
+        wanted.0
     }
 
     fn pause(&self) -> Result<()> {
@@ -5142,9 +5149,12 @@ mod tests {
         pb.pause_for(pause_pressed).unwrap();
         pb.resume_for(play_pressed, true).unwrap();
         assert_eq!(state(), PlayerState::Paused);
-        // The other way round.
+        // The other way round. Until Play is carried out the output stays silent, so that it
+        // cannot start and be lost before that.
         let play_pressed = pb.want_paused(false);
+        assert!(pb.hold.load(Ordering::Acquire));
         pb.resume_for(play_pressed, true).unwrap();
+        assert!(!pb.hold.load(Ordering::Acquire));
         pb.pause_for(pause_pressed).unwrap();
         assert_eq!(state(), PlayerState::Ended);
 
