@@ -1,5 +1,6 @@
 //! Linux MPRIS2 D-Bus service backed by zbus with its default runtime.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -7,13 +8,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use lyra_core::{PlayerStatus, Track};
-use zbus::object_server::SignalEmitter;
-use zbus::{Connection, block_on};
-use zbus::{ObjectPath, OwnedVariant, Variant};
+use zbus::message::Header;
+use zbus::names::InterfaceName;
+use zbus::object_server::{DispatchResult, Interface, ObjectServer, SignalEmitter};
+use zbus::{BoxDBusError, Connection, ObjectPath, OwnedVariant, Variant, block_on};
 
 use crate::state::{MetadataSnapshot, PlayerSnapshot, UpdateDiff};
 use crate::{BUS_NAME, Command, MprisError, OBJECT_PATH, RepeatMode, validate_play_tracks};
 
+const PEER_INTERFACE: &str = "org.freedesktop.DBus.Peer";
+const INTROSPECTABLE_INTERFACE: &str = "org.freedesktop.DBus.Introspectable";
 const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
 
@@ -291,7 +295,10 @@ impl MediaPlayer2Player {
         let clamped = value.clamp(0.0, 1.0);
         {
             let _emit = self.emit_lock.lock().await;
-            lock_unpoisoned(&self.state).hold_volume(clamped, Instant::now());
+            let mut state = lock_unpoisoned(&self.state);
+            state.hold_volume(clamped, Instant::now());
+            // zbus announces the new value right after this setter returns.
+            state.announce_volume = false;
         }
         self.commands.push(Command::SetVolume(clamped));
         Ok(())
@@ -396,6 +403,238 @@ impl LyraControl {
     }
 }
 
+// ── org.freedesktop.DBus.Properties ──────────────────────────────────────────
+
+async fn get_property_on<I: Interface>(
+    server: &ObjectServer,
+    conn: &Connection,
+    path: &ObjectPath<'_>,
+    property_name: &str,
+    header: &Header<'_>,
+    emitter: &SignalEmitter<'_>,
+) -> std::result::Result<OwnedVariant, BoxDBusError> {
+    let iface = server.interface::<_, I>(path).await.map_err(|_| {
+        zbus::fdo::Error::UnknownInterface(format!("Unknown interface '{}'", I::name()))
+    })?;
+    let res = iface
+        .get()
+        .await
+        .get(property_name, server, conn, Some(header), emitter)
+        .await;
+    res.unwrap_or_else(|| {
+        Err(zbus::fdo::Error::UnknownProperty(format!("Unknown property '{property_name}'")).into())
+    })
+}
+
+async fn set_property_on<I: Interface>(
+    server: &ObjectServer,
+    conn: &Connection,
+    path: &ObjectPath<'_>,
+    property_name: &str,
+    value: &Variant<'_>,
+    header: &Header<'_>,
+    emitter: &SignalEmitter<'_>,
+) -> std::result::Result<(), BoxDBusError> {
+    let iface = server.interface::<_, I>(path).await.map_err(|_| {
+        zbus::fdo::Error::UnknownInterface(format!("Unknown interface '{}'", I::name()))
+    })?;
+    match iface
+        .get()
+        .await
+        .set(property_name, value, server, conn, Some(header), emitter)
+    {
+        DispatchResult::RequiresMut => {}
+        DispatchResult::NotFound => {
+            return Err(zbus::fdo::Error::UnknownProperty(format!(
+                "Unknown property '{property_name}'"
+            ))
+            .into());
+        }
+        DispatchResult::Async(f) => return f.await,
+    }
+    let res = iface
+        .get_mut()
+        .await
+        .set_mut(property_name, value, server, conn, Some(header), emitter)
+        .await;
+    res.unwrap_or_else(|| {
+        Err(zbus::fdo::Error::UnknownProperty(format!("Unknown property '{property_name}'")).into())
+    })
+}
+
+async fn get_all_properties_on<I: Interface>(
+    server: &ObjectServer,
+    conn: &Connection,
+    path: &ObjectPath<'_>,
+    header: &Header<'_>,
+    emitter: &SignalEmitter<'_>,
+) -> zbus::fdo::Result<HashMap<String, OwnedVariant>> {
+    let iface = server.interface::<_, I>(path).await.map_err(|_| {
+        zbus::fdo::Error::UnknownInterface(format!("Unknown interface '{}'", I::name()))
+    })?;
+    iface
+        .get()
+        .await
+        .get_all(server, conn, Some(header), emitter)
+        .await
+}
+
+/// Inline replacement for zbus's built-in `org.freedesktop.DBus.Properties`
+/// interface on [`OBJECT_PATH`].
+///
+/// zbus's default `fdo::Properties` dispatches each call in a spawned task, so
+/// `Properties.Set` (`Volume`, `Shuffle`, `LoopStatus`) can be overtaken by
+/// pipelined inline calls on `MediaPlayer2`, `MediaPlayer2Player`, or
+/// `LyraControl`, or reorder against another `Properties.Set`. Serving this
+/// interface with `spawn = false` keeps all property operations strictly in
+/// arrival order alongside direct method calls.
+struct InlineProperties;
+
+#[zbus::interface(
+    name = "org.freedesktop.DBus.Properties",
+    spawn = false,
+    introspection_docs = false
+)]
+impl InlineProperties {
+    async fn get(
+        &self,
+        interface_name: InterfaceName<'_>,
+        property_name: &str,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(object_server)] server: &ObjectServer,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> std::result::Result<OwnedVariant, BoxDBusError> {
+        let path = header.path().ok_or(zbus::Error::MissingField)?;
+        if interface_name == MediaPlayer2::name() {
+            get_property_on::<MediaPlayer2>(server, conn, path, property_name, &header, &emitter)
+                .await
+        } else if interface_name == MediaPlayer2Player::name() {
+            get_property_on::<MediaPlayer2Player>(
+                server,
+                conn,
+                path,
+                property_name,
+                &header,
+                &emitter,
+            )
+            .await
+        } else if interface_name == LyraControl::name() {
+            get_property_on::<LyraControl>(server, conn, path, property_name, &header, &emitter)
+                .await
+        } else if matches!(
+            interface_name.as_str(),
+            PEER_INTERFACE | INTROSPECTABLE_INTERFACE | PROPERTIES_INTERFACE
+        ) {
+            Err(
+                zbus::fdo::Error::UnknownProperty(format!("Unknown property '{property_name}'"))
+                    .into(),
+            )
+        } else {
+            Err(
+                zbus::fdo::Error::UnknownInterface(format!("Unknown interface '{interface_name}'"))
+                    .into(),
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn set(
+        &self,
+        interface_name: InterfaceName<'_>,
+        property_name: &str,
+        value: &Variant<'_>,
+        #[zbus(object_server)] server: &ObjectServer,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> std::result::Result<(), BoxDBusError> {
+        let path = header.path().ok_or(zbus::Error::MissingField)?;
+        if interface_name == MediaPlayer2::name() {
+            set_property_on::<MediaPlayer2>(
+                server,
+                conn,
+                path,
+                property_name,
+                value,
+                &header,
+                &emitter,
+            )
+            .await
+        } else if interface_name == MediaPlayer2Player::name() {
+            set_property_on::<MediaPlayer2Player>(
+                server,
+                conn,
+                path,
+                property_name,
+                value,
+                &header,
+                &emitter,
+            )
+            .await
+        } else if interface_name == LyraControl::name() {
+            set_property_on::<LyraControl>(
+                server,
+                conn,
+                path,
+                property_name,
+                value,
+                &header,
+                &emitter,
+            )
+            .await
+        } else if matches!(
+            interface_name.as_str(),
+            PEER_INTERFACE | INTROSPECTABLE_INTERFACE | PROPERTIES_INTERFACE
+        ) {
+            Err(
+                zbus::fdo::Error::UnknownProperty(format!("Unknown property '{property_name}'"))
+                    .into(),
+            )
+        } else {
+            Err(
+                zbus::fdo::Error::UnknownInterface(format!("Unknown interface '{interface_name}'"))
+                    .into(),
+            )
+        }
+    }
+
+    async fn get_all(
+        &self,
+        interface_name: InterfaceName<'_>,
+        #[zbus(object_server)] server: &ObjectServer,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<HashMap<String, OwnedVariant>> {
+        let path = header.path().ok_or(zbus::Error::MissingField)?;
+        if interface_name == MediaPlayer2::name() {
+            get_all_properties_on::<MediaPlayer2>(server, conn, path, &header, &emitter).await
+        } else if interface_name == MediaPlayer2Player::name() {
+            get_all_properties_on::<MediaPlayer2Player>(server, conn, path, &header, &emitter).await
+        } else if interface_name == LyraControl::name() {
+            get_all_properties_on::<LyraControl>(server, conn, path, &header, &emitter).await
+        } else if matches!(
+            interface_name.as_str(),
+            PEER_INTERFACE | INTROSPECTABLE_INTERFACE | PROPERTIES_INTERFACE
+        ) {
+            Ok(HashMap::new())
+        } else {
+            Err(zbus::fdo::Error::UnknownInterface(format!(
+                "Unknown interface '{interface_name}'"
+            )))
+        }
+    }
+
+    #[zbus(signal)]
+    async fn properties_changed(
+        emitter: &SignalEmitter<'_>,
+        interface_name: InterfaceName<'_>,
+        changed_properties: HashMap<&str, Variant<'_>>,
+        invalidated_properties: Cow<'_, [&str]>,
+    ) -> zbus::Result<()>;
+}
+
 // ── Handle ───────────────────────────────────────────────────────────────────
 
 struct Inner {
@@ -449,14 +688,33 @@ impl PlatformMpris {
 
         // zbus 6.9 transfers live connections to its helper thread when
         // block_on returns; MPRIS therefore continues serving idle players.
+        // Replace the default spawning `Properties` interface on `OBJECT_PATH`
+        // before claiming `BUS_NAME` so no caller can observe the spawning one.
         let conn = block_on(async {
-            zbus::connection::Builder::session()
-                .name(BUS_NAME)
+            let conn = zbus::connection::Builder::session()
                 .serve_at(OBJECT_PATH, root_iface)
                 .serve_at(OBJECT_PATH, player_iface)
                 .serve_at(OBJECT_PATH, control_iface)
                 .build()
-                .await
+                .await?;
+            let setup = async {
+                let server = conn.object_server();
+                server
+                    .remove::<zbus::fdo::Properties, _>(OBJECT_PATH)
+                    .await?;
+                if server.at(OBJECT_PATH, InlineProperties).await?.is_some() {
+                    return Err(zbus::Error::InterfaceExists(
+                        zbus::fdo::Properties::name(),
+                        ObjectPath::from_static_str_unchecked(OBJECT_PATH),
+                    ));
+                }
+                conn.request_name(BUS_NAME).await
+            };
+            if let Err(err) = setup.await {
+                let _ = conn.close().await;
+                return Err(err);
+            }
+            Ok::<_, zbus::Error>(conn)
         })
         .map_err(bus_err)?;
         // Commands that arrived since the name was taken are waiting in the queue.

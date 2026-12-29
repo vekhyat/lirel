@@ -19,7 +19,7 @@ use lyra_mpris::{
 };
 use zbus::proxy::CacheProperties;
 use zbus::{Connection, Proxy, block_on};
-use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant};
+use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 fn sample_track() -> Track {
     Track {
@@ -701,6 +701,35 @@ fn command_handler_can_update_the_service() {
     assert_eq!(recv_cmd(&handled), Command::SetVolume(0.25));
     assert_eq!(recv_cmd(&handled), Command::Seek(5_000_000));
     assert_eq!(recv_cmd(&handled), Command::Next);
+    let control = block_on(
+        zbus::proxy::Builder::<Proxy<'_>>::new(&client)
+            .destination(BUS_NAME)
+            .path(OBJECT_PATH)
+            .interface(CONTROL_INTERFACE)
+            .cache_properties(CacheProperties::No)
+            .build(),
+    )
+    .expect("control proxy");
+    // Pipelined Properties.Set + direct control call while on_command calls update/update_control.
+    let (set_res, ctrl_res) = block_on(futures_lite::future::zip(
+        properties.call::<_, _, ()>(
+            "Set",
+            &(
+                "org.mpris.MediaPlayer2.Player",
+                "Volume",
+                Variant::from(0.30f64),
+            ),
+        ),
+        control.call::<_, _, ()>("SetVolume", &(0.70f64,)),
+    ));
+    set_res.expect("pipelined Properties.Set returns");
+    ctrl_res.expect("pipelined LyraControl.SetVolume returns");
+    assert_eq!(recv_cmd(&handled), Command::SetVolume(0.30));
+    assert_eq!(recv_cmd(&handled), Command::SetVolume(0.70));
+    assert!(
+        (block_on(player.get_property::<f64>("Volume")).unwrap() - 0.70).abs() < 1e-6,
+        "final Volume readback should reflect LyraControl.SetVolume"
+    );
     assert_eq!(
         block_on(player.get_property::<String>("PlaybackStatus")).unwrap(),
         "Playing"
@@ -861,4 +890,411 @@ fn pipelined_seek_and_next_preserve_order_during_concurrent_updates() {
         received, expected,
         "pipelined Seek/Next commands were delivered out of order"
     );
+}
+
+fn recv_all_commands(rx: &mpsc::Receiver<Command>, count: usize) -> Vec<Command> {
+    let mut received = Vec::with_capacity(count);
+    for _ in 0..count {
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(cmd) => received.push(cmd),
+            Err(err) => panic!(
+                "timed out waiting for pipelined command after {}/{count}: {err}",
+                received.len()
+            ),
+        }
+    }
+    received
+}
+
+#[test]
+#[ignore = "requires a D-Bus session bus; run with dbus-run-session"]
+fn pipelined_properties_set_and_direct_calls_preserve_order() {
+    const PAIRS: usize = 250;
+    const MIXED_ROUNDS: usize = 100;
+    const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
+
+    struct StopOnDrop(Arc<AtomicBool>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Relaxed);
+        }
+    }
+
+    let _bus = bus_lock();
+    let (tx, rx) = mpsc::channel();
+    let mpris = Mpris::start(move |cmd| {
+        let _ = tx.send(cmd);
+    })
+    .expect("register MPRIS");
+
+    let track = sample_track();
+    let playing = PlayerStatus {
+        state: PlayerState::Playing,
+        position: Duration::from_secs(100),
+        duration: Duration::from_millis(track.duration_ms),
+        ..Default::default()
+    };
+    mpris.update(Some(&track), &playing, 0.5, true, false);
+
+    let client = client();
+    let root = block_on(
+        zbus::proxy::Builder::<Proxy<'_>>::new(&client)
+            .destination(BUS_NAME)
+            .path(OBJECT_PATH)
+            .interface("org.mpris.MediaPlayer2")
+            .cache_properties(CacheProperties::No)
+            .build(),
+    )
+    .expect("root proxy");
+    let player = player_proxy(&client);
+    let control = block_on(
+        zbus::proxy::Builder::<Proxy<'_>>::new(&client)
+            .destination(BUS_NAME)
+            .path(OBJECT_PATH)
+            .interface(CONTROL_INTERFACE)
+            .cache_properties(CacheProperties::No)
+            .build(),
+    )
+    .expect("control proxy");
+    let properties = block_on(
+        zbus::proxy::Builder::<Proxy<'_>>::new(&client)
+            .destination(BUS_NAME)
+            .path(OBJECT_PATH)
+            .interface("org.freedesktop.DBus.Properties")
+            .cache_properties(CacheProperties::No)
+            .build(),
+    )
+    .expect("properties proxy");
+
+    // 1. Idle: Properties.Set(Volume, 0.25) pipelined before LyraControl.SetVolume(0.75).
+    let mut expected = Vec::with_capacity(PAIRS * 2);
+    block_on(async {
+        for _ in 0..PAIRS {
+            expected.push(Command::SetVolume(0.25));
+            expected.push(Command::SetVolume(0.75));
+            properties
+                .call_noreply("Set", &(PLAYER_INTERFACE, "Volume", Variant::from(0.25f64)))
+                .await
+                .expect("pipeline Properties.Set(Volume)");
+            control
+                .call_noreply("SetVolume", &(0.75f64,))
+                .await
+                .expect("pipeline LyraControl.SetVolume");
+        }
+    });
+    assert_eq!(
+        recv_all_commands(&rx, expected.len()),
+        expected,
+        "idle pipelined Properties.Set(Volume) / LyraControl.SetVolume reversed"
+    );
+    let vol: f64 = block_on(player.get_property("Volume")).expect("read Volume");
+    assert!(
+        (vol - 0.75).abs() < 1e-6,
+        "idle final Volume readback was {vol}, expected 0.75"
+    );
+    let status_json: String = block_on(control.call("StatusJson", &())).expect("StatusJson");
+    let status: ControlStatus = serde_json::from_str(&status_json).unwrap();
+    assert!(
+        (status.volume - 0.75).abs() < 1e-6,
+        "idle StatusJson volume was {}, expected 0.75",
+        status.volume
+    );
+
+    // 2. Idle: consecutive Properties.Set(Volume, ...) calls stay in arrival order.
+    let mut expected = Vec::with_capacity(MIXED_ROUNDS * 2);
+    block_on(async {
+        for _ in 0..MIXED_ROUNDS {
+            expected.push(Command::SetVolume(0.20));
+            expected.push(Command::SetVolume(0.80));
+            properties
+                .call_noreply("Set", &(PLAYER_INTERFACE, "Volume", Variant::from(0.20f64)))
+                .await
+                .expect("pipeline first Properties.Set(Volume)");
+            properties
+                .call_noreply("Set", &(PLAYER_INTERFACE, "Volume", Variant::from(0.80f64)))
+                .await
+                .expect("pipeline second Properties.Set(Volume)");
+        }
+    });
+    assert_eq!(
+        recv_all_commands(&rx, expected.len()),
+        expected,
+        "pipelined Properties.Set(Volume) pairs reversed"
+    );
+    let vol: f64 = block_on(player.get_property("Volume")).expect("read Volume");
+    assert!(
+        (vol - 0.80).abs() < 1e-6,
+        "final Volume readback after Properties.Set pairs was {vol}, expected 0.80"
+    );
+
+    // 3. Idle: Properties.Set(Shuffle/LoopStatus/Volume) pipelined with Player & Root commands.
+    let mut expected = Vec::with_capacity(MIXED_ROUNDS * 6);
+    block_on(async {
+        for i in 0..MIXED_ROUNDS {
+            let shuffle = i % 2 == 0;
+            let (loop_str, repeat) = if i % 2 == 0 {
+                ("Playlist", RepeatMode::All)
+            } else {
+                ("Track", RepeatMode::One)
+            };
+            let step = i64::try_from(i + 1).unwrap();
+            let offset = if i % 2 == 0 { step } else { -step };
+            expected.push(Command::SetShuffle(shuffle));
+            expected.push(Command::SetRepeat(repeat));
+            expected.push(Command::SetVolume(0.40));
+            expected.push(Command::Seek(offset));
+            expected.push(Command::Next);
+            expected.push(Command::Raise);
+            properties
+                .call_noreply(
+                    "Set",
+                    &(PLAYER_INTERFACE, "Shuffle", Variant::from(shuffle)),
+                )
+                .await
+                .expect("pipeline Shuffle");
+            properties
+                .call_noreply(
+                    "Set",
+                    &(PLAYER_INTERFACE, "LoopStatus", Variant::from(loop_str)),
+                )
+                .await
+                .expect("pipeline LoopStatus");
+            properties
+                .call_noreply("Set", &(PLAYER_INTERFACE, "Volume", Variant::from(0.40f64)))
+                .await
+                .expect("pipeline Volume");
+            player
+                .call_noreply("Seek", &(offset,))
+                .await
+                .expect("pipeline Seek");
+            player
+                .call_noreply("Next", &())
+                .await
+                .expect("pipeline Next");
+            root.call_noreply("Raise", &())
+                .await
+                .expect("pipeline Raise");
+        }
+    });
+    assert_eq!(
+        recv_all_commands(&rx, expected.len()),
+        expected,
+        "pipelined Properties.Set / Player / Root commands reversed"
+    );
+    let last_even = (MIXED_ROUNDS - 1).is_multiple_of(2);
+    assert_eq!(
+        block_on(player.get_property::<bool>("Shuffle")).unwrap(),
+        last_even
+    );
+    assert_eq!(
+        block_on(player.get_property::<String>("LoopStatus")).unwrap(),
+        if last_even { "Playlist" } else { "Track" }
+    );
+    let vol: f64 = block_on(player.get_property("Volume")).expect("read Volume");
+    assert!((vol - 0.40).abs() < 1e-6, "unexpected Volume {vol}");
+
+    // 4. Under concurrent update() load contending on `emit_lock`.
+    let running = Arc::new(AtomicBool::new(true));
+    let _stop = StopOnDrop(Arc::clone(&running));
+    let (started_tx, started_rx) = mpsc::channel();
+    let updater = {
+        let mpris = mpris.clone();
+        let running = Arc::clone(&running);
+        let track = track.clone();
+        std::thread::spawn(move || {
+            let mut can_prev = true;
+            mpris.update(Some(&track), &playing, 0.5, true, can_prev);
+            let _ = started_tx.send(());
+            while running.load(Ordering::Relaxed) {
+                // Flipping `can_prev` forces every tick to emit PropertiesChanged
+                // under `emit_lock`, contending with async Properties.Set(Volume).
+                can_prev = !can_prev;
+                mpris.update(Some(&track), &playing, 0.5, true, can_prev);
+            }
+        })
+    };
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("updater thread started");
+
+    let mut expected = Vec::with_capacity(PAIRS * 2);
+    block_on(async {
+        for _ in 0..PAIRS {
+            expected.push(Command::SetVolume(0.25));
+            expected.push(Command::SetVolume(0.75));
+            properties
+                .call_noreply("Set", &(PLAYER_INTERFACE, "Volume", Variant::from(0.25f64)))
+                .await
+                .expect("pipeline Properties.Set(Volume)");
+            control
+                .call_noreply("SetVolume", &(0.75f64,))
+                .await
+                .expect("pipeline LyraControl.SetVolume");
+        }
+    });
+
+    let mut received = Vec::with_capacity(expected.len());
+    let mut recv_err = None;
+    for _ in 0..expected.len() {
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(cmd) => received.push(cmd),
+            Err(err) => {
+                recv_err = Some(err);
+                break;
+            }
+        }
+    }
+    let vol_during_updates: f64 = block_on(player.get_property("Volume")).expect("read Volume");
+
+    running.store(false, Ordering::Relaxed);
+    updater.join().expect("updater thread did not panic");
+    if let Some(err) = recv_err {
+        panic!(
+            "timed out waiting for pipelined command after {}/{}: {err}",
+            received.len(),
+            expected.len()
+        );
+    }
+
+    assert_eq!(
+        received, expected,
+        "concurrent pipelined Properties.Set(Volume) / LyraControl.SetVolume reversed"
+    );
+    assert!(
+        (vol_during_updates - 0.75).abs() < 1e-6,
+        "final Volume readback during concurrent updates was {vol_during_updates}, expected 0.75"
+    );
+
+    // 5. Pipelined reply-expecting Properties.Set(Volume, 0.25) + LyraControl.SetVolume(0.75).
+    for _ in 0..50 {
+        let (set_res, ctrl_res) = block_on(futures_lite::future::zip(
+            properties
+                .call::<_, _, ()>("Set", &(PLAYER_INTERFACE, "Volume", Variant::from(0.25f64))),
+            control.call::<_, _, ()>("SetVolume", &(0.75f64,)),
+        ));
+        set_res.expect("reply-expecting Properties.Set(Volume)");
+        ctrl_res.expect("reply-expecting LyraControl.SetVolume");
+        assert_eq!(
+            recv_all_commands(&rx, 2),
+            vec![Command::SetVolume(0.25), Command::SetVolume(0.75)],
+            "reply-expecting pipelined Properties.Set(Volume) / LyraControl.SetVolume reversed"
+        );
+    }
+    let final_vol: f64 = block_on(player.get_property("Volume")).expect("read final Volume");
+    assert!(
+        (final_vol - 0.75).abs() < 1e-6,
+        "final Volume after reply-expecting pairs was {final_vol}, expected 0.75"
+    );
+}
+
+#[test]
+#[ignore = "requires a D-Bus session bus; run with dbus-run-session"]
+fn standard_properties_errors_get_all_and_introspection_work() {
+    let _bus = bus_lock();
+    let mpris = Mpris::start(|_| {}).expect("register MPRIS");
+    let client = client();
+
+    let properties = block_on(
+        zbus::proxy::Builder::<Proxy<'_>>::new(&client)
+            .destination(BUS_NAME)
+            .path(OBJECT_PATH)
+            .interface("org.freedesktop.DBus.Properties")
+            .cache_properties(CacheProperties::No)
+            .build(),
+    )
+    .expect("properties proxy");
+    let introspectable = block_on(
+        zbus::proxy::Builder::<Proxy<'_>>::new(&client)
+            .destination(BUS_NAME)
+            .path(OBJECT_PATH)
+            .interface("org.freedesktop.DBus.Introspectable")
+            .cache_properties(CacheProperties::No)
+            .build(),
+    )
+    .expect("introspectable proxy");
+
+    // GetAll across application and standard interfaces.
+    let root_props: HashMap<String, OwnedVariant> =
+        block_on(properties.call("GetAll", &("org.mpris.MediaPlayer2",))).unwrap();
+    assert_eq!(
+        String::try_from(root_props["Identity"].try_clone().unwrap()).unwrap(),
+        "Lyra"
+    );
+    let player_props: HashMap<String, OwnedVariant> =
+        block_on(properties.call("GetAll", &("org.mpris.MediaPlayer2.Player",))).unwrap();
+    assert!(player_props.contains_key("Volume"));
+    assert!(player_props.contains_key("PlaybackStatus"));
+    let control_props: HashMap<String, OwnedVariant> =
+        block_on(properties.call("GetAll", &(CONTROL_INTERFACE,))).unwrap();
+    assert!(control_props.is_empty());
+    let self_props: HashMap<String, OwnedVariant> =
+        block_on(properties.call("GetAll", &("org.freedesktop.DBus.Properties",))).unwrap();
+    assert!(self_props.is_empty());
+
+    // Unknown interface, unknown/read-only property, and invalid setter arguments.
+    assert!(
+        block_on(properties.call::<_, _, OwnedVariant>("Get", &("org.example.Missing", "Volume")))
+            .is_err()
+    );
+    assert!(
+        block_on(
+            properties
+                .call::<_, _, HashMap<String, OwnedVariant>>("GetAll", &("org.example.Missing",))
+        )
+        .is_err()
+    );
+    assert!(
+        block_on(properties.call::<_, _, ()>(
+            "Set",
+            &(
+                "org.freedesktop.DBus.Properties",
+                "Missing",
+                Variant::from(1u32),
+            ),
+        ))
+        .is_err()
+    );
+    assert!(
+        block_on(properties.call::<_, _, ()>(
+            "Set",
+            &(
+                "org.mpris.MediaPlayer2.Player",
+                "PlaybackStatus",
+                Variant::from("Playing"),
+            ),
+        ))
+        .is_err()
+    );
+    assert!(
+        block_on(properties.call::<_, _, ()>(
+            "Set",
+            &(
+                "org.mpris.MediaPlayer2.Player",
+                "Volume",
+                Variant::from(f64::NAN),
+            ),
+        ))
+        .is_err()
+    );
+    assert!(
+        block_on(properties.call::<_, _, ()>(
+            "Set",
+            &(
+                "org.mpris.MediaPlayer2.Player",
+                "Volume",
+                Variant::from("not-a-number"),
+            ),
+        ))
+        .is_err()
+    );
+
+    // Introspection XML still advertises org.freedesktop.DBus.Properties cleanly.
+    let xml: String = block_on(introspectable.call("Introspect", &())).unwrap();
+    assert!(xml.contains(r#"<interface name="org.freedesktop.DBus.Properties">"#));
+    assert!(xml.contains(r#"<method name="Get">"#));
+    assert!(xml.contains(r#"<method name="Set">"#));
+    assert!(xml.contains(r#"<method name="GetAll">"#));
+    assert!(xml.contains(r#"<signal name="PropertiesChanged">"#));
+
+    drop(mpris);
 }
