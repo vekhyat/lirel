@@ -399,6 +399,13 @@ impl Lyra {
         self.be.playback.want_paused(paused)
     }
 
+    /// Drops the answer of a poll that is already on its way, and asks again: nothing else may tell
+    /// of a lost output during a pause.
+    fn repeat_poll(&mut self) {
+        self.transport_seq += 1;
+        self.status_wake |= self.status_in_flight;
+    }
+
     /// `chosen` is for Play.
     fn resume_player(&mut self, chosen: bool) {
         let press = (self.play_seq, self.want_paused(false));
@@ -409,8 +416,8 @@ impl Lyra {
             move |s, r| {
                 if s.resuming == Some(press) {
                     s.resuming = None;
-                    // Polls already on their way may have found the player still paused.
-                    s.transport_seq += 1;
+                    // It may have found the player still paused.
+                    s.repeat_poll();
                 }
                 match r {
                     // A bit-perfect song opens again if its output was unplugged.
@@ -490,8 +497,8 @@ impl Lyra {
             return false;
         }
         self.opening = None;
-        // Polls already on their way may have found nothing open yet.
-        self.transport_seq += 1;
+        // It may have found nothing open yet.
+        self.repeat_poll();
         // A poll that only says Paused can be older than the last press.
         let paused = self.wants_pause || self.status.disconnected_output.is_some();
         match result {
@@ -3670,6 +3677,27 @@ mod tests {
         app.finish_play(app.play_seq, 0, Ok(StreamQuality::default()));
         answer(&mut app);
         assert!(app.is_playing());
+
+        // What it said about a lost output is asked for again, also during a pause.
+        app.open_current_at(0);
+        app.toggle_play();
+        *spy.status.lock().unwrap() = Some(PlayerStatus {
+            disconnected_output: Some("DAC".into()),
+            ..polled(PlayerState::Paused, 0)
+        });
+        app.poll_status(app.clock);
+        let answer = app.deferred_spawns.pop().unwrap();
+        app.finish_play(app.play_seq, 0, Ok(StreamQuality::default()));
+        app.toast = None;
+        app.sync = false;
+        answer(&mut app);
+        assert!(app.toast.is_none());
+        let again = app.deferred_spawns.pop().unwrap();
+        again(&mut app);
+        assert_eq!(
+            app.toast.take().unwrap().text,
+            "Paused because DAC disconnected"
+        );
     }
 
     #[test]
