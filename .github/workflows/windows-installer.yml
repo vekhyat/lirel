@@ -50,14 +50,14 @@ jobs:
         run: |
           cd dist
           shopt -s nullglob
-          installers=(Lyra-*-x86_64-setup.exe)
+          installers=(Lirel-*-x86_64-setup.exe)
           [[ ${#installers[@]} == 1 ]] || exit 1
           sha256sum -- "${installers[0]}" > windows.sha256
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-windows
           path: |
-            dist/Lyra-*-x86_64-setup.exe
+            dist/Lirel-*-x86_64-setup.exe
             dist/windows.sha256
           if-no-files-found: error
           compression-level: 0

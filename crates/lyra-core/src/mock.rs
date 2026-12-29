@@ -292,7 +292,7 @@ fn album_summary(i: usize) -> Album {
         }),
         genre: Some(MOCK_GENRE_NAMES[i % MOCK_GENRE_NAMES.len()].into()),
         editorial_notes: Some(EDITORIAL_NOTES[i % EDITORIAL_NOTES.len()].into()),
-        copyright: Some(format!("℗ {year} Lyra Demo Records")),
+        copyright: Some(format!("℗ {year} Lirel Demo Records")),
         artwork: art(i),
         traits: traits_for(i),
         explicit: i.is_multiple_of(4),
@@ -502,7 +502,7 @@ pub fn playlist(i: usize) -> Playlist {
     Playlist {
         id: format!("pl-{i}"),
         title: PLAYLIST_TITLES[i % PLAYLIST_TITLES.len()].into(),
-        curator: "Lyra Mixes".into(),
+        curator: "Lirel Mixes".into(),
         description: Some("Updated weekly based on your listening.".into()),
         artwork: art(ALBUMS.len() + (i % PLAYLIST_TITLES.len())),
         tracks: (0..3)
@@ -1393,6 +1393,9 @@ struct MockTransport {
     next: Option<Track>,
     mix: Option<MockMix>,
     transitions: u64,
+    bit_perfect: bool,
+    request_seq: u64,
+    applied_seq: u64,
 }
 
 /// An AutoMix overlap in progress. Once begun it no longer depends on the queue.
@@ -1488,19 +1491,34 @@ impl MockPlayback {
         lock(&self.t).sing_along
     }
 
-    /// Moves the transport clock without sleeping. Paused time does not advance the playhead.
-    #[cfg(test)]
-    pub fn advance(&self, by: Duration) {
-        let mut t = lock(&self.t);
-        if let Some(earlier) = t.started.and_then(|s| s.checked_sub(by)) {
-            t.started = Some(earlier);
-        }
+    /// Returns whether the last applied playback request enabled bit-perfect mode.
+    pub fn bit_perfect(&self) -> bool {
+        lock(&self.t).bit_perfect
     }
-}
 
-impl Playback for MockPlayback {
-    fn play(&self, track: &Track, pref: PlaybackPref, start_ms: u64) -> Result<StreamQuality> {
+    fn claim_request(t: &mut MockTransport, seq: Option<u64>) -> bool {
+        let Some(seq) = seq else {
+            return true;
+        };
+        if seq < t.request_seq || seq <= t.applied_seq {
+            return false;
+        }
+        t.request_seq = t.request_seq.max(seq);
+        t.applied_seq = seq;
+        true
+    }
+
+    fn play_with_seq(
+        &self,
+        seq: Option<u64>,
+        track: &Track,
+        pref: PlaybackPref,
+        start_ms: u64,
+    ) -> Result<StreamQuality> {
         let mut t = lock(&self.t);
+        if !Self::claim_request(&mut t, seq) {
+            return Ok(StreamQuality::default());
+        }
         let start_ms = if track.duration_ms > 0 {
             start_ms.min(track.duration_ms)
         } else {
@@ -1512,6 +1530,7 @@ impl Playback for MockPlayback {
         t.offset = Duration::from_millis(start_ms);
         t.started = Some(Instant::now());
         t.playing = true;
+        t.bit_perfect = pref.bit_perfect;
         let spatial = match pref.spatial {
             SpatialMode::On => true,
             SpatialMode::Off => false,
@@ -1557,6 +1576,52 @@ impl Playback for MockPlayback {
         })
     }
 
+    fn stop_with_seq(&self, seq: Option<u64>) -> Result<()> {
+        let mut t = lock(&self.t);
+        if !Self::claim_request(&mut t, seq) {
+            return Ok(());
+        }
+        t.track = None;
+        t.next = None;
+        t.mix = None;
+        t.started = None;
+        t.offset = Duration::ZERO;
+        t.playing = false;
+        t.bit_perfect = false;
+        Ok(())
+    }
+
+    /// Moves the transport clock without sleeping. Paused time does not advance the playhead.
+    #[cfg(test)]
+    pub fn advance(&self, by: Duration) {
+        let mut t = lock(&self.t);
+        if let Some(earlier) = t.started.and_then(|s| s.checked_sub(by)) {
+            t.started = Some(earlier);
+        }
+    }
+}
+
+impl Playback for MockPlayback {
+    fn supersede_before(&self, seq: u64) {
+        let mut t = lock(&self.t);
+        t.request_seq = t.request_seq.max(seq);
+    }
+
+    fn play(&self, track: &Track, pref: PlaybackPref, start_ms: u64) -> Result<StreamQuality> {
+        self.play_with_seq(None, track, pref, start_ms)
+    }
+
+    fn play_for(
+        &self,
+        seq: u64,
+        track: &Track,
+        pref: PlaybackPref,
+        start_ms: u64,
+        _chosen: bool,
+    ) -> Result<StreamQuality> {
+        self.play_with_seq(Some(seq), track, pref, start_ms)
+    }
+
     fn pause(&self) -> Result<()> {
         let mut t = lock(&self.t);
         if t.track.is_some() {
@@ -1577,14 +1642,11 @@ impl Playback for MockPlayback {
     }
 
     fn stop(&self) -> Result<()> {
-        let mut t = lock(&self.t);
-        t.track = None;
-        t.next = None;
-        t.mix = None;
-        t.started = None;
-        t.offset = Duration::ZERO;
-        t.playing = false;
-        Ok(())
+        self.stop_with_seq(None)
+    }
+
+    fn stop_for(&self, seq: u64) -> Result<()> {
+        self.stop_with_seq(Some(seq))
     }
 
     fn seek(&self, ms: u64) -> Result<()> {

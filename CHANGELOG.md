@@ -1,16 +1,37 @@
 # Changelog
 
-All notable changes to Lyra are documented in this file.
+All notable changes to Lirel are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-29
+
+Lyra is now called Lirel. Your account, settings and downloads stay where they are. Update as you always do: in Settings on Linux, or with the new installer on Windows.
+
+### Added
+- On Linux, `lirel` opens the terminal player and `lirel-desktop` opens the window. `lyra`, `lyra-cli` and `lyra-desktop` still work.
+- On Windows, the output list in the player bar has a switch for Bit-perfect audio.
+- Settings has a card to support Lirel with a donation, through Buy Me a Coffee or, in India, any UPI app. It also asks after an update, at most once a month, with a letter that comes out of an envelope, with a soft sound of paper. The sound follows the volume, and there is none over music or with Bit-perfect audio on.
+
 ### Changed
+- While Bit-perfect audio is on, the controls it leaves out are dimmed: Lirel's volume, playback transitions, Sound Check, Sing-Along, the equalizer and Dolby Atmos.
 - The equalizer has an automatic preamp, on by default, in place of the peak limiter. It turns the music down just enough for the boosts of a preset or your own curve, so loud songs keep their full dynamics. Presets with boosts are quieter than before. To set the level yourself, move the Pre slider or turn off Automatic preamp. A preamp you had already set stays as it is.
 
 ### Fixed
+- In full-screen Now Playing, clicking the selected Playing Next button closes the list, like the Lyrics button does.
+- After a device refuses a song in bit-perfect mode, choosing another output waits for you to press Play.
+- Switching Bit-perfect audio, playing, pausing and seeking in quick succession always ends with what you did last. An earlier step could finish late and start the music again, at full volume.
+- On Windows, Bit-perfect audio asks each device which formats and buffer sizes it takes, so it works with more of them.
+- Bit-perfect audio stays lossless on a slow connection. It could change to AAC in the middle of a song.
+- On Windows, the background of Settings and Home no longer turns black while you scroll after changing from a dark theme to a light one.
+- On Windows, the window gets its earlier size and position back after it was maximized, and when you leave the MiniPlayer.
+- Double-clicking the MiniPlayer no longer maximizes it.
+- On Windows, the window buttons stay visible over the artwork in full-screen Now Playing.
+- On Windows, animated covers no longer stay off until you restart when the first check for video support is slow.
+- Settings changed just before you quit are no longer lost.
 - The equalizer no longer takes about 1 dB off loud songs on top of what your curve needs.
 - Album cards show the explicit mark, also in Other Versions, Latest Release and search results. The clean and explicit versions of an album used to look the same there. (#125)
 

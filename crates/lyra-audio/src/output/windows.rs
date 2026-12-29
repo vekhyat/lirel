@@ -19,14 +19,18 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, E_INVALIDARG, E_OUTOFMEMORY, HANDLE, S_OK, WAIT_FAILED, WAIT_OBJECT_0,
+};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_BUFFER_TOO_LARGE, AUDCLNT_E_DEVICE_IN_USE,
-    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING,
-    AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioRenderClient, IMMDevice,
-    IMMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
+    AUDCLNT_E_BUFFER_ERROR, AUDCLNT_E_BUFFER_SIZE_ERROR, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED,
+    AUDCLNT_E_BUFFER_TOO_LARGE, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED,
+    AUDCLNT_E_INVALID_DEVICE_PERIOD, AUDCLNT_E_RESOURCES_INVALIDATED,
+    AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_EXCLUSIVE,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient,
+    IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX,
+    WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
 };
 use windows::Win32::Media::KernelStreaming::{
     KSDATAFORMAT_SUBTYPE_PCM, SPEAKER_BACK_LEFT, SPEAKER_BACK_RIGHT, SPEAKER_FRONT_CENTER,
@@ -35,8 +39,8 @@ use windows::Win32::Media::KernelStreaming::{
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree};
 use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, SetEvent,
-    WaitForMultipleObjects,
+    AVRT_PRIORITY_CRITICAL, AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
+    AvSetMmThreadPriority, CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects,
 };
 use windows::core::{HRESULT, PCWSTR, w};
 
@@ -47,6 +51,8 @@ const SHARED_BUFFER: i64 = 50 * 10_000;
 const EXCLUSIVE_BUFFER: i64 = 20 * 10_000;
 /// How often to look whether another output became the default.
 const DEFAULT_CHECK: Duration = Duration::from_secs(1);
+/// Consecutive transient `AUDCLNT_E_BUFFER_ERROR` replies tolerated before failing the stream.
+const MAX_BUFFER_ERRORS: u32 = 5;
 
 /// Something to wait for: the device wants audio, or a control changed.
 struct Event(HANDLE);
@@ -56,6 +62,11 @@ impl Event {
     fn new() -> Result<Event> {
         // SAFETY: an unnamed event.
         Ok(Event(unsafe { CreateEventW(None, false, false, None) }?))
+    }
+
+    fn reset(&self) {
+        // SAFETY: a live event.
+        let _ = unsafe { ResetEvent(self.0) };
     }
 }
 
@@ -88,8 +99,13 @@ struct Priority(Option<HANDLE>);
 impl Priority {
     fn raise() -> Priority {
         let mut task = 0;
-        // SAFETY: a static name and an out slot.
-        Priority(unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) }.ok())
+        // SAFETY: a static name and an out slot; handle is live if Ok.
+        let handle = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) }.ok();
+        if let Some(h) = handle {
+            // SAFETY: a live MMCSS task handle on this thread.
+            let _ = unsafe { AvSetMmThreadPriority(h, AVRT_PRIORITY_CRITICAL) };
+        }
+        Priority(handle)
     }
 }
 
@@ -105,8 +121,10 @@ impl Drop for Priority {
 /// How samples lie in the device's buffer. Lyra's are 32-bit integers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Samples {
-    /// 32 bits, or 24 bits in the upper part of 32.
+    /// 32 valid bits in 4 bytes.
     Wide,
+    /// 24 valid bits in the upper 3 bytes of 4; low padding byte zeroed.
+    Wide24,
     /// 24 bits in 3 bytes.
     Packed,
     Short,
@@ -115,7 +133,7 @@ enum Samples {
 impl Samples {
     fn bytes(self) -> usize {
         match self {
-            Samples::Wide => 4,
+            Samples::Wide | Samples::Wide24 => 4,
             Samples::Packed => 3,
             Samples::Short => 2,
         }
@@ -123,6 +141,19 @@ impl Samples {
 
     /// Writes `samples`, little-endian 32-bit integers, in this layout.
     fn write(self, samples: &[u8], out: &mut [u8]) {
+        if self == Samples::Wide24 {
+            for (s, o) in samples
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0.iter_mut())
+            {
+                // 24-in-32 keeps the upper 3 bytes and must zero the padding byte.
+                o[0] = 0;
+                o[1..].copy_from_slice(&s[1..]);
+            }
+            return;
+        }
         let n = self.bytes();
         for (s, o) in samples
             .as_chunks::<4>()
@@ -136,16 +167,24 @@ impl Samples {
     }
 }
 
-fn format(rate: u32, channels: u8, samples: Samples, valid: u16) -> Result<WAVEFORMATEXTENSIBLE> {
+fn format_with_mask(
+    rate: u32,
+    channels: u8,
+    samples: Samples,
+    valid: u16,
+    rear_51: bool,
+) -> Result<WAVEFORMATEXTENSIBLE> {
     let front = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
     let middle = SPEAKER_FRONT_CENTER | SPEAKER_LOW_FREQUENCY;
     let side = SPEAKER_SIDE_LEFT | SPEAKER_SIDE_RIGHT;
+    let back = SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
     // Windows puts back before side, as Lyra's eight channels are ordered.
     let mask = match channels {
         1 => SPEAKER_FRONT_CENTER,
         2 => front,
+        6 if rear_51 => front | middle | back,
         6 => front | middle | side,
-        8 => front | middle | side | SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT,
+        8 => front | middle | side | back,
         _ => {
             return Err(Error::Output(format!(
                 "unsupported channel count {channels}"
@@ -171,6 +210,23 @@ fn format(rate: u32, channels: u8, samples: Samples, valid: u16) -> Result<WAVEF
     })
 }
 
+fn format(rate: u32, channels: u8, samples: Samples, valid: u16) -> Result<WAVEFORMATEXTENSIBLE> {
+    format_with_mask(rate, channels, samples, valid, false)
+}
+
+fn legacy_pcm_format(rate: u32, channels: u8, samples: Samples) -> WAVEFORMATEX {
+    let align = u16::from(channels) * samples.bytes() as u16;
+    WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: channels.into(),
+        nSamplesPerSec: rate,
+        nAvgBytesPerSec: rate * u32::from(align),
+        nBlockAlign: align,
+        wBitsPerSample: samples.bytes() as u16 * 8,
+        cbSize: 0,
+    }
+}
+
 /// An open device.
 struct Stream {
     /// The device's id and name.
@@ -184,6 +240,8 @@ struct Stream {
     buffer: u32,
     /// Frames to ask the decoder for at once: what it has ready when playback starts.
     most: u32,
+    /// Additional device/mixer latency beyond the endpoint buffer(s).
+    latency: Duration,
     /// How long the last frame handed over takes to come out: through the buffer, then through
     /// Windows' mixer and the device.
     drain: Duration,
@@ -219,81 +277,150 @@ impl Stream {
             }
             None => devices::default_device(all)?,
         };
-        let (client, samples) = if output.exclusive {
-            exclusive(
+        let (client, samples, exclusive_period) = if output.exclusive {
+            let (client, samples, period) = exclusive(
                 &device,
                 rate,
                 channels,
                 precision.filter(|_| output.bit_perfect),
-            )?
+            )?;
+            (client, samples, Some(period))
         } else {
-            (shared(&device, output, rate, channels)?, Samples::Wide)
+            (
+                shared(&device, output, rate, channels)?,
+                Samples::Wide,
+                None,
+            )
         };
         // SAFETY: an initialised client and a live event.
-        let (render, buffer, delay) = unsafe {
+        let (render, buffer, latency, default_period) = unsafe {
             client.SetEventHandle(wants_audio.0)?;
-            let mut period = 0;
-            client.GetDevicePeriod(Some(&mut period), None)?;
-            let delay = client.GetStreamLatency()? + period;
-            (client.GetService()?, client.GetBufferSize()?, delay)
+            let latency = client.GetStreamLatency().unwrap_or(0);
+            let default_period = if output.exclusive {
+                0
+            } else {
+                let mut period = 0;
+                let _ = client.GetDevicePeriod(Some(&mut period), None);
+                period
+            };
+            (
+                client.GetService()?,
+                client.GetBufferSize()?,
+                latency,
+                default_period,
+            )
         };
+        let id = devices::id(&device)?;
+        let name = devices::name(&device).unwrap_or_else(|| "Audio output".into());
+        if output.exclusive {
+            log::info!(
+                "WASAPI exclusive on {name} at {rate} Hz {channels} ch ({samples:?}, {buffer} frames, {:.1} ms period)",
+                exclusive_period.unwrap_or(0) as f64 / 10_000.0
+            );
+        }
+        // An exclusive stream double-buffers `buffer` frames; `GetStreamLatency` adds the
+        // device delay without double-counting the period.
+        let latency = Duration::from_nanos((latency + default_period).max(0) as u64 * 100);
+        let drain = crate::frames_time(u64::from(buffer) * (1 + u64::from(output.exclusive)), rate)
+            + latency;
         Ok(Stream {
-            id: devices::id(&device)?,
-            name: devices::name(&device).unwrap_or_else(|| "Audio output".into()),
+            id,
+            name,
             client,
             render,
             samples,
             rate,
             buffer,
             most: prefill_frames(rate) as u32,
-            // An exclusive stream has two buffers: one plays while the other is filled.
-            drain: crate::frames_time(u64::from(buffer) * (1 + u64::from(output.exclusive)), rate)
-                + Duration::from_nanos(delay.max(0) as u64 * 100),
+            latency,
+            drain,
             exclusive: output.exclusive,
             wants_audio,
         })
     }
 
-    /// Fails once the device is gone. A device that is gone no longer asks for audio.
-    fn check(&self) -> windows::core::Result<()> {
+    /// An event-driven exclusive endpoint can still accept a whole packet when its
+    /// padding query fails. Device loss must still reach the player, even while paused.
+    fn padding(&self) -> windows::core::Result<Option<u32>> {
         // SAFETY: a live client.
-        unsafe { self.client.GetCurrentPadding() }.map(drop)
+        match unsafe { self.client.GetCurrentPadding() } {
+            Ok(frames) => Ok(Some(frames)),
+            Err(e) if self.exclusive && !is_loss(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
-    /// Fills the free part of the device's buffer from `rt`, at `gain`. After the song's end that
-    /// is silence.
-    fn fill(
+    fn check(&self) -> windows::core::Result<()> {
+        self.padding().map(drop)
+    }
+
+    /// Presentation delay for a packet of `frames` submitted when `padding_before` frames were
+    /// already queued ahead of it.
+    fn packet_delay(&self, frames: u32, padding_before: Option<u32>) -> Duration {
+        if self.exclusive
+            && let Some(p) = padding_before
+            && p < self.buffer
+        {
+            return crate::frames_time(u64::from(p) + u64::from(frames), self.rate) + self.latency;
+        }
+        self.drain
+    }
+
+    /// Writes one chunk of `frames` into the endpoint buffer. Returns `false` if an exclusive
+    /// buffer is already full (`AUDCLNT_E_BUFFER_TOO_LARGE`) without consuming any source audio.
+    /// The packet is silent if Pause or Stop has been pressed since the loop last looked.
+    fn fill_once(
         &self,
+        frames: u32,
+        delay: Duration,
         rt: &mut RtState,
         scratch: &mut Vec<u8>,
         gain: &mut Ramp<'_>,
-    ) -> windows::core::Result<()> {
+        controls: &Controls,
+    ) -> windows::core::Result<bool> {
+        if frames == 0 {
+            return Ok(false);
+        }
         // SAFETY: a live stream; the buffer is written within its size and released once.
         unsafe {
-            let frames = if self.exclusive {
-                // These streams swap whole buffers.
-                self.buffer
-            } else {
-                (self.buffer - self.client.GetCurrentPadding()?).min(self.most)
-            };
-            if frames == 0 {
-                return Ok(());
-            }
             let out = match self.render.GetBuffer(frames) {
-                // A signal left over from before a pause: the buffer is full already.
+                // A signal left over from before a pause or a second fill when already caught up.
                 Err(e) if self.exclusive && e.code() == AUDCLNT_E_BUFFER_TOO_LARGE => {
-                    return Ok(());
+                    return Ok(false);
                 }
                 out => out?,
             };
             let count = frames as usize * rt.channels;
             scratch.resize(count * 4, 0);
-            rt.fill(scratch, self.rate, self.drain);
+            let held = controls.is_stopped() || controls.is_paused();
+            rt.fill(scratch, self.rate, delay, held);
             gain.apply(scratch, rt.channels);
             let out = std::slice::from_raw_parts_mut(out, count * self.samples.bytes());
             self.samples.write(scratch, out);
-            self.render.ReleaseBuffer(frames, 0)
+            self.render.ReleaseBuffer(frames, 0)?;
+            Ok(true)
         }
+    }
+
+    /// Fills the free part of the device's buffer from `rt`, at `gain`. Returns whether it could.
+    fn fill(
+        &self,
+        rt: &mut RtState,
+        scratch: &mut Vec<u8>,
+        gain: &mut Ramp<'_>,
+        controls: &Controls,
+    ) -> windows::core::Result<bool> {
+        let padding = self.padding()?;
+        let frames = if self.exclusive {
+            // These streams swap whole buffers.
+            self.buffer
+        } else {
+            self.buffer
+                .saturating_sub(padding.unwrap_or(0))
+                .min(self.most)
+        };
+        let delay = self.packet_delay(frames, padding);
+        self.fill_once(frames, delay, rt, scratch, gain, controls)
     }
 }
 
@@ -329,7 +456,7 @@ fn shared(device: &IMMDevice, output: &Output, rate: u32, channels: u8) -> Resul
 fn exclusive_formats(precision: Option<u16>) -> impl Iterator<Item = (Samples, u16)> {
     let mut formats = [
         (Samples::Wide, 32),
-        (Samples::Wide, 24),
+        (Samples::Wide24, 24),
         (Samples::Packed, 24),
         (Samples::Short, 16),
     ];
@@ -341,56 +468,153 @@ fn exclusive_formats(precision: Option<u16>) -> impl Iterator<Item = (Samples, u
         .filter(move |&(_, valid)| precision.is_none_or(|bits| valid >= bits))
 }
 
+fn exclusive_period_candidates(default_period: i64, min_period: i64) -> Vec<i64> {
+    let floor = min_period.max(1);
+    let baseline = EXCLUSIVE_BUFFER.max(floor);
+    let mut periods = Vec::with_capacity(8);
+    if default_period > 0 {
+        // Multiples of `default_period` around 20 ms, for devices that take nothing else.
+        let top_mult = (EXCLUSIVE_BUFFER + default_period - 1) / default_period;
+        let step_count = top_mult.min(4);
+        for i in 0..step_count {
+            let p = (default_period * (top_mult - i)).max(floor);
+            periods.push(p);
+        }
+        periods.push(default_period.max(floor));
+    }
+    periods.push(baseline);
+    periods.push(floor);
+    // 20 ms first: a longer period leaves more to come out after Pause.
+    periods.sort_unstable_by_key(|&p| (p != baseline, std::cmp::Reverse(p)));
+    periods.dedup();
+    periods
+}
+
+fn frames_to_hns(frames: u32, rate: u32, ceil: bool) -> i64 {
+    let num = u128::from(frames) * 10_000_000;
+    let den = u128::from(rate.max(1));
+    let bias = if ceil { den - 1 } else { den / 2 };
+    ((num + bias) / den) as i64
+}
+
+fn try_open_exclusive(
+    device: &IMMDevice,
+    fmt: &WAVEFORMATEX,
+    rate: u32,
+    periods: &[i64],
+) -> windows::core::Result<std::result::Result<(IAudioClient, i64), HRESULT>> {
+    // SAFETY: a live device; `fmt` lives through the calls.
+    let supported = unsafe {
+        let probe: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        probe.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, fmt, None)
+    };
+    if supported != S_OK {
+        return Ok(Err(if supported.is_err() {
+            supported
+        } else {
+            AUDCLNT_E_UNSUPPORTED_FORMAT
+        }));
+    }
+
+    let open = |period: i64| -> windows::core::Result<(IAudioClient, HRESULT)> {
+        // SAFETY: a live device; `fmt` lives through the calls.
+        unsafe {
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let r = client.Initialize(
+                AUDCLNT_SHAREMODE_EXCLUSIVE,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                period,
+                period,
+                fmt,
+                None,
+            );
+            Ok((client, r.err().map_or(HRESULT(0), |e| e.code())))
+        }
+    };
+
+    let mut last_code = AUDCLNT_E_UNSUPPORTED_FORMAT;
+    for &requested in periods {
+        let (mut client, mut code) = open(requested)?;
+        let mut chosen = requested;
+        if code == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
+            // The failed client knows the nearest size the device takes.
+            // SAFETY: allowed after this error alone.
+            let frames = unsafe { client.GetBufferSize() }?;
+            drop(client);
+            let rounded = frames_to_hns(frames, rate, false);
+            chosen = rounded;
+            (client, code) = open(rounded)?;
+            if code == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
+                let ceiled = frames_to_hns(frames, rate, true);
+                if ceiled != rounded {
+                    drop(client);
+                    chosen = ceiled;
+                    (client, code) = open(ceiled)?;
+                }
+            }
+        }
+        match code {
+            HRESULT(0) => return Ok(Ok((client, chosen))),
+            AUDCLNT_E_BUFFER_SIZE_ERROR
+            | AUDCLNT_E_INVALID_DEVICE_PERIOD
+            | AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED
+            | E_OUTOFMEMORY => {
+                last_code = code;
+            }
+            _ => return Ok(Err(code)),
+        }
+    }
+    Ok(Err(last_code))
+}
+
 /// The device to itself, at the song's rate and with enough valid bits.
 fn exclusive(
     device: &IMMDevice,
     rate: u32,
     channels: u8,
     precision: Option<u16>,
-) -> Result<(IAudioClient, Samples)> {
-    for (samples, valid) in exclusive_formats(precision) {
-        let format = format(rate, channels, samples, valid)?;
-        let open = |period: i64| -> windows::core::Result<(IAudioClient, HRESULT)> {
-            // SAFETY: a live device; the format lives through the calls.
-            unsafe {
-                let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-                let r = client.Initialize(
-                    AUDCLNT_SHAREMODE_EXCLUSIVE,
-                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    period,
-                    period,
-                    &format.Format,
-                    None,
-                );
-                Ok((client, r.err().map_or(HRESULT(0), |e| e.code())))
-            }
-        };
-        let mut shortest = 0;
-        // SAFETY: a live device and an out slot.
-        unsafe {
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-            client.GetDevicePeriod(None, Some(&mut shortest))?;
-        }
-        let (mut client, mut code) = open(EXCLUSIVE_BUFFER.max(shortest))?;
-        if code == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
-            // The failed client knows the nearest size the device takes.
-            // SAFETY: allowed after this error alone.
-            let frames = unsafe { client.GetBufferSize() }?;
-            let period = (f64::from(frames) * 1e7 / f64::from(rate)).round() as i64;
-            // It has to go before another one opens the device.
-            drop(client);
-            (client, code) = open(period)?;
-        }
-        match code {
-            AUDCLNT_E_UNSUPPORTED_FORMAT => {}
-            AUDCLNT_E_DEVICE_IN_USE => {
-                return Err(Error::Output(
-                    "another app has the audio device to itself".into(),
-                ));
-            }
-            _ => {
-                code.ok()?;
-                return Ok((client, samples));
+) -> Result<(IAudioClient, Samples, i64)> {
+    let (mut default_period, mut shortest) = (0, 0);
+    // SAFETY: a live device and out slots.
+    unsafe {
+        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        client.GetDevicePeriod(Some(&mut default_period), Some(&mut shortest))?;
+    }
+    // Every format at 20 ms, and only then other layouts and periods.
+    let periods = exclusive_period_candidates(default_period, shortest);
+    let tries = [(false, &periods[..1]), (true, &periods[..])]
+        .into_iter()
+        .flat_map(|rest| exclusive_formats(precision).map(move |format| (rest, format)));
+    for ((layouts, periods), (samples, valid)) in tries {
+        let ext = format(rate, channels, samples, valid)?;
+        let legacy =
+            (layouts && channels <= 2 && matches!(samples, Samples::Short | Samples::Packed))
+                .then(|| legacy_pcm_format(rate, channels, samples));
+        let rear_51 = (layouts && channels == 6)
+            .then(|| format_with_mask(rate, channels, samples, valid, true))
+            .transpose()?;
+        let candidates = std::iter::once(&ext.Format)
+            .chain(legacy.as_ref())
+            .chain(rear_51.as_ref().map(|f| &f.Format));
+        for fmt in candidates {
+            match try_open_exclusive(device, fmt, rate, periods)? {
+                Ok((client, period)) => return Ok((client, samples, period)),
+                Err(AUDCLNT_E_DEVICE_IN_USE) => {
+                    return Err(Error::Output(
+                        "another app has the audio device to itself".into(),
+                    ));
+                }
+                Err(
+                    AUDCLNT_E_UNSUPPORTED_FORMAT
+                    | E_INVALIDARG
+                    | AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED
+                    | AUDCLNT_E_BUFFER_SIZE_ERROR
+                    | AUDCLNT_E_INVALID_DEVICE_PERIOD
+                    | E_OUTOFMEMORY,
+                ) => {}
+                Err(code) => {
+                    code.ok()?;
+                }
             }
         }
     }
@@ -525,8 +749,9 @@ impl RtState {
 
     /// What the PipeWire callback in `render_stream` does for one buffer; keep them alike. Fills
     /// `dst`, whole frames of interleaved little-endian 32-bit samples, with the next
-    /// audio, or with silence while there is none. The last frame comes out in `delay`.
-    fn fill(&mut self, dst: &mut [u8], rate: u32, delay: Duration) {
+    /// audio, or with silence while there is none or it is `held`. The last frame comes out in
+    /// `delay`.
+    fn fill(&mut self, dst: &mut [u8], rate: u32, delay: Duration, held: bool) {
         let rt = self;
         let s = &rt.shared;
         let stride = rt.channels * size_of::<i32>();
@@ -561,7 +786,7 @@ impl RtState {
         if let Some(next_eq) = latest_eq {
             eq.set(next_eq.as_ref());
         }
-        if s.hold.load(Ordering::Acquire) {
+        if held || s.hold.load(Ordering::Acquire) {
             // Pausing: buffers still queued are dropped when the stream goes inactive, so let
             // those be silence.
             dst.fill(0);
@@ -598,7 +823,12 @@ impl RtState {
         dst[written_frames * stride..].fill(0);
         if written_frames > 0 {
             let length = crate::frames_time(written_frames as u64, rate);
-            s.in_flight.add(written_frames as u64, length, delay);
+            let trailing = crate::frames_time((n - written_frames) as u64, rate);
+            s.in_flight.add(
+                written_frames as u64,
+                length,
+                delay.saturating_sub(trailing),
+            );
         }
         if s.sync.done.load(Ordering::Acquire)
             && reader.slots() < rt.channels
@@ -640,7 +870,7 @@ pub(super) fn render_stream(
     );
     // Let decoder errors win if playback fails before any audio is produced.
     while !sync.prefill_ready.load(Ordering::Acquire) && !sync.done.load(Ordering::Acquire) {
-        if controls.stopped.load(Ordering::Acquire) {
+        if controls.is_stopped() {
             return Ok(None);
         }
         thread::park_timeout(Duration::from_millis(10));
@@ -670,18 +900,25 @@ fn play(
     let mut stream = Stream::open(&all, output, rate, channels, precision)?;
     let _priority = Priority::raise();
     let mut gain = Gain(volume_gain(controls.volume()));
-    let mut scratch = Vec::new();
+    let mut scratch = Vec::with_capacity(stream.buffer as usize * rt.channels * 4);
+    changed.reset();
     let mut playing = false;
     let mut hold_since = Instant::now();
     // Whether the device asked for audio, rather than a control ending the wait.
     let mut asked = false;
     let mut ended = None;
     let mut underruns_seen = 0;
+    let mut buffer_errors = 0;
     let mut last_progress = Instant::now();
     let mut last_check = Instant::now();
-    while !controls.stopped.load(Ordering::Acquire) {
-        settings.sync(controls);
-        let paused = controls.paused.load(Ordering::Acquire);
+    while !controls.is_stopped() {
+        if !output.bit_perfect {
+            settings.sync(controls);
+        }
+        let paused = controls.is_paused();
+        if paused {
+            ended = None;
+        }
         // Follow the system's choice of output, as other apps do: at once when starting, but not
         // while the last sound before a pause or the song's end is still coming out.
         let starting = !playing && !paused;
@@ -694,7 +931,7 @@ fn play(
             if let Ok(id) = devices::default_device(&all).and_then(|d| devices::id(&d))
                 && id != stream.id
                 // A device that was unplugged pauses the song, below, instead of moving it.
-                && stream.check().is_ok()
+                && matches!(stream.padding(), Ok(Some(_)))
             {
                 // The next song asks the list what this output can play.
                 devices::invalidate_cache();
@@ -704,20 +941,61 @@ fn play(
                     let _ = unsafe { stream.client.Stop() };
                     stream = next;
                     playing = false;
+                    asked = false;
                     // The song may have been paused or stopped while the device opened.
                     continue;
                 }
             }
         }
+        let mut waiting_for_prefill = false;
+        let mut wrote_packet = false;
         let mut step = || -> windows::core::Result<()> {
             if !playing {
                 if paused {
                     return stream.check();
                 }
-                shared.hold.store(false, Ordering::Release);
+                if stream.exclusive {
+                    // Wait until two hardware periods (plus any vocal lookahead) are decoded so
+                    // double-buffering never underruns on the opening buffers.
+                    let two_periods = stream.buffer as usize * 2;
+                    let vocal_need = rt
+                        .vocal_reducer
+                        .as_ref()
+                        .map_or(0, |v| v.frames_needed(two_periods, rt.channels));
+                    let need = two_periods.max(vocal_need).min(rate as usize * 2);
+                    let ready = shared.sync.done.load(Ordering::Acquire)
+                        || rt
+                            .reader
+                            .as_ref()
+                            .is_some_and(|r| r.slots() / rt.channels >= need);
+                    if !ready {
+                        waiting_for_prefill = true;
+                        return stream.check();
+                    }
+                }
+                // Bit-perfect playback is at full volume. Prime with silence so a pause or a
+                // newer playback request during startup cannot leak or skip any of the song.
+                shared.hold.store(output.bit_perfect, Ordering::Release);
                 // The volume may have changed during the pause; there is no sound to ramp from.
                 gain = Gain(volume_gain(controls.volume()));
-                stream.fill(&mut rt, &mut scratch, &mut gain.to(controls.volume()))?;
+                let initial_frames = if stream.exclusive {
+                    stream.buffer
+                } else {
+                    stream.buffer.min(stream.most)
+                };
+                let initial_delay = stream.packet_delay(initial_frames, Some(0));
+                wrote_packet = stream.fill_once(
+                    initial_frames,
+                    initial_delay,
+                    &mut rt,
+                    &mut scratch,
+                    &mut gain.to(controls.volume()),
+                    controls,
+                )?;
+                // Opening and priming the device can take longer than the next button press.
+                if controls.is_stopped() || (output.bit_perfect && controls.is_paused()) {
+                    return Ok(());
+                }
                 // SAFETY: a live client.
                 unsafe { stream.client.Start() }?;
                 playing = true;
@@ -739,20 +1017,40 @@ fn play(
                     stream.client.Stop()?;
                     stream.client.Reset()?;
                 }
+                stream.wants_audio.reset();
                 playing = false;
                 return Ok(());
             }
             if asked || !stream.exclusive {
-                stream.fill(&mut rt, &mut scratch, &mut gain.to(controls.volume()))
+                wrote_packet = stream.fill(
+                    &mut rt,
+                    &mut scratch,
+                    &mut gain.to(controls.volume()),
+                    controls,
+                )?;
+                Ok(())
             } else {
                 stream.check()
             }
         };
         let lost = match step() {
-            Ok(()) => false,
+            Ok(()) => {
+                if wrote_packet {
+                    buffer_errors = 0;
+                }
+                false
+            }
             Err(e) if is_loss(&e) => true,
+            Err(e) if e.code() == AUDCLNT_E_BUFFER_ERROR && buffer_errors < MAX_BUFFER_ERRORS => {
+                buffer_errors += 1;
+                log::warn!("WASAPI transient buffer error ({buffer_errors}/{MAX_BUFFER_ERRORS})");
+                false
+            }
             Err(e) => return Err(e.into()),
         };
+        if controls.is_stopped() {
+            break;
+        }
         if shared.report_progress(controls, &mut underruns_seen, rate) {
             last_progress = Instant::now();
         }
@@ -765,7 +1063,7 @@ fn play(
                 .expect("dropping the state returns the audio");
             return Ok(Some((Some(stream.name), rest)));
         }
-        if output.bit_perfect && !playing && controls.paused.load(Ordering::Acquire) {
+        if output.bit_perfect && !playing && controls.is_paused() {
             drop(rt);
             let rest = returned
                 .take()
@@ -783,11 +1081,20 @@ fn play(
             )));
         }
         let waiting = Instant::now();
+        let timeout_ms = if waiting_for_prefill {
+            5
+        } else if playing {
+            100
+        } else {
+            250
+        };
         // The device wakes a playing stream each time it wants audio.
         let events = [stream.wants_audio.0, changed.0];
         // SAFETY: live events.
-        let woken =
-            unsafe { WaitForMultipleObjects(&events, false, if playing { 100 } else { 250 }) };
+        let woken = unsafe { WaitForMultipleObjects(&events, false, timeout_ms) };
+        if woken == WAIT_FAILED {
+            return Err(windows::core::Error::from_thread().into());
+        }
         asked = woken == WAIT_OBJECT_0;
         // The computer slept: the clock went on, but the device could not.
         if waiting.elapsed() > Duration::from_secs(1) {
@@ -796,6 +1103,7 @@ fn play(
     }
     // SAFETY: a live client.
     let _ = unsafe { stream.client.Stop() };
+    let _ = unsafe { stream.client.Reset() };
     Ok(None)
 }
 
@@ -812,7 +1120,7 @@ mod tests {
         assert_eq!(
             exclusive_formats(Some(24)).collect::<Vec<_>>(),
             [
-                (Samples::Wide, 24),
+                (Samples::Wide24, 24),
                 (Samples::Packed, 24),
                 (Samples::Wide, 32)
             ]
@@ -828,13 +1136,44 @@ mod tests {
     fn samples_keep_their_upper_bits() {
         let sample = 0x1234_5678_i32.to_le_bytes();
         let written = |s: Samples| {
-            let mut out = vec![0; s.bytes()];
+            let mut out = vec![0xff; s.bytes()];
             s.write(&sample, &mut out);
             out
         };
         assert_eq!(written(Samples::Wide), [0x78, 0x56, 0x34, 0x12]);
+        assert_eq!(written(Samples::Wide24), [0x00, 0x56, 0x34, 0x12]);
         assert_eq!(written(Samples::Packed), [0x56, 0x34, 0x12]);
         assert_eq!(written(Samples::Short), [0x34, 0x12]);
+    }
+
+    #[test]
+    fn exclusive_periods_align_to_device_default_and_fall_back() {
+        assert_eq!(
+            exclusive_period_candidates(100_000, 30_000),
+            vec![200_000, 100_000, 30_000]
+        );
+        assert_eq!(
+            exclusive_period_candidates(120_000, 30_000),
+            vec![200_000, 240_000, 120_000, 30_000]
+        );
+        assert_eq!(
+            exclusive_period_candidates(101_587, 30_000),
+            vec![200_000, 203_174, 101_587, 30_000]
+        );
+        assert_eq!(
+            exclusive_period_candidates(50_000, 30_000),
+            vec![200_000, 150_000, 100_000, 50_000, 30_000]
+        );
+        assert_eq!(
+            exclusive_period_candidates(250_000, 30_000),
+            vec![200_000, 250_000, 30_000]
+        );
+        assert_eq!(
+            exclusive_period_candidates(10_000, 10_000),
+            vec![200_000, 190_000, 180_000, 170_000, 10_000]
+        );
+        assert_eq!(frames_to_hns(448, 44_100, false), 101_587);
+        assert_eq!(frames_to_hns(448, 44_100, true), 101_588);
     }
 
     #[test]

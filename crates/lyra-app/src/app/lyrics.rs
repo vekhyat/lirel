@@ -282,12 +282,7 @@ impl Lyra {
         if self.mini.active {
             self.toggle_mini_panel(Panel::Lyrics, tx);
         } else if self.fullscreen {
-            let next = if self.fs_panel == Panel::Lyrics {
-                Panel::None
-            } else {
-                Panel::Lyrics
-            };
-            self.set_fs_panel(next);
+            self.toggle_fs_panel(Panel::Lyrics);
         } else {
             self.sidebar_overlay = false;
             self.panel = if self.panel == Panel::Lyrics {
@@ -301,6 +296,15 @@ impl Lyra {
                 self.lyric_scroll_pending = true;
             }
         }
+    }
+
+    /// Opens `panel` in fullscreen Now Playing, or closes it if it is the open one.
+    pub fn toggle_fs_panel(&mut self, panel: Panel) {
+        self.set_fs_panel(if self.fs_panel == panel {
+            Panel::None
+        } else {
+            panel
+        });
     }
 
     pub fn set_fs_panel(&mut self, panel: Panel) {

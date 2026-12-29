@@ -143,7 +143,7 @@ fn dispatch(opts: GlobalOptions, command: Command) -> (i32, bool) {
     }
 }
 
-/// Whether `lyra` was started by a launcher, a key binding or autostart rather than typed in a
+/// Whether `lirel` or `lyra` was started by a launcher, a key binding or autostart rather than typed in a
 /// terminal. `lyra` used to be the desktop app, and those still mean the window.
 fn started_as_lyra_without_a_terminal() -> bool {
     let typed = io::stdin().is_terminal() || io::stderr().is_terminal();
@@ -151,7 +151,8 @@ fn started_as_lyra_without_a_terminal() -> bool {
 }
 
 fn is_lyra(program: std::ffi::OsString) -> bool {
-    Path::new(&program).file_name() == Some("lyra".as_ref())
+    let name = Path::new(&program).file_name();
+    name == Some("lirel".as_ref()) || name == Some("lyra".as_ref())
 }
 
 /// Replaces this process with the desktop app, which is installed beside it.
@@ -163,7 +164,7 @@ fn open_desktop_app() -> i32 {
         #[cfg(not(unix))]
         app.spawn().map(drop)
     });
-    report(opened.map_err(|e| format!("cannot open the Lyra window: {e}")))
+    report(opened.map_err(|e| format!("cannot open the Lirel window: {e}")))
 }
 
 fn run_play_command(opts: GlobalOptions, target: Option<&str>) -> (i32, bool) {
@@ -200,7 +201,7 @@ fn run_play_command(opts: GlobalOptions, target: Option<&str>) -> (i32, bool) {
     let Some(id) = target else {
         eprintln!(
             "lyra-cli: `play` requires a track, album, or playlist ID in standalone mode \
-             (or start the Lyra GUI to resume over D-Bus)"
+             (or start the Lirel GUI to resume over D-Bus)"
         );
         return (1, false);
     };
@@ -221,8 +222,8 @@ fn run_play_command(opts: GlobalOptions, target: Option<&str>) -> (i32, bool) {
 fn run_transport_command(opts: GlobalOptions, command: &Command) -> (i32, bool) {
     if opts.mode == ModeOverride::Standalone || opts.mock {
         eprintln!(
-            "lyra-cli: transport commands (`status`, `queue`, `pause`, `seek`, `vol`, …) control a running Lyra GUI over D-Bus. \
-             Start Lyra, or use `lyra-cli play <id>` / `lyra-cli tui` for standalone playback."
+            "lyra-cli: transport commands (`status`, `queue`, `pause`, `seek`, `vol`, …) control a running Lirel GUI over D-Bus. \
+             Start Lirel, or use `lyra-cli play <id>` / `lyra-cli tui` for standalone playback."
         );
         return (1, false);
     }
@@ -281,7 +282,7 @@ fn run_tui_command(opts: GlobalOptions) -> (i32, bool) {
 fn enter_tui() -> Result<term::TerminalGuard, String> {
     let terminal = term::TerminalGuard::enter_raw(true)
         .map_err(|e| format!("failed to enter terminal UI raw mode: {e}"))?;
-    let _ = term::write_frame("  Starting Lyra…");
+    let _ = term::write_frame("  Starting Lirel…");
     Ok(terminal)
 }
 
@@ -313,6 +314,7 @@ mod tests {
 
     #[test]
     fn only_the_lyra_command_stands_in_for_the_desktop_app() {
+        assert!(is_lyra("lirel".into()));
         assert!(is_lyra("lyra".into()));
         assert!(is_lyra("/home/me/.local/bin/lyra".into()));
         assert!(!is_lyra("lyra-cli".into()));

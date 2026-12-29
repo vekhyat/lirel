@@ -314,7 +314,7 @@ export function seek(at) {
   const { from, to } = excerpt();
   settle(Math.min(current().seconds, Math.max(0, at)));
   if (!state.muted && state.playing && (at < from || at > to - EDGE)) {
-    emit("notice", `Apple's preview covers ${clock(from)} to ${clock(to)}. Lyra plays the whole song.`);
+    emit("notice", `Apple's preview covers ${clock(from)} to ${clock(to)}. Lirel plays the whole song.`);
   }
 }
 

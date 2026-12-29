@@ -26,6 +26,7 @@ mod scrobble;
 mod settings;
 mod smart_playlist;
 mod sound;
+mod support;
 
 use std::hash::{Hash, Hasher};
 
@@ -163,6 +164,8 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
         return with_caption(root, caption(caption::Place::TopBar, false));
     }
     if s.fullscreen {
+        // Full-screen Now Playing always paints a dark blurred artwork backdrop.
+        cx.caption_color(Color::WHITE);
         let fs = player::fullscreen(
             s,
             w,
@@ -185,9 +188,14 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
     } else {
         0.0
     };
+    let content = pin_fill(el().key("content"));
+    // Rune can replace the root fill with a render-target clear. On Windows the clear can
+    // appear black during scrolling, so paint the canvas underneath the moving page too.
+    #[cfg(windows)]
+    let content = content.fill(t.bg);
     let mut root = root
         .child(
-            pin_fill(el().key("content"))
+            content
                 .transition(Transition::opacity())
                 .motion(theme::GLIDE)
                 .child(pages::page(
@@ -467,6 +475,11 @@ fn overlays(
                 .as_ref()
                 .map(|ed| smart_playlist::editor_sheet(s, ed, w, h, t).raise()),
         )
+        .child_opt(if s.asks_for_support() {
+            Some(support::prompt(s, h, t).raise())
+        } else {
+            s.upi_open.then(|| support::upi_popover(t).raise())
+        })
         .child_opt(s.toast.as_ref().map(|toast| {
             let slot = if s.mini.active && h < 120.0 {
                 // MiniPlayer strip (84 px tall): center vertically over the strip so the toast
@@ -910,7 +923,7 @@ fn sidebar(s: &Lyra, leading: f32, width: f32, overlay: bool, above_bar: bool, t
             .child(toggle)
     } else {
         let (mark, title, padding, max_scale) = if s.sidebar_logo == SidebarLogo::Lyra {
-            (&icons::LYRA_WORDMARK, "Lyra", 0.0, 0.68)
+            (&icons::LYRA_WORDMARK, "Lirel", 0.0, 0.68)
         } else {
             (&icons::APPLE_MUSIC_WORDMARK, "Apple Music", 4.0, 0.66)
         };
@@ -1031,6 +1044,54 @@ mod tests {
     use crate::app::Saved;
     use crate::backend::Backend;
     use rune::{Env, Runtime};
+
+    #[cfg(windows)]
+    #[test]
+    fn light_pages_paint_the_canvas_even_when_the_root_clear_is_lost() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Settings);
+        let mut rt = Runtime::new(app, view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        for theme in ["midnight", "catppuccin-latte"] {
+            rt.update(|s, tx| s.select_custom_theme(Some(theme.into()), tx));
+            for _ in 0..30 {
+                rt.frame(0.02);
+            }
+        }
+        let latte = Color::srgb(0xEFF1F5);
+        let expected = if rt.srgb_blend() {
+            latte.premul_srgb(1.0)
+        } else {
+            latte.premul(1.0)
+        };
+        let check_canvas = |rt: &Runtime<Lyra>| {
+            // Rune may omit the first rectangle when it matches the render target clear.
+            // The page still needs an opaque background behind the scrolled cards and text.
+            assert!(
+                rt.instances().iter().skip(1).any(|i| {
+                    i.kind() == Some(rune::render::Kind::Rect)
+                        && i.rect == [0.0, 0.0, 1280.0, 800.0]
+                        && i.fill
+                            .iter()
+                            .zip(expected)
+                            .all(|(a, b)| (a - b).abs() < 0.001)
+                }),
+                "missing light canvas on {:?}",
+                rt.state.page
+            );
+        };
+        rt.wheel_event(rune::WheelEvent::new(0.0, -240.0).at(850.0, 400.0));
+        for _ in 0..10 {
+            rt.frame(0.016);
+            check_canvas(&rt);
+        }
+        assert!(rt.scroll_offset_f64("scroll").is_some_and(|p| p.1 > 0.0));
+        rt.update(|s, _| s.go(Page::Home));
+        rt.frame(0.016);
+        check_canvas(&rt);
+    }
 
     #[test]
     fn collapsed_sidebar_unmounts_and_remounts_on_toggle() {

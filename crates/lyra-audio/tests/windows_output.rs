@@ -275,3 +275,27 @@ fn an_exclusive_song_pauses_and_plays_to_its_end() {
     assert_eq!(frames, 96_000);
     assert!((SECS + 0.7..SECS + 1.3).contains(&took), "took {took} s");
 }
+
+#[test]
+#[ignore = "plays through the default audio output"]
+fn a_bit_perfect_song_releases_and_reacquires_on_pause() {
+    let _turn = device();
+    let file = std::env::temp_dir().join(format!("lyra-bitperfect-{}.wav", std::process::id()));
+    std::fs::write(&file, tone(48_000)).unwrap();
+    let output = Output {
+        bit_perfect: true,
+        ..Output::default()
+    };
+    let begun = Instant::now();
+    let player = Player::open(&file, output).unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    player.pause();
+    std::thread::sleep(Duration::from_millis(800));
+    player.resume();
+    let frames = player.wait().unwrap();
+    let took = begun.elapsed().as_secs_f64();
+    let _ = std::fs::remove_file(file);
+    println!("bit-perfect: {frames} frames in {took:.3} s");
+    assert_eq!(frames, 96_000);
+    assert!((SECS + 0.7..SECS + 1.3).contains(&took), "took {took} s");
+}

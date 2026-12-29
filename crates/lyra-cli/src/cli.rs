@@ -162,26 +162,27 @@ impl std::error::Error for CliError {}
 pub const DEFAULT_SEARCH_LIMIT: usize = 10;
 
 pub fn version_string() -> String {
-    format!("lyra-cli {}", env!("CARGO_PKG_VERSION"))
+    format!("lirel {}", env!("CARGO_PKG_VERSION"))
 }
 
 pub fn help_text() -> &'static str {
     "\
-lyra-cli — Command-line controller, headless player, and terminal UI for Lyra
+lirel — Command-line controller, headless player, and terminal UI for Lirel
 
 USAGE:
-    lyra [OPTIONS] [COMMAND]        (`lyra-cli` is the same command)
-    lyra-desktop                    Open the Lyra window
+    lirel [OPTIONS] [COMMAND]       (`lyra-cli` is the same command, and the only one on Windows)
+    lirel-desktop                   Open the Lirel window (Linux)
 
 MODE & OUTPUT OPTIONS:
-    --remote              Control a running Lyra GUI over session D-Bus
-    --standalone          Run headlessly without connecting to the Lyra GUI (Beta)
+    --remote              Control a running Lirel GUI over session D-Bus (Linux)
+    --standalone          Run headlessly without connecting to the Lirel GUI (Beta)
     --mock                Use offline mock catalog and playback (implies standalone)
     --json                Output structured JSON where supported
     -h, --help            Print this help message
     -V, --version         Print version information
 
-PLAYBACK COMMANDS (remote when Lyra GUI is running; standalone `play <id>` is Beta):
+PLAYBACK COMMANDS (remote when Lirel GUI is running; standalone `play <id>` is Beta,
+and the only one of these on Windows):
     play [id]             Resume playback (remote) or play track/album/playlist ID
     pause                 Pause playback
     toggle                Toggle play/pause
@@ -204,7 +205,8 @@ CATALOG & LIBRARY COMMANDS (work offline with --mock or via saved Apple Music cr
     lyrics <track-id>     Display song lyrics
 
 INTERACTIVE TERMINAL UI (Beta):
-    tui                   Launch full-terminal browser & player (Beta; default on a TTY)
+    tui                   Launch full-terminal browser & player (Beta; default on a TTY).
+                          Not on Windows
 
 TUI & HEADLESS PLAYER KEYS:
     /                     Search           1-4  Songs / Albums / Playlists / Favorites
@@ -874,7 +876,7 @@ mod tests {
         assert!(help.contains("INTERACTIVE TERMINAL UI (Beta)"));
         assert!(help.contains("(Beta; default on a TTY)"));
         assert!(help.contains(
-            "--standalone          Run headlessly without connecting to the Lyra GUI (Beta)"
+            "--standalone          Run headlessly without connecting to the Lirel GUI (Beta)"
         ));
         assert!(help.contains("standalone `play <id>` is Beta"));
     }

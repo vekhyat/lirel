@@ -1,12 +1,12 @@
-# Contributing to Lyra
+# Contributing to Lirel
 
-Thanks for your interest in contributing to Lyra!
+Thanks for your interest in contributing to Lirel!
 
 ## Getting Started
 
 1. Install the system libraries listed in [README.md](README.md#for-developers) and
    the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
-2. Run Lyra with offline mock data — no Apple Music account or FairPlay libraries needed:
+2. Run Lirel with offline mock data — no Apple Music account or FairPlay libraries needed:
    ```bash
    make dev
    ```
@@ -55,5 +55,5 @@ To add a language or improve a translation, see
 
 ## Licensing
 
-By contributing to Lyra, you agree that your contributions will be licensed under the
+By contributing to Lirel, you agree that your contributions will be licensed under the
 [MIT License](LICENSE).

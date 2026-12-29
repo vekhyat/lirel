@@ -49,6 +49,7 @@ pub(super) fn page(s: &Lyra, w: f32, own_frame: bool, t: Theme) -> El {
             .gap(16.0)
             .pb(24.0)
             .child(page_header(tr!("settings.title"), None, t))
+            .child(rise(super::support::card(t), 0))
             .child(rise(account_card(s, inner_w, t), 0))
             .child(
                 settings_card("listening-history", t)
@@ -1041,7 +1042,7 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         "playbar-style",
         s.playbar_style,
         [
-            (PlaybarStyle::Floating, "Floating", "Lyra"),
+            (PlaybarStyle::Floating, "Floating", "Lirel"),
             (PlaybarStyle::MacOs, "MacOs", "Apple Music"),
         ],
         216.0,
@@ -1094,7 +1095,7 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         s.sidebar_logo,
         [
             (SidebarLogo::AppleMusic, "Apple Music", "Apple Music"),
-            (SidebarLogo::Lyra, "Lyra", "Lyra"),
+            (SidebarLogo::Lyra, "Lirel", "Lirel"),
             (SidebarLogo::None, "None", tr!("settings.logo_none")),
         ],
         264.0,
@@ -1426,6 +1427,7 @@ fn quality_card(s: &Lyra, t: Theme) -> El {
             list = list.child(el().w_full().px(10.0).child(kit::divider_subtle(t)));
         }
     }
+    let exact = s.bit_perfect_enabled();
     let mut c = settings_card("quality", t)
         .child(card_head(
             tr!("label.audio_quality"),
@@ -1434,15 +1436,19 @@ fn quality_card(s: &Lyra, t: Theme) -> El {
         ))
         .child(list)
         .child(kit::divider_subtle(t))
-        .child(toggle_row(
-            "dolby-atmos-switch",
-            tr!("label.atmos"),
-            tr!("settings.atmos_note"),
-            s.dolby_atmos,
-            t,
-            Lyra::toggle_dolby_atmos,
+        .child(kit::bypassed(
+            toggle_row(
+                "dolby-atmos-switch",
+                tr!("label.atmos"),
+                tr!("settings.atmos_note"),
+                s.dolby_atmos,
+                t,
+                Lyra::toggle_dolby_atmos,
+            ),
+            exact,
         ));
-    if s.dolby_atmos {
+    // Bit-perfect audio is always stereo.
+    if s.dolby_atmos && !exact {
         c = c
             .child(kit::divider_subtle(t).key("atmos-spatial-sep"))
             .child(
@@ -1887,7 +1893,7 @@ mod tests {
         rt.frame(0.0);
         rt.frame(0.5);
         let (_, before) = rt.find("sidebar-search-box").unwrap();
-        for logo in ["Lyra", "Apple Music"] {
+        for logo in ["Lirel", "Apple Music"] {
             rt.click(&format!("sidebar-logo-{logo}"));
             rt.frame(0.3);
             assert!(rt.find("sidebar-wordmark").is_some());
@@ -2027,7 +2033,7 @@ mod tests {
         app.sync = true;
         app.boot();
         app.go(Page::Settings);
-        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 2800.0), Env::default());
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 3000.0), Env::default());
         rt.frame(0.0);
         rt.frame(0.5);
 
@@ -2069,7 +2075,7 @@ mod tests {
         assert_eq!(rt.state.playbar_style, PlaybarStyle::MacOs);
         let macos_rect = rt.presented("player").unwrap().0;
         assert!((macos_rect[3] - 56.0).abs() < 0.5);
-        assert!(((macos_rect[1] + macos_rect[3]) - (2800.0 - crate::ui::INSET)).abs() < 0.5);
+        assert!(((macos_rect[1] + macos_rect[3]) - (3000.0 - crate::ui::INSET)).abs() < 0.5);
 
         rt.click("playbar-style-Floating");
         rt.frame(0.3);

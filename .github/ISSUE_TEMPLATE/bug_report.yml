@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a crash, playback glitch, UI defect, or build problem in Lyra
+description: Report a crash, playback glitch, UI defect, or build problem in Lirel
 title: "[Bug]: "
 labels: ["bug"]
 body:
@@ -21,7 +21,7 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. Open Lyra
+        1. Open Lirel
         2. Play a 24-bit/192 kHz lossless track
         3. ...
     validations:
@@ -30,7 +30,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: Lyra version or commit
+      label: Lirel version or commit
       placeholder: "e.g. v0.1.0 (AppImage), tarball, or commit SHA"
     validations:
       required: true

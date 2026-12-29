@@ -18,7 +18,7 @@ export function mountTerminal(host) {
   host.className = "term";
   host.tabIndex = 0;
   host.role = "application";
-  host.ariaLabel = "Lyra in the terminal, interactive demo. Use J and K to move, Enter to open or play, Space to pause and Q to quit.";
+  host.ariaLabel = "Lirel in the terminal, interactive demo. Use J and K to move, Enter to open or play, Space to pause and Q to quit.";
   const songs = [...library].sort((a, b) => tracks.get(a).title.localeCompare(tracks.get(b).title));
   let tab = "queue", detail = null, selected = state.index, scroll = 0, query = "", editing = false, results = [], running = true, cols = 100;
 
@@ -46,7 +46,7 @@ export function mountTerminal(host) {
 
   function render() {
     if (!running) {
-      host.innerHTML = `<div><u>$</u> lyra<s></s></div><div class="dim">Press Enter to open Lyra again.</div>`;
+      host.innerHTML = `<div><u>$</u> lirel<s></s></div><div class="dim">Press Enter to open Lirel again.</div>`;
       return;
     }
     const items = list();
@@ -61,7 +61,7 @@ export function mountTerminal(host) {
     const body = items.slice(scroll, scroll + ROWS).map((item, k) => `<div data-row="${scroll + k}" class="${scroll + k === selected ? "inv" : ""}">${esc(line(item, scroll + k))}</div>`);
     if (!items.length) body.push(`<div class="dim">  ${empty}</div>`);
     while (body.length < ROWS) body.push("<div> </div>");
-    host.innerHTML = [`<div class="tabs"> <b class="cyan">LYRA</b>  ${tabs}</div><div> ${title}</div><hr>`, ...body,
+    host.innerHTML = [`<div class="tabs"> <b class="cyan">LIREL</b>  ${tabs}</div><div> ${title}</div><hr>`, ...body,
       `<hr><div class="split"><b class="np"></b><span class="green vol"></span></div><div class="progress"></div>`,
       `<div class="help"> ${HELP.map(([key, label, text]) => `<span data-key="${key}">${label} ${text}</span>`).join(" ")}</div>`].join("");
     drawn = "";

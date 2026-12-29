@@ -131,6 +131,8 @@ pub static SCENES: &[Scene] = &[
         first_run(s, 41_800_000, Some(tr!("setup.failed_files")));
     }),
     ("settings", settings_playing),
+    ("support-prompt", support_prompt),
+    ("support-prompt-light", |s| light(s, support_prompt)),
     ("settings-signed-in", |s| {
         play72(s, None);
         s.settings.account = crate::app::AccountUi::SignedIn {
@@ -140,7 +142,7 @@ pub static SCENES: &[Scene] = &[
     }),
     ("settings-update", |s| {
         s.boot();
-        s.update.install = crate::update::Install::AppImage("/tmp/Lyra.AppImage".into());
+        s.update.install = crate::update::Install::AppImage("/tmp/Lirel.AppImage".into());
         s.update.ui = crate::app::UpdateUi::Available(crate::update::Release::preview("0.3.0"));
         s.go(Page::Settings);
     }),
@@ -198,7 +200,7 @@ pub static SCENES: &[Scene] = &[
         if let Some(Load::Ready(p)) = s.playlists.get_mut("pl-1") {
             p.title = "Late Night Ambient & Analog Synthesisers — Extended Studio Sessions Vol. IV"
                 .into();
-            p.curator = "Lyra Curated Editorial & Spatial Audio Mixes".into();
+            p.curator = "Lirel Curated Editorial & Spatial Audio Mixes".into();
             if let Some(tr) = p.tracks.first_mut() {
                 tr.title =
                     "Midnight Broadcast Across the Harbour (Extended Analog Tape Dub Version)"
@@ -481,6 +483,11 @@ fn ly_drawer(s: &mut Lyra) {
 fn on_page(s: &mut Lyra, page: Page) {
     s.boot();
     s.go(page);
+}
+
+fn support_prompt(s: &mut Lyra) {
+    s.boot();
+    s.show_support_prompt();
 }
 
 fn play72(s: &mut Lyra, page: Option<Page>) {

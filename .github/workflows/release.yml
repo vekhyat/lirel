@@ -96,7 +96,7 @@ jobs:
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           components: rustfmt, clippy
-      # Only the dependencies: Lyra's own crates are always built from the tag. Saved on main
+      # Only the dependencies: Lirel's own crates are always built from the tag. Saved on main
       # by release-cache.yml. Without a cache this builds everything, as it would from scratch.
       - name: Compiled dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -134,7 +134,7 @@ jobs:
             echo "error: tag $TAG does not match Cargo.toml version ${cargo_ver:-<missing>}" >&2
             exit 1
           fi
-          echo "Releasing Lyra $cargo_ver"
+          echo "Releasing Lirel $cargo_ver"
 
       - name: Stage the animated-cover codec kit
         run: |
@@ -147,7 +147,7 @@ jobs:
           printf '%s\n' "LYRA_COVER_CODEC_REVISION=${checksum:0:16}" \
             "LYRA_COVER_CODEC_STAGE=$stage" >> "$GITHUB_ENV"
 
-      - name: Build Lyra
+      - name: Build Lirel
         # Opt in only after accepting that the pair is recoverable from the executable.
         env:
           LYRA_LASTFM_API_KEY: ${{ vars.LYRA_EMBED_LASTFM == 'true' && secrets.LASTFM_API_KEY || '' }}
@@ -165,9 +165,9 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          tarballs=(dist/Lyra-*-x86_64.tar.gz)
-          appimages=(dist/Lyra-*-x86_64.AppImage)
-          cover_codecs=(dist/Lyra-*-x86_64-cover-codecs.tar.gz)
+          tarballs=(dist/Lirel-*-x86_64.tar.gz)
+          appimages=(dist/Lirel-*-x86_64.AppImage)
+          cover_codecs=(dist/Lirel-*-x86_64-cover-codecs.tar.gz)
           shopt -u nullglob
           if [ "${#tarballs[@]}" -ne 1 ] || [ "${#appimages[@]}" -ne 1 ] || [ "${#cover_codecs[@]}" -ne 1 ]; then
             echo "error: expected a tarball, AppImage and cover codec archive in dist/" >&2
@@ -214,9 +214,9 @@ jobs:
               reject "${archive##*/}" "$path"
             done < "$extract/tar-entries"
           done
-          cp -- "${appimages[0]}" "$extract/Lyra.AppImage"
-          chmod +x "$extract/Lyra.AppImage"
-          (cd "$extract" && ./Lyra.AppImage --appimage-extract >/dev/null)
+          cp -- "${appimages[0]}" "$extract/Lirel.AppImage"
+          chmod +x "$extract/Lirel.AppImage"
+          (cd "$extract" && ./Lirel.AppImage --appimage-extract >/dev/null)
           while IFS= read -r -d '' path; do
             reject "AppImage" "${path#"$extract"/squashfs-root/}"
           done < <(find "$extract/squashfs-root" -print0)
@@ -226,7 +226,11 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum -- Lyra-*-x86_64.AppImage Lyra-*-x86_64.tar.gz Lyra-*-x86_64-cover-codecs.tar.gz > SHA256SUMS
+          # Lyra 0.7.6 and older update to files under the old name, and install.sh asks for it.
+          for file in Lirel-*-x86_64.AppImage Lirel-*-x86_64.tar.gz; do
+            cp -- "$file" "Lyra-${file#Lirel-}"
+          done
+          sha256sum -- L*-x86_64.AppImage L*-x86_64.tar.gz Lirel-*-x86_64-cover-codecs.tar.gz > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
 
@@ -235,9 +239,9 @@ jobs:
         with:
           name: release-packages
           path: |
-            dist/Lyra-*-x86_64.AppImage
-            dist/Lyra-*-x86_64.tar.gz
-            dist/Lyra-*-x86_64-cover-codecs.tar.gz
+            dist/L*-x86_64.AppImage
+            dist/L*-x86_64.tar.gz
+            dist/Lirel-*-x86_64-cover-codecs.tar.gz
             dist/SHA256SUMS
           if-no-files-found: error
           compression-level: 0
@@ -284,7 +288,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          installer="Lyra-${TAG#v}-x86_64-setup.exe"
+          installer="Lirel-${TAG#v}-x86_64-setup.exe"
           sha256sum --binary -- "$installer" | diff - windows.sha256
           sha256sum -- "$installer" >> SHA256SUMS
           sha256sum -c SHA256SUMS
@@ -302,11 +306,11 @@ jobs:
 
           **Windows 10/11 (x64)**
 
-          Download [Lyra for Windows](https://github.com/vekhyat/lyra/releases/download/$TAG/Lyra-$ver-x86_64-setup.exe) and run the installer. It installs for your account without administrator rights. The installer is unsigned, so Windows may show an unknown publisher warning. To update, run the newer installer.
+          Download [Lirel for Windows](https://github.com/vekhyat/lirel/releases/download/$TAG/Lirel-$ver-x86_64-setup.exe) and run the installer. It installs for your account without administrator rights. The installer is unsigned, so Windows may show an unknown publisher warning. To update, run the newer installer.
 
           **Linux (x86_64)**
           \`\`\`bash
-          curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash
+          curl -fsSL https://raw.githubusercontent.com/vekhyat/lirel/main/install.sh | bash
           \`\`\`
 
           **Or download the AppImage below**, mark it executable in file properties, and double-click to launch.
@@ -319,13 +323,15 @@ jobs:
             found && /^## \[/ { exit }
             found { print }
           ' CHANGELOG.md >> "$notes"
-          printf '\n> **Note:** Apple FairPlay libraries are not bundled in release packages. Lyra automatically downloads and SHA-256-verifies them on first launch.\n' >> "$notes"
+          printf '\n> **Note:** Apple FairPlay libraries are not bundled in release packages. Lirel automatically downloads and SHA-256-verifies them on first launch.\n' >> "$notes"
 
           files=(
+            "dist/Lirel-$ver-x86_64.AppImage"
+            "dist/Lirel-$ver-x86_64.tar.gz"
             "dist/Lyra-$ver-x86_64.AppImage"
             "dist/Lyra-$ver-x86_64.tar.gz"
-            "dist/Lyra-$ver-x86_64-cover-codecs.tar.gz"
-            "dist/Lyra-$ver-x86_64-setup.exe"
+            "dist/Lirel-$ver-x86_64-cover-codecs.tar.gz"
+            "dist/Lirel-$ver-x86_64-setup.exe"
             dist/SHA256SUMS
           )
           for file in "${files[@]}"; do
@@ -337,10 +343,10 @@ jobs:
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${files[@]}" --clobber
-            gh release edit "$TAG" --draft=false --title "Lyra $TAG" --notes-file "$notes"
+            gh release edit "$TAG" --draft=false --title "Lirel $TAG" --notes-file "$notes"
           else
             gh release create "$TAG" "${files[@]}" \
               --verify-tag \
-              --title "Lyra $TAG" \
+              --title "Lirel $TAG" \
               --notes-file "$notes"
           fi

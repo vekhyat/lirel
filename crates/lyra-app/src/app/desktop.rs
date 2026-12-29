@@ -279,11 +279,13 @@ impl Lyra {
             self.output_picker_open = false;
             self.quality_popover_open = false;
             self.lyrics_options_open = false;
+            self.upi_open = false;
             self.font_menu = None;
             self.playlist_menu = None;
             if tx.window_maximized() {
                 tx.toggle_maximized();
             }
+            self.pending_maximize = false;
             self.fit_mini(tx);
             if let Some(wh) = &self.window_handle {
                 wh.set_always_on_top(self.mini.on_top);
@@ -294,13 +296,45 @@ impl Lyra {
                 wh.set_always_on_top(false);
             }
             tx.set_window_size_limits(Some((560.0, 520.0)), None);
-            let scale = tx.scale().max(1.0);
+            let cur_scale = tx.scale().max(1.0);
             if let Some((x, y, w, h, maximized)) = self.window {
-                let lw = (w as f32 / scale).max(560.0);
-                let lh = (h as f32 / scale).max(520.0);
-                tx.set_window_frame([x as f32 / scale, y as f32 / scale, lw, lh]);
-                if maximized && !tx.window_maximized() {
-                    tx.toggle_maximized();
+                let live_offset = || {
+                    self.window_handle
+                        .as_ref()
+                        .and_then(|wh| wh.placement())
+                        .filter(|p| !p.maximized)
+                        .map(|p| {
+                            (
+                                p.content_position.0 - p.position.0,
+                                p.content_position.1 - p.position.1,
+                            )
+                        })
+                };
+                // On Windows, Rune subtracts non-client borders calculated at the HWND's current
+                // DPI, so prefer the live border offset when moving back from a different-DPI
+                // MiniPlayer display.
+                let (dx, dy) = if cfg!(windows) {
+                    live_offset().or(self.window_border_offset)
+                } else {
+                    self.window_border_offset.or_else(live_offset)
+                }
+                // Lyra 0.7.6 saved no scale, and the content's position instead of the window's.
+                .filter(|_| self.window_scale.is_some())
+                .unwrap_or((0, 0));
+                let scale = if cfg!(target_os = "macos") {
+                    self.window_scale.unwrap_or(cur_scale).max(1.0)
+                } else {
+                    cur_scale
+                };
+                // The smallest size is in points of the display that the window goes back to.
+                let there = self.window_scale.unwrap_or(scale).max(1.0) / scale;
+                let lw = (w as f32 / scale).max(560.0 * there);
+                let lh = (h as f32 / scale).max(520.0 * there);
+                tx.set_window_frame([(x + dx) as f32 / scale, (y + dy) as f32 / scale, lw, lh]);
+                if maximized {
+                    // Rune clears `WS_MAXIMIZE` when a frame request runs in the same turn, so
+                    // `on_frame_landed` applies maximize once the restored frame settles.
+                    self.pending_maximize = true;
                 }
             } else {
                 tx.resize_window((1440.0, 900.0));

@@ -26,6 +26,110 @@ macro_rules! fill {
 }
 
 fill!(
+    HEART,
+    "heart",
+    "M12 20.6C11.7 20.6 11.4 20.5 11.2 20.3C6.4 16.4 3 13.3 3 9.4C3 6.5 5.2 4.3 8 4.3C9.6 4.3 11.1 5.1 12 6.3C12.9 5.1 14.4 4.3 16 4.3C18.8 4.3 21 6.5 21 9.4C21 13.3 17.6 16.4 12.8 20.3C12.6 20.5 12.3 20.6 12 20.6Z"
+);
+stroke!(
+    SCAN_CODE,
+    "scan-code",
+    "M3 8V5Q3 3 5 3H8M16 3H19Q21 3 21 5V8M21 16V19Q21 21 19 21H16M8 21H5Q3 21 3 19V16M7 7H10V10H7ZM14 7H17V10H14ZM7 14H10V17H7ZM14 14H17V17M14 17H14.1"
+);
+stroke!(
+    COFFEE,
+    "coffee",
+    "M3 9H17V14A6 6 0 0 1 11 20H9A6 6 0 0 1 3 14ZM17 10H18.5A3 3 0 0 1 18.5 16H17M6 3V5M10 3V5M14 3V5"
+);
+stroke!(
+    COPY,
+    "copy",
+    "M10 8H19Q21 8 21 10V19Q21 21 19 21H10Q8 21 8 19V10Q8 8 10 8ZM4 15Q3 15 3 13V5Q3 3 5 3H13Q15 3 15 5"
+);
+
+/// The app's own icon, in its own colours.
+pub static LYRA: Icon = Icon {
+    name: "lyra",
+    view: 512.0,
+    body: include_str!("../../../packaging/lyra.svg"),
+};
+
+/// The envelope of the donation request, seen from behind, in parts that lie on each other. They
+/// share a square view as wide as the envelope and start at its top left corner.
+pub static ENVELOPE_BACK: Icon = Icon {
+    name: "envelope-back",
+    view: 348.0,
+    body: r##"
+    <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2b1259"/><stop offset="1" stop-color="#43208a"/>
+    </linearGradient></defs>
+    <rect width="348" height="220" rx="14" fill="url(#g)"/>"##,
+};
+
+pub static ENVELOPE_FRONT: Icon = Icon {
+    name: "envelope-front",
+    view: 348.0,
+    body: r##"
+    <defs><linearGradient id="g" x1="0" y1="90" x2="0" y2="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8f63ea"/><stop offset="1" stop-color="#7545d2"/>
+    </linearGradient></defs>
+    <path d="M0 12Q0 3 7 8L174 134L341 8Q348 3 348 12V206A14 14 0 0 1 334 220H14A14 14 0 0 1 0 206Z" fill="#6a3bc4"/>
+    <path d="M5 217L160 105Q174 95 188 105L343 217Q339 220 334 220H14Q9 220 5 217Z" fill="#4a2494" opacity=".35" transform="translate(0 -3)"/>
+    <path d="M5 217L160 105Q174 95 188 105L343 217Q339 220 334 220H14Q9 220 5 217Z" fill="url(#g)"/>"##,
+};
+
+/// The flap while it is closed.
+pub static ENVELOPE_FLAP: Icon = Icon {
+    name: "envelope-flap",
+    view: 348.0,
+    body: r##"
+    <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="132" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7a49d8"/><stop offset="1" stop-color="#a57bf6"/>
+    </linearGradient></defs>
+    <path d="M0 14A14 14 0 0 1 14 0H334A14 14 0 0 1 348 14Q348 17 344 20L188 127Q174 137 160 127L4 20Q0 17 0 14Z" fill="url(#g)"/>"##,
+};
+
+/// The inside of the flap, which shows once it is open. It goes on below the fold, behind the
+/// rounded corners of the envelope.
+pub static ENVELOPE_LINER: Icon = Icon {
+    name: "envelope-liner",
+    view: 348.0,
+    body: r##"
+    <path d="M4 112L160 5Q174 -5 188 5L344 112Q348 115 348 118V150H0V118Q0 115 4 112Z" fill="#5a2eb0"/>
+    <path d="M30 132L163 34Q174 26 185 34L318 132Z" fill="#ffce63"/>
+    <path d="M52 132L163 50Q174 42 185 50L296 132Z" fill="#ff755b"/>
+    <path d="M74 132L163 66Q174 58 185 66L274 132Z" fill="#fc4092"/>
+    <path d="M96 132L163 82Q174 74 185 82L252 132Z" fill="#ac71ff"/>
+    <path d="M118 132L163 98Q174 90 185 98L230 132Z" fill="#2b1259"/>"##,
+};
+
+pub static RIBBON: Icon = Icon {
+    name: "ribbon",
+    view: 380.0,
+    body: r##"
+    <defs>
+      <path id="wave" d="M-10 150C72 150 75 229 180 195S307 144 390 192"/>
+      <path id="glint" d="M0 -11Q1 -1 9 0Q1 1 0 11Q-1 1 -9 0Q-1 -1 0 -11"/>
+    </defs>
+    <g fill="none" stroke-width="11">
+      <use href="#wave" y="-15" stroke="#ffce63"/>
+      <use href="#wave" y="-5" stroke="#ff755b"/>
+      <use href="#wave" y="5" stroke="#fc4092"/>
+      <use href="#wave" y="15" stroke="#ac71ff"/>
+    </g>
+    <g fill="#fff3b9">
+      <use href="#glint" transform="translate(105 152)"/>
+      <use href="#glint" transform="translate(294 222) scale(1.2)"/>
+      <use href="#glint" transform="translate(34 218) scale(.7)"/>
+      <use href="#glint" transform="translate(345 136) scale(.6)"/>
+    </g>
+    <g fill="#ff8ba8">
+      <use href="#glint" transform="translate(82 138) scale(.53)"/>
+      <use href="#glint" transform="translate(260 243) scale(.6)"/>
+      <circle cx="53" cy="246" r="2.5"/><circle cx="315" cy="210" r="2.5"/>
+    </g>"##,
+};
+
+fill!(
     PLAY,
     "play",
     "M7.2 4.6C7.2 3.8 8.1 3.3 8.8 3.7L19.6 10.6C20.3 11 20.3 12 19.6 12.4L8.8 19.3C8.1 19.7 7.2 19.2 7.2 18.4Z"
@@ -309,10 +413,11 @@ pub static LYRA_WORDMARK: Icon = Icon {
     name: "lyra-wordmark",
     view: 82.0,
     body: r#"<path fill="currentColor" fill-rule="evenodd" d="
-    M1 1H8.5V20H20V26H1Z"/>
-    <path fill="currentColor" fill-rule="evenodd" transform="translate(6 0)" d="
-    M10 8H17.5L23.2 20.2L28.5 8H36L26.4 28.3C24.4 32.5 22.1 34 16.8 34H12V29H16.1C18.3 29 19 28.5 19.6 26.8Z
-    M37 8H43.7V12C45.2 8.9 48.1 7.4 53 7.6V13.6C47.5 13 44 14.7 44 19.5V26H37Z
-    M53.7 13.5C54.4 9.5 58.1 7.4 64.5 7.4C71.5 7.4 75 9.9 75 15.1V26H68.5V23.5C66.9 25.4 64.2 26.6 60.4 26.6C55.4 26.6 52.5 24.4 52.5 20.9C52.5 17.2 55.4 15.4 61 15L68.2 14.5C68.2 12.6 66.9 11.5 64.1 11.5C61.9 11.5 60.6 12.2 60.2 13.5Z
-    M68.2 18L62.9 18.4C60.4 18.6 59.3 19.2 59.3 20.5C59.3 21.7 60.5 22.4 62.5 22.4C65.7 22.4 68.2 20.9 68.2 18.6Z"/>"#,
+    M1 1H8.5V20H20V26H1Z
+    M22.6 1H29.6V6H22.6Z
+    M22.6 8H29.6V26H22.6Z
+    M33.4 8H40.1V12C41.6 8.9 44.5 7.4 49.4 7.6V13.6C43.9 13 40.4 14.7 40.4 19.5V26H33.4Z
+    M50 17C50 11 54.3 7.4 61 7.4C67.8 7.4 71.7 11.2 71.7 18.6H56.8C57.1 21.2 58.7 22.4 61.4 22.4C63.3 22.4 64.5 21.8 65.1 20.6H71.4C70.3 24.5 66.8 26.6 61.2 26.6C54.3 26.6 50 23 50 17Z
+    M56.9 14.9H65.1C64.7 12.6 63.3 11.4 61.1 11.4C58.7 11.4 57.3 12.6 56.9 14.9Z
+    M74.8 1H81.8V26H74.8Z"/>"#,
 };

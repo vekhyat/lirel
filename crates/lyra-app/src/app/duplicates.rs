@@ -721,7 +721,7 @@ mod tests {
         assert!(path.exists());
         assert_eq!(
             s.toast.as_ref().map(|t| t.text.as_str()),
-            Some("Hid 1 duplicate in Lyra. Your Apple Music library isn't changed.")
+            Some("Hid 1 duplicate in Lirel. Your Apple Music library isn't changed.")
         );
         assert_eq!(s.last_hidden_duplicates, Some(vec!["11".to_string()]));
 

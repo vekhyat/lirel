@@ -30,8 +30,12 @@ pub(crate) fn decoder_available() -> Option<bool> {
     std::fs::write(&path, include_bytes!("probe.mp4")).ok()?;
     Some(*DECODER.get_or_init(|| {
         let player = Player::video_only(path);
-        for _ in 0..100 {
+        // Media Foundation can take many seconds to load on a slow PC.
+        for _ in 0..if cfg!(windows) { 600 } else { 100 } {
             player.preload();
+            // On Windows only a control call takes in what the decoder has to say.
+            #[cfg(windows)]
+            player.pause();
             match player.state() {
                 PlayerState::Failed(error) => {
                     log::debug!("animated cover decoder: {error}");

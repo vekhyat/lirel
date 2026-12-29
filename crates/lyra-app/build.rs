@@ -15,8 +15,8 @@ fn main() {
         println!("cargo::rerun-if-changed={icon}");
         winresource::WindowsResource::new()
             .set_icon(icon)
-            .set("FileDescription", "Lyra")
-            .set("ProductName", "Lyra")
+            .set("FileDescription", "Lirel")
+            .set("ProductName", "Lirel")
             .compile()
             .expect("the resource compiler of the Windows SDK");
     }

@@ -15,7 +15,7 @@ lyra-audio [--crossfade SECS | --automix] [--target NODE] [--start SECS] --apple
 --crossfade    join the files with a crossfade instead of playing each on its own
 --automix      join the files with AutoMix
 --strict-rate  disable PipeWire resampling and fail if the graph clock differs
---apple        stream an Apple Music song (needs Lyra's saved sign-in; quit Lyra first)
+--apple        stream an Apple Music song (needs Lirel's saved sign-in; quit Lirel first)
 --standard     cap Apple Music at 48 kHz instead of 192 kHz
 --aac          stream Apple Music's 256 kbps AAC instead of ALAC
 --atmos        stream Apple Music's Dolby Atmos (E-AC-3 JOC) rendition
@@ -278,13 +278,13 @@ impl Session {
     /// must not race PipeWire's threads.
     fn open() -> Result<Self, Box<dyn std::error::Error>> {
         let paths =
-            lyra_fairplay::Paths::discover().ok_or("Lyra's FairPlay files are not installed")?;
+            lyra_fairplay::Paths::discover().ok_or("Lirel's FairPlay files are not installed")?;
         let t = Instant::now();
         let fairplay = lyra_fairplay::FairPlay::start(&paths)?;
         eprintln!("FairPlay ready in {} ms", t.elapsed().as_millis());
         let media_user_token = fairplay
             .media_user_token()
-            .ok_or("not signed in: sign in to Lyra first")?;
+            .ok_or("not signed in: sign in to Lirel first")?;
         let developer_token = lyra_apple::AppleMusic::fetch_developer_token()?;
         let storefront = lyra_apple::AppleMusic::new(lyra_core::Credentials {
             developer_token: developer_token.clone(),

@@ -34,11 +34,11 @@ pub struct TrackNotice {
 /// Formats the window title for the currently loaded track (`"Song — Artist"` or `"Lyra"`).
 pub fn format_window_title(track: Option<&Track>) -> String {
     let Some(tr) = track else {
-        return "Lyra".into();
+        return "Lirel".into();
     };
     let title = tr.title.trim();
     if title.is_empty() {
-        return "Lyra".into();
+        return "Lirel".into();
     }
     let artist = tr.artist.trim();
     if artist.is_empty() {
@@ -51,11 +51,11 @@ pub fn format_window_title(track: Option<&Track>) -> String {
 /// Zero-allocation check whether `current` already equals `format_window_title(track)`.
 pub fn window_title_matches(current: &str, track: Option<&Track>) -> bool {
     let Some(tr) = track else {
-        return current == "Lyra";
+        return current == "Lirel";
     };
     let title = tr.title.trim();
     if title.is_empty() {
-        return current == "Lyra";
+        return current == "Lirel";
     }
     let artist = tr.artist.trim();
     if artist.is_empty() {
@@ -151,7 +151,7 @@ impl Notifier {
 /// what groups its windows on the taskbar. Call before a window opens.
 #[cfg(windows)]
 pub fn register() {
-    let mut identity = rune_notify::Identity::new("dev.lyra.apple-music", "Lyra");
+    let mut identity = rune_notify::Identity::new("dev.lyra.apple-music", "Lirel");
     let icon = std::env::current_exe().map(|exe| exe.with_file_name("lyra.ico"));
     if let Some(icon) = icon.ok().filter(|i| i.is_file()) {
         identity = identity.icon(icon);
@@ -281,7 +281,7 @@ impl Desktop {
             Some(Self::SERVICE),
             "Notify",
             &(
-                "Lyra",
+                "Lirel",
                 replaces_id,
                 lyra_core::DESKTOP_ID,
                 notice.title.as_str(),
@@ -512,13 +512,13 @@ mod tests {
 
     #[test]
     fn window_title_formats_song_and_artist() {
-        assert_eq!(format_window_title(None), "Lyra");
+        assert_eq!(format_window_title(None), "Lirel");
         let mut tr = sample_track();
         assert_eq!(format_window_title(Some(&tr)), "Midnight City — M83");
         tr.artist.clear();
         assert_eq!(format_window_title(Some(&tr)), "Midnight City");
         tr.title.clear();
-        assert_eq!(format_window_title(Some(&tr)), "Lyra");
+        assert_eq!(format_window_title(Some(&tr)), "Lirel");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Third-party notices
 
-Lyra includes material derived from the following projects. Their licences require copyright, attribution, modification, and licence notices to be kept with copies and substantial portions of the software.
+Lirel includes material derived from the following projects. Their licences require copyright, attribution, modification, and licence notices to be kept with copies and substantial portions of the software.
 
 ## Adam (apple-music-linux)
 
@@ -138,6 +138,14 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ---
+
+## Sound of the letter (`crates/lyra-app/assets/sounds/letter.mp3`)
+
+Mixed from recordings of paper that their authors gave to the public domain under
+[CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/), on freesound.org:
+[360646](https://freesound.org/people/Mafon2/sounds/360646/) by Mafon2,
+[444431](https://freesound.org/people/MTJohnson/sounds/444431/) by MTJohnson and
+[614083](https://freesound.org/people/mateusboga/sounds/614083/) by mateusboga.
 
 ## Rune (`rune`, `rune-*`)
 
@@ -279,7 +287,7 @@ https://zenodo.org/records/10886409 (DOI: 10.5281/zenodo.10886409)
 
 Used in: `crates/lyra-audio/assets/sadie-ii-d1-ku100-714.sofa` (embedded in `lyra-audio` via `crates/lyra-audio/src/eac3.rs`).
 
-Notice of modification: `crates/lyra-audio/assets/sadie-ii-d1-ku100-714.sofa` is a modified 11-direction 7.1.4 virtual-speaker HRIR subset extracted from the D1 (Neumann KU100) dataset of the SADIE II Database, version 2-1, by the Lyra project.
+Notice of modification: `crates/lyra-audio/assets/sadie-ii-d1-ku100-714.sofa` is a modified 11-direction 7.1.4 virtual-speaker HRIR subset extracted from the D1 (Neumann KU100) dataset of the SADIE II Database, version 2-1, by the Lirel project.
 
 Licensed under the Apache License, Version 2.0 (see full licence text below).
 
@@ -297,7 +305,7 @@ Licensed under the Apache License, Version 2.0 (see full licence text below).
 
 https://github.com/rustls/webpki-roots
 
-Used in: the list of trusted certificate authorities built into Lyra, which it also saves as Certificates.pem.
+Used in: the list of trusted certificate authorities built into Lirel, which it also saves as Certificates.pem.
 
 Community Data License Agreement - Permissive - Version 2.0
 

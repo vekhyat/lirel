@@ -104,7 +104,9 @@ impl Renditions {
 
     /// Whether this play can move between lossless/Atmos and AAC.
     pub fn adaptive(&self) -> bool {
-        self.is_high_bitrate() && (self.track.aac.is_some() || self.aac.is_some())
+        !self.request.bit_perfect
+            && self.is_high_bitrate()
+            && (self.track.aac.is_some() || self.aac.is_some())
     }
 
     pub fn lossless_bps(&self) -> f64 {
@@ -633,6 +635,43 @@ mod tests {
         assert!(start_on_aac(estimate(1200.0, 1), LOSSLESS));
         assert!(!start_on_aac(estimate(1300.0, 1), LOSSLESS));
         assert!(!start_on_aac(estimate(100.0, 600), LOSSLESS));
+    }
+
+    #[test]
+    fn bit_perfect_playback_never_adapts_to_aac() {
+        let lossless = StreamTrack {
+            song: lyra_stream::catalog::Song {
+                id: "1".into(),
+                name: "Song".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                duration_ms: 120_000,
+                audio_traits: vec!["lossless".into()],
+                enhanced_hls: None,
+            },
+            variant: lyra_stream::stream::Selected::Alac(lyra_stream::hls::AlacVariant {
+                url: String::new(),
+                rate: 96_000,
+                bits: 24,
+            }),
+            media: None,
+            aac: Some(lyra_stream::hls::AacVariant {
+                url: "https://example.invalid/aac.m3u8".into(),
+                bitrate_kbps: 256,
+            }),
+        };
+        let normal = Renditions::new(
+            PlaybackPref::default(),
+            Want::Alac { hi_res: true },
+            lossless.clone(),
+        );
+        assert!(normal.adaptive());
+        let exact = Renditions::new(
+            PlaybackPref::default().with_bit_perfect(true),
+            Want::Alac { hi_res: true },
+            lossless,
+        );
+        assert!(!exact.adaptive());
     }
 
     #[test]

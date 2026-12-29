@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install-lyra.sh — install or uninstall Lyra into a user or system prefix.
+# install-lyra.sh — install or uninstall Lirel into a user or system prefix.
 #
 # Usage:
 #   scripts/install-lyra.sh [--prefix ~/.local] [--src DIR]
@@ -9,8 +9,8 @@
 # Installs:
 #   <prefix>/lib/lyra/                                  runtime payload
 #   <prefix>/lib/lyra/android-stubs/                    project-built Android stubs
-#   <prefix>/bin/lyra, lyra-cli                         symlinks -> ../lib/lyra/lyra-cli
-#   <prefix>/bin/lyra-desktop                           symlink -> ../lib/lyra/lyra
+#   <prefix>/bin/lirel, lyra, lyra-cli                  symlinks -> ../lib/lyra/lyra-cli
+#   <prefix>/bin/lirel-desktop, lyra-desktop            symlinks -> ../lib/lyra/lyra
 #   <prefix>/share/applications/lyra.desktop            desktop entry
 #   <prefix>/share/icons/hicolor/*/apps/lyra.{png,svg}  application icons
 # For ~/.local, XDG_DATA_HOME overrides <prefix>/share.
@@ -96,7 +96,7 @@ APPS_DIR="$DATA_DIR/applications"
 ICON_THEME_DIR="$DATA_DIR/icons/hicolor"
 ICON_SIZES=(64 128 256 512)
 
-# Removes Lyra's desktop entry and icons from one share tree, refreshes its
+# Removes Lirel's desktop entry and icons from one share tree, refreshes its
 # caches, and prunes the directories this script created there.
 remove_data_assets() {
     local data="$1"
@@ -151,17 +151,17 @@ remove_legacy_data_assets() {
     fi
 }
 
-# Lyra's launchers are links into the lib/lyra beside them. Anything else under these names
-# belongs to someone else, or to a Lyra in another prefix.
+# Lirel's launchers are links into the lib/lyra beside them. Anything else under these names
+# belongs to someone else, or to a Lirel in another prefix.
 is_lyra_launcher() {
     [ -L "$1" ] && [[ "$(readlink -- "$1")" == ../lib/lyra/* ]]
 }
 
 do_uninstall() {
-    echo "Uninstalling Lyra from $PREFIX ..."
+    echo "Uninstalling Lirel from $PREFIX ..."
 
     rm -rf -- "$LIB_DIR"
-    for name in lyra lyra-cli lyra-desktop; do
+    for name in lirel lirel-desktop lyra lyra-cli lyra-desktop; do
         if is_lyra_launcher "$BIN_DIR/$name"; then
             rm -f -- "$BIN_DIR/$name"
         fi
@@ -173,7 +173,7 @@ do_uninstall() {
     rmdir "$PREFIX/lib" 2>/dev/null || true
     rmdir "$BIN_DIR" 2>/dev/null || true
 
-    echo "Lyra uninstalled from $PREFIX."
+    echo "Lirel uninstalled from $PREFIX."
     echo "User data in ~/.config/lyra was not touched."
 }
 
@@ -260,13 +260,13 @@ for req in lyra libhybris-core.so NOTICE.libhybris; do
 done
 [ -f "$PKG_DIR/lyra.svg" ] || die "missing icon file: $PKG_DIR/lyra.svg"
 
-for name in lyra lyra-cli lyra-desktop; do
+for name in lirel lirel-desktop lyra lyra-cli lyra-desktop; do
     if { [ -e "$BIN_DIR/$name" ] || [ -L "$BIN_DIR/$name" ]; } && ! is_lyra_launcher "$BIN_DIR/$name"; then
         die "$BIN_DIR/$name belongs to another program. Move it away, or choose another --prefix."
     fi
 done
 
-echo "Installing Lyra into $PREFIX ..."
+echo "Installing Lirel into $PREFIX ..."
 
 mkdir -p "$LIB_DIR" "$BIN_DIR" "$APPS_DIR" "$ICON_THEME_DIR/scalable/apps"
 
@@ -304,7 +304,7 @@ fi
 chmod +x "$STAGE_DIR/lyra"
 
 # Rename the files into $LIB_DIR one by one instead of swapping the folder: a
-# running Lyra finds its helpers through this folder's path. Then drop what an
+# running Lirel finds its helpers through this folder's path. Then drop what an
 # older version left behind.
 keep=()
 for staged in "$STAGE_DIR"/*; do
@@ -321,13 +321,17 @@ for installed in "$LIB_DIR"/*; do
 done
 
 # Launcher symlinks: Linux resolves /proc/self/exe into $LIB_DIR so sibling
-# dependencies such as libhybris-core.so resolve automatically. `lyra` typed in a
-# terminal opens the terminal player; the app menu starts `lyra-desktop`.
+# dependencies such as libhybris-core.so resolve automatically. `lirel` typed in a
+# terminal opens the terminal player; the app menu starts `lyra-desktop`. The names from before
+# Lyra became Lirel stay, for key bindings, scripts and autostart entries.
+ln -sfn "../lib/lyra/lyra" "$BIN_DIR/lirel-desktop"
 ln -sfn "../lib/lyra/lyra" "$BIN_DIR/lyra-desktop"
 if [ -x "$LIB_DIR/lyra-cli" ]; then
+    ln -sfn "../lib/lyra/lyra-cli" "$BIN_DIR/lirel"
     ln -sfn "../lib/lyra/lyra-cli" "$BIN_DIR/lyra"
     ln -sfn "../lib/lyra/lyra-cli" "$BIN_DIR/lyra-cli"
 else
+    ln -sfn "../lib/lyra/lyra" "$BIN_DIR/lirel"
     ln -sfn "../lib/lyra/lyra" "$BIN_DIR/lyra"
 fi
 
@@ -383,17 +387,17 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
 fi
 
 echo ""
-echo "Lyra installed to $LIB_DIR"
-echo "  Window   : $BIN_DIR/lyra-desktop"
+echo "Lirel installed to $LIB_DIR"
+echo "  Window   : $BIN_DIR/lirel-desktop"
 if [ -L "$BIN_DIR/lyra-cli" ]; then
-    echo "  Terminal : $BIN_DIR/lyra (also lyra-cli)"
+    echo "  Terminal : $BIN_DIR/lirel"
 fi
 echo "  Desktop  : $APPS_DIR/lyra.desktop"
 echo "  Icons    : $ICON_THEME_DIR"
 
 case ":${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:" in
     *":${DATA_DIR%/}:"*|*":${DATA_DIR%/}/:"*) ;;
-    *) echo "Note: add $DATA_DIR to XDG_DATA_DIRS in your desktop session so it can find Lyra." ;;
+    *) echo "Note: add $DATA_DIR to XDG_DATA_DIRS in your desktop session so it can find Lirel." ;;
 esac
 
 case ":${PATH:-}:" in

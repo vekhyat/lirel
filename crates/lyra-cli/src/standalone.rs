@@ -855,7 +855,7 @@ pub fn format_core_err(err: CoreError) -> String {
 pub fn describe_core_err(err: &CoreError) -> String {
     match err {
         CoreError::Unauthorized => {
-            "not signed in to Apple Music (sign in via the Lyra desktop app, or pass `--mock`)"
+            "not signed in to Apple Music (sign in via the Lirel desktop app, or pass `--mock`)"
                 .to_string()
         }
         other => other.to_string(),

@@ -720,6 +720,14 @@ const SCRIPT_FAMILIES: &str = "Lyra Script, Noto Serif, serif";
 const ROUNDED_FAMILIES: &str = "Lyra Rounded, Noto Sans, sans-serif";
 const MONO_FAMILIES: &str = "Lyra Mono, monospace";
 
+/// The headline of the letter after an update, and the name under it.
+pub const LETTER_TITLE: TextStyle = TextStyle::new(32.0, 800.0)
+    .lh(38.0)
+    .family(Family::Named(ROUNDED_FAMILIES));
+pub const SIGNATURE: TextStyle = TextStyle::new(27.0, 600.0)
+    .lh(30.0)
+    .family(Family::Named(SCRIPT_FAMILIES));
+
 /// Maximum length in bytes of a user-entered custom font family or CSS fallback stack.
 pub const MAX_CUSTOM_FONT_NAME_BYTES: usize = 120;
 const MAX_INTERNED_CUSTOM_FONTS: usize = 128;

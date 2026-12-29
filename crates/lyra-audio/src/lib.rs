@@ -206,9 +206,10 @@ impl BitPerfectSession {
         Ok(session.device.insert(find()?).clone())
     }
 
-    /// The device it plays on, once a player opened one.
+    /// The device it plays on: from when a player opened one until it is lost or refused.
     pub fn current(&self) -> Option<String> {
-        lock(&self.0).device.clone()
+        let session = lock(&self.0);
+        session.device.clone().filter(|_| session.ended.is_none())
     }
 
     /// Whether that device was unplugged. A paused player has let go of it and cannot tell.
@@ -240,8 +241,30 @@ impl BitPerfectSession {
     }
 }
 
+/// The request a player was opened for. The player follows what its caller announces here before
+/// anyone gets to call [`Player::stop`] or [`Player::pause`], also while it has yet to start.
+#[derive(Debug, Clone, Default)]
+pub struct Request {
+    newest: Arc<AtomicU64>,
+    own: u64,
+    hold: Arc<AtomicBool>,
+}
+
+impl Request {
+    /// Stops for good once `newest` is past `own`, and stays paused during `hold`.
+    pub fn new(newest: Arc<AtomicU64>, own: u64, hold: Arc<AtomicBool>) -> Self {
+        Self { newest, own, hold }
+    }
+
+    fn is_superseded(&self) -> bool {
+        self.newest.load(Ordering::Acquire) > self.own
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Output {
+    /// The default never stops or pauses the player.
+    pub request: Request,
     /// PipeWire node name ([`OutputDevice::node_name`]) or object serial.
     /// None follows the system default throughout playback.
     pub target: Option<String>,
@@ -256,6 +279,8 @@ pub struct Output {
     /// while fixed-rate devices (e.g. 48 kHz laptop speakers) or shared sinks fall
     /// back to resampling instead of refusing playback.
     pub strict_rate: bool,
+    /// Leave the rate of the PipeWire graph as it is, for a short sound of the app.
+    pub keeps_rate: bool,
     /// Send decoded PCM at its native rate and precision, without software gain and
     /// effects. Windows only, and implies `exclusive`.
     pub bit_perfect: bool,
@@ -281,10 +306,12 @@ pub struct Output {
 impl Default for Output {
     fn default() -> Self {
         Self {
+            request: Request::default(),
             target: None,
             session: BitPerfectSession::default(),
             exclusive: false,
             strict_rate: false,
+            keeps_rate: false,
             bit_perfect: false,
             volume: 1.0,
             equalizer: None,
@@ -479,6 +506,7 @@ impl TrackClock {
 /// Locks for settings, track transitions, and disconnects are only taken off the realtime thread.
 struct Controls {
     bit_perfect: bool,
+    request: Request,
     paused: AtomicBool,
     disconnected: Mutex<Option<String>>,
     notify: Box<dyn Fn() + Send + Sync>,
@@ -650,6 +678,7 @@ impl Controls {
     ) -> Self {
         Self {
             bit_perfect: output.bit_perfect,
+            request: output.request.clone(),
             paused: AtomicBool::new(false),
             disconnected: Mutex::new(None),
             notify: Box::new(|| {}),
@@ -693,6 +722,14 @@ impl Controls {
             wake_tx: Mutex::new(None),
             decode_thread: Mutex::new(None),
         }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire) || self.request.is_superseded()
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire) || self.request.hold.load(Ordering::Acquire)
     }
 
     pub(crate) fn wake(&self) {
@@ -742,14 +779,14 @@ impl Controls {
             let edge = clock.overlaps.next_edge(frames);
             self.overlap_edge.store(edge, Ordering::Release);
         }
-        if !self.stopped.load(Ordering::Acquire) {
+        if !self.is_stopped() {
             (self.notify)();
         }
     }
 
     /// The overlap being heard.
     pub(crate) fn blend(&self) -> Option<Blend> {
-        if self.stopped.load(Ordering::Acquire) {
+        if self.is_stopped() {
             return None;
         }
         // Read under the lock: a new segment restarts the frame count while holding it.
@@ -842,7 +879,7 @@ impl Controls {
         if let Some((new_gen, loudness)) = last_boundary {
             self.activate_track_loudness(new_gen, loudness);
         }
-        if flipped && !self.stopped.load(Ordering::Acquire) {
+        if flipped && !self.is_stopped() {
             (self.notify)();
         }
     }
@@ -875,7 +912,7 @@ impl Controls {
             self.transitions.fetch_add(1, Ordering::AcqRel) + 1
         };
         self.activate_track_loudness(new_gen, loudness);
-        if !self.stopped.load(Ordering::Acquire) {
+        if !self.is_stopped() {
             (self.notify)();
         }
     }
@@ -890,7 +927,7 @@ impl Controls {
 
     /// Advances any boundaries that have been heard and returns the monotonic transition count.
     pub(crate) fn transition_seq(&self) -> u64 {
-        if self.advance_boundaries(self.heard()) && !self.stopped.load(Ordering::Acquire) {
+        if self.advance_boundaries(self.heard()) && !self.is_stopped() {
             (self.notify)();
         }
         self.transitions.load(Ordering::Acquire)
@@ -938,7 +975,7 @@ impl Controls {
             let delta = frames.saturating_sub(clock.segment_start_frame);
             (clock.played_before + frames_time(delta, rate)).saturating_sub(pending)
         };
-        if flipped && !self.stopped.load(Ordering::Acquire) {
+        if flipped && !self.is_stopped() {
             (self.notify)();
         }
         pos
@@ -1023,7 +1060,7 @@ impl Controls {
     fn active_track_id(&self) -> Option<String> {
         let flipped = self.advance_boundaries(self.heard());
         let id = lock(&self.clock).track_id.clone();
-        if flipped && !self.stopped.load(Ordering::Acquire) {
+        if flipped && !self.is_stopped() {
             (self.notify)();
         }
         id
@@ -1032,7 +1069,7 @@ impl Controls {
     fn active_duration(&self) -> Option<Duration> {
         let flipped = self.advance_boundaries(self.heard());
         let dur = lock(&self.clock).duration;
-        if flipped && !self.stopped.load(Ordering::Acquire) {
+        if flipped && !self.is_stopped() {
             (self.notify)();
         }
         dur
@@ -1179,7 +1216,7 @@ impl Controls {
         *lock(&self.measured) = Some(reading);
         // The other mix is measured before it is heard.
         let queued = lock(&self.clock).mix_change.is_some();
-        if !queued && lock(&self.loudness).is_none() {
+        if !self.bit_perfect && !queued && lock(&self.loudness).is_none() {
             let settings = *lock(&self.loudness_norm);
             let adaptive =
                 Self::adaptive_gain(integrated_lufs, peak, measured_secs, settings.target_lufs);
@@ -1187,8 +1224,10 @@ impl Controls {
             if (*slot - adaptive).abs() > 0.15 {
                 *slot = adaptive;
                 drop(slot);
-                self.loudness_version.fetch_add(1, Ordering::Release);
-                self.wake();
+                if settings.enabled {
+                    self.loudness_version.fetch_add(1, Ordering::Release);
+                    self.wake();
+                }
             }
         }
     }
@@ -1352,7 +1391,7 @@ impl Player {
             .spawn(move || {
                 let result = output::play(decoder, output, &state);
                 state.finish(&result);
-                if !state.stopped.load(Ordering::Acquire) {
+                if !state.is_stopped() {
                     (state.notify)();
                 }
                 result
@@ -1445,7 +1484,7 @@ impl Player {
     }
 
     pub fn is_paused(&self) -> bool {
-        self.controls.paused.load(Ordering::Acquire)
+        self.controls.is_paused()
     }
 
     pub fn stop(&self) {
@@ -1455,7 +1494,7 @@ impl Player {
 
     /// Whether a stop was requested, even if the workers are still exiting.
     pub fn is_stopped(&self) -> bool {
-        self.controls.stopped.load(Ordering::Acquire)
+        self.controls.is_stopped()
     }
 
     /// Volume slider position, 0.0..=1.0, applied as the PipeWire stream's

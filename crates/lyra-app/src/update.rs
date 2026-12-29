@@ -21,11 +21,9 @@ use serde::Deserialize;
 
 use crate::setup::{CopyError, Progress, stream_verified};
 
-pub const REPO: &str = "vekhyat/lyra";
+pub const REPO: &str = "vekhyat/lirel";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
-const LATEST_URL: &str = "https://api.github.com/repos/vekhyat/lyra/releases/latest";
-const DOWNLOAD_PREFIX: &str = "https://github.com/vekhyat/lyra/releases/download/";
-const RELEASE_PAGE_PREFIX: &str = "https://github.com/vekhyat/lyra/releases/";
+const LATEST_URL: &str = "https://api.github.com/repos/vekhyat/lirel/releases/latest";
 const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
     "github.com",
     "objects.githubusercontent.com",
@@ -73,6 +71,18 @@ fn updater_agent() -> &'static ureq::Agent {
     })
 }
 
+/// Whether `url` is under `part` in a repository of Lyra's owner. The repository can be renamed, and
+/// GitHub then sends Lyra on to its new name.
+fn in_own_repo(url: &str, part: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    url.strip_prefix("https://github.com/vekhyat/")
+        .and_then(|path| path.split_once('/'))
+        .is_some_and(|(repo, path)| {
+            !repo.is_empty() && repo.bytes().all(plain) && path.starts_with(part)
+        })
+        && !url.contains("..")
+}
+
 /// Validates a GitHub release asset URL (initial download URL or redirect target).
 fn is_allowed_download_url(url: &str, require_repo_prefix: bool) -> bool {
     if crate::share::validate_external_url(url).is_err() {
@@ -89,42 +99,21 @@ fn is_allowed_download_url(url: &str, require_repo_prefix: bool) -> bool {
     }
     let host = authority.host().to_ascii_lowercase();
     if require_repo_prefix {
-        return host == "github.com"
-            && url.starts_with(DOWNLOAD_PREFIX)
-            && !uri.path().contains("..");
+        return in_own_repo(url, "releases/download/");
     }
     if host == "github.com" {
-        return uri.path().starts_with("/vekhyat/lyra/releases/") && !uri.path().contains("..");
+        return in_own_repo(url, "releases/");
     }
     ALLOWED_DOWNLOAD_HOSTS.contains(&host.as_str())
 }
 
 fn is_allowed_release_page(url: &str) -> bool {
-    crate::share::validate_external_url(url).is_ok()
-        && url.starts_with(RELEASE_PAGE_PREFIX)
-        && !url.contains("..")
+    crate::share::validate_external_url(url).is_ok() && in_own_repo(url, "releases/")
 }
 
 fn is_valid_version_tag(tag: &str) -> bool {
     let ver = tag.strip_prefix('v').unwrap_or(tag);
-    if ver.is_empty() || ver.len() > 64 || ver.contains("..") {
-        return false;
-    }
-    let (core, suffix) = match ver.find(['-', '+']) {
-        Some(i) => (&ver[..i], Some(&ver[i + 1..])),
-        None => (ver, None),
-    };
-    if version_triple(core).is_none() {
-        return false;
-    }
-    match suffix {
-        None => true,
-        Some(s) => {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-        }
-    }
+    ver.len() <= 64 && parse_version(ver).is_some()
 }
 
 fn resolve_redirect_url(current: &str, location: &str) -> Option<String> {
@@ -156,7 +145,7 @@ fn get_release_asset(initial_url: &str) -> Result<ureq::http::Response<ureq::Bod
     for _ in 0..=MAX_REDIRECTS {
         let mut response = updater_agent()
             .get(&url)
-            .header("User-Agent", concat!("Lyra/", env!("CARGO_PKG_VERSION")))
+            .header("User-Agent", concat!("Lirel/", env!("CARGO_PKG_VERSION")))
             .call()
             .map_err(|e| {
                 log::warn!("update download: {e}");
@@ -224,12 +213,12 @@ impl Install {
         !matches!(self, Install::Unmanaged)
     }
 
-    /// The release file this install updates from.
-    fn asset(&self, version: &str) -> Option<String> {
+    /// How the name of the release file this install updates from ends. The app's name comes before.
+    fn asset_end(&self, version: &str) -> Option<String> {
         let arch = std::env::consts::ARCH;
         match self {
-            Install::AppImage(_) => Some(format!("Lyra-{version}-{arch}.AppImage")),
-            Install::Prefix(_) => Some(format!("Lyra-{version}-{arch}.tar.gz")),
+            Install::AppImage(_) => Some(format!("-{version}-{arch}.AppImage")),
+            Install::Prefix(_) => Some(format!("-{version}-{arch}.tar.gz")),
             Install::Unmanaged => None,
         }
     }
@@ -272,11 +261,13 @@ impl Release {
         }
     }
 
-    fn asset_url(&self, name: &str) -> Option<&str> {
-        self.assets
+    /// The name and address of the first file whose name is right.
+    fn asset(&self, right: impl Fn(&str) -> bool) -> Option<(&str, &str)> {
+        let mut assets = self
+            .assets
             .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, url)| url.as_str())
+            .map(|(n, url)| (n.as_str(), url.as_str()));
+        assets.find(|(name, _)| right(name))
     }
 }
 
@@ -284,8 +275,11 @@ impl Release {
 pub fn check() -> Result<Option<Release>, String> {
     let mut response = updater_agent()
         .get(LATEST_URL)
+        .config()
+        .max_redirects(2)
+        .build()
         .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", concat!("Lyra/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", concat!("Lirel/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| {
             log::warn!("update check: {e}");
@@ -338,7 +332,7 @@ fn parse_release(body: &str) -> Option<Release> {
         .strip_prefix('v')
         .unwrap_or(&gh.tag_name)
         .to_string();
-    version_triple(&version)?;
+    parse_version(&version)?;
     let page = gh
         .html_url
         .filter(|u| is_allowed_release_page(u))
@@ -357,19 +351,40 @@ fn parse_release(body: &str) -> Option<Release> {
     })
 }
 
-fn version_triple(v: &str) -> Option<(u64, u64, u64)> {
-    let core = v.split(['-', '+']).next()?;
-    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
-    let triple = (parts.next()??, parts.next()??, parts.next()??);
-    parts.next().is_none().then_some(triple)
+/// Major, minor and patch, then whether it is a release: a pre-release sorts before its own.
+/// Build metadata says nothing about the order.
+fn parse_version(v: &str) -> Option<(u64, u64, u64, bool)> {
+    let split = |v, at| str::split_once(v, at).map_or((v, None), |(v, tag)| (v, Some(tag)));
+    let (v, build) = split(v, '+');
+    let (core, pre) = split(v, '-');
+    let named =
+        |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if ![pre, build]
+        .into_iter()
+        .flatten()
+        .all(|tag| tag.split('.').all(named))
+    {
+        return None;
+    }
+    let number = |p: &str| {
+        let plain = p == "0" || !p.starts_with('0');
+        p.parse::<u64>().ok().filter(|_| plain)
+    };
+    let mut parts = core.split('.').map(number);
+    let version = (
+        parts.next()??,
+        parts.next()??,
+        parts.next()??,
+        pre.is_none(),
+    );
+    parts.next().is_none().then_some(version)
 }
 
 /// `latest` is a later release than `current`. A pre-release of `current` is older than it.
 pub fn newer(current: &str, latest: &str) -> bool {
-    match (version_triple(current), version_triple(latest)) {
-        (Some(c), Some(l)) => l > c || (l == c && current.contains('-') && !latest.contains('-')),
-        _ => false,
-    }
+    parse_version(current)
+        .zip(parse_version(latest))
+        .is_some_and(|(current, latest)| latest > current)
 }
 
 /// Downloads the release's package for `install`, checks it against `SHA256SUMS`, and puts
@@ -378,18 +393,20 @@ pub fn apply(release: &Release, install: &Install, progress: &Progress) -> Resul
     if !is_valid_version_tag(&release.version) {
         return Err(tr!("update.bad_version").into());
     }
-    let name = install
-        .asset(&release.version)
+    let end = install
+        .asset_end(&release.version)
         .ok_or(tr!("update.cant_self"))?;
+    let (name, url) = release
+        .asset(|name| name.ends_with(&end))
+        .ok_or(tr!("update.no_package"))?;
     if name.contains(['/', '\\', '\0']) || name.contains("..") {
         return Err(tr!("update.bad_package").into());
     }
-    let url = release.asset_url(&name).ok_or(tr!("update.no_package"))?;
-    let sums_url = release
-        .asset_url("SHA256SUMS")
+    let (_, sums_url) = release
+        .asset(|name| name == "SHA256SUMS")
         .ok_or(tr!("update.no_checksums"))?;
     let sums = fetch_small(sums_url)?;
-    let expected = expected_hash(&sums, &name).ok_or(tr!("update.not_listed"))?;
+    let expected = expected_hash(&sums, name).ok_or(tr!("update.not_listed"))?;
 
     match install {
         Install::AppImage(path) => {
@@ -409,7 +426,7 @@ pub fn apply(release: &Release, install: &Install, progress: &Progress) -> Resul
                 .prefix("lyra-update-")
                 .tempdir()
                 .map_err(|_| tr!("update.no_temp").to_string())?;
-            let tarball = work.path().join(&name);
+            let tarball = work.path().join(name);
             let mut file =
                 File::create(&tarball).map_err(|_| tr!("update.cant_save").to_string())?;
             download(url, &mut file, &expected, MAX_PACKAGE, progress)?;
@@ -441,9 +458,9 @@ pub fn apply(release: &Release, install: &Install, progress: &Progress) -> Resul
 
 #[cfg(all(target_os = "linux", feature = "real"))]
 pub(crate) fn fetch_cover_codecs(work: &Path, unpack: &Path) -> Result<(), String> {
-    let release = format!("{DOWNLOAD_PREFIX}v{CURRENT}");
+    let release = format!("https://github.com/{REPO}/releases/download/v{CURRENT}");
     let arch = std::env::consts::ARCH;
-    let name = format!("Lyra-{CURRENT}-{arch}-cover-codecs.tar.gz");
+    let name = format!("Lirel-{CURRENT}-{arch}-cover-codecs.tar.gz");
     let sums = fetch_small(&format!("{release}/SHA256SUMS"))?;
     let expected = expected_hash(&sums, &name).ok_or(tr!("update.not_listed"))?;
     let mut archive =
@@ -1096,6 +1113,16 @@ mod tests {
         assert!(!newer("0.2.0", "0.2.0-rc.1"));
         assert!(!newer("0.2.0", "garbage"));
         assert!(!newer("0.2.0", "1.2"));
+        assert!(newer("0.2.0-rc.1+build-5", "0.2.0"));
+        for same in [
+            "0.2.0+build-5",
+            "0.2.0-",
+            "0.2.0+",
+            "0.2.0-rc..1",
+            "0.2.0-rc_1",
+        ] {
+            assert!(!newer(same, "0.2.0"), "{same}");
+        }
     }
 
     #[test]
@@ -1115,14 +1142,28 @@ mod tests {
         let r = parse_release(body).unwrap();
         assert_eq!(r.version, "0.2.0");
         assert_eq!(r.tag, "v0.2.0");
-        assert!(r.asset_url("SHA256SUMS").is_some());
-        assert!(r.asset_url("Lyra-0.2.0-x86_64.AppImage").is_some());
+        assert!(r.asset(|name| name == "SHA256SUMS").is_some());
+        assert!(r.asset(|name| name.ends_with(".AppImage")).is_some());
         // Only Lyra's own release downloads are used.
-        assert!(r.asset_url("Lyra-0.2.0-x86_64.tar.gz").is_none());
+        assert!(r.asset(|name| name.ends_with(".tar.gz")).is_none());
         assert!(
             parse_release(&body.replace(r#""prerelease": false"#, r#""prerelease": true"#))
                 .is_none()
         );
+
+        // The app and its repository can get another name.
+        let r = parse_release(
+            &body
+                .replace("vekhyat/lyra", "vekhyat/new")
+                .replace("Lyra-", "New-"),
+        );
+        let r = r.unwrap();
+        assert_eq!(r.page, "https://github.com/vekhyat/new/releases/tag/v0.2.0");
+        let (name, url) = r
+            .asset(|name| name.ends_with("-0.2.0-x86_64.AppImage"))
+            .unwrap();
+        assert_eq!(name, "New-0.2.0-x86_64.AppImage");
+        assert!(url.starts_with("https://github.com/vekhyat/new/releases/download/"));
     }
 
     #[test]
@@ -1142,14 +1183,14 @@ mod tests {
     fn picks_architecture_specific_release_asset_name() {
         let arch = std::env::consts::ARCH;
         assert_eq!(
-            Install::AppImage(PathBuf::from("/tmp/Lyra.AppImage")).asset("0.5.0"),
-            Some(format!("Lyra-0.5.0-{arch}.AppImage"))
+            Install::AppImage(PathBuf::from("/tmp/Lyra.AppImage")).asset_end("0.5.0"),
+            Some(format!("-0.5.0-{arch}.AppImage"))
         );
         assert_eq!(
-            Install::Prefix(PathBuf::from("/tmp/prefix")).asset("0.5.0"),
-            Some(format!("Lyra-0.5.0-{arch}.tar.gz"))
+            Install::Prefix(PathBuf::from("/tmp/prefix")).asset_end("0.5.0"),
+            Some(format!("-0.5.0-{arch}.tar.gz"))
         );
-        assert_eq!(Install::Unmanaged.asset("0.5.0"), None);
+        assert_eq!(Install::Unmanaged.asset_end("0.5.0"), None);
     }
 
     #[test]
@@ -1430,6 +1471,9 @@ mod tests {
             "https://evil.example/vekhyat/lyra/releases/download/v0.5.0/SHA256SUMS",
             "https://github.com@evil.example/vekhyat/lyra/releases/download/v0.5.0/SHA256SUMS",
             "https://github.com/other/repo/releases/download/v0.5.0/SHA256SUMS",
+            "https://github.com/vekhyat//releases/download/v0.5.0/SHA256SUMS",
+            "https://github.com/vekhyat/lyra?/releases/download/v0.5.0/SHA256SUMS",
+            "https://github.com/vekhyat/lyra/raw/main/releases/download/v0.5.0/SHA256SUMS",
             "https://github.com/vekhyat/lyra/releases/download/../../other",
             "https://objects.githubusercontent.com:8443/asset",
         ] {
@@ -1438,6 +1482,8 @@ mod tests {
         }
         assert!(is_valid_version_tag("v0.5.0"));
         assert!(is_valid_version_tag("0.5.0-rc.1"));
+        assert!(is_valid_version_tag("v0.5.0-rc.1+build.5"));
+        assert!(!is_valid_version_tag("v00.5.0"));
         assert!(!is_valid_version_tag("v0.5.0/../../evil"));
         assert!(!is_valid_version_tag("v0.5.0..1"));
         assert!(!is_valid_version_tag("v0.5.0;id"));

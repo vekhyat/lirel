@@ -46,6 +46,7 @@ mod smart_playlists;
 mod sound;
 mod startup;
 mod station;
+pub mod support;
 mod updates;
 
 pub use account::{AccountUi, DrmUi, SettingsState};
@@ -195,6 +196,8 @@ pub struct Shown {
     song: Option<String>,
     /// A message is told apart by when it ends.
     toast: Option<f64>,
+    /// The donation request, and how far its envelope is.
+    letter: (bool, support::Stage),
 }
 
 /// A short notice, shown until `until` (a [`Lyra::clock`] time).
@@ -404,10 +407,15 @@ pub struct Lyra {
     pub quality_popover_open: bool,
     /// Sing-Along and text options of the lyrics view.
     pub lyrics_options_open: bool,
+    /// The UPI code for donations, over Settings or in the request below.
+    pub upi_open: bool,
+    support: support::Request,
     pub font_menu: Option<crate::ui::font_menu::FontMenu>,
     /// The play (`play_seq`) that was opened before the sound quality changed, while it is paused.
     old_sound: Option<u64>,
     pub output_devices: Load<Vec<AudioOutputDevice>>,
+    /// The newest request for that list.
+    outputs_seq: u64,
     pub output_device: Option<String>,
     pub output_error: Option<String>,
     /// Counts the outputs chosen, so that a slow one doesn't replace a later choice.
@@ -489,6 +497,13 @@ pub struct Lyra {
     /// The last song was given up on, and none has played since.
     gave_up: bool,
     play_seq: u64,
+    /// The play (`play_seq`) that the player has yet to answer.
+    opening: Option<u64>,
+    /// Whether the user last pressed Pause, rather than anything that plays.
+    wants_pause: bool,
+    /// The last press of Play in a song that the player has yet to answer: its play (`play_seq`)
+    /// and what [`lyra_core::Playback::want_paused`] gave for it.
+    resuming: Option<(u64, u64)>,
     /// Baseline engine `PlayerStatus::transition_seq` observed for the active play
     /// (`None` until the first `Playing`/`Paused` poll establishes the engine's monotonic counter).
     last_transition_seq: Option<u64>,
@@ -562,6 +577,12 @@ pub struct Lyra {
     pub(super) prefs_save_at: Option<f64>,
     /// The window's current frame, as `Saved::window`.
     pub window: Option<(i32, i32, u32, u32, bool)>,
+    /// Client-minus-outer physical pixel offset (used when restoring from MiniPlayer).
+    pub(crate) window_border_offset: Option<(i32, i32)>,
+    /// Display scale factor where `window` was recorded (for macOS/mixed-DPI restore).
+    pub(crate) window_scale: Option<f32>,
+    /// Re-apply maximized state once the post-MiniPlayer `set_window_frame` lands.
+    pub(crate) pending_maximize: bool,
     /// Native window handle for runtime window-level changes (always-on-top).
     pub window_handle: Option<WindowHandle>,
     /// Whether Lyra's window currently has focus (suppresses track-change notifications).
@@ -793,8 +814,11 @@ impl Lyra {
             output_picker_open: false,
             quality_popover_open: false,
             lyrics_options_open: false,
+            upi_open: false,
+            support: support::Request::new(&saved, support::now()),
             font_menu: None,
             output_devices: Load::Idle,
+            outputs_seq: 0,
             output_device: saved.output_device.clone(),
             output_error: None,
             output_choice: Default::default(),
@@ -846,6 +870,9 @@ impl Lyra {
             awaits_play: false,
             gave_up: false,
             play_seq: 0,
+            opening: None,
+            wants_pause: false,
+            resuming: None,
             last_transition_seq: None,
             last_prefetched_ids: Vec::new(),
             catalog_gen: 0,
@@ -894,6 +921,9 @@ impl Lyra {
             last_custom_lyrics_font: saved.lyrics_font.custom_name(),
             custom_fonts_loaded: false,
             window: saved.window,
+            window_border_offset: None,
+            window_scale: saved.window_scale,
+            pending_maximize: false,
             mini: MiniState {
                 active: saved.miniplayer,
                 style: saved.miniplayer_style,
@@ -916,7 +946,7 @@ impl Lyra {
             window_focused: true,
             notifier: Notifier::default(),
             last_notified_track: None,
-            last_window_title: "Lyra".into(),
+            last_window_title: "Lirel".into(),
             tray: None,
             update: updates::UpdateState::default(),
             #[cfg(all(target_os = "linux", feature = "real"))]
@@ -936,8 +966,7 @@ impl Lyra {
     }
 
     pub fn bit_perfect_enabled(&self) -> bool {
-        // Tests cover what the app does with it on every system.
-        cfg!(any(windows, test)) && self.bit_perfect
+        BIT_PERFECT_OUTPUT && self.bit_perfect
     }
 
     // ── Appearance & custom themes ───────────────────────────────────────────
@@ -1403,6 +1432,7 @@ impl Lyra {
         fail_slot(&mut self.results, msg);
         fail_slot(&mut self.settings.lossless, msg);
         fail_slot(&mut self.output_devices, msg);
+        self.resuming = None;
         self.settings.lossless_request = None;
         if self.settings.installing {
             self.settings.installing = false;
@@ -1451,6 +1481,8 @@ impl Lyra {
             || self.add_playlist.is_some()
             || self.info_sheet.is_some()
             || self.eq_open
+            || self.upi_open
+            || self.asks_for_support()
     }
 
     /// The song and message on screen, to pass to [`Self::animate_since`].
@@ -1458,16 +1490,17 @@ impl Lyra {
         Shown {
             song: self.now.as_ref().map(|tr| tr.id.clone()),
             toast: self.toast.as_ref().map(|toast| toast.until),
+            letter: (self.asks_for_support(), self.support_stage()),
         }
     }
 
     /// Animates a change that no click or key press caused, which Rune applies at once: the next
-    /// song starting on its own, or a message coming or going. During an overlap the covers are
-    /// already moving (`ui::automix`).
+    /// song starting on its own, a message coming or going, or the donation request. During an
+    /// overlap the covers are already moving (`ui::automix`).
     pub fn animate_since(&self, before: Shown, tx: &mut rune::Tx) {
         let now = self.shown();
         let next_song = before.song.is_some() && now.song != before.song && self.mix.is_none();
-        if next_song || now.toast != before.toast {
+        if next_song || now.toast != before.toast || now.letter != before.letter {
             tx.animated();
         }
     }
@@ -1582,6 +1615,7 @@ impl Lyra {
         self.playlist_sort_open = false;
         self.quality_popover_open = false;
         self.lyrics_options_open = false;
+        self.upi_open = false;
         self.font_menu = None;
         if *entering != Page::Search {
             self.search_focused = false;
@@ -2037,6 +2071,9 @@ impl Lyra {
         }
     }
 }
+
+/// Whether this system has bit-perfect output. Tests cover what the app does with it everywhere.
+pub const BIT_PERFECT_OUTPUT: bool = cfg!(any(windows, test));
 
 const HISTORY_CAP: usize = 64;
 

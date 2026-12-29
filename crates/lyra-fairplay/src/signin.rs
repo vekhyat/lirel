@@ -92,7 +92,7 @@ impl Failure {
 pub(crate) const SETUP_PREFIX: &str = "FairPlay setup: ";
 
 /// No network, or a server whose certificate was refused. A wrong clock causes that too.
-pub(crate) const NOT_CONNECTED: &str = "Lyra could not connect to Apple securely. Check your connection and your computer's date and time, then try again.";
+pub(crate) const NOT_CONNECTED: &str = "Lirel could not connect to Apple securely. Check your connection and your computer's date and time, then try again.";
 
 /// Classifies Apple's own wording (from hybris_last_error) or this crate's
 /// error text, matched on words because Apple's numeric codes are not readable.

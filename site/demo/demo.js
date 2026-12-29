@@ -1,4 +1,4 @@
-// Swaps each screenshot for a working copy of that part of Lyra. The picture stays if this fails.
+// Swaps each screenshot for a working copy of that part of Lirel. The picture stays if this fails.
 import * as player from "./player.js";
 import { LyraWindow } from "./window.js";
 import { applyType } from "./lyrics.js";

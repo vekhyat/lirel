@@ -12,6 +12,7 @@ mod downloads;
 pub mod loudness_cache;
 mod prebuffer;
 mod recent;
+pub mod sound;
 
 use adapt::{Live, Renditions, Supervisor};
 use analysis::{Analyses, Lookup};
@@ -610,6 +611,7 @@ impl Opening {
             position: if ended { self.duration } else { self.offset },
             duration: self.duration,
             disconnected_output: None,
+            output: None,
             quality: Some(self.quality.clone()),
             track_id: Some(self.id.clone()),
             transition_seq,
@@ -688,6 +690,7 @@ impl PlaybackState {
                     disconnected_output: (state == PlayerState::Paused)
                         .then(|| c.player.disconnected_output())
                         .flatten(),
+                    output: None,
                     quality: Some(lock(&c.live).quality.clone()),
                     track_id: Some(c.id.clone()),
                     transition_seq: seq,
@@ -859,7 +862,18 @@ pub struct NativePlayback {
     /// Incremented on `play`, `seek`, `set_output_device`, `stop`, and `drm_sign_out`
     /// to skip superseded stream opens during rapid scrubbing.
     seek_gen: AtomicU64,
-    /// Notified whenever `track_gen` or `seek_gen` changes so waiters wake immediately.
+    /// Highest caller request sequence seen via `supersede_before`, `play_for`, or `stop_for`.
+    request_seq: Arc<AtomicU64>,
+    /// Highest caller request sequence accepted under `self.state`.
+    applied_seq: AtomicU64,
+    /// Caller request sequence of the active track (`0` for unnumbered calls).
+    track_request_seq: AtomicU64,
+    /// Counts what `want_paused` announces, and once more when that is carried out. With it,
+    /// whether the last of it was a pause.
+    wanted: Mutex<(u64, bool)>,
+    /// Keeps the players silent from a pause being announced until a resume is carried out.
+    hold: Arc<AtomicBool>,
+    /// Notified whenever `track_gen`, `seek_gen`, or `request_seq` changes so waiters wake immediately.
     signal: Signal,
     /// Notified when `Prefetched` changes or a player stops, driving the playback monitor.
     monitor_wake: Signal,
@@ -882,6 +896,7 @@ impl Default for NativePlayback {
 pub(crate) struct OpenStamp {
     pub(crate) track: u64,
     pub(crate) seek: u64,
+    pub(crate) request: Option<u64>,
 }
 
 impl NativePlayback {
@@ -891,9 +906,56 @@ impl NativePlayback {
         *lock(&self.web_token) = Some(token.to_owned());
     }
 
-    fn is_superseded(&self, stamp: OpenStamp) -> bool {
+    fn is_request_superseded(&self, request: Option<u64>) -> bool {
+        request.is_some_and(|seq| self.request_seq.load(Ordering::Acquire) > seq)
+    }
+
+    fn is_track_superseded(&self, stamp: OpenStamp) -> bool {
         self.track_gen.load(Ordering::Acquire) != stamp.track
-            || self.seek_gen.load(Ordering::Acquire) != stamp.seek
+            || self.is_request_superseded(stamp.request)
+    }
+
+    fn is_superseded(&self, stamp: OpenStamp) -> bool {
+        self.is_track_superseded(stamp) || self.seek_gen.load(Ordering::Acquire) != stamp.seek
+    }
+
+    /// Rejects a numbered request older than one already announced or applied.
+    /// Call with `self.state` held.
+    fn claim_request(&self, request: Option<u64>) -> bool {
+        let Some(seq) = request else {
+            return true;
+        };
+        if seq < self.request_seq.load(Ordering::Acquire)
+            || seq <= self.applied_seq.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        self.request_seq.fetch_max(seq, Ordering::AcqRel);
+        self.applied_seq.store(seq, Ordering::Release);
+        true
+    }
+
+    fn current_request(&self) -> Option<u64> {
+        let seq = self.track_request_seq.load(Ordering::Acquire);
+        (seq != 0).then_some(seq)
+    }
+
+    /// Whether a pause or resume is still to be carried out: not after a newer one or another song.
+    /// Call with `self.state` held.
+    fn claim_wanted(&self, wanted: u64) -> bool {
+        let mut newest = lock(&self.wanted);
+        if newest.0 != wanted {
+            return false;
+        }
+        newest.0 += 1;
+        self.hold.store(newest.1, Ordering::Release);
+        true
+    }
+
+    /// Whether a play was announced that has yet to replace what is open. Call with `self.state`
+    /// held.
+    fn play_is_due(&self) -> bool {
+        self.request_seq.load(Ordering::Acquire) > self.applied_seq.load(Ordering::Acquire)
     }
 
     fn notify_change(&self) {
@@ -901,10 +963,13 @@ impl NativePlayback {
         self.retiring.done.notify_all();
     }
 
-    fn bump_track(&self) -> OpenStamp {
+    fn bump_track(&self, request: Option<u64>) -> OpenStamp {
+        self.track_request_seq
+            .store(request.unwrap_or(0), Ordering::Release);
         let stamp = OpenStamp {
             track: self.track_gen.fetch_add(1, Ordering::AcqRel) + 1,
             seek: self.seek_gen.fetch_add(1, Ordering::AcqRel) + 1,
+            request,
         };
         self.notify_change();
         stamp
@@ -966,6 +1031,11 @@ impl NativePlayback {
             retiring: Arc::default(),
             track_gen: AtomicU64::new(0),
             seek_gen: AtomicU64::new(0),
+            request_seq: Arc::default(),
+            applied_seq: AtomicU64::new(0),
+            track_request_seq: AtomicU64::new(0),
+            wanted: Mutex::default(),
+            hold: Arc::default(),
             signal: Signal::default(),
             monitor_wake: Signal::default(),
             settings: Arc::default(),
@@ -1082,7 +1152,8 @@ impl NativePlayback {
         let mut state = lock(&self.state);
         let (start, stamp) = match &*state {
             PlaybackState::Resolving { status }
-                if self.track_gen.load(Ordering::Acquire) == stamp.track =>
+                if !self.is_request_superseded(stamp.request)
+                    && self.track_gen.load(Ordering::Acquire) == stamp.track =>
             {
                 let seek = self.seek_gen.load(Ordering::Acquire);
                 (status.position, OpenStamp { seek, ..stamp })
@@ -1180,6 +1251,10 @@ impl NativePlayback {
             drop(retiring);
             let mut output =
                 self.output_with_loudness(known_loudness, start, renditions.request.bit_perfect);
+            if let Some(seq) = stamp.request {
+                output.request =
+                    lyra_audio::Request::new(self.request_seq.clone(), seq, self.hold.clone());
+            }
             if output.target.is_some() || decoder.format().channels > 2 || devices.is_some() {
                 // Settings can change during startup, including default → selected.
                 // Never wait for PipeWire under the transport lock.
@@ -1259,7 +1334,7 @@ impl NativePlayback {
             supervisor,
         );
         let transition_base = self.transition_seq.load(Ordering::Acquire);
-        *state = PlaybackState::Active(Current {
+        let current = Current {
             id: id.to_owned(),
             meta,
             live,
@@ -1274,7 +1349,13 @@ impl NativePlayback {
             player,
             offset: start,
             duration,
-        });
+        };
+        if superseded() {
+            self.retire(PlaybackState::Active(current));
+            *state = PlaybackState::Idle;
+        } else {
+            *state = PlaybackState::Active(current);
+        }
         Ok(quality)
     }
 
@@ -1532,6 +1613,7 @@ impl NativePlayback {
         let stamp = OpenStamp {
             track: self.track_gen.load(Ordering::Acquire),
             seek,
+            request: self.current_request(),
         };
         let (id, meta, renditions) = match &*state {
             PlaybackState::Active(c) => (
@@ -1854,7 +1936,7 @@ fn discover_account(
 
 fn installed(account: Option<Arc<Account>>) -> Result<Arc<Account>> {
     account.ok_or_else(|| {
-        Error::Engine("Lyra's FairPlay files are not installed; reinstall Lyra".into())
+        Error::Engine("Lirel's FairPlay files are not installed; reinstall Lirel".into())
     })
 }
 
@@ -2247,12 +2329,13 @@ impl NativePlayback {
         + Send
         + 'static,
     ) -> Result<StreamQuality> {
-        self.start(track, pref, start_ms, false, lookup)
+        self.start(None, track, pref, start_ms, false, lookup)
     }
 
     /// `chosen` starts a new bit-perfect session.
     fn start(
         &self,
+        request: Option<u64>,
         track: &Track,
         pref: PlaybackPref,
         start_ms: u64,
@@ -2261,9 +2344,20 @@ impl NativePlayback {
         + Send
         + 'static,
     ) -> Result<StreamQuality> {
+        sound::stop_and_wait();
         let stamp = {
             let mut state = lock(&self.state);
-            let stamp = self.bump_track();
+            if !self.claim_request(request) {
+                return Ok(StreamQuality::default());
+            }
+            let stamp = self.bump_track(request);
+            // This song opens the way that was announced last, so nothing is left to carry out.
+            let paused = request.is_some() && {
+                let mut wanted = lock(&self.wanted);
+                wanted.0 += 1;
+                self.hold.store(wanted.1, Ordering::Release);
+                wanted.1
+            };
             if chosen {
                 // Under the state lock: a song that was still opening is superseded now, and
                 // cannot take the new session.
@@ -2273,7 +2367,11 @@ impl NativePlayback {
                 &mut *state,
                 PlaybackState::Resolving {
                     status: PlayerStatus {
-                        state: PlayerState::Loading,
+                        state: if paused {
+                            PlayerState::Paused
+                        } else {
+                            PlayerState::Loading
+                        },
                         position: Duration::from_millis(start_ms),
                         duration: Duration::from_millis(track.duration_ms),
                         track_id: Some(track.id.clone()),
@@ -2285,11 +2383,14 @@ impl NativePlayback {
             self.retire(old);
             stamp
         };
+        let superseded = || self.is_track_superseded(stamp);
+        if superseded() {
+            return Ok(StreamQuality::default());
+        }
         // The session may have failed to start, for example while another Lyra had it.
         if let Some(account) = self.account_opt() {
             account.restore();
         }
-        let superseded = || self.track_gen.load(Ordering::Acquire) != stamp.track;
         let desired = self.pref_for_output(pref, superseded);
         let (mut resolved, replay) = match self.find(&track.id, desired, superseded, lookup) {
             Some(Ok(found)) => found,
@@ -2599,9 +2700,25 @@ impl NativePlayback {
         cache.next_meta = None;
         cache.head = None;
     }
+    fn stop_with_seq(&self, request: Option<u64>) -> Result<()> {
+        let mut state = lock(&self.state);
+        if !self.claim_request(request) {
+            return Ok(());
+        }
+        self.bump_track(None);
+        let old = std::mem::replace(&mut *state, PlaybackState::Idle);
+        self.retire(old);
+        Ok(())
+    }
 }
 
 impl Playback for NativePlayback {
+    fn supersede_before(&self, seq: u64) {
+        if self.request_seq.fetch_max(seq, Ordering::AcqRel) < seq {
+            self.notify_change();
+        }
+    }
+
     fn play(&self, track: &Track, pref: PlaybackPref, start_ms: u64) -> Result<StreamQuality> {
         self.play_with_lookup(track, pref, start_ms, Resolver::lookup_pref)
     }
@@ -2612,7 +2729,34 @@ impl Playback for NativePlayback {
         pref: PlaybackPref,
         start_ms: u64,
     ) -> Result<StreamQuality> {
-        self.start(track, pref, start_ms, true, Resolver::lookup_pref)
+        self.start(None, track, pref, start_ms, true, Resolver::lookup_pref)
+    }
+
+    fn play_for(
+        &self,
+        seq: u64,
+        track: &Track,
+        pref: PlaybackPref,
+        start_ms: u64,
+        chosen: bool,
+    ) -> Result<StreamQuality> {
+        self.start(
+            Some(seq),
+            track,
+            pref,
+            start_ms,
+            chosen,
+            Resolver::lookup_pref,
+        )
+    }
+
+    fn want_paused(&self, paused: bool) -> u64 {
+        let mut wanted = lock(&self.wanted);
+        if paused {
+            self.hold.store(true, Ordering::Release);
+        }
+        *wanted = (wanted.0 + 1, paused);
+        wanted.0
     }
 
     fn pause(&self) -> Result<()> {
@@ -2620,16 +2764,33 @@ impl Playback for NativePlayback {
         Ok(())
     }
 
+    fn pause_for(&self, wanted: u64) -> Result<()> {
+        let mut state = lock(&self.state);
+        if self.claim_wanted(wanted) {
+            state.set_paused(true);
+        }
+        Ok(())
+    }
+
     fn resume(&self) -> Result<()> {
+        sound::stop_and_wait();
         lock(&self.state).set_paused(false);
         Ok(())
     }
 
-    fn resume_chosen(&self) -> Result<()> {
+    fn resume_for(&self, wanted: u64, chosen: bool) -> Result<()> {
+        sound::stop_and_wait();
         let session = lock(&self.settings).session.clone();
         // Asked before taking the state lock.
         let gone = session.device_gone();
         let mut state = lock(&self.state);
+        if self.play_is_due() || !self.claim_wanted(wanted) {
+            return Ok(());
+        }
+        if !chosen {
+            state.set_paused(false);
+            return Ok(());
+        }
         {
             let mut settings = lock(&self.settings);
             if !gone && !settings.session.has_ended() {
@@ -2664,16 +2825,21 @@ impl Playback for NativePlayback {
     }
 
     fn stop(&self) -> Result<()> {
-        let mut state = lock(&self.state);
-        self.bump_track();
-        let old = std::mem::replace(&mut *state, PlaybackState::Idle);
-        self.retire(old);
-        Ok(())
+        self.stop_with_seq(None)
+    }
+
+    fn stop_for(&self, seq: u64) -> Result<()> {
+        self.stop_with_seq(Some(seq))
     }
 
     fn seek(&self, position_ms: u64) -> Result<()> {
+        sound::stop_and_wait();
         let at = Duration::from_millis(position_ms);
         let mut state = lock(&self.state);
+        if self.play_is_due() {
+            // The seek is for that play. Its caller seeks again once it opened.
+            return Ok(());
+        }
         if let PlaybackState::Active(c) = &mut *state {
             c.sync_transition(&self.loudness_cache, &self.loudness_saver);
             // Bit-perfect output that failed only opens again for `play`.
@@ -2705,6 +2871,10 @@ impl Playback for NativePlayback {
 
     fn status(&self) -> Result<PlayerStatus> {
         let mut state = lock(&self.state);
+        if self.play_is_due() {
+            // What is still open is no longer what the caller asks about.
+            return Ok(PlayerStatus::default());
+        }
         let mut persist = false;
         let status = loop {
             if let PlaybackState::Active(c) = &mut *state {
@@ -2722,11 +2892,17 @@ impl Playback for NativePlayback {
                 break status;
             }
         };
+        let output = match &*state {
+            PlaybackState::Active(c) if c.is_bit_perfect() => {
+                lock(&self.settings).session.current()
+            }
+            _ => None,
+        };
         drop(state);
         if persist {
             self.loudness_saver.save_async(&self.loudness_cache);
         }
-        status
+        status.map(|status| PlayerStatus { output, ..status })
     }
 
     fn prefetch(&self, upcoming: &[Track], pref: PlaybackPref) -> Result<()> {
@@ -2771,7 +2947,7 @@ impl Playback for NativePlayback {
         Ok(match self.account_opt() {
             Some(account) => account.status(),
             None => LosslessStatus {
-                detail: "Lyra's FairPlay files are not installed".into(),
+                detail: "Lirel's FairPlay files are not installed".into(),
                 ..LosslessStatus::default()
             },
         })
@@ -2830,11 +3006,16 @@ impl Playback for NativePlayback {
     }
 
     fn output_devices(&self) -> Result<Vec<AudioOutputDevice>> {
+        let exact = match &*lock(&self.state) {
+            PlaybackState::Active(c) => c.is_bit_perfect(),
+            PlaybackState::Opening(o) | PlaybackState::Ended(o) => o.renditions.request.bit_perfect,
+            PlaybackState::Idle | PlaybackState::Resolving { .. } => false,
+        };
         let chosen = {
             let settings = lock(&self.settings);
             // Bit-perfect sound stays where it is when the system default changes, or the chosen
             // device is plugged in again.
-            let on = settings.session.current();
+            let on = settings.session.current().filter(|_| exact);
             on.or_else(|| settings.device.clone())
         };
         let devices = lyra_audio::output_devices().map_err(audio_err)?;
@@ -2847,11 +3028,16 @@ impl Playback for NativePlayback {
         let mut state = lock(&self.state);
         {
             let mut settings = lock(&self.settings);
-            if settings.device == device && !elsewhere {
+            let over = settings.session.has_ended();
+            if settings.device == device && !elsewhere && !over {
                 return Ok(());
             }
             settings.device = device;
-            settings.session = Default::default();
+            // One that was refused stays over, also while its player is still closing. Play opens
+            // the song on the new device.
+            if !over {
+                settings.session = Default::default();
+            }
         }
         if let PlaybackState::Opening(o) = &*state
             && o.renditions.request.needs_output()
@@ -2875,6 +3061,13 @@ impl Playback for NativePlayback {
         };
         if done || c.player.is_stopped() {
             return Ok(());
+        }
+        if c.is_bit_perfect() && lock(&self.settings).session.has_ended() {
+            if !c.player.is_paused() {
+                return Ok(());
+            }
+            // Its output was unplugged, which paused it. It waits for Play on the new one.
+            lock(&self.settings).session = Default::default();
         }
         let at = c.position();
         c.stop();
@@ -3705,8 +3898,8 @@ mod tests {
         assert!(matches!(pb.seek(100), Err(Error::Engine(message)) if message == reason));
         assert_eq!(pb.seek_gen.load(Ordering::Acquire), seek);
         assert_eq!(pb.status().unwrap().state, PlayerState::Error);
+        assert!(lock(&pb.settings).session.has_ended());
 
-        // Choosing an output began a new session. This one is over like after an unplugged DAC.
         let refused = |pb: &NativePlayback| {
             wait_until("the output to be refused", || {
                 pb.status().unwrap().state == PlayerState::Error
@@ -3719,7 +3912,7 @@ mod tests {
         assert!(lock(&pb.settings).session.has_ended());
         assert_eq!(pb.seek_gen.load(Ordering::Acquire), seek + 1);
         // Play opens the song again, although nothing says that the device is gone.
-        pb.resume_chosen().unwrap();
+        pb.resume_for(pb.want_paused(false), true).unwrap();
         assert_eq!(pb.seek_gen.load(Ordering::Acquire), seek + 2);
         refused(&pb);
     }
@@ -4865,5 +5058,142 @@ mod tests {
 
         stop_server.store(true, Ordering::Release);
         let _ = server.join();
+    }
+
+    #[test]
+    fn reverse_order_bit_perfect_requests_cannot_supersede_a_newer_disable() {
+        let pb = Arc::new(playback());
+        let normal = HIRES_PREF;
+        let bit_perfect = HIRES_PREF.with_bit_perfect(true);
+        let track = song();
+        let seed = |pb: &NativePlayback| {
+            let mut cache = lock(&pb.resolved);
+            cache
+                .tracks
+                .insert((track.id.clone(), normal), resolved_track());
+            cache
+                .tracks
+                .insert((track.id.clone(), bit_perfect), resolved_track());
+        };
+        let state_bit_perfect = |pb: &NativePlayback| match &*lock(&pb.state) {
+            PlaybackState::Active(c) => Some(c.is_bit_perfect()),
+            PlaybackState::Opening(o) | PlaybackState::Ended(o) => {
+                Some(o.renditions.request.bit_perfect)
+            }
+            PlaybackState::Idle | PlaybackState::Resolving { .. } => None,
+        };
+
+        // 1. Reverse worker order: disable (seq 2) runs first, stale enable (seq 1) runs second.
+        seed(&pb);
+        pb.play_for(2, &track, normal, END, false).unwrap();
+        let track_gen = pb.track_gen.load(Ordering::Acquire);
+        assert_eq!(state_bit_perfect(&pb), Some(false));
+        pb.play_for(1, &track, bit_perfect, END, true).unwrap();
+        assert_eq!(pb.track_gen.load(Ordering::Acquire), track_gen);
+        assert_eq!(state_bit_perfect(&pb), Some(false));
+
+        // 2. UI announces seq 4 before stale enable (seq 3) runs; seq 3 is skipped, seq 4 applies.
+        seed(&pb);
+        pb.supersede_before(4);
+        pb.play_for(3, &track, bit_perfect, END, false).unwrap();
+        assert_eq!(pb.track_gen.load(Ordering::Acquire), track_gen);
+        assert_eq!(state_bit_perfect(&pb), Some(false));
+        pb.play_for(4, &track, normal, END, false).unwrap();
+        assert_eq!(pb.track_gen.load(Ordering::Acquire), track_gen + 1);
+        assert_eq!(state_bit_perfect(&pb), Some(false));
+
+        // 3. An in-flight enable (seq 5) aborts immediately when seq 6 is announced.
+        pb.forget_resolved();
+        let (resolve, gate) = gated_resolve();
+        let p = pb.clone();
+        let t = track.clone();
+        let worker = thread::spawn(move || {
+            p.start(
+                Some(5),
+                &t,
+                bit_perfect,
+                END,
+                false,
+                move |_, id, pref, _| resolve(id, pref),
+            )
+        });
+        gate.started.recv_timeout(PROMPT).expect("resolve started");
+        pb.supersede_before(6);
+        assert!(worker.join().unwrap().is_ok());
+        gate.finish();
+        seed(&pb);
+        pb.play_for(6, &track, normal, END, false).unwrap();
+        assert_eq!(state_bit_perfect(&pb), Some(false));
+
+        // 4. Stale enable (seq 7) cannot undo stop (seq 8); stale stop (seq 9) cannot undo play (seq 10).
+        seed(&pb);
+        pb.stop_for(8).unwrap();
+        assert_eq!(pb.status().unwrap().state, PlayerState::Idle);
+        pb.play_for(7, &track, bit_perfect, END, false).unwrap();
+        assert_eq!(pb.status().unwrap().state, PlayerState::Idle);
+
+        seed(&pb);
+        pb.play_for(10, &track, normal, END, false).unwrap();
+        assert_eq!(state_bit_perfect(&pb), Some(false));
+        pb.stop_for(9).unwrap();
+        assert_eq!(state_bit_perfect(&pb), Some(false));
+    }
+
+    #[test]
+    fn late_transport_commands_change_nothing() {
+        let pb = playback();
+        let track = song();
+        let play = |seq| {
+            let found = (track.id.clone(), LOSSLESS_PREF);
+            lock(&pb.resolved).tracks.insert(found, resolved_track());
+            pb.play_for(seq, &track, LOSSLESS_PREF, END, true).unwrap();
+        };
+        let state = || pb.status().unwrap().state;
+        play(1);
+        assert_eq!(state(), PlayerState::Ended);
+
+        // Play, then Pause, whose worker runs first.
+        let play_pressed = pb.want_paused(false);
+        let pause_pressed = pb.want_paused(true);
+        pb.pause_for(pause_pressed).unwrap();
+        pb.resume_for(play_pressed, true).unwrap();
+        assert_eq!(state(), PlayerState::Paused);
+        // The other way round. Until Play is carried out the output stays silent, so that it
+        // cannot start and be lost before that.
+        let play_pressed = pb.want_paused(false);
+        assert!(pb.hold.load(Ordering::Acquire));
+        pb.resume_for(play_pressed, true).unwrap();
+        assert!(!pb.hold.load(Ordering::Acquire));
+        pb.pause_for(pause_pressed).unwrap();
+        assert_eq!(state(), PlayerState::Ended);
+
+        // The output is lost, which pauses the player. No earlier worker goes on elsewhere, nor
+        // takes the place of the one for the next Play.
+        lock(&pb.state).set_paused(true);
+        pb.resume_for(play_pressed, true).unwrap();
+        let pressed_again = pb.want_paused(false);
+        pb.resume_for(play_pressed, false).unwrap();
+        assert_eq!(state(), PlayerState::Paused);
+        pb.resume_for(pressed_again, true).unwrap();
+        assert_eq!(state(), PlayerState::Ended);
+
+        // A seek and a pause that overtake the play they are for.
+        pb.supersede_before(2);
+        let pause_pressed = pb.want_paused(true);
+        assert_eq!(state(), PlayerState::Idle, "the song before is not shown");
+        pb.seek(0).unwrap();
+        assert!(matches!(&*lock(&pb.state), PlaybackState::Ended(_)));
+        pb.pause_for(pause_pressed).unwrap();
+        play(2);
+        assert_st(&pb, PlayerState::Paused, 120);
+        // A Play pressed for the song before.
+        let play_pressed = pb.want_paused(false);
+        play(3);
+        lock(&pb.state).set_paused(true);
+        pb.resume_for(play_pressed, true).unwrap();
+        assert_eq!(state(), PlayerState::Paused);
+        // Nothing to seek in, and no play on its way.
+        pb.stop_for(4).unwrap();
+        assert!(pb.seek(0).is_err());
     }
 }

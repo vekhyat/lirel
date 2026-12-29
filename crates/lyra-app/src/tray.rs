@@ -35,9 +35,9 @@ impl TrayState {
 
     pub fn tooltip(&self) -> String {
         if !self.has_track || self.title.trim().is_empty() {
-            "Lyra".into()
+            "Lirel".into()
         } else {
-            format!("Lyra — {}", self.track_summary())
+            format!("Lirel — {}", self.track_summary())
         }
     }
 }
@@ -138,7 +138,7 @@ impl TrayController {
     pub fn start(handle: AppHandle<Lyra>) -> Option<Self> {
         let language = i18n::revision();
         let initial = TrayState::default();
-        let spec = TraySpec::new(lyra_core::DESKTOP_ID, "Lyra", build_icon())
+        let spec = TraySpec::new(lyra_core::DESKTOP_ID, "Lirel", build_icon())
             .tooltip(initial.tooltip())
             .icon_name(lyra_core::DESKTOP_ID)
             .menu(build_menu(&initial));
@@ -225,7 +225,7 @@ mod tests {
     #[test]
     fn tray_menu_reflects_playback_and_miniplayer_state() {
         let idle = TrayState::default();
-        assert_eq!(idle.tooltip(), "Lyra");
+        assert_eq!(idle.tooltip(), "Lirel");
         let items = build_menu(&idle);
         assert!(matches!(
             &items[0],
@@ -244,7 +244,7 @@ mod tests {
             can_next: true,
             miniplayer: true,
         };
-        assert_eq!(playing.tooltip(), "Lyra — Midnight City — M83");
+        assert_eq!(playing.tooltip(), "Lirel — Midnight City — M83");
         let items = build_menu(&playing);
         assert!(matches!(
             &items[0],

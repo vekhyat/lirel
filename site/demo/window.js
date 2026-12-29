@@ -1,4 +1,4 @@
-// A working copy of Lyra's window. Sizes are the app's own points; the whole stage is scaled to fit.
+// A working copy of Lirel's window. Sizes are the app's own points; the whole stage is scaled to fit.
 import * as player from "./player.js";
 import * as library from "./library.js";
 import { LyricsView, fonts, setType, sizes, type, weights } from "./lyrics.js";
@@ -157,7 +157,7 @@ export class LyraWindow {
     host.classList.add("lw");
     host.dataset.scheme = scheme;
     host.role = "group";
-    host.ariaLabel = "Lyra, interactive demo";
+    host.ariaLabel = "Lirel, interactive demo";
     host.innerHTML = `<div class="stage">
       <div class="main scroll"><div class="page"></div></div>
       <div class="hist glass">${button("back", "back", 16, "Back")}<i></i>${button("forward", "forward", 16, "Forward")}</div>
@@ -495,7 +495,7 @@ export class LyraWindow {
     const node = this.pop(anchor, `<header><span class="mini-art">${icon("wave", 15)}</span><span><b>${aac ? "High Quality" : format(track) === "ALAC Hi-Res" ? "Hi-Res Lossless" : "Lossless"}</b><small>${format(track)}</small></span></header>
       <dl><dt>Codec</dt><dd>${aac ? "AAC" : "ALAC (Apple Lossless)"}</dd>${known && !aac ? "<dt>Bit Depth</dt><dd>24-bit</dd><dt>Sample Rate</dt><dd>44.1 kHz</dd>" : ""}<dt>Channels</dt><dd>Stereo</dd><dt>Output</dt><dd>System default</dd></dl>
       <h5>Audio Quality</h5>${Object.entries(qualities).map(([key, [name, detail]]) => `<button type="button" class="mi${key === quality ? " on" : ""}" data-q="${key}"><span><b>${name}</b><small>${detail}</small></span>${key === quality ? icon("check", 13) : ""}</button>`).join("")}
-      <p>This is what Lyra streams. This page plays Apple's AAC previews.</p>`, { className: "format-pop" });
+      <p>This is what Lirel streams. This page plays Apple's AAC previews.</p>`, { className: "format-pop" });
     if (node) node.onclick = event => {
       const key = event.target.closest("[data-q]")?.dataset.q;
       if (!key) return;

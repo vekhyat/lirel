@@ -84,7 +84,7 @@ pub(crate) fn device_info(base_dir: &Path) -> Result<String, Error> {
     let path = base_dir.join("device-id");
     let id = read_trimmed(&path).ok_or_else(|| {
         Error::NotSignedIn(format!(
-            "{} is missing; sign in to Apple Music in Lyra's Settings",
+            "{} is missing; sign in to Apple Music in Lirel's Settings",
             path.display()
         ))
     })?;
@@ -294,7 +294,7 @@ mod tests {
         match lock(&dir) {
             Err(e @ Error::Busy { pid }) => {
                 assert_eq!(pid, owner);
-                assert!(e.to_string().contains("another Lyra process"), "{e}");
+                assert!(e.to_string().contains("another Lirel process"), "{e}");
             }
             other => panic!("expected Busy, got {other:?}"),
         }

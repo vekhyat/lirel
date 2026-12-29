@@ -266,6 +266,18 @@ pub fn divider_subtle(t: Theme) -> El {
     el().w_full().h(t.hair).fill(t.sep_subtle)
 }
 
+/// How strongly a control shows that has no effect now.
+pub const BYPASSED: f32 = 0.4;
+
+/// `el` as it is while bit-perfect audio leaves out what it sets: dimmed, and out of reach.
+pub fn bypassed(el: El, bypassed: bool) -> El {
+    if bypassed {
+        el.opacity(BYPASSED).inert()
+    } else {
+        el
+    }
+}
+
 pub fn padded_divider(px: f32, py: f32, color: Color, t: Theme) -> El {
     el().w_full()
         .px(px)
@@ -301,7 +313,7 @@ pub fn toggle_btn(key: &str, i: &'static Icon, size: f32, on: bool, title: &str,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pill_btn(
+pub fn pill_btn(
     key: &str,
     i: Option<&'static Icon>,
     title: &str,
@@ -1592,6 +1604,19 @@ pub fn modal_sheet(
     t: Theme,
     on_dismiss: fn(&mut Lyra),
 ) -> El {
+    let sheet = modal_panel(inner, sheet_key, title, win_h, t, on_dismiss);
+    modal_layers(overlay_key, scrim_key, [sheet], t)
+}
+
+/// The sheet of a [`modal_sheet`].
+pub fn modal_panel(
+    inner: El,
+    sheet_key: &str,
+    title: &str,
+    win_h: f32,
+    t: Theme,
+    on_dismiss: fn(&mut Lyra),
+) -> El {
     let max_h = (win_h - 48.0).max(200.0);
     let mut sheet = glass(
         inner
@@ -1608,7 +1633,7 @@ pub fn modal_sheet(
         sheet = sheet.fill(t.glass.bar.alpha((t.glass.bar.a + 0.08).min(0.96)));
     }
     let (fade_in, fade_out) = theme::quick_fade();
-    let sheet = sheet
+    sheet
         .transition(
             Transition::scale(0.96)
                 .combined(Transition::offset(0.0, 10.0))
@@ -1617,7 +1642,17 @@ pub fn modal_sheet(
         .transition_motion(theme::SHEET_IN, theme::GLIDE_EXIT)
         .transition_opacity_motion(fade_in, fade_out)
         .modal(true, on_dismiss)
-        .on_escape(move |s: &mut Lyra, _| on_dismiss(s));
+        .on_escape(move |s: &mut Lyra, _| on_dismiss(s))
+}
+
+/// Dims the window and centres `layers` over it, the last one in front.
+pub fn modal_layers(
+    overlay_key: &str,
+    scrim_key: &str,
+    layers: impl IntoIterator<Item = El>,
+    t: Theme,
+) -> El {
+    let (fade_in, fade_out) = theme::quick_fade();
     let scrim = pin_fill(el().key(scrim_key))
         .fill(Color::BLACK.alpha(if t.dark { 0.46 } else { 0.22 }))
         .a11y_hidden();
@@ -1630,7 +1665,11 @@ pub fn modal_sheet(
         ))
         .transition_opacity_motion(fade_in, fade_out)
         .child(scrim)
-        .child(pin_fill(el()).center().child(sheet))
+        .children(
+            layers
+                .into_iter()
+                .map(|layer| pin_fill(el()).center().child(layer)),
+        )
 }
 
 /// Zero-allocation formatter for virtual row keys into a stack buffer.

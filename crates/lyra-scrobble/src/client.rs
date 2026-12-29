@@ -14,7 +14,7 @@ use crate::sign;
 
 pub(crate) const DEFAULT_API_BASE: &str = "https://ws.audioscrobbler.com/2.0/";
 const AUTH_URL: &str = "https://www.last.fm/api/auth/";
-const USER_AGENT: &str = "Lyra/0.1";
+const USER_AGENT: &str = "Lirel/0.1";
 const BODY_LIMIT: u64 = 1_048_576;
 
 pub(crate) struct Client {

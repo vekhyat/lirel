@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # package-lyra.sh — package a built dist/lyra/ tree into release artifacts:
-#   - dist/Lyra-<version>-<arch>.tar.gz   (contains lyra/ with install.sh)
-#   - dist/Lyra-<version>-<arch>.AppImage (portable AppImage with static type2 runtime)
-#   - dist/Lyra-<version>-<arch>-cover-codecs.tar.gz (optional animated-cover codecs)
+#   - dist/Lirel-<version>-<arch>.tar.gz   (contains lyra/ with install.sh)
+#   - dist/Lirel-<version>-<arch>.AppImage (portable AppImage with static type2 runtime)
+#   - dist/Lirel-<version>-<arch>-cover-codecs.tar.gz (optional animated-cover codecs)
 #
 # Usage:
 #   scripts/package-lyra.sh [--appimage] [--tar] [--bundle-cover-codecs]
@@ -216,7 +216,7 @@ if [ "$BUNDLE_COVER_CODECS" -eq 1 ]; then
     XDG_DATA_HOME="$probe_data" XDG_CACHE_HOME="$WORK/probe-cache" \
         GST_PLUGIN_SYSTEM_PATH_1_0= GST_PLUGIN_PATH_1_0= \
         "$SRC_DIR/lyra" --check-animated-cover-decoder
-    COVER_CODECS_OUT="$OUT_DIR/Lyra-${VERSION}-${ARCH}-cover-codecs.tar.gz"
+    COVER_CODECS_OUT="$OUT_DIR/Lirel-${VERSION}-${ARCH}-cover-codecs.tar.gz"
     echo "==> Building on-demand cover codecs → $COVER_CODECS_OUT ..."
     tar -czf "$COVER_CODECS_OUT" -C "$codecs_revision_dir" cover-codecs
 fi
@@ -272,7 +272,7 @@ copy_runtime_payload() {
 # ── 4. Build release tarball ─────────────────────────────────────────────────
 TAR_OUT=""
 if [ "$BUILD_TAR" -eq 1 ]; then
-    TAR_OUT="$OUT_DIR/Lyra-${VERSION}-${ARCH}.tar.gz"
+    TAR_OUT="$OUT_DIR/Lirel-${VERSION}-${ARCH}.tar.gz"
     TAR_ROOT="$WORK/tar/lyra"
     echo "==> Building tarball → $TAR_OUT ..."
 
@@ -326,8 +326,8 @@ fetch_verified() {
 # ── 6. Build AppImage ────────────────────────────────────────────────────────
 APPIMAGE_OUT=""
 if [ "$BUILD_APPIMAGE" -eq 1 ]; then
-    APPIMAGE_OUT="$OUT_DIR/Lyra-${VERSION}-${ARCH}.AppImage"
-    APPDIR="$WORK/Lyra.AppDir"
+    APPIMAGE_OUT="$OUT_DIR/Lirel-${VERSION}-${ARCH}.AppImage"
+    APPDIR="$WORK/Lirel.AppDir"
     echo "==> Building AppImage → $APPIMAGE_OUT ..."
 
     APPIMAGETOOL_BIN=""
@@ -386,7 +386,7 @@ fi
 
 # ── 7. Summary ───────────────────────────────────────────────────────────────
 echo ""
-echo "==> Packaging complete (Lyra $VERSION):"
+echo "==> Packaging complete (Lirel $VERSION):"
 if [ -n "$TAR_OUT" ]; then
     ls -lh "$TAR_OUT"
 fi

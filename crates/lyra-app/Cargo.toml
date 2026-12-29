@@ -1,6 +1,6 @@
 [package]
 name = "lyra-app"
-description = "Lyra: a native Apple Music desktop client for Linux with lossless ALAC playback"
+description = "Lirel: a native Apple Music desktop client for Linux with lossless ALAC playback"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

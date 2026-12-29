@@ -1,6 +1,6 @@
 # lyra-app
 
-Lyra's Rune UI (binary `lyra`), written only against `lyra_core::{Catalog, Playback}`.
+Lirel's Rune UI (binary `lyra`), written only against `lyra_core::{Catalog, Playback}`.
 
 - `lyra` uses `lyra-apple` and `lyra-player` (`real` feature, enabled by default).
 - `lyra --mock` (or building with `--no-default-features`) runs entirely on `lyra_core::mock`.
@@ -39,7 +39,7 @@ frames with `scripts/mid.sh` (run from the workspace root; `LYRA_BIN` overrides 
 
 ## Translations
 
-Lyra's own words are in `i18n/app/<id>.json`, one flat file per language, and
+Lirel's own words are in `i18n/app/<id>.json`, one flat file per language, and
 `i18n/locales.json` lists the languages. English (`en.json`) is the source. A message that a
 translation lacks is shown in English, so new messages only need `en.json`.
 

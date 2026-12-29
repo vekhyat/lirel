@@ -304,7 +304,7 @@ pub(super) fn play(mut decoder: Decoder, mut output: Output, controls: &Controls
                 meter: measured,
             } => {
                 result?;
-                if controls.stopped.load(Ordering::Acquire) {
+                if controls.is_stopped() {
                     return Ok(());
                 }
                 let next_format = next.format();
@@ -337,7 +337,7 @@ pub(super) fn play(mut decoder: Decoder, mut output: Output, controls: &Controls
                 track_gen,
             } => {
                 result?;
-                if controls.stopped.load(Ordering::Acquire) {
+                if controls.is_stopped() {
                     return Ok(());
                 }
                 let next_format = next.decoder.format();
@@ -464,7 +464,7 @@ fn play_at_format(
             Ok(worker) => worker,
             Err(e) => return (Err(e.into()), Ok(())),
         };
-        let result = if controls.stopped.load(Ordering::Acquire) {
+        let result = if controls.is_stopped() {
             drop(reader);
             drop(gain_sched_rx);
             Ok(())
@@ -832,7 +832,7 @@ fn feed(
             break;
         };
 
-        if controls.stopped.load(Ordering::Acquire) {
+        if controls.is_stopped() {
             return Ok(Fed::End);
         }
 
@@ -1100,7 +1100,7 @@ fn push(
 ) -> bool {
     let mut remaining = &samples[..samples.len() - samples.len() % channels];
     while !remaining.is_empty() {
-        if controls.stopped.load(Ordering::Acquire) || writer.is_abandoned() {
+        if controls.is_stopped() || writer.is_abandoned() {
             return false;
         }
         let fit = (writer.slots() / channels) * channels;
@@ -1126,11 +1126,7 @@ fn push(
         if !remaining.is_empty() {
             // With four seconds queued we can refill in batches. While paused,
             // resume()/stop() unpark this thread immediately.
-            let ms = if controls.paused.load(Ordering::Acquire) {
-                1000
-            } else {
-                100
-            };
+            let ms = if controls.is_paused() { 1000 } else { 100 };
             thread::park_timeout(Duration::from_millis(ms));
         }
     }
@@ -1147,6 +1143,8 @@ struct RenderState {
     error: AtomicU8,
     /// Output silence without consuming source frames (pausing).
     hold: AtomicBool,
+    /// Once this is superseded there is only silence, also before the control loop sees it.
+    request: crate::Request,
     /// Silent buffers queued since `hold` was set.
     held: AtomicU32,
     underruns: AtomicU32,
@@ -1164,6 +1162,7 @@ impl RenderState {
             drained: AtomicBool::new(false),
             error: AtomicU8::new(ERR_NONE),
             hold: AtomicBool::new(false),
+            request: controls.request.clone(),
             held: AtomicU32::new(0),
             underruns: AtomicU32::new(0),
             sync,
@@ -1191,7 +1190,7 @@ impl RenderState {
         let frames = self.in_flight.submitted.load(Ordering::Acquire);
         let submitted = self.last_reported.swap(frames, Ordering::Relaxed) != frames;
         let heard = controls.heard();
-        if controls.advance_boundaries(heard) && !controls.stopped.load(Ordering::Acquire) {
+        if controls.advance_boundaries(heard) && !controls.is_stopped() {
             (controls.notify)();
         }
         controls.announce_overlap(heard);
@@ -1299,7 +1298,7 @@ impl Routes {
                     && self.unlinking.insert(link)
                 {
                     log::warn!(
-                        "removing extra PipeWire link {link} from Lyra {stream} to sink {to}"
+                        "removing extra PipeWire link {link} from Lirel {stream} to sink {to}"
                     );
                     registry
                         .destroy_global(link)
@@ -1339,13 +1338,10 @@ fn render(
     let mut vocal_reducer = VocalReducer::new(rate, controls.sing_along());
     let mut eq = EqFilter::with_settings(rate, controls.equalizer().as_ref());
     loop {
-        while output.bit_perfect
-            && controls.paused.load(Ordering::Acquire)
-            && !controls.stopped.load(Ordering::Acquire)
-        {
+        while output.bit_perfect && controls.is_paused() && !controls.is_stopped() {
             thread::park_timeout(Duration::from_millis(20));
         }
-        if controls.stopped.load(Ordering::Acquire) {
+        if controls.is_stopped() {
             return Ok(());
         }
         let Some((description, remaining)) = render_stream(
@@ -1374,14 +1370,14 @@ fn render(
             controls.paused.store(true, Ordering::Release);
             (controls.notify)();
         }
-        while controls.paused.load(Ordering::Acquire) && !controls.stopped.load(Ordering::Acquire) {
+        while controls.is_paused() && !controls.is_stopped() {
             if controls.waiting.load(Ordering::Acquire) {
                 controls.stopped.store(true, Ordering::Release);
                 return Ok(());
             }
             thread::park();
         }
-        if controls.stopped.load(Ordering::Acquire) {
+        if controls.is_stopped() {
             return Ok(());
         }
         current = still_connected(output.clone());
@@ -1455,11 +1451,11 @@ fn render_stream(
             // Let decoder errors win if playback fails before any audio is produced.
             while !sync.prefill_ready.load(Ordering::Acquire)
                 && !sync.done.load(Ordering::Acquire)
-                && !controls.stopped.load(Ordering::Acquire)
+                && !controls.is_stopped()
             {
                 thread::park_timeout(Duration::from_millis(10));
             }
-            if controls.stopped.load(Ordering::Acquire) || !sync.has_audio.load(Ordering::Acquire) {
+            if controls.is_stopped() || !sync.has_audio.load(Ordering::Acquire) {
                 return Ok(None);
             }
             return Err(err);
@@ -1471,14 +1467,13 @@ fn render_stream(
     let _wake_guard = ResetOnDrop(&controls.wake_tx);
     let strict_rate = output.strict_rate || output.exclusive;
     // Otherwise an app that already plays keeps the device at its rate, and the song is resampled.
-    let native = rates::allowed(&mainloop, &ctrl_core, rate)?;
+    let native = !output.keeps_rate && rates::allowed(&mainloop, &ctrl_core, rate)?;
     let mut props = properties! {
-        "application.name" => "Lyra",
+        "application.name" => "Lirel",
         "node.name" => NODE_NAME,
         "media.type" => "Audio",
         "media.category" => "Playback",
         "media.role" => "Music",
-        "node.rate" => format!("1/{rate}"),
         "node.latency" => format!("{}/{rate}", latency_frames(rate)),
         // The player owns the stream volume; a session manager must not
         // restore an older one over it.
@@ -1489,8 +1484,11 @@ fn render_stream(
     if channels == 2 {
         props.insert("stream.dont-remix", "true");
     }
-    if native {
-        props.insert("node.force-rate", rate.to_string());
+    if !output.keeps_rate {
+        props.insert("node.rate", format!("1/{rate}"));
+        if native {
+            props.insert("node.force-rate", rate.to_string());
+        }
     }
     if strict_rate {
         props.insert("resample.disable", "true");
@@ -1517,7 +1515,7 @@ fn render_stream(
         flags |= StreamFlags::EXCLUSIVE;
         props.insert("node.exclusive", "true");
     }
-    let stream = StreamBox::new(&core, "Lyra", props)?;
+    let stream = StreamBox::new(&core, "Lirel", props)?;
     let mut norm_seen = controls.loudness_version.load(Ordering::Acquire);
     let (norm_enabled, norm_gain_db) = controls.effective_loudness();
     let normalizer = GainNormalizer::new(rate, norm_enabled, norm_gain_db);
@@ -1650,7 +1648,7 @@ fn render_stream(
             if let Some(next_eq) = latest_eq {
                 eq.set(next_eq.as_ref());
             }
-            if s.hold.load(Ordering::Acquire) {
+            if s.hold.load(Ordering::Acquire) || s.request.is_superseded() {
                 // Pausing: PipeWire drops the buffers still queued when the
                 // stream goes inactive, so let those be silence.
                 dst[..n * stride].fill(0);
@@ -1770,7 +1768,7 @@ fn render_stream(
     let mut draining = false;
     let mut underruns_seen = 0u32;
     loop {
-        if controls.stopped.load(Ordering::Acquire) {
+        if controls.is_stopped() {
             return Ok(None);
         }
         if !active
@@ -1822,7 +1820,7 @@ fn render_stream(
         }
         let prefilled = shared.sync.prefill_ready.load(Ordering::Acquire)
             || shared.sync.done.load(Ordering::Acquire);
-        let play = ready && prefilled && !controls.paused.load(Ordering::Acquire);
+        let play = ready && prefilled && !controls.is_paused();
         if !draining {
             if play {
                 // Keep the decoder and stream alive, withholding samples only
@@ -2217,6 +2215,7 @@ mod tests {
 
         first.session.end("DAC disconnected".into());
         assert!(next.session.has_ended());
+        assert_eq!(next.session.current(), None);
         first.session.end("something after it".into());
         let refused = device(&next, "speakers").unwrap_err();
         assert_eq!(refused, "output: DAC disconnected");

@@ -580,7 +580,7 @@ fn title_case_stem(stem: &str) -> String {
 }
 
 const SAMPLE_THEME_JSON: &str = r##"{
-  "_note": "Custom Lyra theme. Edit any #RRGGBB or #RGB hex color, then click Reload in Settings -> Appearance. Optional fields may be omitted.",
+  "_note": "Custom Lirel theme. Edit any #RRGGBB or #RGB hex color, then click Reload in Settings -> Appearance. Optional fields may be omitted.",
   "name": "My Theme",
   "dark": true,
   "bg": "#141824",
