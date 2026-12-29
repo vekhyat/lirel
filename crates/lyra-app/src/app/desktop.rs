@@ -318,14 +318,18 @@ impl Lyra {
                 } else {
                     self.window_border_offset.or_else(live_offset)
                 }
+                // Lyra 0.7.6 saved no scale, and the content's position instead of the window's.
+                .filter(|_| self.window_scale.is_some())
                 .unwrap_or((0, 0));
                 let scale = if cfg!(target_os = "macos") {
                     self.window_scale.unwrap_or(cur_scale).max(1.0)
                 } else {
                     cur_scale
                 };
-                let lw = (w as f32 / scale).max(560.0);
-                let lh = (h as f32 / scale).max(520.0);
+                // The smallest size is in points of the display that the window goes back to.
+                let there = self.window_scale.unwrap_or(scale).max(1.0) / scale;
+                let lw = (w as f32 / scale).max(560.0 * there);
+                let lh = (h as f32 / scale).max(520.0 * there);
                 tx.set_window_frame([(x + dx) as f32 / scale, (y + dy) as f32 / scale, lw, lh]);
                 if maximized {
                     // Rune clears `WS_MAXIMIZE` when a frame request runs in the same turn, so

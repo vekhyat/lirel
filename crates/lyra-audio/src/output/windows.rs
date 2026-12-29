@@ -368,6 +368,7 @@ impl Stream {
 
     /// Writes one chunk of `frames` into the endpoint buffer. Returns `false` if an exclusive
     /// buffer is already full (`AUDCLNT_E_BUFFER_TOO_LARGE`) without consuming any source audio.
+    /// The packet is silent if Pause or Stop has been pressed since the loop last looked.
     fn fill_once(
         &self,
         frames: u32,
@@ -375,6 +376,7 @@ impl Stream {
         rt: &mut RtState,
         scratch: &mut Vec<u8>,
         gain: &mut Ramp<'_>,
+        controls: &Controls,
     ) -> windows::core::Result<bool> {
         if frames == 0 {
             return Ok(false);
@@ -390,7 +392,8 @@ impl Stream {
             };
             let count = frames as usize * rt.channels;
             scratch.resize(count * 4, 0);
-            rt.fill(scratch, self.rate, delay);
+            let held = controls.is_stopped() || controls.is_paused();
+            rt.fill(scratch, self.rate, delay, held);
             gain.apply(scratch, rt.channels);
             let out = std::slice::from_raw_parts_mut(out, count * self.samples.bytes());
             self.samples.write(scratch, out);
@@ -409,11 +412,12 @@ impl Stream {
         gain: &mut Ramp<'_>,
         primed: bool,
         late_wakeups: &mut u32,
+        controls: &Controls,
     ) -> windows::core::Result<bool> {
         if self.exclusive {
             let padding = self.padding()?;
             let first_delay = self.packet_delay(self.buffer, padding);
-            if !self.fill_once(self.buffer, first_delay, rt, scratch, gain)? {
+            if !self.fill_once(self.buffer, first_delay, rt, scratch, gain, controls)? {
                 return Ok(false);
             }
             // WASAPI's auto-reset event collapses missed periods into one wakeup. If reliable
@@ -424,7 +428,7 @@ impl Stream {
             {
                 let second_delay =
                     self.packet_delay(self.buffer, Some(p.saturating_add(self.buffer)));
-                match self.fill_once(self.buffer, second_delay, rt, scratch, gain) {
+                match self.fill_once(self.buffer, second_delay, rt, scratch, gain, controls) {
                     Ok(true) if primed => {
                         *late_wakeups = late_wakeups.wrapping_add(1);
                     }
@@ -440,7 +444,7 @@ impl Stream {
             // SAFETY: a live stream.
             let padding = unsafe { self.client.GetCurrentPadding()? };
             let frames = self.buffer.saturating_sub(padding).min(self.most);
-            self.fill_once(frames, self.drain, rt, scratch, gain)
+            self.fill_once(frames, self.drain, rt, scratch, gain, controls)
         }
     }
 }
@@ -765,8 +769,9 @@ impl RtState {
 
     /// What the PipeWire callback in `render_stream` does for one buffer; keep them alike. Fills
     /// `dst`, whole frames of interleaved little-endian 32-bit samples, with the next
-    /// audio, or with silence while there is none. The last frame comes out in `delay`.
-    fn fill(&mut self, dst: &mut [u8], rate: u32, delay: Duration) {
+    /// audio, or with silence while there is none or it is `held`. The last frame comes out in
+    /// `delay`.
+    fn fill(&mut self, dst: &mut [u8], rate: u32, delay: Duration, held: bool) {
         let rt = self;
         let s = &rt.shared;
         let stride = rt.channels * size_of::<i32>();
@@ -801,7 +806,7 @@ impl RtState {
         if let Some(next_eq) = latest_eq {
             eq.set(next_eq.as_ref());
         }
-        if s.hold.load(Ordering::Acquire) {
+        if held || s.hold.load(Ordering::Acquire) {
             // Pausing: buffers still queued are dropped when the stream goes inactive, so let
             // those be silence.
             dst.fill(0);
@@ -1100,6 +1105,7 @@ fn play(
                     &mut rt,
                     &mut scratch,
                     &mut gain.to(controls.volume()),
+                    controls,
                 )?;
                 // Opening and priming the device can take longer than the next button press.
                 if controls.is_stopped() || (output.bit_perfect && controls.is_paused()) {
@@ -1139,6 +1145,7 @@ fn play(
                     &mut gain.to(controls.volume()),
                     primed,
                     &mut late_wakeups,
+                    controls,
                 )?;
                 if asked && wrote_packet {
                     primed = true;
