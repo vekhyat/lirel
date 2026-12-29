@@ -25,10 +25,10 @@ CloseApplications=yes
 [Tasks]
 Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
-; The shortcuts from before Lyra became Lirel. An update stays in the folder it was in.
+; The shortcuts of an installation from before Lyra became Lirel, which is updated in its folder.
 [InstallDelete]
-Type: files; Name: "{autoprograms}\Lyra.lnk"
-Type: files; Name: "{autodesktop}\Lyra.lnk"
+Type: files; Name: "{autoprograms}\Lyra.lnk"; Check: FileExists(ExpandConstant('{app}\lyra.exe'))
+Type: files; Name: "{autodesktop}\Lyra.lnk"; Check: FileExists(ExpandConstant('{app}\lyra.exe'))
 
 [Files]
 Source: "{#Source}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs

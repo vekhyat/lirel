@@ -170,8 +170,8 @@ pub fn help_text() -> &'static str {
 lirel — Command-line controller, headless player, and terminal UI for Lirel
 
 USAGE:
-    lirel [OPTIONS] [COMMAND]       (`lyra` and `lyra-cli` are the same command)
-    lirel-desktop                   Open the Lirel window
+    lirel [OPTIONS] [COMMAND]       (`lyra-cli` is the same command, and the only one on Windows)
+    lirel-desktop                   Open the Lirel window (Linux)
 
 MODE & OUTPUT OPTIONS:
     --remote              Control a running Lirel GUI over session D-Bus

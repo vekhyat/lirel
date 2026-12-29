@@ -295,6 +295,8 @@ the format, Lirel shows an error. If it is unplugged, playback stops until you p
 
 </details>
 
+<a id="support-lyra"></a>
+
 ## Support Lirel
 
 Lirel is free. To support development, you can send a tip on
