@@ -473,8 +473,7 @@ fn exclusive_period_candidates(default_period: i64, min_period: i64) -> Vec<i64>
     let baseline = EXCLUSIVE_BUFFER.max(floor);
     let mut periods = Vec::with_capacity(8);
     if default_period > 0 {
-        // Prefer the smallest multiple of `default_period` >= 20 ms, stepping down by
-        // `default_period`, while always keeping the 20 ms baseline, `default_period`, and `floor`.
+        // Multiples of `default_period` around 20 ms, for devices that take nothing else.
         let top_mult = (EXCLUSIVE_BUFFER + default_period - 1) / default_period;
         let step_count = top_mult.min(4);
         for i in 0..step_count {
@@ -485,7 +484,8 @@ fn exclusive_period_candidates(default_period: i64, min_period: i64) -> Vec<i64>
     }
     periods.push(baseline);
     periods.push(floor);
-    periods.sort_unstable_by(|a, b| b.cmp(a));
+    // 20 ms first: a longer period leaves more to come out after Pause.
+    periods.sort_unstable_by_key(|&p| (p != baseline, std::cmp::Reverse(p)));
     periods.dedup();
     periods
 }
@@ -845,7 +845,7 @@ struct DefaultWatcher {
 impl DefaultWatcher {
     fn start(initial: String, changed: Arc<Event>) -> Option<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let latest = Arc::new(Mutex::new(Some(initial.clone())));
+        let latest = Arc::new(Mutex::new(Some(initial)));
         let stop_bg = stop.clone();
         let latest_bg = latest.clone();
         let handle = thread::Builder::new()
@@ -855,17 +855,17 @@ impl DefaultWatcher {
                 let Ok(all) = devices::enumerator() else {
                     return;
                 };
-                let mut seen = initial;
                 while !stop_bg.load(Ordering::Acquire) {
                     thread::park_timeout(DEFAULT_CHECK);
                     if stop_bg.load(Ordering::Acquire) {
                         break;
                     }
-                    if let Ok(id) = devices::default_device(&all).and_then(|d| devices::id(&d))
-                        && id != seen
-                    {
-                        seen = id.clone();
-                        *lock(&latest_bg) = Some(id);
+                    let Ok(id) = devices::default_device(&all).and_then(|d| devices::id(&d)) else {
+                        continue;
+                    };
+                    let mut latest = lock(&latest_bg);
+                    if latest.as_ref() != Some(&id) {
+                        *latest = Some(id);
                         // SAFETY: a live event.
                         let _ = unsafe { SetEvent(changed.0) };
                     }
@@ -955,14 +955,6 @@ fn play(
     let shared = rt.shared.clone();
     let all = devices::enumerator()?;
     let mut stream = Stream::open(&all, output, rate, channels, precision)?;
-    // The default can have changed while the device opened.
-    if output.target.is_none()
-        && let Ok(id) = devices::default_device(&all).and_then(|d| devices::id(&d))
-        && id != stream.id
-        && let Ok(next) = Stream::open(&all, output, rate, channels, precision)
-    {
-        stream = next;
-    }
     let watcher = output
         .target
         .is_none()
@@ -991,7 +983,16 @@ fn play(
         let Some(watcher) = &watcher else {
             return false;
         };
-        let Some(target) = watcher.latest_if_different(&stream.id) else {
+        let target = if *playing {
+            watcher.latest_if_different(&stream.id)
+        } else {
+            // Nothing plays that asking Windows could hold up, and it may have changed just now.
+            devices::default_device(&all)
+                .and_then(|d| devices::id(&d))
+                .ok()
+                .filter(|id| *id != stream.id)
+        };
+        let Some(target) = target else {
             return false;
         };
         let retry_due = last_switch_try
@@ -1010,6 +1011,7 @@ fn play(
             // SAFETY: a live client.
             let _ = unsafe { stream.client.Stop() };
             *stream = next;
+            *lock(&watcher.latest) = Some(stream.id.clone());
             scratch.reserve(stream.buffer as usize * channels_usize * 4);
             *playing = false;
             *asked = false;
@@ -1264,11 +1266,11 @@ mod tests {
         );
         assert_eq!(
             exclusive_period_candidates(120_000, 30_000),
-            vec![240_000, 200_000, 120_000, 30_000]
+            vec![200_000, 240_000, 120_000, 30_000]
         );
         assert_eq!(
             exclusive_period_candidates(101_587, 30_000),
-            vec![203_174, 200_000, 101_587, 30_000]
+            vec![200_000, 203_174, 101_587, 30_000]
         );
         assert_eq!(
             exclusive_period_candidates(50_000, 30_000),
@@ -1276,7 +1278,7 @@ mod tests {
         );
         assert_eq!(
             exclusive_period_candidates(250_000, 30_000),
-            vec![250_000, 200_000, 30_000]
+            vec![200_000, 250_000, 30_000]
         );
         assert_eq!(
             exclusive_period_candidates(10_000, 10_000),
