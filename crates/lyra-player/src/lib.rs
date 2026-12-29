@@ -12,6 +12,7 @@ mod downloads;
 pub mod loudness_cache;
 mod prebuffer;
 mod recent;
+pub mod sound;
 
 use adapt::{Live, Renditions, Supervisor};
 use analysis::{Analyses, Lookup};
@@ -45,21 +46,6 @@ use std::{
     thread,
     time::{Duration, SystemTime},
 };
-
-/// Plays a short sound file of the app itself to its end, mixed with other apps at the volume of
-/// the slider and never in bit-perfect mode.
-pub fn play_sound(
-    file: &std::path::Path,
-    volume: f32,
-    target: Option<String>,
-) -> lyra_audio::Result<()> {
-    let output = Output {
-        target,
-        volume,
-        ..Output::default()
-    };
-    Player::open(file, output)?.wait().map(drop)
-}
 
 /// End the process without running the FairPlay libraries' exit handlers.
 pub fn exit(code: i32) -> ! {
@@ -2358,6 +2344,7 @@ impl NativePlayback {
         + Send
         + 'static,
     ) -> Result<StreamQuality> {
+        sound::stop_and_wait();
         let stamp = {
             let mut state = lock(&self.state);
             if !self.claim_request(request) {
@@ -2786,11 +2773,13 @@ impl Playback for NativePlayback {
     }
 
     fn resume(&self) -> Result<()> {
+        sound::stop_and_wait();
         lock(&self.state).set_paused(false);
         Ok(())
     }
 
     fn resume_for(&self, wanted: u64, chosen: bool) -> Result<()> {
+        sound::stop_and_wait();
         let session = lock(&self.settings).session.clone();
         // Asked before taking the state lock.
         let gone = session.device_gone();

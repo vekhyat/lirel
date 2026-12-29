@@ -174,7 +174,7 @@ USAGE:
     lirel-desktop                   Open the Lirel window (Linux)
 
 MODE & OUTPUT OPTIONS:
-    --remote              Control a running Lirel GUI over session D-Bus
+    --remote              Control a running Lirel GUI over session D-Bus (Linux)
     --standalone          Run headlessly without connecting to the Lirel GUI (Beta)
     --mock                Use offline mock catalog and playback (implies standalone)
     --json                Output structured JSON where supported
@@ -204,7 +204,8 @@ CATALOG & LIBRARY COMMANDS (work offline with --mock or via saved Apple Music cr
     lyrics <track-id>     Display song lyrics
 
 INTERACTIVE TERMINAL UI (Beta):
-    tui                   Launch full-terminal browser & player (Beta; default on a TTY)
+    tui                   Launch full-terminal browser & player (Beta; default on a TTY).
+                          Not on Windows
 
 TUI & HEADLESS PLAYER KEYS:
     /                     Search           1-4  Songs / Albums / Playlists / Favorites

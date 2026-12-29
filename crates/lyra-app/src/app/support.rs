@@ -112,12 +112,14 @@ impl Lyra {
             return;
         }
         let (volume, target) = (self.volume, self.output_device.clone());
+        let ticket = lyra_player::sound::ticket();
         self.spawn(
             "letter sound",
             move |_| {
                 let played = tempfile::NamedTempFile::new().and_then(|mut file| {
                     file.write_all(include_bytes!("../../assets/sounds/letter.mp3"))?;
-                    lyra_player::play_sound(file.path(), volume, target).map_err(io::Error::other)
+                    lyra_player::sound::play(ticket, file.path(), volume, target)
+                        .map_err(io::Error::other)
                 });
                 if let Err(e) = played {
                     log::debug!("letter sound: {e}");
@@ -141,6 +143,8 @@ impl Lyra {
     }
 
     pub fn close_support_prompt(&mut self) {
+        #[cfg(feature = "real")]
+        lyra_player::sound::stop();
         self.support.open = false;
         self.upi_open = false;
     }

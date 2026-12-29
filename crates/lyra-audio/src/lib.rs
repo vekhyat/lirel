@@ -279,6 +279,8 @@ pub struct Output {
     /// while fixed-rate devices (e.g. 48 kHz laptop speakers) or shared sinks fall
     /// back to resampling instead of refusing playback.
     pub strict_rate: bool,
+    /// Leave the rate of the PipeWire graph as it is, for a short sound of the app.
+    pub keeps_rate: bool,
     /// Send decoded PCM at its native rate and precision, without software gain and
     /// effects. Windows only, and implies `exclusive`.
     pub bit_perfect: bool,
@@ -309,6 +311,7 @@ impl Default for Output {
             session: BitPerfectSession::default(),
             exclusive: false,
             strict_rate: false,
+            keeps_rate: false,
             bit_perfect: false,
             volume: 1.0,
             equalizer: None,

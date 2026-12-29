@@ -1471,7 +1471,6 @@ fn render_stream(
         "media.type" => "Audio",
         "media.category" => "Playback",
         "media.role" => "Music",
-        "node.rate" => format!("1/{rate}"),
         "node.latency" => format!("{}/{rate}", latency_frames(rate)),
         // The player owns the stream volume; a session manager must not
         // restore an older one over it.
@@ -1482,8 +1481,11 @@ fn render_stream(
     if channels == 2 {
         props.insert("stream.dont-remix", "true");
     }
-    if native {
-        props.insert("node.force-rate", rate.to_string());
+    if !output.keeps_rate {
+        props.insert("node.rate", format!("1/{rate}"));
+        if native {
+            props.insert("node.force-rate", rate.to_string());
+        }
     }
     if strict_rate {
         props.insert("resample.disable", "true");

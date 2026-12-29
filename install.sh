@@ -221,6 +221,6 @@ bash -- "$UNPACK/lyra/install.sh" --prefix "$PREFIX"
 echo ""
 # Versions before 0.8 have only the old command.
 command=lirel
-[ -L "$PREFIX/bin/lirel" ] || command=lyra
+[ -x "$PREFIX/bin/lirel" ] || command=lyra
 echo "Done! Open Lirel from your application menu (or run '$command' in a terminal)."
 echo "On first launch, Lirel will automatically download the required playback libraries."

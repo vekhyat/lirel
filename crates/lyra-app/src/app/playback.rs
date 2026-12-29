@@ -1108,6 +1108,9 @@ impl Lyra {
         self.volume = v.clamp(0.0, 1.0);
         if self.volume > 0.0 {
             self.unmuted_volume = self.volume;
+        } else {
+            #[cfg(feature = "real")]
+            lyra_player::sound::stop();
         }
         self.choose_volume();
         self.spawn("volume", |be| be.apply_volume(), |_, _| false);
