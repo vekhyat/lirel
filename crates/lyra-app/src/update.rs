@@ -74,9 +74,12 @@ fn updater_agent() -> &'static ureq::Agent {
 /// Whether `url` is under `part` in a repository of Lyra's owner. The repository can be renamed, and
 /// GitHub then sends Lyra on to its new name.
 fn in_own_repo(url: &str, part: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
     url.strip_prefix("https://github.com/vekhyat/")
         .and_then(|path| path.split_once('/'))
-        .is_some_and(|(repo, path)| !repo.is_empty() && path.starts_with(part))
+        .is_some_and(|(repo, path)| {
+            !repo.is_empty() && repo.bytes().all(plain) && path.starts_with(part)
+        })
         && !url.contains("..")
 }
 
@@ -258,12 +261,13 @@ impl Release {
         }
     }
 
-    /// The name and address of the first file whose name ends with `end`.
-    fn asset(&self, end: &str) -> Option<(&str, &str)> {
-        self.assets
+    /// The name and address of the first file whose name is right.
+    fn asset(&self, right: impl Fn(&str) -> bool) -> Option<(&str, &str)> {
+        let mut assets = self
+            .assets
             .iter()
-            .find(|(name, _)| name.ends_with(end))
-            .map(|(name, url)| (name.as_str(), url.as_str()))
+            .map(|(n, url)| (n.as_str(), url.as_str()));
+        assets.find(|(name, _)| right(name))
     }
 }
 
@@ -392,12 +396,14 @@ pub fn apply(release: &Release, install: &Install, progress: &Progress) -> Resul
     let end = install
         .asset_end(&release.version)
         .ok_or(tr!("update.cant_self"))?;
-    let (name, url) = release.asset(&end).ok_or(tr!("update.no_package"))?;
+    let (name, url) = release
+        .asset(|name| name.ends_with(&end))
+        .ok_or(tr!("update.no_package"))?;
     if name.contains(['/', '\\', '\0']) || name.contains("..") {
         return Err(tr!("update.bad_package").into());
     }
     let (_, sums_url) = release
-        .asset("SHA256SUMS")
+        .asset(|name| name == "SHA256SUMS")
         .ok_or(tr!("update.no_checksums"))?;
     let sums = fetch_small(sums_url)?;
     let expected = expected_hash(&sums, name).ok_or(tr!("update.not_listed"))?;
@@ -1136,10 +1142,10 @@ mod tests {
         let r = parse_release(body).unwrap();
         assert_eq!(r.version, "0.2.0");
         assert_eq!(r.tag, "v0.2.0");
-        assert!(r.asset("SHA256SUMS").is_some());
-        assert!(r.asset("-0.2.0-x86_64.AppImage").is_some());
+        assert!(r.asset(|name| name == "SHA256SUMS").is_some());
+        assert!(r.asset(|name| name.ends_with(".AppImage")).is_some());
         // Only Lyra's own release downloads are used.
-        assert!(r.asset("-0.2.0-x86_64.tar.gz").is_none());
+        assert!(r.asset(|name| name.ends_with(".tar.gz")).is_none());
         assert!(
             parse_release(&body.replace(r#""prerelease": false"#, r#""prerelease": true"#))
                 .is_none()
@@ -1153,7 +1159,9 @@ mod tests {
         );
         let r = r.unwrap();
         assert_eq!(r.page, "https://github.com/vekhyat/new/releases/tag/v0.2.0");
-        let (name, url) = r.asset("-0.2.0-x86_64.AppImage").unwrap();
+        let (name, url) = r
+            .asset(|name| name.ends_with("-0.2.0-x86_64.AppImage"))
+            .unwrap();
         assert_eq!(name, "New-0.2.0-x86_64.AppImage");
         assert!(url.starts_with("https://github.com/vekhyat/new/releases/download/"));
     }
@@ -1464,6 +1472,7 @@ mod tests {
             "https://github.com@evil.example/vekhyat/lyra/releases/download/v0.5.0/SHA256SUMS",
             "https://github.com/other/repo/releases/download/v0.5.0/SHA256SUMS",
             "https://github.com/vekhyat//releases/download/v0.5.0/SHA256SUMS",
+            "https://github.com/vekhyat/lyra?/releases/download/v0.5.0/SHA256SUMS",
             "https://github.com/vekhyat/lyra/raw/main/releases/download/v0.5.0/SHA256SUMS",
             "https://github.com/vekhyat/lyra/releases/download/../../other",
             "https://objects.githubusercontent.com:8443/asset",
