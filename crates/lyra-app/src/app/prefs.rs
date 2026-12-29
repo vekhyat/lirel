@@ -216,11 +216,6 @@ pub struct Saved {
     pub loudness_norm: LoudnessSettings,
     /// Real-time stereo vocal reduction ("Sing-Along") settings.
     pub sing_along: SingAlongSettings,
-    /// The Lyra that wrote these, or an older one while the request for a donation after the
-    /// update still waits. None before the first launch.
-    pub last_version: Option<String>,
-    /// When the request for a donation was last shown, in Unix seconds.
-    pub support_asked: u64,
     /// Launch directly in MiniPlayer mode.
     pub miniplayer: bool,
     /// MiniPlayer layout: square artwork (340×340) or compact strip (340×84).
@@ -278,8 +273,6 @@ impl Default for Saved {
             library_sort: LibrarySort::default(),
             output_device: None,
             bit_perfect: false,
-            last_version: None,
-            support_asked: 0,
             equalizer: EqualizerSettings::default(),
             transition_mode: TransitionMode::Gapless,
             loudness_norm: LoudnessSettings::default(),
@@ -358,8 +351,6 @@ impl Lyra {
             library_sort: self.library_sort,
             output_device: self.output_device.clone(),
             bit_perfect: self.bit_perfect,
-            last_version: self.version_to_save(),
-            support_asked: self.support_asked_at(),
             equalizer: self.equalizer.clone(),
             transition_mode: self.transition_mode,
             loudness_norm: self.loudness_norm,
@@ -495,12 +486,6 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         library_sort: field!(library_sort),
         output_device: field!(output_device),
         bit_perfect: field!(bit_perfect),
-        // Lyra 0.7.6 and older did not write it.
-        last_version: match value.get("last_version") {
-            Some(_) => field!(last_version),
-            None => Some(String::new()),
-        },
-        support_asked: field!(support_asked),
         equalizer: field!(equalizer),
         transition_mode: field!(transition_mode).normalized(),
         loudness_norm: field!(loudness_norm).normalized(),

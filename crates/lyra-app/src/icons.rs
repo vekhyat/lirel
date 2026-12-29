@@ -53,33 +53,6 @@ pub static LYRA: Icon = Icon {
     body: include_str!("../../../packaging/lyra.svg"),
 };
 
-pub static RIBBON: Icon = Icon {
-    name: "ribbon",
-    view: 380.0,
-    body: r##"
-    <defs>
-      <path id="wave" d="M-10 150C72 150 75 229 180 195S307 144 390 192"/>
-      <path id="glint" d="M0 -11Q1 -1 9 0Q1 1 0 11Q-1 1 -9 0Q-1 -1 0 -11"/>
-    </defs>
-    <g fill="none" stroke-width="11">
-      <use href="#wave" y="-15" stroke="#ffce63"/>
-      <use href="#wave" y="-5" stroke="#ff755b"/>
-      <use href="#wave" y="5" stroke="#fc4092"/>
-      <use href="#wave" y="15" stroke="#ac71ff"/>
-    </g>
-    <g fill="#fff3b9">
-      <use href="#glint" transform="translate(105 152)"/>
-      <use href="#glint" transform="translate(294 222) scale(1.2)"/>
-      <use href="#glint" transform="translate(34 218) scale(.7)"/>
-      <use href="#glint" transform="translate(345 136) scale(.6)"/>
-    </g>
-    <g fill="#ff8ba8">
-      <use href="#glint" transform="translate(82 138) scale(.53)"/>
-      <use href="#glint" transform="translate(260 243) scale(.6)"/>
-      <circle cx="53" cy="246" r="2.5"/><circle cx="315" cy="210" r="2.5"/>
-    </g>"##,
-};
-
 fill!(
     PLAY,
     "play",

@@ -475,11 +475,7 @@ fn overlays(
                 .as_ref()
                 .map(|ed| smart_playlist::editor_sheet(s, ed, w, h, t).raise()),
         )
-        .child_opt(if s.asks_for_support() {
-            Some(support::prompt(s, h, t).raise())
-        } else {
-            s.upi_open.then(|| support::upi_popover(t).raise())
-        })
+        .child_opt(s.upi_open.then(|| support::upi_popover(t).raise()))
         .child_opt(s.toast.as_ref().map(|toast| {
             let slot = if s.mini.active && h < 120.0 {
                 // MiniPlayer strip (84 px tall): center vertically over the strip so the toast
