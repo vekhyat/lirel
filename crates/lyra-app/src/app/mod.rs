@@ -46,7 +46,7 @@ mod smart_playlists;
 mod sound;
 mod startup;
 mod station;
-mod support;
+pub mod support;
 mod updates;
 
 pub use account::{AccountUi, DrmUi, SettingsState};
@@ -196,8 +196,8 @@ pub struct Shown {
     song: Option<String>,
     /// A message is told apart by when it ends.
     toast: Option<f64>,
-    /// The donation request, and whether its envelope opens.
-    letter: (bool, bool),
+    /// The donation request, and how far its envelope is.
+    letter: (bool, support::Stage),
 }
 
 /// A short notice, shown until `until` (a [`Lyra::clock`] time).
@@ -1490,7 +1490,7 @@ impl Lyra {
         Shown {
             song: self.now.as_ref().map(|tr| tr.id.clone()),
             toast: self.toast.as_ref().map(|toast| toast.until),
-            letter: (self.asks_for_support(), self.support_unsealed()),
+            letter: (self.asks_for_support(), self.support_stage()),
         }
     }
 

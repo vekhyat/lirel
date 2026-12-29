@@ -14,7 +14,7 @@ Lyra is now called Lirel. Your account, settings and downloads stay where they a
 ### Added
 - On Linux, `lirel` opens the terminal player and `lirel-desktop` opens the window. `lyra`, `lyra-cli` and `lyra-desktop` still work.
 - On Windows, the output list in the player bar has a switch for Bit-perfect audio.
-- Settings has a card to support Lirel with a donation, through Buy Me a Coffee or, in India, any UPI app. It also asks after an update, at most once a month, with a letter that comes out of an envelope with a soft sound. The sound follows the volume, and there is none over music or with Bit-perfect audio on.
+- Settings has a card to support Lirel with a donation, through Buy Me a Coffee or, in India, any UPI app. It also asks after an update, at most once a month, with a letter that comes out of an envelope, with a soft sound of paper. The sound follows the volume, and there is none over music or with Bit-perfect audio on.
 
 ### Changed
 - While Bit-perfect audio is on, the controls it leaves out are dimmed: Lirel's volume, playback transitions, Sound Check, Sing-Along, the equalizer and Dolby Atmos.

@@ -22,14 +22,25 @@ pub(super) fn now() -> u64 {
     since.map_or(0, |since| since.as_secs())
 }
 
+/// What the envelope of the request does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    /// It is above the window.
+    #[default]
+    Away,
+    /// It falls in and lies there closed.
+    Here,
+    /// It opens, and the letter comes out.
+    Open,
+}
+
 /// The request for a donation in this launch.
 pub(super) struct Request {
     open: bool,
     seen: bool,
     /// When the envelope came up, on the app's clock.
     shown: Option<f64>,
-    /// Whether it opens, or has.
-    unsealed: bool,
+    stage: Stage,
     /// When one was last on screen, in Unix seconds.
     asked: u64,
     /// The Lyra that ran before this one.
@@ -49,7 +60,7 @@ impl Request {
             open: updated && rested,
             seen: false,
             shown: None,
-            unsealed: false,
+            stage: Stage::Away,
             asked: saved.support_asked,
             from,
         }
@@ -73,27 +84,33 @@ impl Lyra {
         }
     }
 
-    /// Opens the envelope a moment after it has come up. True once it does.
+    /// Lets the envelope fall in, and opens it a moment later. True when it does either.
     pub fn tick_support(&mut self, t: f64, tx: &mut Tx) -> bool {
         // A window in the tray or minimized shows it once it is back.
         if !tx.window_visible() {
             return false;
         }
         self.note_support_prompt();
-        if self.support.unsealed || !self.asks_for_support() {
+        if self.support.stage == Stage::Open || !self.asks_for_support() {
             return false;
         }
         if self.support.shown.is_none() {
             #[cfg(feature = "real")]
             self.play_letter_sound();
         }
-        let left = SEALED - (t - *self.support.shown.get_or_insert(t));
-        if left > 0.0 {
-            tx.wake_after(Duration::from_secs_f64(left));
-            return false;
+        let since = t - *self.support.shown.get_or_insert(t);
+        // It has to be drawn above the window once before it can fall.
+        let (stage, next) = match since {
+            0.0 => (Stage::Away, 0.0),
+            ..SEALED => (Stage::Here, SEALED - since),
+            _ => (Stage::Open, 0.0),
+        };
+        if stage != Stage::Open {
+            tx.wake_after(Duration::from_secs_f64(next));
         }
-        self.unseal_support_prompt();
-        true
+        let moves = stage != self.support.stage;
+        self.support.stage = stage;
+        moves
     }
 
     /// The sound of the envelope and its letter, from when the envelope comes up. Not over music,
@@ -129,12 +146,13 @@ impl Lyra {
         );
     }
 
+    #[cfg(test)]
     pub fn unseal_support_prompt(&mut self) {
-        self.support.unsealed = true;
+        self.support.stage = Stage::Open;
     }
 
-    pub fn support_unsealed(&self) -> bool {
-        self.support.unsealed
+    pub fn support_stage(&self) -> Stage {
+        self.support.stage
     }
 
     /// Shows the request, for snapshots.

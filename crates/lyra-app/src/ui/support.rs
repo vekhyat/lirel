@@ -7,7 +7,7 @@ use rune::{
 };
 
 use super::settings::{card_head, settings_card};
-use crate::app::Lyra;
+use crate::app::{Lyra, support::Stage};
 use crate::icons;
 use crate::theme::{self, Theme};
 use crate::ui::kit::{self, flex_col, ic, secondary_btn};
@@ -61,8 +61,8 @@ const SHEET_W: f32 = 380.0;
 const LETTER_W: f32 = 520.0;
 const PURPLE: u32 = 0x6734BC;
 
-/// Lyra's icon with a heart at its corner.
-fn emblem(size: f32) -> El {
+/// Lyra's icon with a heart at its corner, once it is `hearted`.
+fn emblem(size: f32, hearted: bool) -> El {
     let badge = (size * 0.46).round();
     let heart = el()
         .size(badge, badge)
@@ -80,7 +80,12 @@ fn emblem(size: f32) -> El {
     let out = -(size * 0.09).round();
     el().size(size, size)
         .child(ic(&icons::LYRA, size, Color::WHITE))
-        .child(heart.pin(None, None, Some(out), Some(out)))
+        .child(
+            heart
+                .scale(if hearted { 1.0 } else { 0.0 })
+                .scale_motion(Spring::new(0.5, 0.45).delay(HEART))
+                .pin(None, None, Some(out), Some(out)),
+        )
         .a11y_hidden()
 }
 
@@ -144,7 +149,7 @@ pub(super) fn card(t: Theme) -> El {
             .flex_wrap()
             .center_y()
             .gap(14.0)
-            .child(emblem(40.0))
+            .child(emblem(40.0, true))
             .child(words)
             .child(row().flex_wrap().gap(8.0).child(upi).child(coffee)),
     )
@@ -192,7 +197,7 @@ pub(super) fn upi_popover(t: Theme) -> El {
         .w(174.0)
         .items_center()
         .gap(16.0)
-        .child(emblem(54.0))
+        .child(emblem(54.0, true))
         .child(kit::label(
             tr!("support.upi_scan"),
             theme::BODY_STRONG,
@@ -224,19 +229,96 @@ const ENVELOPE_H: f32 = 220.0;
 /// From the fold to the tip of the flap.
 const FLAP_H: f32 = 132.0;
 
-/// The envelope opens in turns, in seconds from when it starts: the flap swings up, the envelope
-/// drops away, and the letter comes out of it and grows to its size.
+/// What happens in turns, in seconds from when the envelope opens: its flap swings up, the letter
+/// rises out of it, the envelope drops away while the letter grows to its size, and confetti flies
+/// out from behind. assets/sounds/letter.mp3 goes with it.
 const FLAP_TURN: f32 = 0.24;
-const DROP: f32 = 0.62;
+const RISE: f32 = 0.5;
+const RISE_TIME: f32 = 0.42;
+const DROP: f32 = 0.8;
 const DROP_TIME: f32 = 0.6;
-const LETTER: f32 = 0.56;
+const GROW: f32 = 0.84;
+const CONFETTI: f32 = 1.12;
+const HEART: f32 = 1.45;
+/// How far the letter comes out before it grows.
+const RISE_BY: f32 = 132.0;
+
+/// Where something is before and after its turn.
+fn moves(e: El, on: bool, from: [f32; 2], to: [f32; 2], anim: impl Into<rune::Anim>) -> El {
+    let [x, y] = if on { to } else { from };
+    e.offset(x, y).offset_motion(anim)
+}
+
+/// Falls in from above the window, a little askew, and settles.
+fn lands(inner: El, stage: Stage, win_h: f32) -> El {
+    let here = stage >= Stage::Here;
+    let above = [0.0, -(win_h + ENVELOPE_H) / 2.0 - 40.0];
+    moves(
+        el().child(inner),
+        here,
+        above,
+        [0.0, 0.0],
+        Spring::new(0.42, 0.24),
+    )
+    .rotate(if here { 0.0 } else { -0.16 })
+    .rotate_motion(Spring::new(0.62, 0.5))
+}
+
+/// Confetti in the colours of the ribbon. It waits behind the envelope, bursts to the sides of the
+/// letter, sinks and is gone.
+fn confetti(open: bool) -> El {
+    const PIECES: usize = 46;
+    const INKS: [u32; 5] = [0xFFCE63, 0xFF755B, 0xFC4092, 0xAC71FF, 0xFFF3B9];
+    let pieces = (0..PIECES).map(|i| {
+        // The golden ratio spreads the pieces evenly without a pattern that shows.
+        let spread = (i as f32 * 0.618_034).fract();
+        let side = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let angle = (spread - 0.62) * 2.3;
+        let far = 330.0 + 150.0 * (i as f32 * 0.414_214).fract();
+        let (w, h) = [(10.0, 10.0), (7.0, 15.0), (14.0, 7.0)][i % 3];
+        let late = CONFETTI + 0.1 * (i as f32 * 0.732_051).fract();
+        let piece = el()
+            .size(w, h)
+            .radius(if w == h { w / 2.0 } else { 2.0 })
+            .fill(Color::srgb(INKS[i % INKS.len()]))
+            .rotate(if open {
+                side * (3.0 + 5.0 * spread)
+            } else {
+                0.0
+            })
+            .rotate_motion(Curve::tween(1.9, Easing::EASE_OUT).delay(late))
+            // Unseen until its turn, and again at the end.
+            .scale(if open { 0.0 } else { 1.0 })
+            .scale_motion(Curve::tween(0.5, Easing::EASE_IN).delay(late + 1.15));
+        let sinks = moves(
+            el().child(piece),
+            open,
+            [0.0, 0.0],
+            [0.0, 130.0],
+            Curve::tween(1.7, Easing::EASE_IN).delay(late),
+        );
+        moves(
+            el().child(sinks),
+            open,
+            [0.0, 0.0],
+            [side * far * angle.cos(), far * angle.sin()],
+            Curve::tween(1.1, Easing::ENTER).delay(late),
+        )
+        .scale(if open { 1.0 } else { 0.0 })
+        .scale_motion(Curve::tween(0.12, Easing::EASE_OUT).delay(late))
+    });
+    el().key("ask-confetti")
+        .children(pieces.map(|piece| kit::pin_fill(el()).center().child(piece)))
+        .a11y_hidden()
+}
 
 fn envelope_part(icon: &'static Icon) -> El {
     ic(icon, ENVELOPE_W, Color::WHITE).pin(Some(0.0), Some(0.0), None, None)
 }
 
 /// What lies behind the letter, or in front of it.
-fn envelope(key: &str, front: bool, open: bool, win_h: f32) -> El {
+fn envelope(key: &str, front: bool, stage: Stage, win_h: f32) -> El {
+    let open = stage == Stage::Open;
     use std::f32::consts::FRAC_PI_2;
     // The flap is edge-on, and so not drawn, when one side of it takes over from the other.
     let flap = |y: f32, side: El| {
@@ -271,20 +353,21 @@ fn envelope(key: &str, front: bool, open: bool, win_h: f32) -> El {
             envelope_part(&icons::ENVELOPE_BACK),
         ]
     };
-    let (fade_in, fade_out) = theme::quick_fade();
     // Down past the edge of the window, flap and all.
-    let below = win_h / 2.0 + ENVELOPE_H / 2.0 + FLAP_H;
-    el().key(key)
-        .size(ENVELOPE_W, ENVELOPE_H)
-        .children(parts)
-        .offset(0.0, if open { below } else { 0.0 })
-        .offset_motion(Curve::tween(DROP_TIME, Easing::EASE_IN).delay(DROP))
-        .transition(
-            Transition::scale(0.9)
-                .combined(Transition::offset(0.0, 24.0))
-                .combined(Transition::opacity()),
-        )
-        .transition_motion(theme::SHEET_IN, theme::GLIDE_EXIT)
+    let below = (win_h + ENVELOPE_H) / 2.0 + FLAP_H;
+    let whole = moves(
+        el().size(ENVELOPE_W, ENVELOPE_H).children(parts),
+        open,
+        [0.0, 0.0],
+        [-30.0, below],
+        Curve::tween(DROP_TIME, Easing::EASE_IN).delay(DROP),
+    )
+    .rotate(if open { -0.22 } else { 0.0 })
+    .rotate_motion(Curve::tween(DROP_TIME, Easing::EASE_IN).delay(DROP));
+    let (fade_in, fade_out) = theme::quick_fade();
+    lands(whole, stage, win_h)
+        .key(key)
+        .transition(Transition::opacity())
         .transition_opacity_motion(fade_in, fade_out)
         .a11y_hidden()
 }
@@ -351,7 +434,10 @@ pub(super) fn prompt(s: &Lyra, win_h: f32, app: Theme) -> El {
             .h(art_h)
             .linear_gradient(std::f32::consts::PI, [(0.0, sky), (1.0, sky.alpha(0.0))])
             .child(ribbon(LETTER_W, art_h, LETTER_W))
-            .child(kit::pin_fill(el()).center().child(emblem(icon)));
+            .child(kit::pin_fill(el()).center().child(emblem(
+                icon,
+                app.reduced_motion || s.support_stage() == Stage::Open,
+            )));
         let headline = kit::label(tr!("support.ask"), theme::LETTER_TITLE, t.text).text_gradient(
             Gradient::linear(std::f32::consts::FRAC_PI_2, [(0.0, violet), (1.0, pink)]),
         );
@@ -417,15 +503,31 @@ pub(super) fn prompt(s: &Lyra, win_h: f32, app: Theme) -> El {
     let layers = if t.reduced_motion {
         vec![letter]
     } else {
-        let open = s.support_unsealed();
+        let stage = s.support_stage();
+        let open = stage == Stage::Open;
         // Small enough to lie inside the envelope.
         let letter = letter
             .scale(if open { 1.0 } else { 0.33 })
-            .scale_motion(Spring::new(0.62, 0.12).delay(LETTER));
+            .scale_motion(Spring::new(0.6, 0.2).delay(GROW));
+        let back = moves(
+            el().child(letter),
+            open,
+            [0.0, 0.0],
+            [0.0, RISE_BY],
+            Spring::new(0.6, 0.1).delay(GROW),
+        );
+        let out = moves(
+            el().child(back),
+            open,
+            [0.0, 0.0],
+            [0.0, -RISE_BY],
+            Curve::tween(RISE_TIME, Easing::EASE_OUT).delay(RISE),
+        );
         vec![
-            envelope("ask-envelope", false, open, win_h),
-            letter,
-            envelope("ask-envelope-front", true, open, win_h),
+            confetti(open),
+            envelope("ask-envelope", false, stage, win_h),
+            lands(out, stage, win_h),
+            envelope("ask-envelope-front", true, stage, win_h),
         ]
     };
     kit::modal_layers("ask-overlay", "ask-scrim", layers, app)

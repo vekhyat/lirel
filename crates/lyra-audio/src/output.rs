@@ -1143,6 +1143,8 @@ struct RenderState {
     error: AtomicU8,
     /// Output silence without consuming source frames (pausing).
     hold: AtomicBool,
+    /// Once this is superseded there is only silence, also before the control loop sees it.
+    request: crate::Request,
     /// Silent buffers queued since `hold` was set.
     held: AtomicU32,
     underruns: AtomicU32,
@@ -1160,6 +1162,7 @@ impl RenderState {
             drained: AtomicBool::new(false),
             error: AtomicU8::new(ERR_NONE),
             hold: AtomicBool::new(false),
+            request: controls.request.clone(),
             held: AtomicU32::new(0),
             underruns: AtomicU32::new(0),
             sync,
@@ -1645,7 +1648,7 @@ fn render_stream(
             if let Some(next_eq) = latest_eq {
                 eq.set(next_eq.as_ref());
             }
-            if s.hold.load(Ordering::Acquire) {
+            if s.hold.load(Ordering::Acquire) || s.request.is_superseded() {
                 // Pausing: PipeWire drops the buffers still queued when the
                 // stream goes inactive, so let those be silence.
                 dst[..n * stride].fill(0);

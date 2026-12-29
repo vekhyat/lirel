@@ -139,6 +139,14 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ---
 
+## Sound of the letter (`crates/lyra-app/assets/sounds/letter.mp3`)
+
+Mixed from recordings of paper that their authors gave to the public domain under
+[CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/), on freesound.org:
+[360646](https://freesound.org/people/Mafon2/sounds/360646/) by Mafon2,
+[444431](https://freesound.org/people/MTJohnson/sounds/444431/) by MTJohnson and
+[614083](https://freesound.org/people/mateusboga/sounds/614083/) by mateusboga.
+
 ## Rune (`rune`, `rune-*`)
 
 https://github.com/anomalyco/rune
