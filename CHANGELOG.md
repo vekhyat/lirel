@@ -27,7 +27,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows, Lyra's window gets its earlier size and position back after it was maximized, and when you leave the MiniPlayer.
 - Double-clicking the MiniPlayer no longer maximizes it.
 - On Windows, the window buttons stay visible over the artwork in full-screen Now Playing.
-- Animated covers no longer stay off until you restart Lyra when the first check for video support is slow.
+- On Windows, animated covers no longer stay off until you restart Lyra when the first check for video support is slow.
 - Settings changed just before you quit Lyra are no longer lost.
 - The equalizer no longer takes about 1 dB off loud songs on top of what your curve needs.
 - Album cards show the explicit mark, also in Other Versions, Latest Release and search results. The clean and explicit versions of an album used to look the same there. (#125)
