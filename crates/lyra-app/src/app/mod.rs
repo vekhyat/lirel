@@ -562,6 +562,12 @@ pub struct Lyra {
     pub(super) prefs_save_at: Option<f64>,
     /// The window's current frame, as `Saved::window`.
     pub window: Option<(i32, i32, u32, u32, bool)>,
+    /// Client-minus-outer physical pixel offset (used when restoring from MiniPlayer).
+    pub(crate) window_border_offset: Option<(i32, i32)>,
+    /// Display scale factor where `window` was recorded (for macOS/mixed-DPI restore).
+    pub(crate) window_scale: Option<f32>,
+    /// Re-apply maximized state once the post-MiniPlayer `set_window_frame` lands.
+    pub(crate) pending_maximize: bool,
     /// Native window handle for runtime window-level changes (always-on-top).
     pub window_handle: Option<WindowHandle>,
     /// Whether Lyra's window currently has focus (suppresses track-change notifications).
@@ -894,6 +900,9 @@ impl Lyra {
             last_custom_lyrics_font: saved.lyrics_font.custom_name(),
             custom_fonts_loaded: false,
             window: saved.window,
+            window_border_offset: None,
+            window_scale: saved.window_scale,
+            pending_maximize: false,
             mini: MiniState {
                 active: saved.miniplayer,
                 style: saved.miniplayer_style,

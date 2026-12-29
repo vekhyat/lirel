@@ -138,7 +138,7 @@ fn square_view(s: &Lyra, w: f32, h: f32, open: bool, t: Theme) -> El {
         .hover_group()
         .child_opt((!open).then(|| full_bleed_artwork(s, w, h, t)))
         .child(backdrop)
-        .child(pin_fill(el().key("mini-drag")).window_drag())
+        .child(pin_fill(el().key("mini-drag")).window_drag_only())
         .child_opt(open.then(|| square_panel(s, w, h - TOP_BAR_H - CONTROLS_H, d)))
         .child(square_controls(s, w, d))
         .child(
@@ -233,7 +233,7 @@ fn square_top_bar(s: &Lyra, t: Theme) -> El {
         .h(30.0)
         .center_y()
         .child(glass(left, 15.0, Tint::Button, t))
-        .child(el().grow(1.0).h_full().window_drag())
+        .child(el().grow(1.0).h_full().window_drag_only())
         .child(glass(right, 15.0, Tint::Button, t))
 }
 
@@ -420,7 +420,7 @@ fn strip_view(s: &Lyra, w: f32, h: f32, drawer_open: bool, t: Theme) -> El {
         .h_full()
         .gap(if card_w < 320.0 { 8.0 } else { 10.0 })
         .center_y()
-        .window_drag()
+        .window_drag_only()
         .child(thumb)
         .child(strip_meta_block(s, t));
     let controls = if wide {
@@ -489,7 +489,7 @@ fn strip_view(s: &Lyra, w: f32, h: f32, drawer_open: bool, t: Theme) -> El {
                     .fill(t.bg.alpha(if t.glass.solid { 1.0 } else { 0.72 }))
                     .a11y_hidden(),
             )
-            .child(pin_fill(el().key("mini-drag")).window_drag())
+            .child(pin_fill(el().key("mini-drag")).window_drag_only())
             .child(pin_fill(el().center().px(16.0)).child(card));
     }
 

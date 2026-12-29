@@ -163,6 +163,8 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
         return with_caption(root, caption(caption::Place::TopBar, false));
     }
     if s.fullscreen {
+        // Full-screen Now Playing always paints a dark blurred artwork backdrop.
+        cx.caption_color(Color::WHITE);
         let fs = player::fullscreen(
             s,
             w,

@@ -284,6 +284,7 @@ impl Lyra {
             if tx.window_maximized() {
                 tx.toggle_maximized();
             }
+            self.pending_maximize = false;
             self.fit_mini(tx);
             if let Some(wh) = &self.window_handle {
                 wh.set_always_on_top(self.mini.on_top);
@@ -294,13 +295,41 @@ impl Lyra {
                 wh.set_always_on_top(false);
             }
             tx.set_window_size_limits(Some((560.0, 520.0)), None);
-            let scale = tx.scale().max(1.0);
+            let cur_scale = tx.scale().max(1.0);
             if let Some((x, y, w, h, maximized)) = self.window {
+                let live_offset = || {
+                    self.window_handle
+                        .as_ref()
+                        .and_then(|wh| wh.placement())
+                        .filter(|p| !p.maximized)
+                        .map(|p| {
+                            (
+                                p.content_position.0 - p.position.0,
+                                p.content_position.1 - p.position.1,
+                            )
+                        })
+                };
+                // On Windows, Rune subtracts non-client borders calculated at the HWND's current
+                // DPI, so prefer the live border offset when moving back from a different-DPI
+                // MiniPlayer display.
+                let (dx, dy) = if cfg!(windows) {
+                    live_offset().or(self.window_border_offset)
+                } else {
+                    self.window_border_offset.or_else(live_offset)
+                }
+                .unwrap_or((0, 0));
+                let scale = if cfg!(target_os = "macos") {
+                    self.window_scale.unwrap_or(cur_scale).max(1.0)
+                } else {
+                    cur_scale
+                };
                 let lw = (w as f32 / scale).max(560.0);
                 let lh = (h as f32 / scale).max(520.0);
-                tx.set_window_frame([x as f32 / scale, y as f32 / scale, lw, lh]);
-                if maximized && !tx.window_maximized() {
-                    tx.toggle_maximized();
+                tx.set_window_frame([(x + dx) as f32 / scale, (y + dy) as f32 / scale, lw, lh]);
+                if maximized {
+                    // Rune clears `WS_MAXIMIZE` when a frame request runs in the same turn, so
+                    // `on_frame_landed` applies maximize once the restored frame settles.
+                    self.pending_maximize = true;
                 }
             } else {
                 tx.resize_window((1440.0, 900.0));

@@ -8,7 +8,10 @@ mod codecs;
 pub(crate) use codecs::{CodecSetup, check_linux_video, init_linux_video};
 
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+#[cfg(feature = "real")]
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use rune::{Player, PlayerState, Tx};
@@ -16,35 +19,63 @@ use rune::{Player, PlayerState, Tx};
 use crate::app::Lyra;
 use crate::backend::Backend;
 
-static DECODER: OnceLock<bool> = OnceLock::new();
+const DECODER_UNKNOWN: u8 = 0;
+#[cfg(feature = "real")]
+const DECODER_AVAILABLE: u8 = 1;
+const DECODER_MISSING: u8 = 2;
+
+static DECODER: AtomicU8 = AtomicU8::new(DECODER_UNKNOWN);
+#[cfg(feature = "real")]
+static DECODER_PROBE: Mutex<()> = Mutex::new(());
+
+#[cfg(all(target_os = "linux", feature = "real"))]
+pub(super) fn decoder_is_available() -> bool {
+    DECODER.load(Ordering::Acquire) == DECODER_AVAILABLE
+}
 
 // A silent, two-frame 64x64 H.264 clip. Use the same native file path as real loops:
 // GStreamer can reject a fragmented MP4 when fed through a memory stream.
 #[cfg(feature = "real")]
 pub(crate) fn decoder_available() -> Option<bool> {
-    if let Some(&available) = DECODER.get() {
-        return Some(available);
+    match DECODER.load(Ordering::Acquire) {
+        DECODER_AVAILABLE => return Some(true),
+        DECODER_MISSING => return Some(false),
+        _ => {}
+    }
+    let _guard = DECODER_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    match DECODER.load(Ordering::Acquire) {
+        DECODER_AVAILABLE => return Some(true),
+        DECODER_MISSING => return Some(false),
+        _ => {}
     }
     let dir = tempfile::tempdir().ok()?;
     let path = dir.path().join("probe.mp4");
     std::fs::write(&path, include_bytes!("probe.mp4")).ok()?;
-    Some(*DECODER.get_or_init(|| {
-        let player = Player::video_only(path);
-        for _ in 0..100 {
-            player.preload();
-            match player.state() {
-                PlayerState::Failed(error) => {
-                    log::debug!("animated cover decoder: {error}");
-                    return false;
-                }
-                PlayerState::Loading => (),
-                _ if player.natural_size().is_some() => return true,
-                _ => (),
+    let player = Player::video_only(path);
+    for _ in 0..100 {
+        player.preload();
+        // On Windows, `preload` starts the decoder without reconciling its news until a
+        // control call runs `apply()`.
+        #[cfg(windows)]
+        player.pause();
+        match player.state() {
+            PlayerState::Failed(error) => {
+                log::debug!("animated cover decoder: {error}");
+                DECODER.store(DECODER_MISSING, Ordering::Release);
+                return Some(false);
             }
-            std::thread::sleep(Duration::from_millis(50));
+            PlayerState::Loading => (),
+            _ if player.natural_size().is_some() => {
+                DECODER.store(DECODER_AVAILABLE, Ordering::Release);
+                return Some(true);
+            }
+            _ => (),
         }
-        false
-    }))
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // A slow probe times out without permanently disabling animated artwork; returning `None`
+    // lets `load()` schedule a transient retry instead of marking the cover permanently absent.
+    None
 }
 
 enum State {
@@ -63,7 +94,7 @@ impl Films {
     }
 
     pub fn decoder_missing(&self) -> bool {
-        DECODER.get() == Some(&false)
+        DECODER.load(Ordering::Acquire) == DECODER_MISSING
     }
 
     pub fn get(&self, key: &str) -> Option<Option<&Player>> {
@@ -159,6 +190,12 @@ impl Lyra {
                     Ok(None) => State::Absent,
                     Err(()) => State::Failed(Instant::now() + Duration::from_secs(60)),
                 };
+                #[cfg(all(target_os = "linux", feature = "real"))]
+                if s.films.decoder_missing()
+                    && matches!(s.cover_codec_setup, crate::motion::CodecSetup::Idle)
+                {
+                    s.ensure_cover_codecs();
+                }
                 true
             },
         );

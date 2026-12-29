@@ -186,7 +186,7 @@ impl Lyra {
                 self.cover_codec_setup,
                 CodecSetup::Preparing | CodecSetup::Restart
             )
-            || super::DECODER.get() == Some(&true)
+            || super::decoder_is_available()
         {
             return;
         }
@@ -195,8 +195,11 @@ impl Lyra {
         self.spawn(
             "animated-cover support",
             |_| {
+                let Some(available) = super::decoder_available() else {
+                    return Ok(CodecSetup::Idle);
+                };
                 prepare(
-                    super::decoder_available() == Some(true),
+                    available,
                     PRIVATE_RUNTIME.get().is_some() || BUNDLE_FAILED.get().is_some(),
                     revision_dir().is_some_and(|dir| dir.join(SYSTEM_ONLY).is_file()),
                     install,

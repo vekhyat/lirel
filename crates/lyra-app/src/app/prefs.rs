@@ -180,6 +180,9 @@ pub struct Saved {
     pub interface_font: crate::theme::InterfaceFont,
     /// Window frame: position (x, y) and content size (w, h) in physical pixels, maximized.
     pub window: Option<(i32, i32, u32, u32, bool)>,
+    /// Display scale factor where `window` was recorded (for macOS/mixed-DPI restoration).
+    #[serde(default)]
+    pub window_scale: Option<f32>,
     /// Pinned playlist ids, in pin-section order. Missing ids are ignored until they load.
     pub pinned_playlists: Vec<String>,
     /// User order of playlist ids. Pins are drawn first; this order is the rest, then any
@@ -257,6 +260,7 @@ impl Default for Saved {
             lyrics_translation: false,
             interface_font: Default::default(),
             window: None,
+            window_scale: None,
             pinned_playlists: Vec::new(),
             playlist_order: Vec::new(),
             track_order: BTreeMap::new(),
@@ -334,6 +338,7 @@ impl Lyra {
             lyrics_translation: self.lyrics_translation,
             interface_font: self.interface_font,
             window: self.window,
+            window_scale: self.window_scale,
             pinned_playlists: self.pinned_playlists.clone(),
             playlist_order: self.playlist_order.clone(),
             track_order: self.track_order.clone(),
@@ -468,6 +473,7 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         lyrics_translation: field!(lyrics_translation),
         interface_font: field!(interface_font),
         window: field!(window),
+        window_scale: field!(window_scale),
         pinned_playlists: field!(pinned_playlists),
         playlist_order: field!(playlist_order),
         track_order: field!(track_order),

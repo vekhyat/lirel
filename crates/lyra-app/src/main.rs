@@ -129,7 +129,9 @@ fn main() {
             position: (x, y),
             content_position: (x, y),
             content_size: (w, h),
+            scale: saved.window_scale.map(f64::from).unwrap_or(0.0),
             maximized,
+            restore: maximized.then_some(((x, y), (w, h))),
             ..Default::default()
         })
     };
@@ -168,6 +170,7 @@ fn main() {
         .titlebar(titlebar)
         .color_scheme(initial_scheme)
         .on_placement(on_placement)
+        .on_frame_landed(on_frame_landed)
         .on_focus(on_focus)
         // A second launch. Rune shows a hidden window; one that is only covered needs this.
         .on_reopen(|s, _, _| {
@@ -186,7 +189,9 @@ fn main() {
                 .keys_first(),
         );
     #[cfg(windows)]
-    let first_size = !launch_mini && placement.is_none();
+    let first_size = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        !launch_mini && placement.is_none(),
+    ));
     if let Some(p) = placement {
         app = app.window_placement(p);
     }
@@ -197,7 +202,7 @@ fn main() {
             // Windows opens the default size even on a screen that is smaller. Rune keeps a
             // resize inside the screen.
             #[cfg(windows)]
-            if first_size {
+            if first_size.swap(false, std::sync::atomic::Ordering::AcqRel) {
                 wh.resize_instant(initial_size);
                 wh.center();
             }
@@ -302,19 +307,46 @@ fn on_focus(s: &mut Lyra, focused: bool, tx: &mut Tx) {
     s.sync_lyrics_display_awake(tx);
 }
 
+fn on_frame_landed(s: &mut Lyra, landed: rune::FrameLanded, tx: &mut Tx) {
+    if !landed.superseded && s.pending_maximize && !s.mini.active {
+        s.pending_maximize = false;
+        if !tx.window_maximized() {
+            tx.toggle_maximized();
+        }
+    }
+}
+
 fn on_placement(s: &mut Lyra, p: WindowPlacement, tx: &mut Tx) -> bool {
     if p.minimized || p.full_screen || s.mini.active {
         return false;
     }
-    let frame = Some((
-        p.content_position.0,
-        p.content_position.1,
-        p.content_size.0,
-        p.content_size.1,
-        p.maximized,
-    ));
-    if s.window != frame {
+    if !p.maximized {
+        s.window_border_offset = Some((
+            p.content_position.0 - p.position.0,
+            p.content_position.1 - p.position.1,
+        ));
+    }
+    // Persist the outer origin and normal content size that `WindowPlacement` restores on
+    // relaunch; while maximized, prefer Rune's `restore` rect so unmaximizing keeps prior bounds.
+    let kept_prior_bounds = p.maximized && p.restore.is_none() && s.window.is_some();
+    let ((x, y), (w, h)) = if p.maximized {
+        p.restore.unwrap_or_else(|| {
+            s.window
+                .map(|(rx, ry, rw, rh, _)| ((rx, ry), (rw, rh)))
+                .unwrap_or((p.position, p.content_size))
+        })
+    } else {
+        (p.position, p.content_size)
+    };
+    let scale = if !kept_prior_bounds && p.scale > 0.0 && p.scale.is_finite() {
+        Some(p.scale as f32)
+    } else {
+        s.window_scale
+    };
+    let frame = Some((x, y, w, h, p.maximized));
+    if s.window != frame || s.window_scale != scale {
         s.window = frame;
+        s.window_scale = scale;
         // Coalesce a drag's stream of moves into one write after the drag settles.
         s.save_soon();
         tx.wake_after(Duration::from_millis(650));
@@ -331,6 +363,7 @@ fn new_playlist_action(s: &mut Lyra, tx: &mut Tx) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::app::Saved;
     use crate::ui::mini::MiniStyle;
 
@@ -341,5 +374,86 @@ mod tests {
         assert_eq!(saved.miniplayer_style, MiniStyle::Square);
         assert!(!saved.miniplayer_on_top);
         assert!(!saved.notifications);
+    }
+
+    #[test]
+    fn placement_persists_outer_origin_and_maximized_restore_bounds() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        let mut tx = Tx::default();
+        // Normal window on Windows where non-client left border offsets content_position by +8px.
+        on_placement(
+            &mut app,
+            WindowPlacement {
+                position: (100, 50),
+                content_position: (108, 50),
+                content_size: (1200, 800),
+                scale: 1.5,
+                ..Default::default()
+            },
+            &mut tx,
+        );
+        assert_eq!(app.window, Some((100, 50, 1200, 800, false)));
+        assert_eq!(app.window_border_offset, Some((8, 0)));
+        assert_eq!(app.window_scale, Some(1.5));
+
+        // Maximizing preserves Rune's `restore` bounds instead of clobbering with full-screen size.
+        on_placement(
+            &mut app,
+            WindowPlacement {
+                position: (-8, -8),
+                content_position: (0, 0),
+                content_size: (1920, 1040),
+                scale: 1.5,
+                maximized: true,
+                restore: Some(((100, 50), (1200, 800))),
+                ..Default::default()
+            },
+            &mut tx,
+        );
+        assert_eq!(app.window, Some((100, 50, 1200, 800, true)));
+        assert_eq!(app.window_border_offset, Some((8, 0)));
+        assert_eq!(app.window_scale, Some(1.5));
+
+        // Maximizing without a restore rect on another display keeps both prior bounds and scale.
+        on_placement(
+            &mut app,
+            WindowPlacement {
+                position: (1920, 0),
+                content_position: (1920, 0),
+                content_size: (2560, 1440),
+                scale: 2.0,
+                maximized: true,
+                restore: None,
+                ..Default::default()
+            },
+            &mut tx,
+        );
+        assert_eq!(app.window, Some((100, 50, 1200, 800, true)));
+        assert_eq!(app.window_scale, Some(1.5));
+
+        // Exiting MiniPlayer defers maximize until `on_frame_landed` confirms the restored frame
+        // settled (superseded intermediate frames leave it pending).
+        app.set_miniplayer(true, &mut tx);
+        assert!(!app.pending_maximize);
+        app.set_miniplayer(false, &mut tx);
+        assert!(app.pending_maximize);
+        on_frame_landed(
+            &mut app,
+            rune::FrameLanded {
+                frame: [108.0, 50.0, 1200.0, 800.0],
+                superseded: true,
+            },
+            &mut tx,
+        );
+        assert!(app.pending_maximize);
+        on_frame_landed(
+            &mut app,
+            rune::FrameLanded {
+                frame: [108.0, 50.0, 1200.0, 800.0],
+                superseded: false,
+            },
+            &mut tx,
+        );
+        assert!(!app.pending_maximize);
     }
 }
