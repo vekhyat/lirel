@@ -100,7 +100,12 @@ impl Lyra {
             self.play_letter_sound();
         }
         match self.move_envelope(t, tx.frame_id()) {
-            Ok(()) => true,
+            Ok(()) => {
+                if self.support.stage == Stage::Here {
+                    tx.wake_after(Duration::from_secs_f64(SEALED));
+                }
+                true
+            }
             Err(left) => {
                 tx.wake_after(Duration::from_secs_f64(left));
                 false
