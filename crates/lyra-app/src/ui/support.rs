@@ -327,7 +327,7 @@ pub(super) fn prompt(s: &Lyra, win_h: f32, mut t: Theme) -> El {
             .w_full()
             .h(64.0)
             .linear_gradient(std::f32::consts::PI, [(0.0, sky), (1.0, sky.alpha(0.0))])
-            .child(ribbon(LETTER_W, 64.0, SHEET_W))
+            .child(ribbon(LETTER_W, 64.0, LETTER_W))
             .child(kit::pin_fill(el()).center().child(emblem(48.0)));
         let paragraph = |text| kit::label_wrap(text, theme::BODY.lh(19.0), t.text);
         let words = col()
