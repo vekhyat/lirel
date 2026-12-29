@@ -114,7 +114,8 @@ struct MediaPlayer2 {
     commands: CommandQueue,
 }
 
-#[zbus::interface(name = "org.mpris.MediaPlayer2")]
+// Dispatch inline so pipelined calls stay in arrival order across interfaces.
+#[zbus::interface(name = "org.mpris.MediaPlayer2", spawn = false)]
 impl MediaPlayer2 {
     fn raise(&self) {
         self.commands.push(Command::Raise);
@@ -167,7 +168,9 @@ struct MediaPlayer2Player {
     commands: CommandQueue,
 }
 
-#[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
+// Dispatch inline so async methods waiting on `emit_lock` (Seek, SetPosition)
+// cannot be overtaken by pipelined synchronous calls like Next.
+#[zbus::interface(name = "org.mpris.MediaPlayer2.Player", spawn = false)]
 impl MediaPlayer2Player {
     fn next(&self) {
         self.commands.push(Command::Next);
@@ -337,7 +340,8 @@ struct LyraControl {
     commands: CommandQueue,
 }
 
-#[zbus::interface(name = "org.lyra.Control")]
+// Dispatch inline so pipelined calls stay in arrival order across interfaces.
+#[zbus::interface(name = "org.lyra.Control", spawn = false)]
 impl LyraControl {
     fn status_json(&self) -> String {
         let status = lock_unpoisoned(&self.state).control_status(Instant::now());

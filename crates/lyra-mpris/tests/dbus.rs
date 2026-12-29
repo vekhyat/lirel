@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
@@ -761,4 +762,103 @@ fn dropping_the_last_handle_does_not_wait_for_the_handler() {
         .expect("the drop does not wait for the handler");
     drop(held);
     assert_handler_dropped(&handler);
+}
+
+#[test]
+#[ignore = "requires a D-Bus session bus; run with dbus-run-session"]
+fn pipelined_seek_and_next_preserve_order_during_concurrent_updates() {
+    const PAIRS: usize = 250;
+
+    struct StopOnDrop(Arc<AtomicBool>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Relaxed);
+        }
+    }
+
+    let _bus = bus_lock();
+    let (tx, rx) = mpsc::channel();
+    let mpris = Mpris::start(move |cmd| {
+        let _ = tx.send(cmd);
+    })
+    .expect("register MPRIS");
+
+    let track = sample_track();
+    let playing = PlayerStatus {
+        state: PlayerState::Playing,
+        position: Duration::from_secs(100),
+        duration: Duration::from_millis(track.duration_ms),
+        ..Default::default()
+    };
+    mpris.update(Some(&track), &playing, 0.5, true, false);
+
+    let running = Arc::new(AtomicBool::new(true));
+    let _stop = StopOnDrop(Arc::clone(&running));
+    let (started_tx, started_rx) = mpsc::channel();
+    let updater = {
+        let mpris = mpris.clone();
+        let running = Arc::clone(&running);
+        let track = track.clone();
+        std::thread::spawn(move || {
+            let mut can_prev = true;
+            mpris.update(Some(&track), &playing, 0.5, true, can_prev);
+            let _ = started_tx.send(());
+            while running.load(Ordering::Relaxed) {
+                // Flipping `can_prev` forces every tick to emit PropertiesChanged
+                // under `emit_lock`, contending with async Seek calls.
+                can_prev = !can_prev;
+                mpris.update(Some(&track), &playing, 0.5, true, can_prev);
+            }
+        })
+    };
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("updater thread started");
+
+    let client = client();
+    let player = player_proxy(&client);
+    let mut expected = Vec::with_capacity(PAIRS * 2);
+    block_on(async {
+        for i in 0..PAIRS {
+            let step = i64::try_from(i + 1).unwrap();
+            let offset = if i % 2 == 0 { step } else { -step };
+            expected.push(Command::Seek(offset));
+            expected.push(Command::Next);
+            player
+                .call_noreply("Seek", &(offset,))
+                .await
+                .expect("pipeline Seek");
+            player
+                .call_noreply("Next", &())
+                .await
+                .expect("pipeline Next");
+        }
+    });
+
+    let mut received = Vec::with_capacity(expected.len());
+    let mut recv_err = None;
+    for _ in 0..expected.len() {
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(cmd) => received.push(cmd),
+            Err(err) => {
+                recv_err = Some(err);
+                break;
+            }
+        }
+    }
+
+    running.store(false, Ordering::Relaxed);
+    updater.join().expect("updater thread did not panic");
+    if let Some(err) = recv_err {
+        panic!(
+            "timed out waiting for pipelined command after {}/{}: {err}",
+            received.len(),
+            expected.len()
+        );
+    }
+
+    assert_eq!(
+        received, expected,
+        "pipelined Seek/Next commands were delivered out of order"
+    );
 }
