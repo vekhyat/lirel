@@ -1,25 +1,19 @@
-//! Ten-band graphic equalizer: a preamp, peaking filters on f64 and a look-ahead peak limiter.
+//! Ten-band graphic equalizer: peaking filters on f64 and an automatic or manual preamp.
 //!
 //! Neighbouring boosts add up, so a preset lifts parts of the spectrum by more than its highest
 //! slider (Dance: +7 dB on the slider, +8.7 dB at 63 Hz), and most masters already peak at full
 //! scale. The automatic preamp ([`lyra_core::EqualizerSettings::preamp_db`]) makes room for that,
-//! so the dynamics of the music stay as they are. The limiter is there for a preamp set by hand,
-//! and for the odd peak that the filters' phase shift raises. It lowers all channels together by
-//! as much as the audio really needs, and leaves everything else exactly as it is.
-//!
-//! The limiter starts at full scale. A lower ceiling would turn down every loud master as soon as
-//! any slider leaves 0 dB, by far more than a small change to the curve calls for.
+//! so the dynamics of the music stay as they are without limiting. Turning it off lets the
+//! listener set the preamp by hand.
 
-use crate::limiter::{LimiterGain, smoothing};
 use lyra_core::{EQ_BAND_Q, EQ_BANDS_HZ};
 
 /// Gains are clamped to ±24 dB; non-finite values count as 0 dB.
 const MAX_DB: f32 = 24.0;
 /// Maximum interleaved channels processed by one equalizer instance (up to 7.1).
 const MAX_CHANNELS: usize = 8;
-const FULL_SCALE: f64 = 2_147_483_648.0;
-/// How far the limiter sees a peak coming.
-const LOOKAHEAD_SECS: f64 = 0.005;
+/// Frames between denormal sweeps.
+const SWEEP_BLOCK: usize = 64;
 /// Time constant of every change to the sliders, the preamp and the on/off switch.
 const GLIDE_SECS: f64 = 0.020;
 /// Glides this close to their target in dB land on it.
@@ -27,6 +21,11 @@ const SETTLED_DB: f64 = 1e-6;
 /// Filter states below this are inaudible. Zeroing them keeps silence from decaying into
 /// denormals, which are slow to compute with.
 const TINY: f64 = 1e-20;
+
+/// Per-frame coefficient of a one-pole smoother with time constant `secs`.
+fn smoothing(rate: f64, secs: f64) -> f64 {
+    1.0 - (-1.0 / (rate * secs)).exp()
+}
 
 #[inline(always)]
 fn db_to_linear(db: f64) -> f64 {
@@ -171,16 +170,13 @@ fn round_i32(x: f64) -> i32 {
     (x + 0.5_f64.copysign(x)) as i32
 }
 
-/// Equalizer for one interleaved stream of up to 7.1 channels at a fixed rate.
+/// Zero-latency equalizer for one interleaved stream of up to 7.1 channels at a fixed rate.
 ///
-/// The limiter looks ahead by reading ahead: `push` takes frames early and `pop` returns them in
-/// step with the source, so switching the equalizer on or off neither skips nor repeats audio.
-/// Every change glides, and a flat or disabled equalizer ends up as an exact bypass that takes
-/// no frames at all.
+/// Every change glides without clicks, and a flat or disabled equalizer settles into an exact
+/// bit-for-bit bypass.
 #[derive(Debug)]
 pub struct EqFilter {
     rate: u32,
-    lookahead: usize,
     speed: f64,
     preamp_db: Glide,
     /// Smooth transient headroom dip (<= 0 dB) peaking mid-glide when releasing a cut next to a
@@ -189,62 +185,29 @@ pub struct EqFilter {
     /// Exponential glide fraction remaining (1.0 -> 0.0) matching `Glide::step`.
     glide_rem: f64,
     preamp_linear: f64,
-    /// Whether the current target uses automatic headroom.
-    auto_preamp: bool,
-    /// Whether the limiter lets go quickly, for a bypass.
-    relax: bool,
     bands: [Band; 10],
     /// Bands that are not at 0 dB, first `active_len` entries.
     active: [u8; 10],
     active_len: usize,
     gliding: bool,
-    limiter: LimiterGain,
-    /// Whether frames go through the filter, as opposed to around it.
-    open: bool,
-    /// Frames read ahead: `ready` finished ones from `head`, then `waiting` for their gain.
-    frames: Vec<[f64; MAX_CHANNELS]>,
-    head: usize,
-    ready: usize,
-    waiting: usize,
-    /// Limiter steps since the oldest waiting frame arrived.
-    seen: usize,
     until_sweep: usize,
 }
 
 impl EqFilter {
-    /// Most frames to [`push`](Self::push) at once.
-    pub(crate) const BLOCK: usize = 64;
-
-    /// Frames an active filter reads ahead of the ones it returns.
-    pub(crate) fn lookahead_frames(rate: u32) -> usize {
-        (f64::from(rate) * LOOKAHEAD_SECS) as usize
-    }
-
     /// A bypassed filter.
     pub fn new(rate: u32) -> Self {
-        let lookahead = Self::lookahead_frames(rate);
         Self {
             rate,
-            lookahead,
             speed: smoothing(f64::from(rate), GLIDE_SECS),
             preamp_db: Glide::at(0.0),
             preamp_dip_db: 0.0,
             glide_rem: 0.0,
             preamp_linear: 1.0,
-            auto_preamp: false,
-            relax: true,
             bands: EQ_BANDS_HZ.map(|freq| Band::new(rate, freq)),
             active: [0; 10],
             active_len: 0,
             gliding: false,
-            limiter: LimiterGain::new(rate, lookahead),
-            open: false,
-            frames: vec![[0.0; MAX_CHANNELS]; (lookahead + Self::BLOCK).next_power_of_two()],
-            head: 0,
-            ready: 0,
-            waiting: 0,
-            seen: 0,
-            until_sweep: Self::BLOCK,
+            until_sweep: SWEEP_BLOCK,
         }
     }
 
@@ -319,158 +282,88 @@ impl EqFilter {
                     dip_db = dip_db.min(shortfall / (4.0 * alpha * (1.0 - alpha)));
                 }
             }
+            // When automatic preamp rises as boosts come down, low-frequency SVF resonators
+            // ring down slightly behind the glide; hold a small smooth dip mid-glide so the
+            // rising preamp does not push their decaying tail past full scale.
+            if target_preamp > start_preamp {
+                dip_db -= 0.15 * (target_preamp - start_preamp);
+            }
             self.preamp_dip_db = dip_db;
             self.glide_rem = 1.0;
         } else {
             self.glide_rem = 0.0;
         }
-        self.auto_preamp = eq.auto_preamp;
-        self.relax = self.is_target_flat();
         self.gliding = needs_glide;
-        self.limiter.forget_sustained();
-        self.reopen();
+        self.preamp_linear = db_to_linear(self.current_preamp_db());
     }
 
     fn is_target_flat(&self) -> bool {
         self.preamp_db.target == 0.0 && self.bands.iter().all(|band| band.gain_db.target == 0.0)
     }
 
-    /// Starts or stops taking frames. Frames already taken come out before a stopped filter
-    /// starts again.
-    fn reopen(&mut self) {
-        if self.open {
-            self.open = !(self.is_target_flat()
-                && self.active_len == 0
-                && !self.gliding
-                && self.preamp_db.settled()
-                && self.limiter.is_unity());
-        } else if self.held_frames() == 0 {
-            self.open = !self.is_target_flat();
-        }
-    }
-
     /// True when frames go straight past the filter.
     pub fn is_bypassed(&self) -> bool {
-        !self.open && self.held_frames() == 0
-    }
-
-    /// Frames taken from the source and not returned yet.
-    pub(crate) fn held_frames(&self) -> usize {
-        self.ready + self.waiting
-    }
-
-    /// Source frames that must be available to be sure of `count` frames of output.
-    pub(crate) fn frames_needed(&self, count: usize) -> usize {
-        if self.is_bypassed() {
-            count
-        } else {
-            (count + self.lookahead).saturating_sub(self.held_frames())
-        }
-    }
-
-    /// Source frames to [`push`](Self::push) next, towards `count` frames of output.
-    pub(crate) fn frames_wanted(&self, count: usize) -> usize {
-        if self.open {
-            self.frames_needed(count).min(Self::BLOCK)
-        } else {
-            0
-        }
-    }
-
-    /// Takes the next [`frames_wanted`](Self::frames_wanted) interleaved frames, or fewer.
-    pub(crate) fn push(&mut self, samples: impl Iterator<Item = i32>, channels: usize) {
-        if channels == 2 {
-            self.push_frames(samples, 2);
-        } else {
-            self.push_frames(samples, channels);
-        }
-        self.reopen();
+        !self.gliding
+            && self.active_len == 0
+            && self.preamp_db.now == 0.0
+            && self.preamp_db.target == 0.0
     }
 
     #[inline(always)]
-    fn push_frames(&mut self, mut samples: impl Iterator<Item = i32>, channels: usize) {
-        let mask = self.frames.len() - 1;
-        'frames: loop {
+    fn process_frame(&mut self, frame: &mut [f64]) -> bool {
+        if self.gliding {
+            self.glide();
+            if self.is_bypassed() {
+                return false;
+            }
+        }
+        // Apply preamp after the linear f64 band cascade so a dropping automatic preamp
+        // attenuates stored bass-filter resonator energy immediately instead of letting
+        // earlier higher-preamp samples ring out at the new higher band gain.
+        for &band in &self.active[..self.active_len] {
+            self.bands[usize::from(band)].step(frame);
+        }
+        for x in frame {
+            *x *= self.preamp_linear;
+        }
+        self.until_sweep -= 1;
+        if self.until_sweep == 0 {
+            self.sweep();
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn process_i32_frames(&mut self, samples: &mut [i32], channels: usize) {
+        for slot in samples.chunks_exact_mut(channels) {
             let mut frame = [0.0; MAX_CHANNELS];
-            for x in &mut frame[..channels] {
-                let Some(sample) = samples.next() else {
-                    break 'frames;
-                };
-                *x = f64::from(sample);
+            for (x, &s) in frame[..channels].iter_mut().zip(slot.iter()) {
+                *x = f64::from(s);
             }
-            if self.gliding {
-                self.glide();
+            if !self.process_frame(&mut frame[..channels]) {
+                break;
             }
-            // Apply preamp after the linear f64 band cascade so a dropping automatic preamp
-            // attenuates stored bass-filter resonator energy immediately instead of letting
-            // earlier higher-preamp samples ring out at the new higher band gain.
-            for &band in &self.active[..self.active_len] {
-                self.bands[usize::from(band)].step(&mut frame[..channels]);
-            }
-            for x in &mut frame[..channels] {
-                *x *= self.preamp_linear;
-            }
-            let peak = frame[..channels]
-                .iter()
-                .fold(0.0, |m: f64, x| m.max(x.abs()));
-            let allowed = if peak > FULL_SCALE {
-                FULL_SCALE / peak
-            } else {
-                1.0
-            };
-            debug_assert!(self.held_frames() < self.frames.len());
-            let tail = self.head + self.held_frames();
-            self.frames[tail & mask] = frame;
-            self.waiting += 1;
-            self.advance_limiter(
-                allowed,
-                self.relax || (self.gliding && self.auto_preamp),
-                channels,
-            );
-            self.until_sweep -= 1;
-            if self.until_sweep == 0 {
-                self.sweep();
+            for (s, x) in slot.iter_mut().zip(frame) {
+                *s = round_i32(x);
             }
         }
     }
 
-    /// Gives the oldest waiting frame its gain once the limiter has seen its whole look-ahead.
     #[inline(always)]
-    fn advance_limiter(&mut self, allowed: f64, relax: bool, channels: usize) {
-        let gain = self.limiter.push(allowed, relax);
-        self.seen += 1;
-        if self.seen > self.lookahead {
-            let mask = self.frames.len() - 1;
-            for x in &mut self.frames[(self.head + self.ready) & mask][..channels] {
-                *x *= gain;
+    fn process_byte_frames(&mut self, bytes: &mut [u8], channels: usize) {
+        let stride = channels * size_of::<i32>();
+        for slot in bytes.chunks_exact_mut(stride) {
+            let mut frame = [0.0; MAX_CHANNELS];
+            for (x, b) in frame[..channels].iter_mut().zip(slot.as_chunks::<4>().0) {
+                *x = f64::from(i32::from_le_bytes(*b));
             }
-            self.ready += 1;
-            self.waiting -= 1;
-            self.seen = if self.waiting == 0 { 0 } else { self.seen - 1 };
-        }
-    }
-
-    /// Returns the oldest frame if it is finished. `ended` means that no more frames will be
-    /// pushed before the held ones are out.
-    #[inline(always)]
-    pub(crate) fn pop(&mut self, ended: bool, channels: usize) -> Option<[i32; MAX_CHANNELS]> {
-        while self.ready == 0 {
-            if self.waiting == 0 || !(ended || !self.open) {
-                return None;
+            if !self.process_frame(&mut frame[..channels]) {
+                break;
             }
-            self.advance_limiter(1.0, !self.open, channels);
+            for (b, x) in slot.as_chunks_mut::<4>().0.iter_mut().zip(frame) {
+                *b = round_i32(x).to_le_bytes();
+            }
         }
-        let frame = self.frames[self.head & (self.frames.len() - 1)];
-        self.head = self.head.wrapping_add(1);
-        self.ready -= 1;
-        if self.held_frames() == 0 {
-            self.reopen();
-        }
-        let mut out = [0; MAX_CHANNELS];
-        for (out, x) in out[..channels].iter_mut().zip(frame) {
-            *out = round_i32(x);
-        }
-        Some(out)
     }
 
     #[cold]
@@ -509,7 +402,7 @@ impl EqFilter {
     #[cold]
     #[inline(never)]
     fn sweep(&mut self) {
-        self.until_sweep = Self::BLOCK;
+        self.until_sweep = SWEEP_BLOCK;
         for state in self
             .bands
             .iter_mut()
@@ -521,30 +414,34 @@ impl EqFilter {
         }
     }
 
-    /// Filters a complete passage of interleaved stereo full-scale i32 samples in place.
+    /// Filters interleaved stereo full-scale i32 samples in place.
     pub fn process(&mut self, samples: &mut [i32]) {
         self.process_channels(samples, 2);
     }
 
-    /// Filters a complete passage of interleaved full-scale i32 samples with `channels` (1..=8)
-    /// per frame in place. The limiter cannot see past the end of `samples`. A bypassed filter
-    /// does not touch them.
+    /// Filters interleaved full-scale i32 samples with `channels` (1..=8) per frame in place.
+    /// A bypassed filter does not touch them.
     pub fn process_channels(&mut self, samples: &mut [i32], channels: usize) {
-        if channels == 0 || channels > MAX_CHANNELS {
+        if channels == 0 || channels > MAX_CHANNELS || self.is_bypassed() {
             return;
         }
-        let total = samples.len() / channels;
-        let (mut read, mut written) = (0, 0);
-        while written < total && !self.is_bypassed() {
-            let count = self.frames_wanted(total - written).min(total - read);
-            let block = &samples[read * channels..(read + count) * channels];
-            self.push(block.iter().copied(), channels);
-            read += count;
-            while let Some(frame) = self.pop(read == total, channels) {
-                samples[written * channels..(written + 1) * channels]
-                    .copy_from_slice(&frame[..channels]);
-                written += 1;
-            }
+        if channels == 2 {
+            self.process_i32_frames(samples, 2);
+        } else {
+            self.process_i32_frames(samples, channels);
+        }
+    }
+
+    /// Filters interleaved little-endian full-scale i32 PCM bytes with `channels` (1..=8) per
+    /// frame in place. A bypassed filter does not touch them.
+    pub(crate) fn process_le_bytes(&mut self, bytes: &mut [u8], channels: usize) {
+        if channels == 0 || channels > MAX_CHANNELS || self.is_bypassed() {
+            return;
+        }
+        if channels == 2 {
+            self.process_byte_frames(bytes, 2);
+        } else {
+            self.process_byte_frames(bytes, channels);
         }
     }
 }
@@ -554,47 +451,28 @@ mod tests {
     use super::*;
     use lyra_core::EqualizerPreset;
 
-    fn preset(preset: EqualizerPreset) -> Equalizer {
+    const FULL_SCALE: f64 = 2_147_483_648.0;
+
+    fn preset(preset: EqualizerPreset, auto_preamp: bool) -> Equalizer {
         Equalizer {
             preamp_db: 0.0,
-            auto_preamp: false,
+            auto_preamp,
             bands_db: preset.bands(),
         }
     }
 
-    /// Plays `source` in blocks, as the output does. `before` runs ahead of every frame that is
-    /// a multiple of 1024.
+    /// Plays `source` in 1024-frame blocks, as the output does. `before` runs ahead of each block.
     fn stream(
         filter: &mut EqFilter,
         source: &[i32],
         channels: usize,
         mut before: impl FnMut(usize, &mut EqFilter),
     ) -> Vec<i32> {
-        let total = source.len() / channels;
-        let mut out = Vec::with_capacity(source.len());
-        let mut read = 0;
-        while out.len() < source.len() {
-            let written = out.len() / channels;
-            let quantum = 1024 - written % 1024;
-            if quantum == 1024 {
-                before(written, filter);
-            }
-            if filter.is_bypassed() {
-                let end = (written + quantum).min(total);
-                out.extend_from_slice(&source[written * channels..end * channels]);
-                read = end;
-                continue;
-            }
-            let count = filter.frames_wanted(quantum).min(total - read);
-            let block = &source[read * channels..(read + count) * channels];
-            filter.push(block.iter().copied(), channels);
-            read += count;
-            for _ in 0..quantum {
-                let Some(frame) = filter.pop(read == total, channels) else {
-                    break;
-                };
-                out.extend_from_slice(&frame[..channels]);
-            }
+        let mut out = source.to_vec();
+        let block = 1024 * channels;
+        for (idx, chunk) in out.chunks_mut(block).enumerate() {
+            before(idx * 1024, filter);
+            filter.process_channels(chunk, channels);
         }
         out
     }
@@ -614,7 +492,7 @@ mod tests {
         // A click bends the waveform. The second difference of a 60 Hz tone is tiny, so any
         // bend stands out: applying presets at once measures above 0.4 times the amplitude.
         for (rate, channels) in [(44_100, 2), (48_000, 6), (96_000, 8)] {
-            for amplitude in [0.1, 1.0] {
+            for (amplitude, auto_preamp) in [(0.1, false), (0.1, true), (1.0, true)] {
                 let source = tone(rate, 60.0, amplitude, rate as usize * 3 / 2, channels);
                 let mut filter = EqFilter::new(rate);
                 let mut next = 0;
@@ -623,7 +501,7 @@ mod tests {
                     if frame % 3072 == 0 {
                         next += 1;
                         let to = EqualizerPreset::ALL[next * 5 % 13];
-                        filter.set((next % 4 != 0).then_some(&preset(to)));
+                        filter.set((next % 4 != 0).then_some(&preset(to, auto_preamp)));
                     }
                 });
                 let left: Vec<f64> = out
@@ -636,7 +514,10 @@ mod tests {
                 let bend = left
                     .windows(3)
                     .fold(0.0f64, |m, w| m.max((w[2] - 2.0 * w[1] + w[0]).abs()));
-                assert!(bend < 0.005 * amplitude, "{rate} Hz {amplitude}: {bend}");
+                assert!(
+                    bend < 0.005 * amplitude,
+                    "{rate} Hz {amplitude} auto={auto_preamp}: {bend}"
+                );
                 assert!(left.iter().all(|x| x.abs() <= 1.0));
             }
         }
@@ -709,7 +590,7 @@ mod tests {
                     .zip(bands_db)
                     .any(|(&centre, g)| centre * 2.0 < f64::from(rate) && g > 0.0);
                 assert!(
-                    top <= 1.0035,
+                    top <= 1.0005,
                     "{bands_db:?} @ {rate} Hz exceeded unity: {top}"
                 );
                 if has_active_boost {
@@ -736,7 +617,7 @@ mod tests {
     }
 
     #[test]
-    fn live_automatic_preamp_transitions_do_not_overshoot_or_duck_full_scale_audio() {
+    fn live_automatic_preamp_transitions_stay_within_full_scale() {
         let rate = 48_000;
         let single_boost = Equalizer {
             auto_preamp: true,
@@ -776,10 +657,12 @@ mod tests {
 
         // Switch live from flat -> boost, boost -> flat, and releasing a cut beside a boost,
         // including low bass bands whose resonator time constant rivals the glide duration.
-        let cases: [(&str, f64, Option<Equalizer>, Option<Equalizer>); 7] = [
+        // Run at 0.999 full scale so any overshoot above unity shows up as clipping.
+        let cases: [(&str, f64, Option<Equalizer>, Option<Equalizer>); 10] = [
             ("flat to 1k +12", 1000.0, None, Some(single_boost)),
             ("flat to all +12", 1000.0, None, Some(all_boost)),
-            ("all +12 to flat", 1000.0, Some(all_boost), None),
+            ("all +12 to flat @ 1k", 1000.0, Some(all_boost), None),
+            ("all +12 to flat @ 125 Hz", 125.0, Some(all_boost), None),
             (
                 "release 16k cut beside 8k +12",
                 8000.0,
@@ -788,6 +671,8 @@ mod tests {
             ),
             ("flat to 62.5 Hz +12", 62.5, None, Some(bass_64)),
             ("62.5 Hz +12 to flat", 62.5, Some(bass_64), None),
+            ("flat to 31.25 Hz +12", 31.25, None, Some(bass_32_alone)),
+            ("31.25 Hz +12 to flat", 31.25, Some(bass_32_alone), None),
             (
                 "release 62.5 Hz cut beside 31.25 Hz +12",
                 31.25,
@@ -796,7 +681,7 @@ mod tests {
             ),
         ];
         for (name, freq, from, to) in cases {
-            let source = tone(rate, freq, 1.0, rate as usize / 2, 2);
+            let source = tone(rate, freq, 0.999, rate as usize / 2, 2);
             let mut filter = EqFilter::with_settings(rate, from.as_ref());
             let switch_at = 4096;
             let out = stream(&mut filter, &source, 2, |frame, filter| {
@@ -804,11 +689,17 @@ mod tests {
                     filter.set(to.as_ref());
                 }
             });
-            // Compare steady-state RMS ~100 ms after the switch to a freshly settled filter.
+            // No sample should clip at i32 rails during the transition.
+            let clipped = out[switch_at * 2..]
+                .iter()
+                .filter(|&&s| s == i32::MAX || s == i32::MIN)
+                .count();
+            assert_eq!(clipped, 0, "{name}: {clipped} clipped samples during glide");
+            // Steady-state RMS 200..350 ms after the switch matches a freshly settled filter.
             let mut reference = source.clone();
             EqFilter::with_settings(rate, to.as_ref()).process(&mut reference);
-            let start = (switch_at + rate as usize / 10) * 2;
-            let end = (switch_at + rate as usize / 5) * 2;
+            let start = (switch_at + rate as usize / 5) * 2;
+            let end = (switch_at + rate as usize * 7 / 20) * 2;
             let rms = |buf: &[i32]| {
                 let s: f64 = buf
                     .iter()
@@ -819,10 +710,35 @@ mod tests {
             };
             let diff_db = 20.0 * (rms(&out[start..end]) / rms(&reference[start..end])).log10();
             assert!(
-                diff_db.abs() < 0.15,
+                diff_db.abs() < 0.05,
                 "{name}: post-transition level drifted by {diff_db:+.2} dB"
             );
         }
+    }
+
+    #[test]
+    fn manual_overdrive_clamps_without_limiting_subsequent_audio() {
+        let rate = 48_000;
+        let manual = Equalizer {
+            preamp_db: 12.0,
+            auto_preamp: false,
+            bands_db: [0.0; 10],
+        };
+        let mut filter = EqFilter::with_settings(rate, Some(&manual));
+        // Full-scale burst followed immediately by a quiet tone: no limiter holds the quiet
+        // section down after the burst.
+        let mut samples = [i32::MAX, i32::MIN].repeat(512);
+        let quiet_in = 100_000i32;
+        samples.extend([quiet_in, -quiet_in].repeat(512));
+        filter.process(&mut samples);
+        assert_eq!(samples[0], i32::MAX);
+        assert_eq!(samples[1], i32::MIN);
+        let expected_quiet = round_i32(f64::from(quiet_in) * db_to_linear(12.0));
+        assert!(
+            (samples[1024] - expected_quiet).abs() <= 2,
+            "got {}, expected {expected_quiet}",
+            samples[1024]
+        );
     }
 
     #[test]
@@ -834,7 +750,8 @@ mod tests {
                 .iter()
                 .flat_map(|&s| (0..channels).map(move |c| round_i32(f64::from(s) * level(c))))
                 .collect();
-            let mut filter = EqFilter::with_settings(48_000, Some(&preset(EqualizerPreset::Dance)));
+            let mut filter =
+                EqFilter::with_settings(48_000, Some(&preset(EqualizerPreset::Dance, true)));
             let out = stream(&mut filter, &source, channels, |_, _| {});
             for frame in out.chunks_exact(channels) {
                 for (c, &s) in frame.iter().enumerate() {

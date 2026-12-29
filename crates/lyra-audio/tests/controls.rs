@@ -99,7 +99,7 @@ fn boost_leaves_distant_frequencies_alone() {
 }
 
 #[test]
-fn preamp_scales_and_stays_within_full_scale() {
+fn preamp_scales_and_clamps_within_full_scale() {
     let eq = Equalizer {
         preamp_db: -6.020_6,
         auto_preamp: false,
@@ -116,10 +116,22 @@ fn preamp_scales_and_stays_within_full_scale() {
         bands_db: [0.0; 10],
     };
     filter.set(Some(&boost));
-    let mut samples = sine(44100, 1000.0, 1.0, 44100);
-    filter.process(&mut samples);
-    assert!(peak(&samples) <= 1.0, "{}", peak(&samples));
-    assert!(distortion_db(&samples, 44100, &[1000.0]) < -100.0);
+    let dry = sine(44100, 1000.0, 0.1, 44100);
+    let mut wet = dry.clone();
+    filter.process(&mut wet);
+    assert!((rms_db(&wet)[0] - rms_db(&dry)[0] - 12.0).abs() < 0.05);
+    assert!(distortion_db(&wet, 44100, &[1000.0]) < -100.0);
+
+    // Manual overdrive on full-scale audio saturates cleanly without integer wraparound.
+    let mut hot = sine(44100, 1000.0, 1.0, 44100);
+    let signs: Vec<i32> = hot.iter().map(|s| s.signum()).collect();
+    filter.process(&mut hot);
+    assert!(peak(&hot) <= 1.0, "{}", peak(&hot));
+    for (&s, &sign) in hot.iter().zip(&signs).skip(4410) {
+        if sign != 0 {
+            assert_eq!(s.signum(), sign);
+        }
+    }
 }
 
 fn peak(samples: &[i32]) -> f64 {
@@ -130,7 +142,6 @@ fn peak(samples: &[i32]) -> f64 {
 }
 
 /// Everything in the last quarter second that is not one of `freqs`, relative to those tones.
-/// Each tone may drift evenly in level, as it does while the limiter lets go.
 fn distortion_db(samples: &[i32], rate: u32, freqs: &[f64]) -> f64 {
     let frames = samples.len() / 2;
     let mut rest: Vec<f64> = samples
@@ -227,7 +238,7 @@ fn every_preset_is_clean(rate: u32) {
             scope.spawn(move || {
                 let eq = Equalizer {
                     preamp_db: 0.0,
-                    auto_preamp: false,
+                    auto_preamp: true,
                     bands_db: preset.bands(),
                 };
                 let play = |samples: &[i32]| {
@@ -258,7 +269,7 @@ fn every_preset_is_clean(rate: u32) {
 #[test]
 fn audio_with_headroom_gets_the_exact_curve() {
     // The same music 24 dB down, where no preset can reach full scale, scales exactly. That
-    // covers Sound Check and a negative preamp too: both lower the level before the limiter.
+    // covers Sound Check and a negative preamp too: both lower the level without clipping.
     for preset in EqualizerPreset::ALL {
         let play = |amplitude: f64, preamp_db: f32| {
             let mut filter = EqFilter::new(48_000);

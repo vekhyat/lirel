@@ -1646,13 +1646,13 @@ fn sanitize_eq_gain(gain: f32) -> f64 {
     }
 }
 
-/// Converts a positive curve peak in dB into a non-positive preamp rounded to the 0.1 dB slider
-/// resolution. A peak of 5.001 dB rounds to -5.0 dB rather than -5.1 dB; the limiter absorbs that.
+/// Converts a positive curve peak in dB into a non-positive preamp rounded up to the 0.1 dB slider
+/// resolution so steady-state boosts stay at or below 0 dB.
 fn preamp_for_peak_db(peak: f64) -> f32 {
     if peak <= 0.0 {
         return 0.0;
     }
-    let tenths = (peak * 10.0 - 0.05).ceil().max(0.0);
+    let tenths = (peak * 10.0 - 1e-6).ceil().max(0.0);
     if tenths == 0.0 {
         0.0
     } else {
@@ -1661,7 +1661,7 @@ fn preamp_for_peak_db(peak: f64) -> f32 {
 }
 
 /// The preamp, in dB, that brings the highest point of the curve of `bands` at `rate` Hz down to
-/// 0 dB, so boosts do not reach the equalizer's limiter.
+/// 0 dB, so boosts stay within full scale without clipping.
 ///
 /// Matches `lyra-audio`'s trapezoidal SVF peaking bands: any band at or above Nyquist
 /// (`centre * 2 >= rate`) is inactive and contributes 0 dB. Allocates no heap memory so it can be
