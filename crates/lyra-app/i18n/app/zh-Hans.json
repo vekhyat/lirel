@@ -873,6 +873,9 @@
   "sound.vocal_level": "人声音量",
   "sound.vocal_level_note": "0% 最大程度减弱 · 100% 完整人声",
 
+  "support.ask": "喜欢 Lyra 吗？",
+  "support.ask_note": "你的捐助能帮我继续开发 Lyra，让大家都能免费使用，也不受广告打扰。",
+  "support.later": "以后再说",
   "support.note": "让 Lyra 继续免费、无广告。",
   "support.title": "支持 Lyra",
   "support.upi": "使用 UPI 付款",

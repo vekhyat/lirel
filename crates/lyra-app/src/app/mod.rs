@@ -46,6 +46,7 @@ mod smart_playlists;
 mod sound;
 mod startup;
 mod station;
+mod support;
 mod updates;
 
 pub use account::{AccountUi, DrmUi, SettingsState};
@@ -404,8 +405,9 @@ pub struct Lyra {
     pub quality_popover_open: bool,
     /// Sing-Along and text options of the lyrics view.
     pub lyrics_options_open: bool,
-    /// The UPI code for donations, over Settings.
+    /// The UPI code for donations, over Settings or in the request below.
     pub upi_open: bool,
+    support: support::Request,
     pub font_menu: Option<crate::ui::font_menu::FontMenu>,
     /// The play (`play_seq`) that was opened before the sound quality changed, while it is paused.
     old_sound: Option<u64>,
@@ -811,6 +813,7 @@ impl Lyra {
             quality_popover_open: false,
             lyrics_options_open: false,
             upi_open: false,
+            support: support::Request::new(&saved, support::now()),
             font_menu: None,
             output_devices: Load::Idle,
             outputs_seq: 0,
@@ -1477,6 +1480,7 @@ impl Lyra {
             || self.info_sheet.is_some()
             || self.eq_open
             || self.upi_open
+            || self.asks_for_support()
     }
 
     /// The song and message on screen, to pass to [`Self::animate_since`].

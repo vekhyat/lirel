@@ -11,7 +11,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 - On Windows, the output list in the player bar has a switch for Bit-perfect audio.
-- Settings has a card to support Lyra with a donation, through Buy Me a Coffee or, in India, any UPI app.
+- Settings has a card to support Lyra with a donation, through Buy Me a Coffee or, in India, any UPI app. Lyra also asks after an update, at most once a month.
 
 ### Changed
 - While Bit-perfect audio is on, the controls it leaves out are dimmed: Lyra's volume, playback transitions, Sound Check, Sing-Along, the equalizer and Dolby Atmos.

@@ -1,4 +1,5 @@
-//! Asks for donations: the card at the top of Settings, and the UPI code that it opens.
+//! Asks for donations: the card at the top of Settings, the request after an update, and the UPI
+//! code that both open.
 
 use rune::{Align, Color, El, Icon, Side, Tx, col, el, row};
 
@@ -51,6 +52,8 @@ static UPI_CODE: Icon = Icon {
 /// Points for each of the code's squares, a whole number to keep them sharp.
 const SQUARE: f32 = 6.0;
 const QUIET_ZONE: f32 = 16.0;
+const CODE_SIZE: f32 = UPI_CODE.view * SQUARE + QUIET_ZONE * 2.0;
+const SHEET_W: f32 = 380.0;
 const PURPLE: u32 = 0x6734BC;
 
 /// Lyra's icon with a heart at its corner.
@@ -74,6 +77,14 @@ fn emblem(size: f32) -> El {
         .child(ic(&icons::LYRA, size, Color::WHITE))
         .child(heart.pin(None, None, Some(out), Some(out)))
         .a11y_hidden()
+}
+
+fn ribbon(width: f32, height: f32, size: f32) -> El {
+    el().size(width, height)
+        .clip_rounded(0.0)
+        .center_y()
+        .a11y_hidden()
+        .child(ic(&icons::RIBBON, size, Color::WHITE))
 }
 
 fn coffee_btn(key: &str) -> El {
@@ -203,6 +214,102 @@ pub(super) fn upi_popover(t: Theme) -> El {
     )
 }
 
+/// Asks for a donation after an update.
+pub(super) fn prompt(s: &Lyra, win_h: f32, t: Theme) -> El {
+    let sheet = col().w(SHEET_W).items_center();
+    let sheet = if s.upi_open {
+        let done = kit::pill_btn(
+            "ask-done",
+            None,
+            tr!("action.done"),
+            16.0,
+            Color::srgb(PURPLE),
+            Color::WHITE,
+            Color::WHITE.alpha(0.10),
+            Color::BLACK.alpha(0.12),
+            None,
+        )
+        .w_full()
+        .h(36.0)
+        .radius(10.0)
+        .on_press(Lyra::close_support_prompt);
+        sheet
+            .py(20.0)
+            .gap(12.0)
+            .child(kit::label(tr!("support.upi_scan"), theme::H3, t.text))
+            .child(upi_code(t))
+            .child(
+                col()
+                    .w(CODE_SIZE)
+                    .gap(8.0)
+                    .child(upi_details(t))
+                    .child(done),
+            )
+    } else {
+        let sky = Color::srgb(if t.dark { 0x69368E } else { 0xD9B9FF });
+        let art = el()
+            .w_full()
+            .h(156.0)
+            .linear_gradient(std::f32::consts::PI, [(0.0, sky), (1.0, sky.alpha(0.0))])
+            .child(ribbon(SHEET_W, 156.0, SHEET_W))
+            .child(kit::pin_fill(el()).center().child(emblem(96.0)));
+        let words = col()
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(kit::label(tr!("support.ask"), theme::ALBUM_TITLE, t.text))
+            .child(
+                kit::label_wrap(tr!("support.ask_note"), theme::BODY.lh(20.0), t.text)
+                    .max_w(286.0)
+                    .align(Align::Center),
+            );
+        let buttons = col()
+            .w_full()
+            .gap(9.0)
+            .child(
+                upi_btn("ask-upi", Color::WHITE, Color::srgb(0x311954))
+                    .w_full()
+                    .h(40.0),
+            )
+            .child(coffee_btn("ask-coffee").w_full().h(40.0).on_press(
+                |s: &mut Lyra, tx: &mut Tx| {
+                    open_coffee(tx);
+                    s.close_support_prompt();
+                },
+            ))
+            .child(
+                secondary_btn("ask-later", None, tr!("support.later"), t)
+                    .w_full()
+                    .fill(Color::TRANSPARENT)
+                    .border(0.0, Color::TRANSPARENT)
+                    .on_press(Lyra::close_support_prompt),
+            );
+        sheet.child(art).child(
+            col()
+                .w_full()
+                .px(28.0)
+                .pb(16.0)
+                .gap(22.0)
+                .child(words)
+                .child(buttons),
+        )
+    };
+    kit::modal_sheet(
+        sheet,
+        "ask-overlay",
+        "ask-scrim",
+        "ask-sheet",
+        if s.upi_open {
+            tr!("support.upi_scan")
+        } else {
+            tr!("support.ask")
+        },
+        win_h,
+        t,
+        Lyra::close_support_prompt,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use rune::{Env, Runtime};
@@ -232,5 +339,34 @@ mod tests {
         rt.update(|s, _| s.go(Page::Home));
         rt.frame(0.5);
         assert!(!rt.state.upi_open);
+    }
+
+    #[test]
+    fn an_update_asks_once_and_later_closes_it() {
+        let updated = Saved {
+            last_version: Some("0.0.1".into()),
+            ..Saved::default()
+        };
+        let mut app = Lyra::new(Backend::mock(), updated);
+        app.sync = true;
+        app.boot();
+        let mut rt = Runtime::new(app, crate::ui::view, (560.0, 520.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.5);
+        assert!(rt.state.has_open_modal());
+        rt.click("ask-upi");
+        rt.frame(0.5);
+        assert!(rt.find("upi-popover").is_none(), "the code is in the sheet");
+        // All of it fits the smallest window.
+        for key in ["upi-code", "upi-copy", "ask-done"] {
+            let [_, y, _, h] = rt.presented(key).unwrap().0;
+            assert!(y >= 0.0 && y + h <= 520.0, "{key}");
+        }
+        rt.click("ask-done");
+        rt.frame(0.5);
+        assert!(!rt.state.has_open_modal());
+
+        let first = Lyra::new(Backend::mock(), Saved::default());
+        assert!(!first.has_open_modal());
     }
 }

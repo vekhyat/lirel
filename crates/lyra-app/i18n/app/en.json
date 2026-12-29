@@ -897,6 +897,9 @@
   "sound.vocal_level": "Vocal level",
   "sound.vocal_level_note": "0% maximum reduction · 100% full vocals",
 
+  "support.ask": "Enjoying Lyra?",
+  "support.ask_note": "Your donation helps me develop Lyra and keep it free for everyone, without ads.",
+  "support.later": "Maybe Later",
   "support.note": "Help keep Lyra free, with no ads.",
   "support.title": "Support Lyra",
   "support.upi": "Pay with UPI",
