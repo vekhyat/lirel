@@ -1010,6 +1010,7 @@ fn bit_perfect_row(key: &str, note: &str, s: &Lyra, t: Theme) -> El {
         )
         .child(
             switch(key, tr!("sound.bit_perfect"), s.bit_perfect, t)
+                .description(note)
                 .on_press(Lyra::toggle_bit_perfect),
         )
 }
@@ -1598,6 +1599,14 @@ mod tests {
         rt.frame(0.0);
         rt.frame(0.5);
 
+        assert!(
+            rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+                node.label() == Some(tr!("sound.bit_perfect"))
+                    && node.description() == Some(tr!("sound.bit_perfect_short"))
+            }),
+            "output picker bit-perfect switch exposes its full-volume warning"
+        );
+
         rt.click("out-bit-perfect");
         rt.frame(0.3);
         assert!(rt.state.bit_perfect_enabled());
@@ -1609,6 +1618,14 @@ mod tests {
         assert!(!rt.state.eq_open);
         rt.update(|s, _| s.close_output_picker());
         rt.frame(0.5);
+
+        assert!(
+            rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+                node.label() == Some(tr!("sound.bit_perfect"))
+                    && node.description() == Some(tr!("sound.bit_perfect_note"))
+            }),
+            "settings bit-perfect switch exposes its full-volume warning"
+        );
 
         let locked = [
             "settings-loudness-switch",

@@ -27,7 +27,9 @@ impl Request {
     /// Never asks in the first launch of a new installation.
     pub fn new(saved: &Saved, now: u64) -> Self {
         let from = saved.last_version.clone();
-        let updated = from.as_deref().is_some_and(|version| version != CURRENT);
+        let updated = from
+            .as_deref()
+            .is_some_and(|version| version.is_empty() || crate::update::newer(version, CURRENT));
         // A clock that was set back must not put it off for years.
         let rested = now.abs_diff(saved.support_asked) >= ASK_AGAIN.as_secs();
         Self {
@@ -95,6 +97,18 @@ mod tests {
         };
         assert!(!asks(None, 0, 2 * month), "a new installation");
         assert!(!asks(Some(CURRENT), 0, 2 * month), "no update");
+        assert!(!asks(Some("99.0.0"), 0, 2 * month), "downgrade");
+        assert!(
+            !asks(Some("not-a-version"), 0, 2 * month),
+            "invalid version"
+        );
+        if !CURRENT.contains('-') {
+            let prerelease = format!("{CURRENT}-beta.1");
+            assert!(
+                asks(Some(&prerelease), 0, 2 * month),
+                "pre-release to release"
+            );
+        }
         assert!(asks(Some("0.0.1"), 0, 2 * month));
         assert!(!asks(Some("0.0.1"), month + 1, 2 * month));
         assert!(asks(Some("0.0.1"), month, 2 * month));

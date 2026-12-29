@@ -1771,6 +1771,9 @@ fn eq_peak_db_for_rate(bands: &[f32; 10], rate: u32) -> f64 {
 
 /// Lossless-capable playback. Implemented by `lyra_player::NativePlayback`.
 pub trait Playback: Send + Sync {
+    /// Tells the backend that any earlier play or stop request before `seq` is obsolete.
+    /// Called on the UI thread before spawning the next worker, so it must not block.
+    fn supersede_before(&self, _seq: u64) {}
     /// Opens a session for `track` and starts playing at `start_ms`.
     fn play(&self, track: &Track, pref: PlaybackPref, start_ms: u64) -> Result<StreamQuality>;
     /// [`Self::play`] for a song the user starts. Bit-perfect sound is at full level, so only this
@@ -1783,6 +1786,22 @@ pub trait Playback: Send + Sync {
     ) -> Result<StreamQuality> {
         self.play(track, pref, start_ms)
     }
+    /// [`Self::play`] or [`Self::play_chosen`] carrying the caller's monotonic request sequence
+    /// (starting at 1). A request older than one already seen or applied is ignored.
+    fn play_for(
+        &self,
+        _seq: u64,
+        track: &Track,
+        pref: PlaybackPref,
+        start_ms: u64,
+        chosen: bool,
+    ) -> Result<StreamQuality> {
+        if chosen {
+            self.play_chosen(track, pref, start_ms)
+        } else {
+            self.play(track, pref, start_ms)
+        }
+    }
     fn pause(&self) -> Result<()>;
     fn resume(&self) -> Result<()>;
     /// [`Self::resume`] for Play. If bit-perfect sound lost its output, only this goes on, on what
@@ -1791,6 +1810,11 @@ pub trait Playback: Send + Sync {
         self.resume()
     }
     fn stop(&self) -> Result<()>;
+    /// [`Self::stop`] carrying the caller's monotonic request sequence (starting at 1).
+    /// A stop older than a play or stop already seen or applied is ignored.
+    fn stop_for(&self, _seq: u64) -> Result<()> {
+        self.stop()
+    }
     fn seek(&self, position_ms: u64) -> Result<()>;
     /// 0–100.
     fn set_volume(&self, volume: u8) -> Result<()>;

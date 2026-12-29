@@ -374,7 +374,11 @@ mod tests {
                 &core_track.id,
                 renditions,
                 Duration::ZERO,
-                OpenStamp { track: 0, seek: 0 },
+                OpenStamp {
+                    track: 0,
+                    seek: 0,
+                    request: None,
+                },
                 None,
             )
             .expect("not superseded")

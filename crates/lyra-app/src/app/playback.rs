@@ -381,6 +381,13 @@ impl Lyra {
         self.open_at(start_ms, PlayedBy::Queue);
     }
 
+    /// Advances `play_seq` and tells the backend that every earlier play or stop is obsolete.
+    fn next_play_seq(&mut self) -> u64 {
+        self.play_seq += 1;
+        self.be.playback.supersede_before(self.play_seq);
+        self.play_seq
+    }
+
     fn open_at(&mut self, start_ms: u64, by: PlayedBy) {
         let Some(mut track) = self.queue.current().cloned() else {
             return;
@@ -391,9 +398,8 @@ impl Lyra {
             && pref.wants_enhanced()
             && (self.settings.restore_since.is_some()
                 || matches!(self.settings.lossless, Load::Loading | Load::Idle));
-        self.play_seq += 1;
+        let seq = self.next_play_seq();
         self.awaits_play = false;
-        let seq = self.play_seq;
         self.last_transition_seq = None;
         self.end_mix();
         self.last_prefetched_ids.clear();
@@ -420,10 +426,8 @@ impl Lyra {
             "play",
             move |be| {
                 let _ = be.apply_volume();
-                match by {
-                    PlayedBy::User => be.playback.play_chosen(&playing, pref, start_ms),
-                    PlayedBy::Queue => be.playback.play(&playing, pref, start_ms),
-                }
+                be.playback
+                    .play_for(seq, &playing, pref, start_ms, by == PlayedBy::User)
             },
             move |s, r| s.finish_play(seq, start_ms, r),
         );
@@ -455,7 +459,10 @@ impl Lyra {
                 self.prefetch();
                 self.quality = Some(q);
                 // Bit-perfect audio can play elsewhere than other sound with the same choice.
-                if self.output_picker_open || self.page == super::Page::Settings {
+                if self.output_picker_open
+                    || self.quality_popover_open
+                    || self.page == super::Page::Settings
+                {
                     self.refresh_output_devices();
                 }
                 let d = self.status.duration.as_millis() as f64;
@@ -1089,7 +1096,7 @@ impl Lyra {
     pub fn stop_playback(&mut self) {
         self.finish_history(EndReason::Stop);
         // Drop in-flight status and play callbacks so Stop cannot be undone by a late poll.
-        self.play_seq += 1;
+        let seq = self.next_play_seq();
         // An album or station that is still loading must not start either.
         self.pending_play = None;
         self.last_transition_seq = None;
@@ -1102,7 +1109,7 @@ impl Lyra {
         self.progress
             .sync(0.0, self.progress.duration_ms(), false, self.clock);
         self.ended_handled = false;
-        self.spawn("stop", |be| be.playback.stop(), |_, _| false);
+        self.spawn("stop", move |be| be.playback.stop_for(seq), |_, _| false);
         self.sync_mpris();
     }
 
@@ -1442,7 +1449,7 @@ impl Lyra {
             self.maybe_refill_station();
         } else {
             self.finish_history(EndReason::Natural);
-            self.play_seq += 1;
+            let seq = self.next_play_seq();
             self.last_transition_seq = None;
             self.last_prefetched_ids.clear();
             self.ended_handled = true;
@@ -1451,7 +1458,7 @@ impl Lyra {
             self.status.state = PlayerState::Ended;
             self.status.position = Duration::from_millis(dur.max(0.0) as u64);
             self.progress.sync(dur, dur, false, self.clock);
-            self.spawn("stop", |be| be.playback.stop(), |_, _| false);
+            self.spawn("stop", move |be| be.playback.stop_for(seq), |_, _| false);
             self.wait_for_recommendations();
             self.sync_mpris();
         }
@@ -2843,6 +2850,9 @@ mod tests {
         );
     }
 
+    #[derive(Clone)]
+    struct PlayRequest(u64, Track, lyra_core::PlaybackPref, u64, bool);
+
     #[derive(Default)]
     struct TransitionSpyPlayback {
         inner: lyra_core::mock::MockPlayback,
@@ -2855,12 +2865,17 @@ mod tests {
         /// How many of the songs the user started.
         chosen: std::sync::atomic::AtomicUsize,
         stop_calls: std::sync::atomic::AtomicUsize,
+        superseded: std::sync::Mutex<Vec<u64>>,
+        play_requests: std::sync::Mutex<Vec<PlayRequest>>,
         prefetched: std::sync::Mutex<Vec<Vec<String>>>,
         /// What a poll reads instead of the mock's own status.
         status: std::sync::Mutex<Option<PlayerStatus>>,
     }
 
     impl lyra_core::Playback for TransitionSpyPlayback {
+        fn supersede_before(&self, seq: u64) {
+            self.superseded.lock().unwrap().push(seq);
+        }
         fn play(
             &self,
             track: &Track,
@@ -2869,6 +2884,27 @@ mod tests {
         ) -> lyra_core::Result<StreamQuality> {
             self.play_calls.lock().unwrap().push(track.id.clone());
             self.inner.play(track, pref, start_ms)
+        }
+        fn play_for(
+            &self,
+            seq: u64,
+            track: &Track,
+            pref: lyra_core::PlaybackPref,
+            start_ms: u64,
+            chosen: bool,
+        ) -> lyra_core::Result<StreamQuality> {
+            self.play_requests.lock().unwrap().push(PlayRequest(
+                seq,
+                track.clone(),
+                pref,
+                start_ms,
+                chosen,
+            ));
+            if chosen {
+                self.play_chosen(track, pref, start_ms)
+            } else {
+                self.play(track, pref, start_ms)
+            }
         }
         fn pause(&self) -> lyra_core::Result<()> {
             self.inner.pause()
@@ -3493,6 +3529,76 @@ mod tests {
         app.close_output_picker();
         app.toggle_bit_perfect();
         assert_eq!(*spy.listed.lock().unwrap(), [1, 2]);
+        // Opening the quality popover after closing the picker refreshes the active output,
+        // and reopening playback while it stays open refreshes again.
+        app.toggle_quality_popover();
+        assert_eq!(*spy.listed.lock().unwrap(), [1, 2, 3]);
+        app.toggle_bit_perfect();
+        assert_eq!(*spy.listed.lock().unwrap(), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn rapid_bit_perfect_toggle_carries_order_so_a_late_enable_loses() {
+        use lyra_core::{Playback, mock::MockPlayback};
+
+        let (mut app, spy) = ending_song(false);
+        app.toggle_bit_perfect(); // on
+        app.toggle_bit_perfect(); // off
+
+        let plays = spy.play_requests.lock().unwrap().clone();
+        assert_eq!(plays.len(), 3);
+        let PlayRequest(enable_seq, enable_track, enable_pref, enable_ms, enable_chosen) =
+            &plays[1];
+        let PlayRequest(disable_seq, disable_track, disable_pref, disable_ms, disable_chosen) =
+            &plays[2];
+        assert!(enable_pref.bit_perfect && !disable_pref.bit_perfect);
+        assert!(disable_seq > enable_seq);
+        assert_eq!(
+            *spy.superseded.lock().unwrap(),
+            [plays[0].0, *enable_seq, *disable_seq]
+        );
+
+        // Execute the two opposite requests in reverse order: disable first, stale enable second.
+        let mock = MockPlayback::default();
+        mock.play_for(
+            *disable_seq,
+            disable_track,
+            *disable_pref,
+            *disable_ms,
+            *disable_chosen,
+        )
+        .unwrap();
+        mock.play_for(
+            *enable_seq,
+            enable_track,
+            *enable_pref,
+            *enable_ms,
+            *enable_chosen,
+        )
+        .unwrap();
+        assert!(!mock.bit_perfect());
+
+        // Also when the UI has already announced disable_seq before the stale enable runs.
+        let mock = MockPlayback::default();
+        mock.supersede_before(*disable_seq);
+        mock.play_for(
+            *enable_seq,
+            enable_track,
+            *enable_pref,
+            *enable_ms,
+            *enable_chosen,
+        )
+        .unwrap();
+        assert!(!mock.bit_perfect());
+        mock.play_for(
+            *disable_seq,
+            disable_track,
+            *disable_pref,
+            *disable_ms,
+            *disable_chosen,
+        )
+        .unwrap();
+        assert!(!mock.bit_perfect());
     }
 
     #[test]

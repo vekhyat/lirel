@@ -859,7 +859,13 @@ pub struct NativePlayback {
     /// Incremented on `play`, `seek`, `set_output_device`, `stop`, and `drm_sign_out`
     /// to skip superseded stream opens during rapid scrubbing.
     seek_gen: AtomicU64,
-    /// Notified whenever `track_gen` or `seek_gen` changes so waiters wake immediately.
+    /// Highest caller request sequence seen via `supersede_before`, `play_for`, or `stop_for`.
+    request_seq: AtomicU64,
+    /// Highest caller request sequence accepted under `self.state`.
+    applied_seq: AtomicU64,
+    /// Caller request sequence of the active track (`0` for unnumbered calls).
+    track_request_seq: AtomicU64,
+    /// Notified whenever `track_gen`, `seek_gen`, or `request_seq` changes so waiters wake immediately.
     signal: Signal,
     /// Notified when `Prefetched` changes or a player stops, driving the playback monitor.
     monitor_wake: Signal,
@@ -882,6 +888,7 @@ impl Default for NativePlayback {
 pub(crate) struct OpenStamp {
     pub(crate) track: u64,
     pub(crate) seek: u64,
+    pub(crate) request: Option<u64>,
 }
 
 impl NativePlayback {
@@ -891,9 +898,38 @@ impl NativePlayback {
         *lock(&self.web_token) = Some(token.to_owned());
     }
 
-    fn is_superseded(&self, stamp: OpenStamp) -> bool {
+    fn is_request_superseded(&self, request: Option<u64>) -> bool {
+        request.is_some_and(|seq| self.request_seq.load(Ordering::Acquire) > seq)
+    }
+
+    fn is_track_superseded(&self, stamp: OpenStamp) -> bool {
         self.track_gen.load(Ordering::Acquire) != stamp.track
-            || self.seek_gen.load(Ordering::Acquire) != stamp.seek
+            || self.is_request_superseded(stamp.request)
+    }
+
+    fn is_superseded(&self, stamp: OpenStamp) -> bool {
+        self.is_track_superseded(stamp) || self.seek_gen.load(Ordering::Acquire) != stamp.seek
+    }
+
+    /// Rejects a numbered request older than one already announced or applied.
+    /// Call with `self.state` held.
+    fn claim_request(&self, request: Option<u64>) -> bool {
+        let Some(seq) = request else {
+            return true;
+        };
+        if seq < self.request_seq.load(Ordering::Acquire)
+            || seq <= self.applied_seq.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        self.request_seq.fetch_max(seq, Ordering::AcqRel);
+        self.applied_seq.store(seq, Ordering::Release);
+        true
+    }
+
+    fn current_request(&self) -> Option<u64> {
+        let seq = self.track_request_seq.load(Ordering::Acquire);
+        (seq != 0).then_some(seq)
     }
 
     fn notify_change(&self) {
@@ -901,10 +937,13 @@ impl NativePlayback {
         self.retiring.done.notify_all();
     }
 
-    fn bump_track(&self) -> OpenStamp {
+    fn bump_track(&self, request: Option<u64>) -> OpenStamp {
+        self.track_request_seq
+            .store(request.unwrap_or(0), Ordering::Release);
         let stamp = OpenStamp {
             track: self.track_gen.fetch_add(1, Ordering::AcqRel) + 1,
             seek: self.seek_gen.fetch_add(1, Ordering::AcqRel) + 1,
+            request,
         };
         self.notify_change();
         stamp
@@ -966,6 +1005,9 @@ impl NativePlayback {
             retiring: Arc::default(),
             track_gen: AtomicU64::new(0),
             seek_gen: AtomicU64::new(0),
+            request_seq: AtomicU64::new(0),
+            applied_seq: AtomicU64::new(0),
+            track_request_seq: AtomicU64::new(0),
             signal: Signal::default(),
             monitor_wake: Signal::default(),
             settings: Arc::default(),
@@ -1082,7 +1124,8 @@ impl NativePlayback {
         let mut state = lock(&self.state);
         let (start, stamp) = match &*state {
             PlaybackState::Resolving { status }
-                if self.track_gen.load(Ordering::Acquire) == stamp.track =>
+                if !self.is_request_superseded(stamp.request)
+                    && self.track_gen.load(Ordering::Acquire) == stamp.track =>
             {
                 let seek = self.seek_gen.load(Ordering::Acquire);
                 (status.position, OpenStamp { seek, ..stamp })
@@ -1259,7 +1302,7 @@ impl NativePlayback {
             supervisor,
         );
         let transition_base = self.transition_seq.load(Ordering::Acquire);
-        *state = PlaybackState::Active(Current {
+        let current = Current {
             id: id.to_owned(),
             meta,
             live,
@@ -1274,7 +1317,13 @@ impl NativePlayback {
             player,
             offset: start,
             duration,
-        });
+        };
+        if superseded() {
+            self.retire(PlaybackState::Active(current));
+            *state = PlaybackState::Idle;
+        } else {
+            *state = PlaybackState::Active(current);
+        }
         Ok(quality)
     }
 
@@ -1532,6 +1581,7 @@ impl NativePlayback {
         let stamp = OpenStamp {
             track: self.track_gen.load(Ordering::Acquire),
             seek,
+            request: self.current_request(),
         };
         let (id, meta, renditions) = match &*state {
             PlaybackState::Active(c) => (
@@ -2247,12 +2297,13 @@ impl NativePlayback {
         + Send
         + 'static,
     ) -> Result<StreamQuality> {
-        self.start(track, pref, start_ms, false, lookup)
+        self.start(None, track, pref, start_ms, false, lookup)
     }
 
     /// `chosen` starts a new bit-perfect session.
     fn start(
         &self,
+        request: Option<u64>,
         track: &Track,
         pref: PlaybackPref,
         start_ms: u64,
@@ -2263,7 +2314,10 @@ impl NativePlayback {
     ) -> Result<StreamQuality> {
         let stamp = {
             let mut state = lock(&self.state);
-            let stamp = self.bump_track();
+            if !self.claim_request(request) {
+                return Ok(StreamQuality::default());
+            }
+            let stamp = self.bump_track(request);
             if chosen {
                 // Under the state lock: a song that was still opening is superseded now, and
                 // cannot take the new session.
@@ -2285,11 +2339,14 @@ impl NativePlayback {
             self.retire(old);
             stamp
         };
+        let superseded = || self.is_track_superseded(stamp);
+        if superseded() {
+            return Ok(StreamQuality::default());
+        }
         // The session may have failed to start, for example while another Lyra had it.
         if let Some(account) = self.account_opt() {
             account.restore();
         }
-        let superseded = || self.track_gen.load(Ordering::Acquire) != stamp.track;
         let desired = self.pref_for_output(pref, superseded);
         let (mut resolved, replay) = match self.find(&track.id, desired, superseded, lookup) {
             Some(Ok(found)) => found,
@@ -2599,9 +2656,25 @@ impl NativePlayback {
         cache.next_meta = None;
         cache.head = None;
     }
+    fn stop_with_seq(&self, request: Option<u64>) -> Result<()> {
+        let mut state = lock(&self.state);
+        if !self.claim_request(request) {
+            return Ok(());
+        }
+        self.bump_track(None);
+        let old = std::mem::replace(&mut *state, PlaybackState::Idle);
+        self.retire(old);
+        Ok(())
+    }
 }
 
 impl Playback for NativePlayback {
+    fn supersede_before(&self, seq: u64) {
+        if self.request_seq.fetch_max(seq, Ordering::AcqRel) < seq {
+            self.notify_change();
+        }
+    }
+
     fn play(&self, track: &Track, pref: PlaybackPref, start_ms: u64) -> Result<StreamQuality> {
         self.play_with_lookup(track, pref, start_ms, Resolver::lookup_pref)
     }
@@ -2612,7 +2685,25 @@ impl Playback for NativePlayback {
         pref: PlaybackPref,
         start_ms: u64,
     ) -> Result<StreamQuality> {
-        self.start(track, pref, start_ms, true, Resolver::lookup_pref)
+        self.start(None, track, pref, start_ms, true, Resolver::lookup_pref)
+    }
+
+    fn play_for(
+        &self,
+        seq: u64,
+        track: &Track,
+        pref: PlaybackPref,
+        start_ms: u64,
+        chosen: bool,
+    ) -> Result<StreamQuality> {
+        self.start(
+            Some(seq),
+            track,
+            pref,
+            start_ms,
+            chosen,
+            Resolver::lookup_pref,
+        )
     }
 
     fn pause(&self) -> Result<()> {
@@ -2664,11 +2755,11 @@ impl Playback for NativePlayback {
     }
 
     fn stop(&self) -> Result<()> {
-        let mut state = lock(&self.state);
-        self.bump_track();
-        let old = std::mem::replace(&mut *state, PlaybackState::Idle);
-        self.retire(old);
-        Ok(())
+        self.stop_with_seq(None)
+    }
+
+    fn stop_for(&self, seq: u64) -> Result<()> {
+        self.stop_with_seq(Some(seq))
     }
 
     fn seek(&self, position_ms: u64) -> Result<()> {
@@ -4882,5 +4973,84 @@ mod tests {
 
         stop_server.store(true, Ordering::Release);
         let _ = server.join();
+    }
+
+    #[test]
+    fn reverse_order_bit_perfect_requests_cannot_supersede_a_newer_disable() {
+        let pb = Arc::new(playback());
+        let normal = HIRES_PREF;
+        let bit_perfect = HIRES_PREF.with_bit_perfect(true);
+        let track = song();
+        let seed = |pb: &NativePlayback| {
+            let mut cache = lock(&pb.resolved);
+            cache
+                .tracks
+                .insert((track.id.clone(), normal), resolved_track());
+            cache
+                .tracks
+                .insert((track.id.clone(), bit_perfect), resolved_track());
+        };
+        let state_bit_perfect = |pb: &NativePlayback| match &*lock(&pb.state) {
+            PlaybackState::Active(c) => Some(c.is_bit_perfect()),
+            PlaybackState::Opening(o) | PlaybackState::Ended(o) => {
+                Some(o.renditions.request.bit_perfect)
+            }
+            PlaybackState::Idle | PlaybackState::Resolving { .. } => None,
+        };
+
+        // 1. Reverse worker order: disable (seq 2) runs first, stale enable (seq 1) runs second.
+        seed(&pb);
+        pb.play_for(2, &track, normal, END, false).unwrap();
+        let track_gen = pb.track_gen.load(Ordering::Acquire);
+        assert_eq!(state_bit_perfect(&pb), Some(false));
+        pb.play_for(1, &track, bit_perfect, END, true).unwrap();
+        assert_eq!(pb.track_gen.load(Ordering::Acquire), track_gen);
+        assert_eq!(state_bit_perfect(&pb), Some(false));
+
+        // 2. UI announces seq 4 before stale enable (seq 3) runs; seq 3 is skipped, seq 4 applies.
+        seed(&pb);
+        pb.supersede_before(4);
+        pb.play_for(3, &track, bit_perfect, END, false).unwrap();
+        assert_eq!(pb.track_gen.load(Ordering::Acquire), track_gen);
+        assert_eq!(state_bit_perfect(&pb), Some(false));
+        pb.play_for(4, &track, normal, END, false).unwrap();
+        assert_eq!(pb.track_gen.load(Ordering::Acquire), track_gen + 1);
+        assert_eq!(state_bit_perfect(&pb), Some(false));
+
+        // 3. An in-flight enable (seq 5) aborts immediately when seq 6 is announced.
+        pb.forget_resolved();
+        let (resolve, gate) = gated_resolve();
+        let p = pb.clone();
+        let t = track.clone();
+        let worker = thread::spawn(move || {
+            p.start(
+                Some(5),
+                &t,
+                bit_perfect,
+                END,
+                false,
+                move |_, id, pref, _| resolve(id, pref),
+            )
+        });
+        gate.started.recv_timeout(PROMPT).expect("resolve started");
+        pb.supersede_before(6);
+        assert!(worker.join().unwrap().is_ok());
+        gate.finish();
+        seed(&pb);
+        pb.play_for(6, &track, normal, END, false).unwrap();
+        assert_eq!(state_bit_perfect(&pb), Some(false));
+
+        // 4. Stale enable (seq 7) cannot undo stop (seq 8); stale stop (seq 9) cannot undo play (seq 10).
+        seed(&pb);
+        pb.stop_for(8).unwrap();
+        assert_eq!(pb.status().unwrap().state, PlayerState::Idle);
+        pb.play_for(7, &track, bit_perfect, END, false).unwrap();
+        assert_eq!(pb.status().unwrap().state, PlayerState::Idle);
+
+        seed(&pb);
+        pb.play_for(10, &track, normal, END, false).unwrap();
+        assert_eq!(state_bit_perfect(&pb), Some(false));
+        pb.stop_for(9).unwrap();
+        assert_eq!(state_bit_perfect(&pb), Some(false));
     }
 }

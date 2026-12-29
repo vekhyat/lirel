@@ -319,9 +319,7 @@ impl Lyra {
             self.menu = None;
             self.playlist_menu = None;
             self.output_picker_open = false;
-            if self.output_devices.is_idle() {
-                self.refresh_output_devices();
-            }
+            self.refresh_output_devices();
         }
     }
 
