@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="packaging/lyra.svg" width="96" height="96" alt="Lyra icon" />
+<img src="packaging/lyra.svg" width="96" height="96" alt="Lirel icon" />
 
-# Lyra, Hi-res Lossless Apple Music for Linux and Windows
+# Lirel, Hi-res Lossless Apple Music for Linux and Windows
 
 **A native, open-source Apple Music player with Hi-Res Lossless audio and synced lyrics.**
 
@@ -12,22 +12,22 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/vekhyat/lyra/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/vekhyat/lyra/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](LICENSE)
 
-Lyra is unofficial. Streaming requires an active Apple Music subscription.
+Lirel is unofficial. Streaming requires an active Apple Music subscription.
 
-[Features](#features) · [FAQ](#faq) · [Roadmap](#roadmap) · [For developers](#for-developers) · [Support Lyra](#support-lyra)
+[Features](#features) · [FAQ](#faq) · [Roadmap](#roadmap) · [For developers](#for-developers) · [Support Lirel](#support-lirel)
 
-<img src="assets/screenshots/home-dark.webp" alt="Lyra Home with Top Picks for You, Recently Played and synced lyrics" width="100%" />
+<img src="assets/screenshots/home-dark.webp" alt="Lirel Home with Top Picks for You, Recently Played and synced lyrics" width="100%" />
 
-<sub>Lyra on Linux, playing Tame Impala with synced lyrics.</sub>
+<sub>Lirel on Linux, playing Tame Impala with synced lyrics.</sub>
 
 </div>
 
-Lyra is a native Apple Music client for Linux and Windows. It streams lossless
-audio at up to 24-bit/192 kHz, through PipeWire on Linux and WASAPI on Windows.
-Lyrics are highlighted word by word as the song plays, and you can
+Lirel is a native Apple Music client for Linux and Windows. It was called Lyra
+before version 0.8. It streams lossless audio at up to 24-bit/192 kHz, through
+PipeWire on Linux and WASAPI on Windows. Lyrics are highlighted word by word as the song plays, and you can
 [download music for offline listening](#downloads-and-offline-mode).
 
-Apple does not make, support or endorse Lyra.
+Apple does not make, support or endorse Lirel.
 
 ## Install
 
@@ -48,14 +48,14 @@ Run this command in a terminal.
 curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash
 ```
 
-The installer checks the download against `SHA256SUMS`, installs Lyra in your
-home folder and adds it to your app menu. Run `lyra-desktop` to open the window
-or `lyra` to use the terminal player.
+The installer checks the download against `SHA256SUMS`, installs Lirel in your
+home folder and adds it to your app menu. Run `lirel-desktop` to open the window
+or `lirel` to use the terminal player.
 
 For both the script and the AppImage, open **Settings → Software update** to
 install updates. You can also run the install command again.
 
-To uninstall Lyra, run the command below. Your account and settings stay in
+To uninstall Lirel, run the command below. Your account and settings stay in
 `~/.config/lyra`.
 
 ```bash
@@ -65,13 +65,13 @@ curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash
 #### AppImage
 
 The AppImage needs no terminal. To use the terminal player from it, add `tui`:
-`./Lyra-<version>-x86_64.AppImage tui`.
+`./Lirel-<version>-x86_64.AppImage tui`.
 
-1. Download `Lyra-<version>-x86_64.AppImage` from the
+1. Download `Lirel-<version>-x86_64.AppImage` from the
    [latest release](https://github.com/vekhyat/lyra/releases/latest) page.
 2. Right-click the file, open Properties, and turn on Executable as Program. Some file
    managers call this Allow executing file as program.
-3. Double-click the file to open Lyra. You do not need to install `libfuse2`.
+3. Double-click the file to open Lirel. You do not need to install `libfuse2`.
 
 #### Arch Linux and CachyOS (AUR)
 
@@ -84,9 +84,9 @@ for dependencies and build instructions.
 For x64 PCs running Windows 11 or Windows 10 version 1809 or later.
 
 1. Open the [latest release](https://github.com/vekhyat/lyra/releases/latest) and download
-   `Lyra-<version>-x86_64-setup.exe` under **Assets**.
-2. Run the installer. It installs Lyra for your account without administrator rights.
-3. Open **Lyra** from the Start menu and [sign in](#getting-started).
+   `Lirel-<version>-x86_64-setup.exe` under **Assets**.
+2. Run the installer. It installs Lirel for your account without administrator rights.
+3. Open **Lirel** from the Start menu and [sign in](#getting-started).
 
 > [!NOTE]
 > The installer is unsigned. Windows may show an unknown publisher warning.
@@ -96,7 +96,7 @@ To update, run the latest installer. To uninstall, open **Settings → Apps** in
 
 ## Getting started
 
-1. Open Lyra and let it download and verify about 65 MB of Apple playback libraries.
+1. Open Lirel and let it download and verify about 65 MB of Apple playback libraries.
 2. Go to **Settings → Apple Music account** and sign in with your Apple Account.
 3. If Apple asks for a verification code, enter the six digits from your trusted device.
 
@@ -122,8 +122,8 @@ To set the right sample rate for your DAC, follow the lossless audio guide for
   the beats of two songs as one fades into the other.
 - **Sound Check and 10-band equalizer.** Sound Check plays every song at about the
   same loudness. The equalizer has presets, and you can adjust each band.
-- **Audio output picker.** Choose your speakers, headphones or USB DAC in Lyra.
-- **Slow connections.** If the network can't keep up, Lyra switches to a lower
+- **Audio output picker.** Choose your speakers, headphones or USB DAC in Lirel.
+- **Slow connections.** If the network can't keep up, Lirel switches to a lower
   bitrate. It goes back to lossless when the connection recovers.
 
 ### Synced lyrics and Sing-Along
@@ -138,22 +138,22 @@ To set the right sample rate for your DAC, follow the lossless audio guide for
   Mono and surround tracks play unchanged.
 - **Fonts.** Choose from eight bundled lyrics fonts and adjust the size and weight.
   Set the interface font separately. You can also use installed fonts or add
-  `.ttf`, `.otf` and `.ttc` files to the `fonts` folder in Lyra's settings directory (see the [FAQ](#faq)).
+  `.ttf`, `.otf` and `.ttc` files to the `fonts` folder in Lirel's settings directory (see the [FAQ](#faq)).
 
 ### Themes and appearance
 
 <img src="assets/screenshots/albums.webp" alt="Albums in dark mode with the lyrics panel open" width="100%" />
 
-<img src="assets/screenshots/miniplayer.webp" alt="Lyra MiniPlayer showing Currents" width="100%" />
+<img src="assets/screenshots/miniplayer.webp" alt="Lirel MiniPlayer showing Currents" width="100%" />
 
 - **Themes.** Follow your system's light or dark mode, choose one of seven
   built-in palettes or load a custom JSON theme from the `themes` folder in
-  Lyra's settings directory. Pick an accent color or enter a hex value.
+  Lirel's settings directory. Pick an accent color or enter a hex value.
 - **MiniPlayer.** Press `Ctrl+Alt+M` to switch to a square player or a compact
   strip. In the main window, choose a full-width or floating playback bar.
 - **Accessibility.** Reduce motion stops the moving background in Now Playing.
   Reduce transparency replaces translucent panels with solid colors.
-- **Linux window frame (Beta).** Put the window buttons inside Lyra's top bar on
+- **Linux window frame (Beta).** Put the window buttons inside Lirel's top bar on
   KDE Plasma and other supported desktops.
 
 #### Animated covers
@@ -164,7 +164,7 @@ motion or disabling the media cache keeps covers still. Use **Clear cache** to
 remove loops along with cached audio.
 
 Windows uses Media Foundation. Linux release builds use a system H.264 decoder
-if available. When you enable animated covers and Lyra needs a decoder, it
+if available. When you enable animated covers and Lirel needs a decoder, it
 downloads the codec pack and prompts you to restart. Source builds can use the
 GStreamer base and good plugins and an H.264 decoder such as
 `gstreamer1.0-libav` on Ubuntu or `gst-libav` on Arch.
@@ -185,8 +185,8 @@ GStreamer base and good plugins and an H.264 decoder such as
 - **Organize playlists.** Filter and sort tracks, switch between grid and list views,
   or use Duplicate Finder (Beta) to spot repeated songs.
 - **Smart Playlists (Beta).** Pick rules such as genre, play count or date added.
-  Lyra adds songs as they match. For example, collect lossless tracks added this month.
-- **Last.fm (Beta).** Turn on scrobbling in Settings. Lyra queues listens while
+  Lirel adds songs as they match. For example, collect lossless tracks added this month.
+- **Last.fm (Beta).** Turn on scrobbling in Settings. Lirel queues listens while
   you're offline and sends them when you reconnect.
 
 ### Downloads and offline mode
@@ -205,11 +205,11 @@ See [Offline playback](OFFLINE_PLAYBACK.md) for details.
 
 <img src="assets/screenshots/terminal.webp" alt="The terminal player controlling the desktop playback queue" width="100%" />
 
-- **Terminal player (Beta).** On Linux, run `lyra` to control the desktop app over
-  D-Bus or play music independently. Try `lyra status`, `lyra next` or `lyra vol 50`.
+- **Terminal player (Beta).** On Linux, run `lirel` to control the desktop app over
+  D-Bus or play music independently. Try `lirel status`, `lirel next` or `lirel vol 50`.
   Windows includes `lyra-cli.exe`, but the interactive terminal requires Unix.
 
-- **Desktop controls.** Use media keys to control playback. On Linux, Lyra also
+- **Desktop controls.** Use media keys to control playback. On Linux, Lirel also
   supports MPRIS, tray controls and lock-screen playback controls.
 - **Discord Rich Presence.** To share the current track, open **Settings → Desktop
   & MiniPlayer**. Sharing is off by default and stops when you pause.
@@ -231,36 +231,36 @@ Prebuilt Linux ARM64 packages are planned. For shipped features, see the
 ## FAQ
 
 <details>
-<summary><strong>Why does Lyra download about 65 MB on first launch?</strong></summary>
+<summary><strong>Why does Lirel download about 65 MB on first launch?</strong></summary>
 
-Lyra needs Apple's Android FairPlay libraries to play protected streams.
-The libraries are downloaded separately. Lyra checks each file against the
+Lirel needs Apple's Android FairPlay libraries to play protected streams.
+The libraries are downloaded separately. Lirel checks each file against the
 [expected SHA-256 hashes](android/fairplay-libs.lock) before using it.
 
-On Linux, if you installed Lyra with the one-line command, you can repair the
+On Linux, if you installed Lirel with the one-line command, you can repair the
 libraries by running `~/.local/lib/lyra/fetch-fairplay-libs.sh`.
 
 </details>
 
 <details>
-<summary><strong>Where does Lyra store my login and settings?</strong></summary>
+<summary><strong>Where does Lirel store my login and settings?</strong></summary>
 
-Lyra keeps settings in `~/.config/lyra` on Linux and `%APPDATA%\lyra` on Windows.
+Lirel keeps settings in `~/.config/lyra` on Linux and `%APPDATA%\lyra` on Windows.
 It stores the playback session under `fairplay/files` in that folder.
 
-Lyra first tries the operating system's credential store. If it's unavailable,
-Lyra can save Apple Music credentials in `credentials.json` and Last.fm credentials
+Lirel first tries the operating system's credential store. If it's unavailable,
+Lirel can save Apple Music credentials in `credentials.json` and Last.fm credentials
 in `lastfm.json` in the settings folder. Keep these files private.
 
 </details>
 
 <details>
-<summary><strong>Why does Lyra ask me to sign in again?</strong></summary>
+<summary><strong>Why does Lirel ask me to sign in again?</strong></summary>
 
 Your Apple session has ended. Playback needs a new one, even if your library still loads.
 Go to **Settings → Apple Music account** and sign in with your Apple Account.
 
-If Lyra keeps asking, [open an issue](https://github.com/vekhyat/lyra/issues/new/choose)
+If Lirel keeps asking, [open an issue](https://github.com/vekhyat/lyra/issues/new/choose)
 and say how long each sign-in lasted.
 
 </details>
@@ -276,9 +276,9 @@ and your own uploads. Catalog downloads need a connection every few hours.
 <details>
 <summary><strong>How do I check the sample rate reaching my DAC?</strong></summary>
 
-On Linux, while a lossless song plays, run `pw-top` in a terminal and compare Lyra's stream
+On Linux, while a lossless song plays, run `pw-top` in a terminal and compare Lirel's stream
 format with your audio output format. For a USB DAC, you can also check
-`/proc/asound/card*/pcm*p/sub*/hw_params`. Lyra asks PipeWire for each
+`/proc/asound/card*/pcm*p/sub*/hw_params`. Lirel asks PipeWire for each
 song's own sample rate, also while another app plays on the same device. PipeWire agrees
 if the rate is in `default.clock.allowed-rates`, and resamples otherwise. The standalone
 `lyra-audio` tool supports `--exclusive`, while the Linux desktop app uses PipeWire.
@@ -287,17 +287,17 @@ On Windows, shared mode uses the output format selected in Windows sound setting
 
 To bypass that format on Windows, turn on **Bit-perfect audio** in **Settings → Playback**
 or in the output list of the player bar.
-Lyra then sends lossless stereo music to the device in WASAPI exclusive mode, at the song's
-own sample rate and with its full bit depth, but without Lyra's volume, EQ, Sound Check,
+Lirel then sends lossless stereo music to the device in WASAPI exclusive mode, at the song's
+own sample rate and with its full bit depth, but without Lirel's volume, EQ, Sound Check,
 Sing-Along or mixing between songs. AAC has no bit depth of its own and uses the widest
 format the device takes. Set the volume on your device. If the device is busy or cannot play
-the format, Lyra shows an error. If it is unplugged, playback stops until you press Play.
+the format, Lirel shows an error. If it is unplugged, playback stops until you press Play.
 
 </details>
 
-## Support Lyra
+## Support Lirel
 
-Lyra is free. To support development, you can send a tip on
+Lirel is free. To support development, you can send a tip on
 [Buy Me a Coffee](https://buymeacoffee.com/vekhyat). Bug reports, feature requests
 and pull requests help too.
 
@@ -308,7 +308,7 @@ and pull requests help too.
 <details>
 <summary><strong>Architecture and tech stack</strong></summary>
 
-Lyra is written in Rust (edition 2024). It draws the interface on the GPU with
+Lirel is written in Rust (edition 2024). It draws the interface on the GPU with
 [Rune](https://github.com/anomalyco/rune), decodes ALAC, AAC, Dolby Audio (AC-3)
 and Dolby Atmos (E-AC-3) with [Symphonia](https://github.com/pdeljanov/Symphonia)
 and OpenJOC, outputs audio through [PipeWire](https://pipewire.org) on Linux or WASAPI on Windows, and runs
@@ -350,7 +350,7 @@ cd lyra
 make build     # build release binaries into dist/lyra/
 make run       # launch ./dist/lyra/lyra
 make install   # install into ~/.local (override with PREFIX=/usr/local)
-make package   # create dist/Lyra-<version>-<arch>.tar.gz and .AppImage
+make package   # create dist/Lirel-<version>-<arch>.tar.gz and .AppImage
 make dev       # run on offline mock data (no Apple account needed)
 make clean     # remove build output (scripts/clean.sh --all also cleans target/)
 ```
@@ -403,7 +403,7 @@ audio CLI.
 - To contribute, read [CONTRIBUTING.md](CONTRIBUTING.md).
 - To report a security issue privately, follow [SECURITY.md](SECURITY.md).
 - Release notes are in [CHANGELOG.md](CHANGELOG.md).
-- Lyra uses the [MIT License](LICENSE). `android/libhybris-core.so` and
+- Lirel uses the [MIT License](LICENSE). `android/libhybris-core.so` and
   `android/hybris-linker/q.so` use the Apache-2.0 license, as explained in
   [`android/NOTICE`](android/NOTICE).
 

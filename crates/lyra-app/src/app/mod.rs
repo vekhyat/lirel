@@ -946,7 +946,7 @@ impl Lyra {
             window_focused: true,
             notifier: Notifier::default(),
             last_notified_track: None,
-            last_window_title: "Lyra".into(),
+            last_window_title: "Lirel".into(),
             tray: None,
             update: updates::UpdateState::default(),
             #[cfg(all(target_os = "linux", feature = "real"))]

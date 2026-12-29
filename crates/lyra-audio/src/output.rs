@@ -1295,7 +1295,7 @@ impl Routes {
                     && self.unlinking.insert(link)
                 {
                     log::warn!(
-                        "removing extra PipeWire link {link} from Lyra {stream} to sink {to}"
+                        "removing extra PipeWire link {link} from Lirel {stream} to sink {to}"
                     );
                     registry
                         .destroy_global(link)
@@ -1466,7 +1466,7 @@ fn render_stream(
     // Otherwise an app that already plays keeps the device at its rate, and the song is resampled.
     let native = rates::allowed(&mainloop, &ctrl_core, rate)?;
     let mut props = properties! {
-        "application.name" => "Lyra",
+        "application.name" => "Lirel",
         "node.name" => NODE_NAME,
         "media.type" => "Audio",
         "media.category" => "Playback",
@@ -1510,7 +1510,7 @@ fn render_stream(
         flags |= StreamFlags::EXCLUSIVE;
         props.insert("node.exclusive", "true");
     }
-    let stream = StreamBox::new(&core, "Lyra", props)?;
+    let stream = StreamBox::new(&core, "Lirel", props)?;
     let mut norm_seen = controls.loudness_version.load(Ordering::Acquire);
     let (norm_enabled, norm_gain_db) = controls.effective_loudness();
     let normalizer = GainNormalizer::new(rate, norm_enabled, norm_gain_db);

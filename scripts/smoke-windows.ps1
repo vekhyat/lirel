@@ -1,10 +1,10 @@
-# Installs dist/Lyra-*-setup.exe for the current user, starts Lyra on a clean profile, and takes a
+# Installs dist/Lirel-*-setup.exe for the current user, starts Lirel on a clean profile, and takes a
 # picture of the screen: once on mock data and once as a new user sees it. Then uninstalls.
-# For CI: it opens windows and ends with Lyra's settings folder gone.
+# For CI: it opens windows and ends with Lirel's settings folder gone.
 $ErrorActionPreference = 'Stop'
 $out = New-Item -ItemType Directory -Force dist/smoke
-$setup = Get-Item dist/Lyra-*-setup.exe
-$app = "$env:LOCALAPPDATA\Programs\Lyra"
+$setup = Get-Item dist/Lirel-*-setup.exe
+$app = "$env:LOCALAPPDATA\Programs\Lirel"
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 function Save-Screen($name) {
@@ -25,7 +25,7 @@ foreach ($run in @{ name = 'mock'; args = @('--mock') }, @{ name = 'first-run'; 
     Start-Sleep 15
     Save-Screen $run.name
     Get-Content "$out\$($run.name).log"
-    if ($lyra.HasExited) { throw "Lyra ended by itself with code $($lyra.ExitCode) ($($run.name))" }
+    if ($lyra.HasExited) { throw "Lirel ended by itself with code $($lyra.ExitCode) ($($run.name))" }
     "$($run.name): running, window title '$((Get-Process -Id $lyra.Id).MainWindowTitle)', " +
         "$([int]((Get-Process -Id $lyra.Id).WorkingSet64 / 1MB)) MB"
     Stop-Process $lyra

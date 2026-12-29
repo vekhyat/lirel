@@ -119,7 +119,7 @@ fn dbus_mpris_service_roundtrip_and_commands() {
     // ── org.mpris.MediaPlayer2 properties ────────────────────────────────────
     assert_eq!(
         block_on(root_proxy.get_property::<String>("Identity")).unwrap(),
-        "Lyra"
+        "Lirel"
     );
     assert_eq!(
         block_on(root_proxy.get_property::<String>("DesktopEntry")).unwrap(),
@@ -1218,7 +1218,7 @@ fn standard_properties_errors_get_all_and_introspection_work() {
         block_on(properties.call("GetAll", &("org.mpris.MediaPlayer2",))).unwrap();
     assert_eq!(
         String::try_from(root_props["Identity"].try_clone().unwrap()).unwrap(),
-        "Lyra"
+        "Lirel"
     );
     let player_props: HashMap<String, OwnedVariant> =
         block_on(properties.call("GetAll", &("org.mpris.MediaPlayer2.Player",))).unwrap();

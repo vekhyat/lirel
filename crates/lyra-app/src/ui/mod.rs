@@ -923,7 +923,7 @@ fn sidebar(s: &Lyra, leading: f32, width: f32, overlay: bool, above_bar: bool, t
             .child(toggle)
     } else {
         let (mark, title, padding, max_scale) = if s.sidebar_logo == SidebarLogo::Lyra {
-            (&icons::LYRA_WORDMARK, "Lyra", 0.0, 0.68)
+            (&icons::LYRA_WORDMARK, "Lirel", 0.0, 0.68)
         } else {
             (&icons::APPLE_MUSIC_WORDMARK, "Apple Music", 4.0, 0.66)
         };

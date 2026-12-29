@@ -314,7 +314,7 @@ mod linux {
             block_on(async {
                 let cookie = Proxy::new(conn, POWER.0, POWER.1, POWER.2)
                     .await?
-                    .call("Inhibit", &("Lyra", super::reason()))
+                    .call("Inhibit", &("Lirel", super::reason()))
                     .await?;
                 Ok(Desktop::PowerManagement(cookie))
             })
@@ -393,7 +393,10 @@ mod linux {
                 "org.freedesktop.login1.Manager",
             )
             .await?
-            .call("Inhibit", &("sleep", "Lyra", super::reason(), "block-weak"))
+            .call(
+                "Inhibit",
+                &("sleep", "Lirel", super::reason(), "block-weak"),
+            )
             .await
         })
         .map_err(|e| log::debug!("keep-awake: logind block-weak sleep lock unavailable: {e}"))

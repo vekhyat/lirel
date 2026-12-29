@@ -173,7 +173,7 @@ mod platform {
                     .call::<_, _, ()>("PlayQueueItem", &(shown,)),
             ) {
                 Err(err) if is_unknown_method(&err) => {
-                    Err("restart the Lyra window, which is an older version".to_string())
+                    Err("restart the Lirel window, which is an older version".to_string())
                 }
                 result => {
                     result.map_err(|e| format!("{CONTROL_INTERFACE}.PlayQueueItem failed: {e}"))

@@ -1269,7 +1269,7 @@ mod tests {
     #[test]
     fn a_lost_connection_is_not_shown_as_a_wrong_code() {
         for why in [
-            "Lyra could not connect to Apple securely. Check your connection.",
+            "Lirel could not connect to Apple securely. Check your connection.",
             "could not save the certificates that protect the connection to Apple: disk full",
         ] {
             let (mut app, fake) = code_step_app();

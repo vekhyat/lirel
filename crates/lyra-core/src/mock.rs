@@ -292,7 +292,7 @@ fn album_summary(i: usize) -> Album {
         }),
         genre: Some(MOCK_GENRE_NAMES[i % MOCK_GENRE_NAMES.len()].into()),
         editorial_notes: Some(EDITORIAL_NOTES[i % EDITORIAL_NOTES.len()].into()),
-        copyright: Some(format!("℗ {year} Lyra Demo Records")),
+        copyright: Some(format!("℗ {year} Lirel Demo Records")),
         artwork: art(i),
         traits: traits_for(i),
         explicit: i.is_multiple_of(4),
@@ -502,7 +502,7 @@ pub fn playlist(i: usize) -> Playlist {
     Playlist {
         id: format!("pl-{i}"),
         title: PLAYLIST_TITLES[i % PLAYLIST_TITLES.len()].into(),
-        curator: "Lyra Mixes".into(),
+        curator: "Lirel Mixes".into(),
         description: Some("Updated weekly based on your listening.".into()),
         artwork: art(ALBUMS.len() + (i % PLAYLIST_TITLES.len())),
         tracks: (0..3)

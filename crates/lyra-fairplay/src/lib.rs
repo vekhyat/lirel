@@ -104,7 +104,7 @@ const PREFETCH_KEY_STR: &str = "skd://itunes.apple.com/P000000000/s1/e1";
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Another Lyra process holds `session.lock`.
-    #[error("another Lyra process is using the FairPlay session{}; quit it to stream here", held_by(.pid))]
+    #[error("another Lirel process is using the FairPlay session{}; quit it to stream here", held_by(.pid))]
     Busy { pid: Option<u32> },
     #[error("not signed in to Apple Music: {0}")]
     NotSignedIn(String),
@@ -562,7 +562,7 @@ impl FairPlay {
     pub fn start(paths: &Paths) -> Result<Arc<FairPlay>, Error> {
         start_session(paths, None, true, StartOptions::default()).map_err(|e| match e {
             Error::Native(why) if why == SIGN_IN_CANCELLED => Error::NotSignedIn(
-                "Apple asked to sign in again; sign in to Apple Music in Lyra's Settings".into(),
+                "Apple asked to sign in again; sign in to Apple Music in Lirel's Settings".into(),
             ),
             e => e,
         })
@@ -883,7 +883,7 @@ pub(crate) fn start_session(
         None => {
             if !paths.base_dir.join(session::SESSION_READY).is_file() {
                 return Err(Error::NotSignedIn(
-                    "no saved session; sign in to Apple Music in Lyra's Settings to enable lossless"
+                    "no saved session; sign in to Apple Music in Lirel's Settings to enable lossless"
                         .into(),
                 ));
             }
@@ -898,7 +898,7 @@ pub(crate) fn start_session(
     let q_so = paths.linker_dir.join("q.so");
     if cfg!(unix) && !q_so.is_file() {
         return Err(Error::Setup(format!(
-            "the Android linker shim is missing ({}); reinstall Lyra",
+            "the Android linker shim is missing ({}); reinstall Lirel",
             q_so.display()
         )));
     }
@@ -1340,7 +1340,7 @@ pub(crate) mod tests {
         let e = super::Error::Busy { pid: Some(42) }.to_string();
         assert_eq!(
             e,
-            "another Lyra process is using the FairPlay session (pid 42); quit it to stream here"
+            "another Lirel process is using the FairPlay session (pid 42); quit it to stream here"
         );
     }
 }

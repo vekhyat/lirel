@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build-lyra.sh — end-to-end build of Lyra into dist/lyra/:
+# build-lyra.sh — end-to-end build of Lirel into dist/lyra/:
 #   1. libhybris (the Android linker), its linker shim and the Android stubs
 #   2. Rust desktop client (dist/lyra/lyra)
 #
@@ -64,5 +64,5 @@ chmod +x "$OUT/lyra"
 cp "$TARGET_DIR/release/lyra-cli" "$OUT/lyra-cli"
 chmod +x "$OUT/lyra-cli"
 
-echo "==> Lyra build complete → $OUT"
+echo "==> Lirel build complete → $OUT"
 ls -lh "$OUT/lyra" "$OUT/lyra-cli" "$OUT/libhybris-core.so"

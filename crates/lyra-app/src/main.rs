@@ -68,7 +68,7 @@ fn main() {
         if motion::check_linux_video() {
             std::process::exit(0);
         }
-        eprintln!("Lyra could not decode the animated-cover test clip.");
+        eprintln!("Lirel could not decode the animated-cover test clip.");
         std::process::exit(1);
     }
 
@@ -144,7 +144,7 @@ fn main() {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(keys::on_key),
-        ..AppSpec::without_init("Lyra", initial_size, ui::view)
+        ..AppSpec::without_init("Lirel", initial_size, ui::view)
     };
     // `own_frame` asks Rune to draw its own frame (caption buttons in the top bar, from the
     // desktop's button layout) on X11 and on Wayland compositors that draw a titlebar

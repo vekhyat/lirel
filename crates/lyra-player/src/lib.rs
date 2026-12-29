@@ -1935,7 +1935,7 @@ fn discover_account(
 
 fn installed(account: Option<Arc<Account>>) -> Result<Arc<Account>> {
     account.ok_or_else(|| {
-        Error::Engine("Lyra's FairPlay files are not installed; reinstall Lyra".into())
+        Error::Engine("Lirel's FairPlay files are not installed; reinstall Lirel".into())
     })
 }
 
@@ -2942,7 +2942,7 @@ impl Playback for NativePlayback {
         Ok(match self.account_opt() {
             Some(account) => account.status(),
             None => LosslessStatus {
-                detail: "Lyra's FairPlay files are not installed".into(),
+                detail: "Lirel's FairPlay files are not installed".into(),
                 ..LosslessStatus::default()
             },
         })

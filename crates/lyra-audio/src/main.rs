@@ -278,13 +278,13 @@ impl Session {
     /// must not race PipeWire's threads.
     fn open() -> Result<Self, Box<dyn std::error::Error>> {
         let paths =
-            lyra_fairplay::Paths::discover().ok_or("Lyra's FairPlay files are not installed")?;
+            lyra_fairplay::Paths::discover().ok_or("Lirel's FairPlay files are not installed")?;
         let t = Instant::now();
         let fairplay = lyra_fairplay::FairPlay::start(&paths)?;
         eprintln!("FairPlay ready in {} ms", t.elapsed().as_millis());
         let media_user_token = fairplay
             .media_user_token()
-            .ok_or("not signed in: sign in to Lyra first")?;
+            .ok_or("not signed in: sign in to Lirel first")?;
         let developer_token = lyra_apple::AppleMusic::fetch_developer_token()?;
         let storefront = lyra_apple::AppleMusic::new(lyra_core::Credentials {
             developer_token: developer_token.clone(),

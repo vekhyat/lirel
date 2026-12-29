@@ -56,6 +56,8 @@ const SQUARE: f32 = 6.0;
 const QUIET_ZONE: f32 = 16.0;
 const CODE_SIZE: f32 = UPI_CODE.view * SQUARE + QUIET_ZONE * 2.0;
 const SHEET_W: f32 = 380.0;
+/// The letter leaves a margin in the smallest window, which is 560 by 520 pt.
+const LETTER_W: f32 = 520.0;
 const PURPLE: u32 = 0x6734BC;
 
 /// Lyra's icon with a heart at its corner.
@@ -323,47 +325,57 @@ pub(super) fn prompt(s: &Lyra, win_h: f32, mut t: Theme) -> El {
         let sky = Color::srgb(if t.dark { 0x69368E } else { 0xD9B9FF });
         let art = el()
             .w_full()
-            .h(156.0)
+            .h(64.0)
             .linear_gradient(std::f32::consts::PI, [(0.0, sky), (1.0, sky.alpha(0.0))])
-            .child(ribbon(SHEET_W, 156.0, SHEET_W))
-            .child(kit::pin_fill(el()).center().child(emblem(96.0)));
+            .child(ribbon(LETTER_W, 64.0, SHEET_W))
+            .child(kit::pin_fill(el()).center().child(emblem(48.0)));
+        let paragraph = |text| kit::label_wrap(text, theme::BODY.lh(19.0), t.text);
         let words = col()
             .w_full()
-            .items_center()
-            .gap(8.0)
-            .child(kit::label(tr!("support.ask"), theme::ALBUM_TITLE, t.text))
+            .gap(10.0)
+            .child(kit::label(tr!("support.ask"), theme::SECTION, t.text))
+            .child(paragraph(tr!("support.letter_story")))
+            .child(paragraph(tr!("support.letter_time")))
+            .child(paragraph(tr!("support.letter_ask")))
             .child(
-                kit::label_wrap(tr!("support.ask_note"), theme::BODY.lh(20.0), t.text)
-                    .max_w(286.0)
-                    .align(Align::Center),
+                col()
+                    .child(kit::label(
+                        tr!("support.letter_thanks"),
+                        theme::BODY.lh(19.0),
+                        t.text,
+                    ))
+                    .child(kit::label(
+                        tr!("support.letter_name"),
+                        theme::BODY_STRONG.lh(19.0),
+                        t.text,
+                    )),
             );
-        let buttons = col()
+        let buttons = row()
             .w_full()
             .gap(9.0)
+            .child(upi_btn("ask-upi", Color::WHITE, Color::srgb(0x311954)).grow(1.0))
             .child(
-                upi_btn("ask-upi", Color::WHITE, Color::srgb(0x311954))
-                    .w_full()
-                    .h(40.0),
+                coffee_btn("ask-coffee")
+                    .grow(1.0)
+                    .on_press(|s: &mut Lyra, tx: &mut Tx| {
+                        open_coffee(tx);
+                        s.close_support_prompt();
+                    }),
             )
-            .child(coffee_btn("ask-coffee").w_full().h(40.0).on_press(
-                |s: &mut Lyra, tx: &mut Tx| {
-                    open_coffee(tx);
-                    s.close_support_prompt();
-                },
-            ))
             .child(
                 secondary_btn("ask-later", None, tr!("support.later"), t)
-                    .w_full()
+                    .h(38.0)
                     .fill(Color::TRANSPARENT)
                     .border(0.0, Color::TRANSPARENT)
                     .on_press(Lyra::close_support_prompt),
             );
-        sheet.child(art).child(
+        sheet.w(LETTER_W).child(art).child(
             col()
                 .w_full()
-                .px(28.0)
-                .pb(16.0)
-                .gap(22.0)
+                .px(26.0)
+                .pt(6.0)
+                .pb(18.0)
+                .gap(18.0)
                 .child(words)
                 .child(buttons),
         )
@@ -447,10 +459,17 @@ mod tests {
         for _ in 0..30 {
             rt.frame(0.1);
         }
+        // All of it fits the smallest window, first the letter and then the code.
+        for key in ["ask-upi", "ask-coffee", "ask-later"] {
+            let [x, y, w, h] = rt.presented(key).unwrap().0;
+            assert!(
+                x >= 20.0 && x + w <= 540.0 && y + h <= 496.0,
+                "{key}: {x} {y} {w} {h}"
+            );
+        }
         rt.click("ask-upi");
         rt.frame(0.5);
         assert!(rt.find("upi-popover").is_none(), "the code is in the sheet");
-        // All of it fits the smallest window.
         for key in ["upi-code", "upi-copy", "ask-done"] {
             let [_, y, _, h] = rt.presented(key).unwrap().0;
             assert!(y >= 0.0 && y + h <= 520.0, "{key}");

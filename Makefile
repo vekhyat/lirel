@@ -10,7 +10,7 @@ fairplay: ## Download and verify Apple's FairPlay libraries (lossless playback)
 	bash android/build-stubs.sh
 	sh scripts/fetch-fairplay-libs.sh
 
-build: fairplay ## Build Lyra into dist/lyra
+build: fairplay ## Build Lirel into dist/lyra
 	bash scripts/build-lyra.sh
 
 package: ## Make the release tarball and AppImage from dist/lyra

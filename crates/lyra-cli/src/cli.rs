@@ -874,7 +874,7 @@ mod tests {
         assert!(help.contains("INTERACTIVE TERMINAL UI (Beta)"));
         assert!(help.contains("(Beta; default on a TTY)"));
         assert!(help.contains(
-            "--standalone          Run headlessly without connecting to the Lyra GUI (Beta)"
+            "--standalone          Run headlessly without connecting to the Lirel GUI (Beta)"
         ));
         assert!(help.contains("standalone `play <id>` is Beta"));
     }

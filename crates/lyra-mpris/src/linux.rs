@@ -145,7 +145,7 @@ impl MediaPlayer2 {
 
     #[zbus(property(emits_changed_signal = "const"))]
     fn identity(&self) -> &'static str {
-        "Lyra"
+        "Lirel"
     }
 
     #[zbus(property(emits_changed_signal = "const"))]

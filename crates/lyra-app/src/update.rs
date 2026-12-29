@@ -145,7 +145,7 @@ fn get_release_asset(initial_url: &str) -> Result<ureq::http::Response<ureq::Bod
     for _ in 0..=MAX_REDIRECTS {
         let mut response = updater_agent()
             .get(&url)
-            .header("User-Agent", concat!("Lyra/", env!("CARGO_PKG_VERSION")))
+            .header("User-Agent", concat!("Lirel/", env!("CARGO_PKG_VERSION")))
             .call()
             .map_err(|e| {
                 log::warn!("update download: {e}");
@@ -279,7 +279,7 @@ pub fn check() -> Result<Option<Release>, String> {
         .max_redirects(2)
         .build()
         .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", concat!("Lyra/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", concat!("Lirel/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| {
             log::warn!("update check: {e}");
@@ -460,7 +460,7 @@ pub fn apply(release: &Release, install: &Install, progress: &Progress) -> Resul
 pub(crate) fn fetch_cover_codecs(work: &Path, unpack: &Path) -> Result<(), String> {
     let release = format!("https://github.com/{REPO}/releases/download/v{CURRENT}");
     let arch = std::env::consts::ARCH;
-    let name = format!("Lyra-{CURRENT}-{arch}-cover-codecs.tar.gz");
+    let name = format!("Lirel-{CURRENT}-{arch}-cover-codecs.tar.gz");
     let sums = fetch_small(&format!("{release}/SHA256SUMS"))?;
     let expected = expected_hash(&sums, &name).ok_or(tr!("update.not_listed"))?;
     let mut archive =

@@ -125,8 +125,8 @@ impl Record {
             "milliseconds-since-play": now.saturating_sub(self.at),
             "offline": false, "private-enabled": false, "sb-enabled": true,
             "internal-build": false, "siri-initiated": false,
-            "build-version": concat!("Lyra/", env!("CARGO_PKG_VERSION")),
-            "user-agent": concat!("Lyra/", env!("CARGO_PKG_VERSION")),
+            "build-version": concat!("Lirel/", env!("CARGO_PKG_VERSION")),
+            "user-agent": concat!("Lirel/", env!("CARGO_PKG_VERSION")),
             "play-mode": {"auto-play-mode":0, "shuffle-play-mode":0, "repeat-play-mode":0},
         });
         if !container.is_null() {

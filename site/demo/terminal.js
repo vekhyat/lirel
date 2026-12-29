@@ -18,7 +18,7 @@ export function mountTerminal(host) {
   host.className = "term";
   host.tabIndex = 0;
   host.role = "application";
-  host.ariaLabel = "Lyra in the terminal, interactive demo. Use J and K to move, Enter to open or play, Space to pause and Q to quit.";
+  host.ariaLabel = "Lirel in the terminal, interactive demo. Use J and K to move, Enter to open or play, Space to pause and Q to quit.";
   const songs = [...library].sort((a, b) => tracks.get(a).title.localeCompare(tracks.get(b).title));
   let tab = "queue", detail = null, selected = state.index, scroll = 0, query = "", editing = false, results = [], running = true, cols = 100;
 
@@ -46,7 +46,7 @@ export function mountTerminal(host) {
 
   function render() {
     if (!running) {
-      host.innerHTML = `<div><u>$</u> lyra<s></s></div><div class="dim">Press Enter to open Lyra again.</div>`;
+      host.innerHTML = `<div><u>$</u> lirel<s></s></div><div class="dim">Press Enter to open Lirel again.</div>`;
       return;
     }
     const items = list();

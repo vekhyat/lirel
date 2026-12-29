@@ -385,7 +385,7 @@ impl Track {
         }
         let Some(master) = master else {
             return Err(Error::Unavailable(
-                "Apple Music gave Lyra no stream for this song".into(),
+                "Apple Music gave Lirel no stream for this song".into(),
             ));
         };
         let (_, effective_want, variant) = chosen.ok_or_else(|| {

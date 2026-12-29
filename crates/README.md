@@ -1,6 +1,6 @@
 # Workspace Architecture
 
-Lyra runs its Rune GPU UI and native playback engine in a single desktop process.
+Lirel runs its Rune GPU UI and native playback engine in a single desktop process.
 The UI talks only to the `lyra-core` traits (`Catalog` and `Playback`), keeping the
 frontend decoupled from Apple's APIs and allowing instant offline development with
 `lyra --mock`.
@@ -55,7 +55,7 @@ playback:
 1. Enter your Apple ID and password in **Settings → Apple Music**. `Playback::drm_sign_in`
    starts the in-process FairPlay sign-in, and `drm_submit_code` forwards a six-digit
    two-factor verification code if requested.
-2. `Playback::drm_account` returns the Media-User-Token and numeric storefront. Lyra pairs
+2. `Playback::drm_account` returns the Media-User-Token and numeric storefront. Lirel pairs
    it with the web developer token and calls `GET /v1/me/storefront` to verify API access
    and resolve the two-letter storefront code.
 3. This is the only sign-in: every stream (AAC and lossless) needs the FairPlay session, so

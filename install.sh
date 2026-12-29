@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# install.sh — one-line installer and uninstaller for Lyra on Linux (x86_64).
+# install.sh — one-line installer and uninstaller for Lirel on Linux (x86_64).
 #
-# Install latest release into ~/.local (adds Lyra to your application menu):
+# Install latest release into ~/.local (adds Lirel to your application menu):
 #   curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash
 #
 # Options:
 #   --prefix DIR     Install prefix (default: ~/.local)
 #   --version TAG    Install a specific release tag (e.g. v0.1.0)
-#   --uninstall      Uninstall Lyra (keeps ~/.config/lyra untouched)
+#   --uninstall      Uninstall Lirel (keeps ~/.config/lyra untouched)
 #   -h, --help       Show this help
 
 set -euo pipefail
@@ -24,15 +24,15 @@ die() {
 
 usage() {
     cat <<'EOF'
-install.sh — one-line installer and uninstaller for Lyra on Linux (x86_64).
+install.sh — one-line installer and uninstaller for Lirel on Linux (x86_64).
 
-Install latest release into ~/.local (adds Lyra to your application menu):
+Install latest release into ~/.local (adds Lirel to your application menu):
   curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash
 
 Options:
   --prefix DIR     Install prefix (default: ~/.local)
   --version TAG    Install a specific release tag (e.g. v0.1.0)
-  --uninstall      Uninstall Lyra (keeps ~/.config/lyra untouched)
+  --uninstall      Uninstall Lirel (keeps ~/.config/lyra untouched)
   -h, --help       Show this help
 EOF
 }
@@ -92,16 +92,16 @@ if [[ "$PREFIX" == "$HOME/.local" && ${XDG_DATA_HOME:-} == /* ]]; then
     DATA_DIR="$XDG_DATA_HOME"
 fi
 
-# Lyra's launchers are links into the lib/lyra beside them. Anything else under these names
-# belongs to someone else, or to a Lyra in another prefix.
+# Lirel's launchers are links into the lib/lyra beside them. Anything else under these names
+# belongs to someone else, or to a Lirel in another prefix.
 is_lyra_launcher() {
     [ -L "$1" ] && [[ "$(readlink -- "$1")" == ../lib/lyra/* ]]
 }
 
 if [ "$UNINSTALL" -eq 1 ]; then
-    echo "Uninstalling Lyra from $PREFIX ..."
+    echo "Uninstalling Lirel from $PREFIX ..."
     rm -rf -- "$PREFIX/lib/lyra"
-    for name in lyra lyra-cli lyra-desktop; do
+    for name in lirel lirel-desktop lyra lyra-cli lyra-desktop; do
         if is_lyra_launcher "$PREFIX/bin/$name"; then
             rm -f -- "$PREFIX/bin/$name"
         fi
@@ -120,7 +120,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
             gtk-update-icon-cache -f -t "$data/icons/hicolor" 2>/dev/null || true
         fi
     done
-    echo "Lyra has been uninstalled from $PREFIX."
+    echo "Lirel has been uninstalled from $PREFIX."
     echo "Your settings and session data in ~/.config/lyra were left untouched."
     left="$(du -shc "${XDG_DATA_HOME:-$HOME/.local/share}/lyra" "${XDG_CACHE_HOME:-$HOME/.cache}/lyra" 2>/dev/null | sed '$d' || true)"
     if [ -n "$left" ]; then
@@ -133,22 +133,22 @@ fi
 # Verify platform and basic tools
 OS="$(uname -s)"
 ARCH="$(uname -m)"
-[ "$OS" = "Linux" ] || die "Lyra only supports Linux (detected: $OS)."
+[ "$OS" = "Linux" ] || die "Lirel only supports Linux (detected: $OS)."
 case "$ARCH" in
     x86_64) ;;
     aarch64|arm64)
         die "Prebuilt Linux ARM64 (aarch64) releases are not published yet. Experimental ARM64 support is currently build-from-source only — see https://github.com/${REPO}/blob/main/android/aarch64/README.md"
         ;;
-    *) die "Lyra prebuilt packages currently support x86_64 Linux only (detected: $ARCH)." ;;
+    *) die "Lirel prebuilt packages currently support x86_64 Linux only (detected: $ARCH)." ;;
 esac
 
 for cmd in curl tar sha256sum awk mktemp; do
-    command -v "$cmd" >/dev/null 2>&1 || die "'$cmd' is required to install Lyra. Please install it and try again."
+    command -v "$cmd" >/dev/null 2>&1 || die "'$cmd' is required to install Lirel. Please install it and try again."
 done
 
 # Resolve release tag
 if [ -z "$VERSION" ]; then
-    echo "Checking latest Lyra release..."
+    echo "Checking latest Lirel release..."
     VERSION="$(
         curl --proto '=https' --tlsv1.2 -fsSL \
             -H "Accept: application/vnd.github+json" \
@@ -169,6 +169,7 @@ case "$VERSION" in
     *)  VER_NUM="$VERSION"; VERSION="v${VERSION}" ;;
 esac
 
+# Every release has its tarball under this name, also those from before Lyra became Lirel.
 TARBALL="Lyra-${VER_NUM}-${ARCH}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
@@ -178,7 +179,7 @@ trap 'rm -rf -- "${WORK:-}"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-echo "Downloading Lyra ${VERSION}..."
+echo "Downloading Lirel ${VERSION}..."
 curl --proto '=https' --tlsv1.2 -fSL --progress-bar \
     -o "$WORK/$TARBALL" -- "${BASE_URL}/${TARBALL}"
 curl --proto '=https' --tlsv1.2 -fsSL \
@@ -218,5 +219,5 @@ tar -xzf "$WORK/$TARBALL" -C "$UNPACK" --no-same-owner
 bash -- "$UNPACK/lyra/install.sh" --prefix "$PREFIX"
 
 echo ""
-echo "Done! Open Lyra from your application menu (or run 'lyra' in a terminal)."
-echo "On first launch, Lyra will automatically download the required playback libraries."
+echo "Done! Open Lirel from your application menu (or run 'lirel' in a terminal)."
+echo "On first launch, Lirel will automatically download the required playback libraries."

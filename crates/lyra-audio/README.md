@@ -2,7 +2,7 @@
 
 Native Rust playback for Apple Music lossless streams and local stereo ALAC,
 AAC and WAV files. Symphonia decodes on a worker thread. A bounded ring buffer
-feeds signed 32-bit stereo PCM to a native PipeWire stream. The Lyra desktop
+feeds signed 32-bit stereo PCM to a native PipeWire stream. The Lirel desktop
 app uses this library through `lyra-player`.
 
 ## Run
@@ -28,8 +28,8 @@ target/release/lyra-audio --check --apple SONG_ID --start 60
 [`lyra-stream`](../lyra-stream) looks the song up in the catalog and picks the
 ALAC variant. It downloads the fMP4 on its own thread and decrypts each sample.
 [`lyra-fairplay`](../lyra-fairplay) supplies the FairPlay keys and decryption
-through Lyra's installed FairPlay runtime. It reuses the sign-in Lyra saved
-and takes the shared FairPlay session lock, so quit Lyra first. A seek lands on the
+through Lirel's installed FairPlay runtime. It reuses the sign-in Lirel saved
+and takes the shared FairPlay session lock, so quit Lirel first. A seek lands on the
 first ALAC packet at or after the requested time. Starting FairPlay takes about
 five seconds.
 

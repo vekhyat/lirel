@@ -1042,7 +1042,7 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         "playbar-style",
         s.playbar_style,
         [
-            (PlaybarStyle::Floating, "Floating", "Lyra"),
+            (PlaybarStyle::Floating, "Floating", "Lirel"),
             (PlaybarStyle::MacOs, "MacOs", "Apple Music"),
         ],
         216.0,
@@ -1095,7 +1095,7 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         s.sidebar_logo,
         [
             (SidebarLogo::AppleMusic, "Apple Music", "Apple Music"),
-            (SidebarLogo::Lyra, "Lyra", "Lyra"),
+            (SidebarLogo::Lyra, "Lirel", "Lirel"),
             (SidebarLogo::None, "None", tr!("settings.logo_none")),
         ],
         264.0,
@@ -1893,7 +1893,7 @@ mod tests {
         rt.frame(0.0);
         rt.frame(0.5);
         let (_, before) = rt.find("sidebar-search-box").unwrap();
-        for logo in ["Lyra", "Apple Music"] {
+        for logo in ["Lirel", "Apple Music"] {
             rt.click(&format!("sidebar-logo-{logo}"));
             rt.frame(0.3);
             assert!(rt.find("sidebar-wordmark").is_some());

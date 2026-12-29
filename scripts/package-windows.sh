@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Builds Lyra for Windows and packs it into dist/ as a portable zip and an installer.
+# Builds Lirel for Windows and packs it into dist/ as a portable zip and an installer.
 # Run it in Git Bash on Windows, with Rust's MSVC toolchain, 7-Zip and Inno Setup 6.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)
-name="Lyra-$version-x86_64-windows"
+name="Lirel-$version-x86_64-windows"
 out="dist/$name"
 
 # The C runtime goes into the executable: Windows does not come with it.
