@@ -56,6 +56,8 @@ package() {
     done
 
     # Launcher symlinks (/proc/self/exe resolves into /usr/lib/lyra so sibling libs work)
+    ln -sfn '../lib/lyra/lyra' "$pkgdir/usr/bin/lirel-desktop"
+    ln -sfn '../lib/lyra/lyra-cli' "$pkgdir/usr/bin/lirel"
     ln -sfn '../lib/lyra/lyra' "$pkgdir/usr/bin/lyra-desktop"
     ln -sfn '../lib/lyra/lyra-cli' "$pkgdir/usr/bin/lyra"
     ln -sfn '../lib/lyra/lyra-cli' "$pkgdir/usr/bin/lyra-cli"

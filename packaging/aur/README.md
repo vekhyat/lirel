@@ -1,7 +1,7 @@
 # Arch Linux & CachyOS AUR Packaging
 
 This directory contains ready-to-publish Arch User Repository (AUR) packaging files for
-Lyra on Arch Linux, CachyOS, EndeavourOS, and other Arch-based distributions (`x86_64`
+Lirel on Arch Linux, CachyOS, EndeavourOS, and other Arch-based distributions (`x86_64`
 prebuilt releases via `lyra-bin`, and `x86_64` / experimental `aarch64` source builds via
 `lyra-git`).
 
@@ -48,7 +48,7 @@ makepkg -si
   `fontconfig`, `libx11`, `hicolor-icon-theme`
   - PipeWire is required for direct ALAC/AAC and Dolby Atmos audio output (Arch and
     CachyOS ship PipeWire by default).
-  - Vulkan is used by Lyra's GPU-accelerated UI (`vulkan-icd-loader` plus your GPU's
+  - Vulkan is used by Lirel's GPU-accelerated UI (`vulkan-icd-loader` plus your GPU's
     Vulkan driver such as `vulkan-radeon`, `vulkan-intel`, `nvidia-utils`, or
     `vulkan-asahi`).
 - **Optional:**
@@ -59,12 +59,12 @@ makepkg -si
 
 - `/usr/lib/lyra/` — `lyra`, `lyra-cli`, `libhybris-core.so`, `hybris-linker/q.so`,
   `android-stubs/`, `fetch-fairplay-libs.sh`, `fairplay-libs.lock`, `NOTICE.libhybris`
-- `/usr/bin/lyra` & `/usr/bin/lyra-cli` — the terminal player, `/usr/bin/lyra-desktop` — the window; symlinks into `/usr/lib/lyra/`
+- `/usr/bin/lirel` — the terminal player, `/usr/bin/lirel-desktop` — the window, and the earlier names `lyra`, `lyra-cli` and `lyra-desktop`; symlinks into `/usr/lib/lyra/`
 - `/usr/share/applications/lyra.desktop` — application menu launcher (`Exec=/usr/bin/lyra-desktop %U`)
 - `/usr/share/icons/hicolor/` — scalable SVG and 64/128/256/512 px PNG icons
 - `/usr/share/licenses/<pkgname>/` — MIT `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `NOTICE.libhybris`
 
-Because `/usr/lib/lyra` is owned by `pacman` (read-only for normal users), Lyra detects
+Because `/usr/lib/lyra` is owned by `pacman` (read-only for normal users), Lirel detects
 the install as system-managed and disables its built-in self-updater; upgrades are
 handled cleanly through `pacman` / your AUR helper.
 
@@ -74,12 +74,12 @@ Both packages install `lyra-cli` alongside the desktop app:
 
 - Control a running desktop instance over D-Bus / MPRIS2 (`lyra-cli status`,
   `lyra-cli play`, `lyra-cli pause`, `lyra-cli next`, etc.)
-- Launch the interactive terminal UI (`lyra`)
+- Launch the interactive terminal UI (`lirel`)
 
 ## First-run FairPlay setup
 
 Apple's Android FairPlay libraries are proprietary and cannot be redistributed inside
-the AUR package. On first launch, Lyra automatically downloads and SHA-256-verifies them
+the AUR package. On first launch, Lirel automatically downloads and SHA-256-verifies them
 into `~/.config/lyra/fairplay/rootfs/system/lib64` using the lockfile pinned for your
 architecture (`x86_64` or `aarch64`).
 
