@@ -399,6 +399,30 @@ impl Lyra {
         self.be.playback.want_paused(paused)
     }
 
+    /// `chosen` is for Play.
+    fn resume_player(&mut self, chosen: bool) {
+        let press = (self.play_seq, self.want_paused(false));
+        self.resuming = Some(press);
+        self.spawn(
+            "resume",
+            move |be| be.playback.resume_for(press.1, chosen),
+            move |s, r| {
+                if s.resuming == Some(press) {
+                    s.resuming = None;
+                    // Polls already on their way may have found the player still paused.
+                    s.transport_seq += 1;
+                }
+                match r {
+                    // A bit-perfect song opens again if its output was unplugged.
+                    Err(e) if press.0 == s.play_seq => {
+                        s.fail_playback(Some(crate::i18n::error(&e)))
+                    }
+                    _ => false,
+                }
+            },
+        );
+    }
+
     fn open_at(&mut self, start_ms: u64, by: PlayedBy) {
         let Some(mut track) = self.queue.current().cloned() else {
             return;
@@ -623,19 +647,7 @@ impl Lyra {
                 self.status.disconnected_output = None;
                 self.last_status = self.clock;
                 self.set_transport_running(true);
-                let wanted = self.want_paused(false);
-                let play = self.play_seq;
-                self.spawn(
-                    "resume",
-                    move |be| be.playback.resume_for(wanted, true),
-                    move |s, r| match r {
-                        // A bit-perfect song opens again if its output was unplugged.
-                        Err(e) if play == s.play_seq => {
-                            s.fail_playback(Some(crate::i18n::error(&e)))
-                        }
-                        _ => false,
-                    },
-                );
+                self.resume_player(true);
                 if let Some(track) = self.now.clone() {
                     self.lastfm_now_playing(&track);
                 }
@@ -841,12 +853,7 @@ impl Lyra {
         let seek_to = ms as u64;
         self.send_seek(seek_to);
         if resume_from_end {
-            let wanted = self.want_paused(false);
-            self.spawn(
-                "resume",
-                move |be| be.playback.resume_for(wanted, false),
-                |_, _| false,
-            );
+            self.resume_player(false);
         }
         self.sync_mpris();
     }
@@ -1615,7 +1622,15 @@ impl Lyra {
     /// Shows what the player reported about the current play.
     fn apply_status(&mut self, mut st: PlayerStatus) -> bool {
         // A session still opening reports Idle; keep showing Loading until play() answers.
-        if self.status.state == PlayerState::Loading && st.state == PlayerState::Idle {
+        let opening =
+            self.status.state == PlayerState::Loading || self.opening == Some(self.play_seq);
+        if opening && st.state == PlayerState::Idle {
+            return false;
+        }
+        // The last Play has yet to reach the player. Shown as paused, the next press would be
+        // another Play rather than the Pause it is meant to be.
+        let resuming = self.resuming.is_some_and(|(play, _)| play == self.play_seq);
+        if resuming && st.state == PlayerState::Paused {
             return false;
         }
         let pos = st.position.as_millis() as f64;
@@ -2905,8 +2920,9 @@ mod tests {
             self.superseded.lock().unwrap().push(seq);
         }
         fn want_paused(&self, paused: bool) -> u64 {
-            self.wanted_paused.lock().unwrap().push(paused);
-            0
+            let mut wanted = self.wanted_paused.lock().unwrap();
+            wanted.push(paused);
+            wanted.len() as u64
         }
         fn play(
             &self,
@@ -3639,6 +3655,29 @@ mod tests {
         app.on_status(app.play_seq, Ok(lost));
         app.finish_play(app.play_seq, 0, Ok(StreamQuality::default()));
         assert_eq!(app.status.state, PlayerState::Paused);
+    }
+
+    #[test]
+    fn a_press_after_play_pauses_although_the_player_was_slow_to_go_on() {
+        let (mut app, spy) = ending_song(true);
+        app.toggle_play();
+        app.defer_spawns = true;
+        app.toggle_play();
+        let paused = || polled(PlayerState::Paused, 179_000);
+        app.on_status(app.play_seq, Ok(paused()));
+        assert!(app.is_playing());
+        app.toggle_play();
+        assert!(!app.is_playing());
+        assert_eq!(
+            *spy.wanted_paused.lock().unwrap(),
+            [false, true, false, true]
+        );
+
+        // Once Play is answered, a pause that is not the user's shows.
+        app.defer_spawns = false;
+        app.toggle_play();
+        app.on_status(app.play_seq, Ok(paused()));
+        assert!(!app.is_playing());
     }
 
     #[test]

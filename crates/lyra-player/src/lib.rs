@@ -2866,6 +2866,10 @@ impl Playback for NativePlayback {
 
     fn status(&self) -> Result<PlayerStatus> {
         let mut state = lock(&self.state);
+        if self.play_is_due() {
+            // What is still open is no longer what the caller asks about.
+            return Ok(PlayerStatus::default());
+        }
         let mut persist = false;
         let status = loop {
             if let PlaybackState::Active(c) = &mut *state {
@@ -5171,8 +5175,9 @@ mod tests {
         // A seek and a pause that overtake the play they are for.
         pb.supersede_before(2);
         let pause_pressed = pb.want_paused(true);
+        assert_eq!(state(), PlayerState::Idle, "the song before is not shown");
         pb.seek(0).unwrap();
-        assert_st(&pb, PlayerState::Ended, 120);
+        assert!(matches!(&*lock(&pb.state), PlaybackState::Ended(_)));
         pb.pause_for(pause_pressed).unwrap();
         play(2);
         assert_st(&pb, PlayerState::Paused, 120);

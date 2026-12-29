@@ -499,6 +499,9 @@ pub struct Lyra {
     opening: Option<u64>,
     /// Whether the user last pressed Pause, rather than anything that plays.
     wants_pause: bool,
+    /// The last press of Play in a song that the player has yet to answer: its play (`play_seq`)
+    /// and what [`lyra_core::Playback::want_paused`] gave for it.
+    resuming: Option<(u64, u64)>,
     /// Baseline engine `PlayerStatus::transition_seq` observed for the active play
     /// (`None` until the first `Playing`/`Paused` poll establishes the engine's monotonic counter).
     last_transition_seq: Option<u64>,
@@ -861,6 +864,7 @@ impl Lyra {
             play_seq: 0,
             opening: None,
             wants_pause: false,
+            resuming: None,
             last_transition_seq: None,
             last_prefetched_ids: Vec::new(),
             catalog_gen: 0,
@@ -1417,6 +1421,7 @@ impl Lyra {
         fail_slot(&mut self.results, msg);
         fail_slot(&mut self.settings.lossless, msg);
         fail_slot(&mut self.output_devices, msg);
+        self.resuming = None;
         self.settings.lossless_request = None;
         if self.settings.installing {
             self.settings.installing = false;
