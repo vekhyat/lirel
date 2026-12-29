@@ -107,24 +107,7 @@ fn is_allowed_release_page(url: &str) -> bool {
 
 fn is_valid_version_tag(tag: &str) -> bool {
     let ver = tag.strip_prefix('v').unwrap_or(tag);
-    if ver.is_empty() || ver.len() > 64 || ver.contains("..") {
-        return false;
-    }
-    let (core, suffix) = match ver.find(['-', '+']) {
-        Some(i) => (&ver[..i], Some(&ver[i + 1..])),
-        None => (ver, None),
-    };
-    if parse_version(core).is_none() {
-        return false;
-    }
-    match suffix {
-        None => true,
-        Some(s) => {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-        }
-    }
+    ver.len() <= 64 && parse_version(ver).is_some()
 }
 
 fn resolve_redirect_url(current: &str, location: &str) -> Option<String> {
@@ -372,7 +355,11 @@ fn parse_version(v: &str) -> Option<(u64, u64, u64, bool)> {
     {
         return None;
     }
-    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
+    let number = |p: &str| {
+        let plain = p == "0" || !p.starts_with('0');
+        p.parse::<u64>().ok().filter(|_| plain)
+    };
+    let mut parts = core.split('.').map(number);
     let version = (
         parts.next()??,
         parts.next()??,
@@ -1465,6 +1452,8 @@ mod tests {
         }
         assert!(is_valid_version_tag("v0.5.0"));
         assert!(is_valid_version_tag("0.5.0-rc.1"));
+        assert!(is_valid_version_tag("v0.5.0-rc.1+build.5"));
+        assert!(!is_valid_version_tag("v00.5.0"));
         assert!(!is_valid_version_tag("v0.5.0/../../evil"));
         assert!(!is_valid_version_tag("v0.5.0..1"));
         assert!(!is_valid_version_tag("v0.5.0;id"));

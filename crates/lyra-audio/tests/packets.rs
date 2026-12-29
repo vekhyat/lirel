@@ -5,7 +5,7 @@ use std::{fs::File, path::PathBuf};
 use std::{
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -185,18 +185,23 @@ impl PacketSource for Held {
 }
 
 #[test]
-fn a_player_superseded_before_its_first_sound_stays_silent() {
+fn a_player_follows_its_caller_before_its_first_sound() {
     let (inner, cookie) = Mp4Packets::open(44100, 16);
     let (release, go) = std::sync::mpsc::channel();
     let decoder = Decoder::alac(&cookie, Box::new(Held { inner, go })).unwrap();
     let newest = Arc::new(AtomicU64::new(1));
+    let hold = Arc::new(AtomicBool::new(false));
     let output = Output {
-        request: Request::new(newest.clone(), 1),
+        request: Request::new(newest.clone(), 1, hold.clone()),
         ..Output::default()
     };
     let player = Player::open_decoder(decoder, output).unwrap();
-    assert!(!player.is_stopped());
-    // Nobody calls `stop`: a newer request was only announced.
+    assert!(!player.is_stopped() && !player.is_paused());
+    // Nobody calls `pause` or `stop`: both are only announced.
+    hold.store(true, Ordering::Release);
+    assert!(player.is_paused());
+    hold.store(false, Ordering::Release);
+    assert!(!player.is_paused());
     newest.store(2, Ordering::Release);
     drop(release);
     assert!(player.is_stopped());

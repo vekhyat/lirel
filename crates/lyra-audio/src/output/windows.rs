@@ -681,7 +681,7 @@ fn play(
     let mut last_check = Instant::now();
     while !controls.is_stopped() {
         settings.sync(controls);
-        let paused = controls.paused.load(Ordering::Acquire);
+        let paused = controls.is_paused();
         // Follow the system's choice of output, as other apps do: at once when starting, but not
         // while the last sound before a pause or the song's end is still coming out.
         let starting = !playing && !paused;
@@ -769,7 +769,7 @@ fn play(
                 .expect("dropping the state returns the audio");
             return Ok(Some((Some(stream.name), rest)));
         }
-        if output.bit_perfect && !playing && controls.paused.load(Ordering::Acquire) {
+        if output.bit_perfect && !playing && controls.is_paused() {
             drop(rt);
             let rest = returned
                 .take()

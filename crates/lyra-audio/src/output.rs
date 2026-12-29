@@ -1126,11 +1126,7 @@ fn push(
         if !remaining.is_empty() {
             // With four seconds queued we can refill in batches. While paused,
             // resume()/stop() unpark this thread immediately.
-            let ms = if controls.paused.load(Ordering::Acquire) {
-                1000
-            } else {
-                100
-            };
+            let ms = if controls.is_paused() { 1000 } else { 100 };
             thread::park_timeout(Duration::from_millis(ms));
         }
     }
@@ -1339,10 +1335,7 @@ fn render(
     let mut vocal_reducer = VocalReducer::new(rate, controls.sing_along());
     let mut eq = EqFilter::with_settings(rate, controls.equalizer().as_ref());
     loop {
-        while output.bit_perfect
-            && controls.paused.load(Ordering::Acquire)
-            && !controls.is_stopped()
-        {
+        while output.bit_perfect && controls.is_paused() && !controls.is_stopped() {
             thread::park_timeout(Duration::from_millis(20));
         }
         if controls.is_stopped() {
@@ -1374,7 +1367,7 @@ fn render(
             controls.paused.store(true, Ordering::Release);
             (controls.notify)();
         }
-        while controls.paused.load(Ordering::Acquire) && !controls.is_stopped() {
+        while controls.is_paused() && !controls.is_stopped() {
             if controls.waiting.load(Ordering::Acquire) {
                 controls.stopped.store(true, Ordering::Release);
                 return Ok(());
@@ -1822,7 +1815,7 @@ fn render_stream(
         }
         let prefilled = shared.sync.prefill_ready.load(Ordering::Acquire)
             || shared.sync.done.load(Ordering::Acquire);
-        let play = ready && prefilled && !controls.paused.load(Ordering::Acquire);
+        let play = ready && prefilled && !controls.is_paused();
         if !draining {
             if play {
                 // Keep the decoder and stream alive, withholding samples only

@@ -868,7 +868,9 @@ pub struct NativePlayback {
     /// Caller request sequence of the active track (`0` for unnumbered calls).
     track_request_seq: AtomicU64,
     /// What the caller last announced via `want_paused`, if it does so.
-    paused_wanted: Mutex<Option<bool>>,
+    wanted: Mutex<Option<Wanted>>,
+    /// The same for the players, which must not start or go on during a pause.
+    hold: Arc<AtomicBool>,
     /// Notified whenever `track_gen`, `seek_gen`, or `request_seq` changes so waiters wake immediately.
     signal: Signal,
     /// Notified when `Prefetched` changes or a player stops, driving the playback monitor.
@@ -886,6 +888,12 @@ impl Default for NativePlayback {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// See [`Playback::want_paused`].
+struct Wanted {
+    paused: bool,
+    carried_out: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -936,10 +944,22 @@ impl NativePlayback {
         (seq != 0).then_some(seq)
     }
 
-    /// Whether the caller has changed its mind since it asked for `paused`. Call with `self.state`
+    /// Whether a pause or resume is to be carried out: not once the caller has changed its mind,
+    /// nor twice, since the output may have been lost after the first time. Call with `self.state`
     /// held, so that a late command cannot come after the newest one.
-    fn is_late(&self, paused: bool) -> bool {
-        lock(&self.paused_wanted).is_some_and(|wanted| wanted != paused)
+    fn claim_paused(&self, paused: bool) -> bool {
+        match &mut *lock(&self.wanted) {
+            Some(wanted) => {
+                wanted.paused == paused && !std::mem::replace(&mut wanted.carried_out, true)
+            }
+            None => true,
+        }
+    }
+
+    /// Whether a play was announced that has yet to replace what is open. Call with `self.state`
+    /// held.
+    fn play_is_due(&self) -> bool {
+        self.request_seq.load(Ordering::Acquire) > self.applied_seq.load(Ordering::Acquire)
     }
 
     fn notify_change(&self) {
@@ -1018,7 +1038,8 @@ impl NativePlayback {
             request_seq: Arc::default(),
             applied_seq: AtomicU64::new(0),
             track_request_seq: AtomicU64::new(0),
-            paused_wanted: Mutex::default(),
+            wanted: Mutex::default(),
+            hold: Arc::default(),
             signal: Signal::default(),
             monitor_wake: Signal::default(),
             settings: Arc::default(),
@@ -1235,7 +1256,8 @@ impl NativePlayback {
             let mut output =
                 self.output_with_loudness(known_loudness, start, renditions.request.bit_perfect);
             if let Some(seq) = stamp.request {
-                output.request = lyra_audio::Request::new(self.request_seq.clone(), seq);
+                output.request =
+                    lyra_audio::Request::new(self.request_seq.clone(), seq, self.hold.clone());
             }
             if output.target.is_some() || decoder.format().channels > 2 || devices.is_some() {
                 // Settings can change during startup, including default → selected.
@@ -2332,7 +2354,12 @@ impl NativePlayback {
                 return Ok(StreamQuality::default());
             }
             let stamp = self.bump_track(request);
-            let paused = request.is_some() && self.is_late(false);
+            // This song opens the way that was announced last, so nothing is left to carry out.
+            let paused = request.is_some()
+                && lock(&self.wanted).as_mut().is_some_and(|wanted| {
+                    wanted.carried_out = true;
+                    wanted.paused
+                });
             if chosen {
                 // Under the state lock: a song that was still opening is superseded now, and
                 // cannot take the new session.
@@ -2726,12 +2753,17 @@ impl Playback for NativePlayback {
     }
 
     fn want_paused(&self, paused: bool) {
-        *lock(&self.paused_wanted) = Some(paused);
+        let mut wanted = lock(&self.wanted);
+        self.hold.store(paused, Ordering::Release);
+        *wanted = Some(Wanted {
+            paused,
+            carried_out: false,
+        });
     }
 
     fn pause(&self) -> Result<()> {
         let mut state = lock(&self.state);
-        if !self.is_late(true) {
+        if self.claim_paused(true) {
             state.set_paused(true);
         }
         Ok(())
@@ -2739,7 +2771,7 @@ impl Playback for NativePlayback {
 
     fn resume(&self) -> Result<()> {
         let mut state = lock(&self.state);
-        if !self.is_late(false) {
+        if self.claim_paused(false) {
             state.set_paused(false);
         }
         Ok(())
@@ -2750,7 +2782,7 @@ impl Playback for NativePlayback {
         // Asked before taking the state lock.
         let gone = session.device_gone();
         let mut state = lock(&self.state);
-        if self.is_late(false) {
+        if self.play_is_due() || !self.claim_paused(false) {
             return Ok(());
         }
         {
@@ -2797,8 +2829,8 @@ impl Playback for NativePlayback {
     fn seek(&self, position_ms: u64) -> Result<()> {
         let at = Duration::from_millis(position_ms);
         let mut state = lock(&self.state);
-        if self.request_seq.load(Ordering::Acquire) > self.applied_seq.load(Ordering::Acquire) {
-            // This is for a play that is still on its way. Its caller seeks again once it opened.
+        if self.play_is_due() {
+            // The seek is for that play. Its caller seeks again once it opened.
             return Ok(());
         }
         if let PlaybackState::Active(c) = &mut *state {
@@ -5122,6 +5154,17 @@ mod tests {
         pb.pause().unwrap();
         assert_eq!(state(), PlayerState::Ended);
 
+        // A second worker for a Play that was carried out: the output was lost since then.
+        pb.want_paused(false);
+        pb.resume_chosen().unwrap();
+        lock(&pb.state).set_paused(true);
+        pb.resume_chosen().unwrap();
+        assert_eq!(state(), PlayerState::Paused);
+        // Only pressing Play again goes on.
+        pb.want_paused(false);
+        pb.resume_chosen().unwrap();
+        assert_eq!(state(), PlayerState::Ended);
+
         // A seek and a pause that overtake the play they are for.
         pb.supersede_before(2);
         pb.want_paused(true);
@@ -5130,8 +5173,16 @@ mod tests {
         pb.pause().unwrap();
         play(2);
         assert_st(&pb, PlayerState::Paused, 120);
+        // A Play pressed for the song before.
+        pb.supersede_before(3);
+        pb.want_paused(false);
+        pb.resume_chosen().unwrap();
+        play(3);
+        lock(&pb.state).set_paused(true);
+        pb.resume_chosen().unwrap();
+        assert_eq!(state(), PlayerState::Paused);
         // Nothing to seek in, and no play on its way.
-        pb.stop_for(3).unwrap();
+        pb.stop_for(4).unwrap();
         assert!(pb.seek(0).is_err());
     }
 }

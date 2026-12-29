@@ -1804,9 +1804,10 @@ pub trait Playback: Send + Sync {
             self.play(track, pref, start_ms)
         }
     }
-    /// Tells the backend whether the song is to be paused, also one that has yet to open. From then
-    /// on a [`Self::pause`] or [`Self::resume`] for the opposite is late, and does nothing.
-    /// Called on the UI thread before spawning the worker, so it must not block.
+    /// Tells the backend whether the song is to be paused, also one that has yet to open. No sound
+    /// starts during a pause from then on. One [`Self::pause`] or [`Self::resume`] follows to carry
+    /// it out, and any other is late and does nothing. A caller that never announces can call them
+    /// freely. Called on the UI thread before spawning the worker, so it must not block.
     fn want_paused(&self, _paused: bool) {}
     fn pause(&self) -> Result<()>;
     fn resume(&self) -> Result<()>;

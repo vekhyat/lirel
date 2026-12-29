@@ -241,17 +241,19 @@ impl BitPerfectSession {
     }
 }
 
-/// The request a player was opened for. Once its caller announces a newer one the player stops by
-/// itself, also when it has yet to start and nobody could call [`Player::stop`] on it.
+/// The request a player was opened for. The player follows what its caller announces here before
+/// anyone gets to call [`Player::stop`] or [`Player::pause`], also while it has yet to start.
 #[derive(Debug, Clone, Default)]
 pub struct Request {
     newest: Arc<AtomicU64>,
     own: u64,
+    hold: Arc<AtomicBool>,
 }
 
 impl Request {
-    pub fn new(newest: Arc<AtomicU64>, own: u64) -> Self {
-        Self { newest, own }
+    /// Stops for good once `newest` is past `own`, and stays paused during `hold`.
+    pub fn new(newest: Arc<AtomicU64>, own: u64, hold: Arc<AtomicBool>) -> Self {
+        Self { newest, own, hold }
     }
 
     fn is_superseded(&self) -> bool {
@@ -261,7 +263,7 @@ impl Request {
 
 #[derive(Debug, Clone)]
 pub struct Output {
-    /// The default is never superseded.
+    /// The default never stops or pauses the player.
     pub request: Request,
     /// PipeWire node name ([`OutputDevice::node_name`]) or object serial.
     /// None follows the system default throughout playback.
@@ -721,6 +723,10 @@ impl Controls {
 
     fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire) || self.request.is_superseded()
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire) || self.request.hold.load(Ordering::Acquire)
     }
 
     pub(crate) fn wake(&self) {
@@ -1473,7 +1479,7 @@ impl Player {
     }
 
     pub fn is_paused(&self) -> bool {
-        self.controls.paused.load(Ordering::Acquire)
+        self.controls.is_paused()
     }
 
     pub fn stop(&self) {
