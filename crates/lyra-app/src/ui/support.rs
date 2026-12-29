@@ -1,7 +1,9 @@
 //! Asks for donations: the card at the top of Settings, the request after an update, and the UPI
 //! code that both open.
 
-use rune::{Align, Color, El, Icon, Side, Tx, col, el, row};
+use rune::{
+    Align, AnimExt, Color, Curve, Easing, El, Icon, Side, Spring, Transition, Tx, col, el, row,
+};
 
 use super::settings::{card_head, settings_card};
 use crate::app::Lyra;
@@ -214,8 +216,80 @@ pub(super) fn upi_popover(t: Theme) -> El {
     )
 }
 
-/// Asks for a donation after an update.
-pub(super) fn prompt(s: &Lyra, win_h: f32, t: Theme) -> El {
+const ENVELOPE_W: f32 = 348.0;
+const ENVELOPE_H: f32 = 220.0;
+/// From the fold to the tip of the flap.
+const FLAP_H: f32 = 132.0;
+
+/// The envelope opens in turns, in seconds from when it starts: the flap swings up, the envelope
+/// drops away, and the letter comes out of it and grows to its size.
+const FLAP_TURN: f32 = 0.24;
+const DROP: f32 = 0.62;
+const DROP_TIME: f32 = 0.6;
+const LETTER: f32 = 0.56;
+
+fn envelope_part(icon: &'static Icon) -> El {
+    ic(icon, ENVELOPE_W, Color::WHITE).pin(Some(0.0), Some(0.0), None, None)
+}
+
+/// What lies behind the letter, or in front of it.
+fn envelope(key: &str, front: bool, open: bool, win_h: f32) -> El {
+    use std::f32::consts::FRAC_PI_2;
+    // The flap is edge-on, and so not drawn, when one side of it takes over from the other.
+    let flap = |y: f32, side: El| {
+        el().size(ENVELOPE_W, FLAP_H)
+            .child(side)
+            .pin(Some(0.0), Some(y), None, None)
+    };
+    let parts = if front {
+        let seal = el()
+            .size(56.0, 56.0)
+            .child(ic(&icons::LYRA, 56.0, Color::WHITE))
+            .pin(
+                Some((ENVELOPE_W - 56.0) / 2.0),
+                Some(FLAP_H - 40.0),
+                None,
+                None,
+            );
+        [
+            envelope_part(&icons::ENVELOPE_FRONT),
+            flap(0.0, envelope_part(&icons::ENVELOPE_FLAP))
+                .child(seal)
+                .origin(0.5, 0.0)
+                .rotate_x(if open { FRAC_PI_2 } else { 0.0 })
+                .rotate_x_motion(Curve::tween(FLAP_TURN, Easing::EASE_IN)),
+        ]
+    } else {
+        [
+            flap(-FLAP_H, envelope_part(&icons::ENVELOPE_LINER))
+                .origin(0.5, 1.0)
+                .rotate_x(if open { 0.0 } else { -FRAC_PI_2 })
+                .rotate_x_motion(Curve::tween(FLAP_TURN, Easing::EASE_OUT).delay(FLAP_TURN)),
+            envelope_part(&icons::ENVELOPE_BACK),
+        ]
+    };
+    let (fade_in, fade_out) = theme::quick_fade();
+    // Down past the edge of the window, flap and all.
+    let below = win_h / 2.0 + ENVELOPE_H / 2.0 + FLAP_H;
+    el().key(key)
+        .size(ENVELOPE_W, ENVELOPE_H)
+        .children(parts)
+        .offset(0.0, if open { below } else { 0.0 })
+        .offset_motion(Curve::tween(DROP_TIME, Easing::EASE_IN).delay(DROP))
+        .transition(
+            Transition::scale(0.9)
+                .combined(Transition::offset(0.0, 24.0))
+                .combined(Transition::opacity()),
+        )
+        .transition_motion(theme::SHEET_IN, theme::GLIDE_EXIT)
+        .transition_opacity_motion(fade_in, fade_out)
+        .a11y_hidden()
+}
+
+/// Asks for a donation after an update, in a letter that comes out of an envelope.
+pub(super) fn prompt(s: &Lyra, win_h: f32, mut t: Theme) -> El {
+    // Paper, not glass.
+    t.glass.solid = true;
     let sheet = col().w(SHEET_W).items_center();
     let sheet = if s.upi_open {
         let done = kit::pill_btn(
@@ -294,20 +368,34 @@ pub(super) fn prompt(s: &Lyra, win_h: f32, t: Theme) -> El {
                 .child(buttons),
         )
     };
-    kit::modal_sheet(
+    let title = if s.upi_open {
+        tr!("support.upi_scan")
+    } else {
+        tr!("support.ask")
+    };
+    let letter = kit::modal_panel(
         sheet,
-        "ask-overlay",
-        "ask-scrim",
         "ask-sheet",
-        if s.upi_open {
-            tr!("support.upi_scan")
-        } else {
-            tr!("support.ask")
-        },
+        title,
         win_h,
         t,
         Lyra::close_support_prompt,
-    )
+    );
+    let layers = if t.reduced_motion {
+        vec![letter]
+    } else {
+        let open = s.support_unsealed();
+        // Small enough to lie inside the envelope.
+        let letter = letter
+            .scale(if open { 1.0 } else { 0.4 })
+            .scale_motion(Spring::new(0.62, 0.12).delay(LETTER));
+        vec![
+            envelope("ask-envelope", false, open, win_h),
+            letter,
+            envelope("ask-envelope-front", true, open, win_h),
+        ]
+    };
+    kit::modal_layers("ask-overlay", "ask-scrim", layers, t)
 }
 
 #[cfg(test)]
@@ -354,6 +442,11 @@ mod tests {
         rt.frame(0.0);
         rt.frame(0.5);
         assert!(rt.state.has_open_modal());
+        rt.update(|s, _| s.unseal_support_prompt());
+        rt.frame(0.0);
+        for _ in 0..30 {
+            rt.frame(0.1);
+        }
         rt.click("ask-upi");
         rt.frame(0.5);
         assert!(rt.find("upi-popover").is_none(), "the code is in the sheet");

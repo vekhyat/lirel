@@ -1604,6 +1604,19 @@ pub fn modal_sheet(
     t: Theme,
     on_dismiss: fn(&mut Lyra),
 ) -> El {
+    let sheet = modal_panel(inner, sheet_key, title, win_h, t, on_dismiss);
+    modal_layers(overlay_key, scrim_key, [sheet], t)
+}
+
+/// The sheet of a [`modal_sheet`].
+pub fn modal_panel(
+    inner: El,
+    sheet_key: &str,
+    title: &str,
+    win_h: f32,
+    t: Theme,
+    on_dismiss: fn(&mut Lyra),
+) -> El {
     let max_h = (win_h - 48.0).max(200.0);
     let mut sheet = glass(
         inner
@@ -1620,7 +1633,7 @@ pub fn modal_sheet(
         sheet = sheet.fill(t.glass.bar.alpha((t.glass.bar.a + 0.08).min(0.96)));
     }
     let (fade_in, fade_out) = theme::quick_fade();
-    let sheet = sheet
+    sheet
         .transition(
             Transition::scale(0.96)
                 .combined(Transition::offset(0.0, 10.0))
@@ -1629,7 +1642,17 @@ pub fn modal_sheet(
         .transition_motion(theme::SHEET_IN, theme::GLIDE_EXIT)
         .transition_opacity_motion(fade_in, fade_out)
         .modal(true, on_dismiss)
-        .on_escape(move |s: &mut Lyra, _| on_dismiss(s));
+        .on_escape(move |s: &mut Lyra, _| on_dismiss(s))
+}
+
+/// Dims the window and centres `layers` over it, the last one in front.
+pub fn modal_layers(
+    overlay_key: &str,
+    scrim_key: &str,
+    layers: impl IntoIterator<Item = El>,
+    t: Theme,
+) -> El {
+    let (fade_in, fade_out) = theme::quick_fade();
     let scrim = pin_fill(el().key(scrim_key))
         .fill(Color::BLACK.alpha(if t.dark { 0.46 } else { 0.22 }))
         .a11y_hidden();
@@ -1642,7 +1665,11 @@ pub fn modal_sheet(
         ))
         .transition_opacity_motion(fade_in, fade_out)
         .child(scrim)
-        .child(pin_fill(el()).center().child(sheet))
+        .children(
+            layers
+                .into_iter()
+                .map(|layer| pin_fill(el()).center().child(layer)),
+        )
 }
 
 /// Zero-allocation formatter for virtual row keys into a stack buffer.

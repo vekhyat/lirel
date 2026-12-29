@@ -53,6 +53,55 @@ pub static LYRA: Icon = Icon {
     body: include_str!("../../../packaging/lyra.svg"),
 };
 
+/// The envelope of the donation request, seen from behind, in parts that lie on each other. They
+/// share a square view as wide as the envelope and start at its top left corner.
+pub static ENVELOPE_BACK: Icon = Icon {
+    name: "envelope-back",
+    view: 348.0,
+    body: r##"
+    <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2b1259"/><stop offset="1" stop-color="#43208a"/>
+    </linearGradient></defs>
+    <rect width="348" height="220" rx="14" fill="url(#g)"/>"##,
+};
+
+pub static ENVELOPE_FRONT: Icon = Icon {
+    name: "envelope-front",
+    view: 348.0,
+    body: r##"
+    <defs><linearGradient id="g" x1="0" y1="90" x2="0" y2="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8f63ea"/><stop offset="1" stop-color="#7545d2"/>
+    </linearGradient></defs>
+    <path d="M0 12Q0 3 7 8L174 134L341 8Q348 3 348 12V206A14 14 0 0 1 334 220H14A14 14 0 0 1 0 206Z" fill="#6a3bc4"/>
+    <path d="M5 217L160 105Q174 95 188 105L343 217Q339 220 334 220H14Q9 220 5 217Z" fill="#4a2494" opacity=".35" transform="translate(0 -3)"/>
+    <path d="M5 217L160 105Q174 95 188 105L343 217Q339 220 334 220H14Q9 220 5 217Z" fill="url(#g)"/>"##,
+};
+
+/// The flap while it is closed.
+pub static ENVELOPE_FLAP: Icon = Icon {
+    name: "envelope-flap",
+    view: 348.0,
+    body: r##"
+    <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="132" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7a49d8"/><stop offset="1" stop-color="#a57bf6"/>
+    </linearGradient></defs>
+    <path d="M0 14A14 14 0 0 1 14 0H334A14 14 0 0 1 348 14Q348 17 344 20L188 127Q174 137 160 127L4 20Q0 17 0 14Z" fill="url(#g)"/>"##,
+};
+
+/// The inside of the flap, which shows once it is open. It goes on below the fold, behind the
+/// rounded corners of the envelope.
+pub static ENVELOPE_LINER: Icon = Icon {
+    name: "envelope-liner",
+    view: 348.0,
+    body: r##"
+    <path d="M4 112L160 5Q174 -5 188 5L344 112Q348 115 348 118V150H0V118Q0 115 4 112Z" fill="#5a2eb0"/>
+    <path d="M30 132L163 34Q174 26 185 34L318 132Z" fill="#ffce63"/>
+    <path d="M52 132L163 50Q174 42 185 50L296 132Z" fill="#ff755b"/>
+    <path d="M74 132L163 66Q174 58 185 66L274 132Z" fill="#fc4092"/>
+    <path d="M96 132L163 82Q174 74 185 82L252 132Z" fill="#ac71ff"/>
+    <path d="M118 132L163 98Q174 90 185 98L230 132Z" fill="#2b1259"/>"##,
+};
+
 pub static RIBBON: Icon = Icon {
     name: "ribbon",
     view: 380.0,

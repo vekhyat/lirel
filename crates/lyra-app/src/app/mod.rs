@@ -196,6 +196,8 @@ pub struct Shown {
     song: Option<String>,
     /// A message is told apart by when it ends.
     toast: Option<f64>,
+    /// The donation request, and whether its envelope opens.
+    letter: (bool, bool),
 }
 
 /// A short notice, shown until `until` (a [`Lyra::clock`] time).
@@ -1479,16 +1481,17 @@ impl Lyra {
         Shown {
             song: self.now.as_ref().map(|tr| tr.id.clone()),
             toast: self.toast.as_ref().map(|toast| toast.until),
+            letter: (self.asks_for_support(), self.support_unsealed()),
         }
     }
 
     /// Animates a change that no click or key press caused, which Rune applies at once: the next
-    /// song starting on its own, or a message coming or going. During an overlap the covers are
-    /// already moving (`ui::automix`).
+    /// song starting on its own, a message coming or going, or the donation request. During an
+    /// overlap the covers are already moving (`ui::automix`).
     pub fn animate_since(&self, before: Shown, tx: &mut rune::Tx) {
         let now = self.shown();
         let next_song = before.song.is_some() && now.song != before.song && self.mix.is_none();
-        if next_song || now.toast != before.toast {
+        if next_song || now.toast != before.toast || now.letter != before.letter {
             tx.animated();
         }
     }
