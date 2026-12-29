@@ -402,50 +402,25 @@ impl Stream {
         }
     }
 
-    /// Fills the free part of the device's buffer from `rt`, at `gain`. Returns `true` when at
-    /// least one packet was submitted. In exclusive mode, catches up with a second buffer if a
-    /// late wake-up left fewer than one full buffer queued.
+    /// Fills the free part of the device's buffer from `rt`, at `gain`. Returns whether it could.
     fn fill(
         &self,
         rt: &mut RtState,
         scratch: &mut Vec<u8>,
         gain: &mut Ramp<'_>,
-        primed: bool,
-        late_wakeups: &mut u32,
         controls: &Controls,
     ) -> windows::core::Result<bool> {
-        if self.exclusive {
-            let padding = self.padding()?;
-            let first_delay = self.packet_delay(self.buffer, padding);
-            if !self.fill_once(self.buffer, first_delay, rt, scratch, gain, controls)? {
-                return Ok(false);
-            }
-            // WASAPI's auto-reset event collapses missed periods into one wakeup. If reliable
-            // padding shows fewer than one full buffer was queued, fill the second buffer right
-            // away to restore double-buffer headroom instead of cascading underruns.
-            if let Some(p) = padding
-                && p < self.buffer
-            {
-                let second_delay =
-                    self.packet_delay(self.buffer, Some(p.saturating_add(self.buffer)));
-                match self.fill_once(self.buffer, second_delay, rt, scratch, gain, controls) {
-                    Ok(true) if primed => {
-                        *late_wakeups = late_wakeups.wrapping_add(1);
-                    }
-                    Ok(_) => {}
-                    // Primary packet already succeeded; defer transient speculative buffer errors
-                    // to the next device event instead of aborting playback.
-                    Err(e) if e.code() == AUDCLNT_E_BUFFER_ERROR => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(true)
+        let padding = self.padding()?;
+        let frames = if self.exclusive {
+            // These streams swap whole buffers.
+            self.buffer
         } else {
-            // SAFETY: a live stream.
-            let padding = unsafe { self.client.GetCurrentPadding()? };
-            let frames = self.buffer.saturating_sub(padding).min(self.most);
-            self.fill_once(frames, self.drain, rt, scratch, gain, controls)
-        }
+            self.buffer
+                .saturating_sub(padding.unwrap_or(0))
+                .min(self.most)
+        };
+        let delay = self.packet_delay(frames, padding);
+        self.fill_once(frames, delay, rt, scratch, gain, controls)
     }
 }
 
@@ -980,6 +955,14 @@ fn play(
     let shared = rt.shared.clone();
     let all = devices::enumerator()?;
     let mut stream = Stream::open(&all, output, rate, channels, precision)?;
+    // The default can have changed while the device opened.
+    if output.target.is_none()
+        && let Ok(id) = devices::default_device(&all).and_then(|d| devices::id(&d))
+        && id != stream.id
+        && let Ok(next) = Stream::open(&all, output, rate, channels, precision)
+    {
+        stream = next;
+    }
     let watcher = output
         .target
         .is_none()
@@ -990,14 +973,11 @@ fn play(
     let mut scratch = Vec::with_capacity(stream.buffer as usize * rt.channels * 4);
     changed.reset();
     let mut playing = false;
-    let mut primed = false;
     let mut hold_since = Instant::now();
     // Whether the device asked for audio, rather than a control ending the wait.
     let mut asked = false;
     let mut ended = None;
     let mut underruns_seen = 0;
-    let mut late_wakeups = 0;
-    let mut late_wakeups_seen = 0;
     let mut buffer_errors = 0;
     let mut last_progress = Instant::now();
     let channels_usize = rt.channels;
@@ -1005,7 +985,6 @@ fn play(
     let try_switch_default = |stream: &mut Stream,
                               scratch: &mut Vec<u8>,
                               playing: &mut bool,
-                              primed: &mut bool,
                               asked: &mut bool,
                               last_switch_try: &mut Option<(String, Instant)>|
      -> bool {
@@ -1023,14 +1002,16 @@ fn play(
         }
         *last_switch_try = Some((target, Instant::now()));
         devices::invalidate_cache();
-        if let Ok(next) = Stream::open(&all, output, rate, channels, precision) {
+        // The default can change again while the device opens.
+        if let Ok(next) = Stream::open(&all, output, rate, channels, precision)
+            && Some(&next.id) == last_switch_try.as_ref().map(|(target, _)| target)
+        {
             log::info!("playing on {} now", next.name);
             // SAFETY: a live client.
             let _ = unsafe { stream.client.Stop() };
             *stream = next;
             scratch.reserve(stream.buffer as usize * channels_usize * 4);
             *playing = false;
-            *primed = false;
             *asked = false;
             *last_switch_try = None;
             return true;
@@ -1055,7 +1036,6 @@ fn play(
                 &mut stream,
                 &mut scratch,
                 &mut playing,
-                &mut primed,
                 &mut asked,
                 &mut last_switch_try,
             )
@@ -1114,7 +1094,6 @@ fn play(
                 // SAFETY: a live client.
                 unsafe { stream.client.Start() }?;
                 playing = true;
-                primed = false;
                 last_progress = Instant::now();
                 return Ok(());
             }
@@ -1135,7 +1114,6 @@ fn play(
                 }
                 stream.wants_audio.reset();
                 playing = false;
-                primed = false;
                 return Ok(());
             }
             if asked || !stream.exclusive {
@@ -1143,13 +1121,8 @@ fn play(
                     &mut rt,
                     &mut scratch,
                     &mut gain.to(controls.volume()),
-                    primed,
-                    &mut late_wakeups,
                     controls,
                 )?;
-                if asked && wrote_packet {
-                    primed = true;
-                }
                 Ok(())
             } else {
                 stream.check()
@@ -1173,13 +1146,6 @@ fn play(
         if controls.is_stopped() {
             break;
         }
-        if late_wakeups != late_wakeups_seen {
-            let delta = late_wakeups.wrapping_sub(late_wakeups_seen);
-            late_wakeups_seen = late_wakeups;
-            log::warn!(
-                "lyra-audio: WASAPI exclusive recovered {delta} late wake-up(s) at {rate} Hz"
-            );
-        }
         if shared.report_progress(controls, &mut underruns_seen, rate) {
             last_progress = Instant::now();
         }
@@ -1201,7 +1167,6 @@ fn play(
                 &mut stream,
                 &mut scratch,
                 &mut playing,
-                &mut primed,
                 &mut asked,
                 &mut last_switch_try,
             )
