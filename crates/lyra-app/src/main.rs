@@ -329,10 +329,12 @@ fn on_placement(s: &mut Lyra, p: WindowPlacement, tx: &mut Tx) -> bool {
     }
     // Persist the outer origin and normal content size that `WindowPlacement` restores on
     // relaunch; while maximized, prefer Rune's `restore` rect so unmaximizing keeps prior bounds.
-    let kept_prior_bounds = p.maximized && p.restore.is_none() && s.window.is_some();
+    // X11 has none, and there the maximized frame says which monitor the window is on.
+    let prior = s.window.filter(|_| cfg!(windows));
+    let kept_prior_bounds = p.maximized && p.restore.is_none() && prior.is_some();
     let ((x, y), (w, h)) = if p.maximized {
         p.restore.unwrap_or_else(|| {
-            s.window
+            prior
                 .map(|(rx, ry, rw, rh, _)| ((rx, ry), (rw, rh)))
                 .unwrap_or((p.position, p.content_size))
         })
@@ -415,7 +417,8 @@ mod tests {
         assert_eq!(app.window_border_offset, Some((8, 0)));
         assert_eq!(app.window_scale, Some(1.5));
 
-        // Maximizing without a restore rect on another display keeps both prior bounds and scale.
+        // Maximizing without a restore rect on another display keeps both prior bounds and scale
+        // on Windows.
         on_placement(
             &mut app,
             WindowPlacement {
@@ -429,8 +432,13 @@ mod tests {
             },
             &mut tx,
         );
-        assert_eq!(app.window, Some((100, 50, 1200, 800, true)));
-        assert_eq!(app.window_scale, Some(1.5));
+        let (frame, scale) = if cfg!(windows) {
+            ((100, 50, 1200, 800, true), 1.5)
+        } else {
+            ((1920, 0, 2560, 1440, true), 2.0)
+        };
+        assert_eq!(app.window, Some(frame));
+        assert_eq!(app.window_scale, Some(scale));
 
         // Exiting MiniPlayer defers maximize until `on_frame_landed` confirms the restored frame
         // settled (superseded intermediate frames leave it pending).
