@@ -580,17 +580,17 @@ fn exclusive(
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
         client.GetDevicePeriod(Some(&mut default_period), Some(&mut shortest))?;
     }
-    // Every format at 20 ms, and only then the other periods.
+    // Every format at 20 ms, and only then other layouts and periods.
     let periods = exclusive_period_candidates(default_period, shortest);
-    let (first, others) = periods.split_at(1);
-    let tries = [first, others]
+    let tries = [(false, &periods[..1]), (true, &periods[..])]
         .into_iter()
-        .flat_map(|periods| exclusive_formats(precision).map(move |format| (periods, format)));
-    for (periods, (samples, valid)) in tries {
+        .flat_map(|rest| exclusive_formats(precision).map(move |format| (rest, format)));
+    for ((layouts, periods), (samples, valid)) in tries {
         let ext = format(rate, channels, samples, valid)?;
-        let legacy = (channels <= 2 && matches!(samples, Samples::Short | Samples::Packed))
-            .then(|| legacy_pcm_format(rate, channels, samples));
-        let rear_51 = (channels == 6)
+        let legacy =
+            (layouts && channels <= 2 && matches!(samples, Samples::Short | Samples::Packed))
+                .then(|| legacy_pcm_format(rate, channels, samples));
+        let rear_51 = (layouts && channels == 6)
             .then(|| format_with_mask(rate, channels, samples, valid, true))
             .transpose()?;
         let candidates = std::iter::once(&ext.Format)
@@ -931,7 +931,7 @@ fn play(
             if let Ok(id) = devices::default_device(&all).and_then(|d| devices::id(&d))
                 && id != stream.id
                 // A device that was unplugged pauses the song, below, instead of moving it.
-                && stream.check().is_ok()
+                && matches!(stream.padding(), Ok(Some(_)))
             {
                 // The next song asks the list what this output can play.
                 devices::invalidate_cache();
