@@ -8,8 +8,8 @@
 
 [Install on Linux](#linux) · [Install on Windows](#windows) · [Website](https://lyra.vekhyat.com/)
 
-[![Latest Release](https://img.shields.io/github/v/release/vekhyat/lyra?style=for-the-badge&color=FA233B&label=Download)](https://github.com/vekhyat/lyra/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/vekhyat/lyra/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/vekhyat/lyra/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/vekhyat/lirel?style=for-the-badge&color=FA233B&label=Download)](https://github.com/vekhyat/lirel/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/vekhyat/lirel/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/vekhyat/lirel/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](LICENSE)
 
 Lirel is unofficial. Streaming requires an active Apple Music subscription.
@@ -45,7 +45,7 @@ On ARM64, including Apple Silicon Linux with 16 KiB pages, you'll need to
 Run this command in a terminal.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/vekhyat/lirel/main/install.sh | bash
 ```
 
 The installer checks the download against `SHA256SUMS`, installs Lirel in your
@@ -59,7 +59,7 @@ To uninstall Lirel, run the command below. Your account and settings stay in
 `~/.config/lyra`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/vekhyat/lirel/main/install.sh | bash -s -- --uninstall
 ```
 
 #### AppImage
@@ -68,7 +68,7 @@ The AppImage needs no terminal. To use the terminal player from it, add `tui`:
 `./Lirel-<version>-x86_64.AppImage tui`.
 
 1. Download `Lirel-<version>-x86_64.AppImage` from the
-   [latest release](https://github.com/vekhyat/lyra/releases/latest) page.
+   [latest release](https://github.com/vekhyat/lirel/releases/latest) page.
 2. Right-click the file, open Properties, and turn on Executable as Program. Some file
    managers call this Allow executing file as program.
 3. Double-click the file to open Lirel. You do not need to install `libfuse2`.
@@ -83,7 +83,7 @@ for dependencies and build instructions.
 
 For x64 PCs running Windows 11 or Windows 10 version 1809 or later.
 
-1. Open the [latest release](https://github.com/vekhyat/lyra/releases/latest) and download
+1. Open the [latest release](https://github.com/vekhyat/lirel/releases/latest) and download
    `Lirel-<version>-x86_64-setup.exe` under **Assets**.
 2. Run the installer. It installs Lirel for your account without administrator rights.
 3. Open **Lirel** from the Start menu and [sign in](#getting-started).
@@ -226,7 +226,7 @@ See [Offline playback](OFFLINE_PLAYBACK.md) for details.
 ## Roadmap
 
 Prebuilt Linux ARM64 packages are planned. For shipped features, see the
-[changelog](CHANGELOG.md). To suggest a change, [open a feature request](https://github.com/vekhyat/lyra/issues/new?template=feature_request.yml).
+[changelog](CHANGELOG.md). To suggest a change, [open a feature request](https://github.com/vekhyat/lirel/issues/new?template=feature_request.yml).
 
 ## FAQ
 
@@ -260,7 +260,7 @@ in `lastfm.json` in the settings folder. Keep these files private.
 Your Apple session has ended. Playback needs a new one, even if your library still loads.
 Go to **Settings → Apple Music account** and sign in with your Apple Account.
 
-If Lirel keeps asking, [open an issue](https://github.com/vekhyat/lyra/issues/new/choose)
+If Lirel keeps asking, [open an issue](https://github.com/vekhyat/lirel/issues/new/choose)
 and say how long each sign-in lasted.
 
 </details>
@@ -346,8 +346,8 @@ sudo dnf install gcc gcc-c++ make pkg-config \
 Clone the repository and build it.
 
 ```bash
-git clone https://github.com/vekhyat/lyra.git
-cd lyra
+git clone https://github.com/vekhyat/lirel.git
+cd lirel
 
 make build     # build release binaries into dist/lyra/
 make run       # launch ./dist/lyra/lyra

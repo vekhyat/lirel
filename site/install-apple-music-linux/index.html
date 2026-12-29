@@ -45,7 +45,7 @@
     <a href="../#features">Features</a>
     <a href="../install-apple-music-linux/" aria-current="page">Install guide</a>
     <a href="../apple-music-lossless-linux/">Lossless audio</a>
-    <a href="https://github.com/vekhyat/lyra" class="github">GitHub <span aria-hidden="true">↗</span></a>
+    <a href="https://github.com/vekhyat/lirel" class="github">GitHub <span aria-hidden="true">↗</span></a>
   </nav>
 </header>
 <main class="guide wrap">
@@ -67,20 +67,20 @@
       <h2>Install from a terminal</h2>
       <p>To check whether your desktop uses PipeWire, run the command below and look for <code>PipeWire</code> in the output.</p>
       <pre><code>pactl info | grep "Server Name"</code></pre>
-      <p>Run the <a href="https://github.com/vekhyat/lyra/blob/main/install.sh">install script</a> as your regular user.</p>
+      <p>Run the <a href="https://github.com/vekhyat/lirel/blob/main/install.sh">install script</a> as your regular user.</p>
       <div class="command">
-        <code id="cmd">curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash</code>
+        <code id="cmd">curl -fsSL https://raw.githubusercontent.com/vekhyat/lirel/main/install.sh | bash</code>
         <button type="button" data-copy="cmd" aria-live="polite" hidden>Copy</button>
       </div>
       <p>The script checks the download against the release's SHA-256 checksum. It installs Lirel under <code>~/.local</code> and adds it to your app menu.</p>
       <p>Open Lirel from the menu or run <code>lirel-desktop</code> for the desktop window. <code>lirel</code> starts the terminal player. If the window is already open, either command controls it.</p>
-      <p>On ARM64, you'll need to <a href="https://github.com/vekhyat/lyra/blob/main/android/aarch64/README.md">build Lirel from source</a>. ARM64 support is experimental.</p>
+      <p>On ARM64, you'll need to <a href="https://github.com/vekhyat/lirel/blob/main/android/aarch64/README.md">build Lirel from source</a>. ARM64 support is experimental.</p>
     </section>
     <section id="appimage">
       <h2>Run the AppImage</h2>
       <p>Use the AppImage to open the desktop player without a terminal.</p>
       <ol>
-        <li>Download the file ending in <code>-x86_64.AppImage</code> from <a href="https://github.com/vekhyat/lyra/releases/latest">Lirel's latest release</a>.</li>
+        <li>Download the file ending in <code>-x86_64.AppImage</code> from <a href="https://github.com/vekhyat/lirel/releases/latest">Lirel's latest release</a>.</li>
         <li>Right-click the file and open Properties. Allow it to run as a program.</li>
         <li>Double-click the AppImage to start Lirel.</li>
       </ol>
@@ -88,10 +88,10 @@
     <section id="arch">
       <h2>Build an Arch Linux package</h2>
       <p>On Arch Linux, CachyOS or EndeavourOS, you can use <code>pacman</code> to manage Lirel. Install <code>git</code> and <code>base-devel</code> first.</p>
-      <pre><code>git clone https://github.com/vekhyat/lyra.git
-cd lyra/packaging/aur/lyra-bin
+      <pre><code>git clone https://github.com/vekhyat/lirel.git
+cd lirel/packaging/aur/lyra-bin
 makepkg -si</code></pre>
-      <p>This builds a package from the x86_64 release. For a source build, see the <a href="https://github.com/vekhyat/lyra/tree/main/packaging/aur">instructions for <code>lyra-git</code></a>.</p>
+      <p>This builds a package from the x86_64 release. For a source build, see the <a href="https://github.com/vekhyat/lirel/tree/main/packaging/aur">instructions for <code>lyra-git</code></a>.</p>
     </section>
     <section id="account">
       <h2>Sign in to Apple Music</h2>
@@ -110,7 +110,7 @@ makepkg -si</code></pre>
     <section id="remove">
       <h2>Remove Lirel</h2>
       <p>If you installed Lirel with the script, run the command below. It leaves your account and settings in <code>~/.config/lyra</code>.</p>
-      <pre><code>curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash -s -- --uninstall</code></pre>
+      <pre><code>curl -fsSL https://raw.githubusercontent.com/vekhyat/lirel/main/install.sh | bash -s -- --uninstall</code></pre>
       <p>If you downloaded the AppImage, delete it. To remove the <code>lyra-bin</code> package on Arch, run <code>sudo pacman -R lyra-bin</code>.</p>
     </section>
   </div>
@@ -119,9 +119,9 @@ makepkg -si</code></pre>
   <div class="wrap">
     <p>Lirel is an unofficial Apple Music client. Apple Inc. does not make, support or endorse Lirel. Apple Music is a trademark of Apple Inc.</p>
     <nav aria-label="Project links">
-      <a href="https://github.com/vekhyat/lyra/blob/main/LICENSE">MIT license</a>
-      <a href="https://github.com/vekhyat/lyra/blob/main/CHANGELOG.md">What's new</a>
-      <a href="https://github.com/vekhyat/lyra/issues">GitHub issues</a>
+      <a href="https://github.com/vekhyat/lirel/blob/main/LICENSE">MIT license</a>
+      <a href="https://github.com/vekhyat/lirel/blob/main/CHANGELOG.md">What's new</a>
+      <a href="https://github.com/vekhyat/lirel/issues">GitHub issues</a>
     </nav>
   </div>
 </footer>

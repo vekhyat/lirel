@@ -20,8 +20,8 @@ edition = "2024"
 license = "MIT"
 rust-version = "1.99"
 authors = ["Vekhyat Jain"]
-repository = "https://github.com/vekhyat/lyra"
-homepage = "https://github.com/vekhyat/lyra"
+repository = "https://github.com/vekhyat/lirel"
+homepage = "https://github.com/vekhyat/lirel"
 keywords = ["apple-music", "audio", "alac", "pipewire", "linux"]
 categories = ["multimedia::audio"]
 

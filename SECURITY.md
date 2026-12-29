@@ -19,7 +19,7 @@ libraries at runtime:
 Please **do not** open a public GitHub issue for security vulnerabilities.
 
 Instead, report vulnerabilities privately through
-[GitHub Security Advisories](https://github.com/vekhyat/lyra/security/advisories/new) with:
+[GitHub Security Advisories](https://github.com/vekhyat/lirel/security/advisories/new) with:
 
 - A description of the issue and its potential impact
 - Steps to reproduce or a proof of concept

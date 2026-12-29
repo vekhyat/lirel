@@ -2,7 +2,7 @@
 # install.sh — one-line installer and uninstaller for Lirel on Linux (x86_64).
 #
 # Install latest release into ~/.local (adds Lirel to your application menu):
-#   curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/vekhyat/lirel/main/install.sh | bash
 #
 # Options:
 #   --prefix DIR     Install prefix (default: ~/.local)
@@ -12,7 +12,7 @@
 
 set -euo pipefail
 
-REPO="vekhyat/lyra"
+REPO="vekhyat/lirel"
 PREFIX="${HOME}/.local"
 VERSION=""
 UNINSTALL=0
@@ -27,7 +27,7 @@ usage() {
 install.sh — one-line installer and uninstaller for Lirel on Linux (x86_64).
 
 Install latest release into ~/.local (adds Lirel to your application menu):
-  curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/vekhyat/lirel/main/install.sh | bash
 
 Options:
   --prefix DIR     Install prefix (default: ~/.local)

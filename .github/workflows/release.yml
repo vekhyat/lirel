@@ -306,11 +306,11 @@ jobs:
 
           **Windows 10/11 (x64)**
 
-          Download [Lirel for Windows](https://github.com/vekhyat/lyra/releases/download/$TAG/Lirel-$ver-x86_64-setup.exe) and run the installer. It installs for your account without administrator rights. The installer is unsigned, so Windows may show an unknown publisher warning. To update, run the newer installer.
+          Download [Lirel for Windows](https://github.com/vekhyat/lirel/releases/download/$TAG/Lirel-$ver-x86_64-setup.exe) and run the installer. It installs for your account without administrator rights. The installer is unsigned, so Windows may show an unknown publisher warning. To update, run the newer installer.
 
           **Linux (x86_64)**
           \`\`\`bash
-          curl -fsSL https://raw.githubusercontent.com/vekhyat/lyra/main/install.sh | bash
+          curl -fsSL https://raw.githubusercontent.com/vekhyat/lirel/main/install.sh | bash
           \`\`\`
 
           **Or download the AppImage below**, mark it executable in file properties, and double-click to launch.

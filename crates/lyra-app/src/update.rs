@@ -21,9 +21,9 @@ use serde::Deserialize;
 
 use crate::setup::{CopyError, Progress, stream_verified};
 
-pub const REPO: &str = "vekhyat/lyra";
+pub const REPO: &str = "vekhyat/lirel";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
-const LATEST_URL: &str = "https://api.github.com/repos/vekhyat/lyra/releases/latest";
+const LATEST_URL: &str = "https://api.github.com/repos/vekhyat/lirel/releases/latest";
 const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
     "github.com",
     "objects.githubusercontent.com",
