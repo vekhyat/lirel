@@ -334,6 +334,11 @@ impl Lyra {
         self.go(super::Page::Settings);
     }
 
+    /// Whether something on screen names the output in use.
+    pub(super) fn shows_outputs(&self) -> bool {
+        self.output_picker_open || self.quality_popover_open || self.page == super::Page::Settings
+    }
+
     pub fn refresh_output_devices(&mut self) {
         if self.output_devices.is_idle() {
             self.output_devices = Load::Loading;

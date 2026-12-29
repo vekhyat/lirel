@@ -814,7 +814,7 @@
   "sound.band": "{{frequency}} Hz",
   "sound.bit_perfect": "位完美音频",
   "sound.bit_perfect_bypassed": "使用位完美音频时不可用。",
-  "sound.bit_perfect_note": "以曲目的原始格式独占输出。请在设备上调整音量。Lyra 会跳过内部音量、音量平衡、均衡器、跟唱、杜比全景声和曲目混音。",
+  "sound.bit_perfect_note": "以曲目的原始格式和最大音量独占输出。请在设备上调整音量。Lyra 会跳过内部音量、音量平衡、均衡器、跟唱、杜比全景声和曲目混音。",
   "sound.bit_perfect_short": "以最大音量播放。请在设备上调整音量。",
   "sound.bits_rate": " {{bits}} 位/{{rate}}",
   "sound.check": "音量平衡",

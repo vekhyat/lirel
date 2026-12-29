@@ -495,6 +495,8 @@ pub struct Lyra {
     /// The last song was given up on, and none has played since.
     gave_up: bool,
     play_seq: u64,
+    /// The play (`play_seq`) that the player has yet to answer.
+    opening: Option<u64>,
     /// Baseline engine `PlayerStatus::transition_seq` observed for the active play
     /// (`None` until the first `Playing`/`Paused` poll establishes the engine's monotonic counter).
     last_transition_seq: Option<u64>,
@@ -855,6 +857,7 @@ impl Lyra {
             awaits_play: false,
             gave_up: false,
             play_seq: 0,
+            opening: None,
             last_transition_seq: None,
             last_prefetched_ids: Vec::new(),
             catalog_gen: 0,

@@ -640,7 +640,7 @@ pub(super) fn render_stream(
     );
     // Let decoder errors win if playback fails before any audio is produced.
     while !sync.prefill_ready.load(Ordering::Acquire) && !sync.done.load(Ordering::Acquire) {
-        if controls.stopped.load(Ordering::Acquire) {
+        if controls.is_stopped() {
             return Ok(None);
         }
         thread::park_timeout(Duration::from_millis(10));
@@ -679,7 +679,7 @@ fn play(
     let mut underruns_seen = 0;
     let mut last_progress = Instant::now();
     let mut last_check = Instant::now();
-    while !controls.stopped.load(Ordering::Acquire) {
+    while !controls.is_stopped() {
         settings.sync(controls);
         let paused = controls.paused.load(Ordering::Acquire);
         // Follow the system's choice of output, as other apps do: at once when starting, but not
@@ -718,6 +718,10 @@ fn play(
                 // The volume may have changed during the pause; there is no sound to ramp from.
                 gain = Gain(volume_gain(controls.volume()));
                 stream.fill(&mut rt, &mut scratch, &mut gain.to(controls.volume()))?;
+                // The device can take a while to open and fill.
+                if controls.is_stopped() {
+                    return Ok(());
+                }
                 // SAFETY: a live client.
                 unsafe { stream.client.Start() }?;
                 playing = true;

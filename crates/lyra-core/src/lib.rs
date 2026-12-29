@@ -1131,6 +1131,8 @@ pub struct PlayerStatus {
     pub state: PlayerState,
     /// Description of the lost output while paused by a disconnect.
     pub disconnected_output: Option<String>,
+    /// The device that bit-perfect sound is on, once it is there.
+    pub output: Option<String>,
     pub position: Duration,
     pub duration: Duration,
     pub quality: Option<StreamQuality>,
@@ -1802,6 +1804,10 @@ pub trait Playback: Send + Sync {
             self.play(track, pref, start_ms)
         }
     }
+    /// Tells the backend whether the song is to be paused, also one that has yet to open. From then
+    /// on a [`Self::pause`] or [`Self::resume`] for the opposite is late, and does nothing.
+    /// Called on the UI thread before spawning the worker, so it must not block.
+    fn want_paused(&self, _paused: bool) {}
     fn pause(&self) -> Result<()>;
     fn resume(&self) -> Result<()>;
     /// [`Self::resume`] for Play. If bit-perfect sound lost its output, only this goes on, on what

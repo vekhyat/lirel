@@ -388,6 +388,17 @@ impl Lyra {
         self.play_seq
     }
 
+    /// Stops the player, and a play that has yet to reach it.
+    fn stop_player(&mut self) {
+        let seq = self.next_play_seq();
+        self.spawn("stop", move |be| be.playback.stop_for(seq), |_, _| false);
+    }
+
+    fn pause_player(&mut self) {
+        self.be.playback.want_paused(true);
+        self.spawn("pause", |be| be.playback.pause(), |_, _| false);
+    }
+
     fn open_at(&mut self, start_ms: u64, by: PlayedBy) {
         let Some(mut track) = self.queue.current().cloned() else {
             return;
@@ -399,6 +410,8 @@ impl Lyra {
             && (self.settings.restore_since.is_some()
                 || matches!(self.settings.lossless, Load::Loading | Load::Idle));
         let seq = self.next_play_seq();
+        self.opening = Some(seq);
+        self.be.playback.want_paused(false);
         self.awaits_play = false;
         self.last_transition_seq = None;
         self.end_mix();
@@ -452,6 +465,7 @@ impl Lyra {
         if self.play_seq != seq {
             return false;
         }
+        self.opening = None;
         match result {
             Ok(q) => {
                 self.last_status = self.clock;
@@ -459,10 +473,7 @@ impl Lyra {
                 self.prefetch();
                 self.quality = Some(q);
                 // Bit-perfect audio can play elsewhere than other sound with the same choice.
-                if self.output_picker_open
-                    || self.quality_popover_open
-                    || self.page == super::Page::Settings
-                {
+                if self.shows_outputs() {
                     self.refresh_output_devices();
                 }
                 let d = self.status.duration.as_millis() as f64;
@@ -520,7 +531,7 @@ impl Lyra {
                     self.send_seek(ms);
                 }
                 if paused {
-                    self.spawn("pause", |be| be.playback.pause(), |_, _| false);
+                    self.pause_player();
                 } else if !moved && !self.offline_mode {
                     // FairPlay became ready while this AAC session was opening.
                     self.maybe_upgrade_to_lossless();
@@ -599,7 +610,7 @@ impl Lyra {
         match self.status.state {
             PlayerState::Playing | PlayerState::Loading => {
                 self.set_transport_running(false);
-                self.spawn("pause", |be| be.playback.pause(), |_, _| false);
+                self.pause_player();
             }
             PlayerState::Paused if self.old_sound == Some(self.play_seq) => {
                 let pos = self.progress.position_ms(self.clock).max(0.0);
@@ -609,6 +620,7 @@ impl Lyra {
                 self.status.disconnected_output = None;
                 self.last_status = self.clock;
                 self.set_transport_running(true);
+                self.be.playback.want_paused(false);
                 let play = self.play_seq;
                 self.spawn(
                     "resume",
@@ -826,6 +838,7 @@ impl Lyra {
         let seek_to = ms as u64;
         self.send_seek(seek_to);
         if resume_from_end {
+            self.be.playback.want_paused(false);
             self.spawn("resume", |be| be.playback.resume(), |_, _| false);
         }
         self.sync_mpris();
@@ -1096,7 +1109,7 @@ impl Lyra {
     pub fn stop_playback(&mut self) {
         self.finish_history(EndReason::Stop);
         // Drop in-flight status and play callbacks so Stop cannot be undone by a late poll.
-        let seq = self.next_play_seq();
+        self.stop_player();
         // An album or station that is still loading must not start either.
         self.pending_play = None;
         self.last_transition_seq = None;
@@ -1109,7 +1122,6 @@ impl Lyra {
         self.progress
             .sync(0.0, self.progress.duration_ms(), false, self.clock);
         self.ended_handled = false;
-        self.spawn("stop", move |be| be.playback.stop_for(seq), |_, _| false);
         self.sync_mpris();
     }
 
@@ -1298,7 +1310,12 @@ impl Lyra {
         self.finish_history(EndReason::Other);
         self.status.state = PlayerState::Error;
         // A status read before this must not replace the error and where the song stopped.
-        self.play_seq += 1;
+        if self.opening == Some(self.play_seq) {
+            // The song may have yet to start, and must not do so behind the error.
+            self.stop_player();
+        } else {
+            self.play_seq += 1;
+        }
         if let Some(msg) = toast {
             self.show_error_toast(msg);
         }
@@ -1449,7 +1466,7 @@ impl Lyra {
             self.maybe_refill_station();
         } else {
             self.finish_history(EndReason::Natural);
-            let seq = self.next_play_seq();
+            self.stop_player();
             self.last_transition_seq = None;
             self.last_prefetched_ids.clear();
             self.ended_handled = true;
@@ -1458,7 +1475,6 @@ impl Lyra {
             self.status.state = PlayerState::Ended;
             self.status.position = Duration::from_millis(dur.max(0.0) as u64);
             self.progress.sync(dur, dur, false, self.clock);
-            self.spawn("stop", move |be| be.playback.stop_for(seq), |_, _| false);
             self.wait_for_recommendations();
             self.sync_mpris();
         }
@@ -1663,6 +1679,10 @@ impl Lyra {
         }
         if st.state == PlayerState::Playing && pos >= PROGRESS_MS {
             self.gave_up = false;
+        }
+        // Play can move bit-perfect sound, and the device is only known once it is open.
+        if st.output != self.status.output && self.shows_outputs() {
+            self.refresh_output_devices();
         }
         self.status = st;
         if changed || ended {
@@ -2866,6 +2886,7 @@ mod tests {
         chosen: std::sync::atomic::AtomicUsize,
         stop_calls: std::sync::atomic::AtomicUsize,
         superseded: std::sync::Mutex<Vec<u64>>,
+        wanted_paused: std::sync::Mutex<Vec<bool>>,
         play_requests: std::sync::Mutex<Vec<PlayRequest>>,
         prefetched: std::sync::Mutex<Vec<Vec<String>>>,
         /// What a poll reads instead of the mock's own status.
@@ -2875,6 +2896,9 @@ mod tests {
     impl lyra_core::Playback for TransitionSpyPlayback {
         fn supersede_before(&self, seq: u64) {
             self.superseded.lock().unwrap().push(seq);
+        }
+        fn want_paused(&self, paused: bool) {
+            self.wanted_paused.lock().unwrap().push(paused);
         }
         fn play(
             &self,
@@ -3535,6 +3559,54 @@ mod tests {
         assert_eq!(*spy.listed.lock().unwrap(), [1, 2, 3]);
         app.toggle_bit_perfect();
         assert_eq!(*spy.listed.lock().unwrap(), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn the_open_output_list_follows_bit_perfect_sound_to_another_device() {
+        let (mut app, spy) = ending_song(true);
+        app.toggle_quality_popover();
+        let on = |device: Option<&str>| PlayerStatus {
+            output: device.map(Into::into),
+            ..polled(PlayerState::Playing, 90_000)
+        };
+        let listed = || spy.listed.lock().unwrap().len();
+        app.on_status(app.play_seq, Ok(on(Some("dac"))));
+        let before = listed();
+        app.on_status(app.play_seq, Ok(on(Some("dac"))));
+        assert_eq!(listed(), before);
+        // The DAC was unplugged during a pause, and Play went on elsewhere.
+        app.toggle_play();
+        app.toggle_play();
+        app.on_status(app.play_seq, Ok(on(None)));
+        app.on_status(app.play_seq, Ok(on(Some("speakers"))));
+        assert_eq!(listed(), before + 2);
+        app.close_quality_popover();
+        app.on_status(app.play_seq, Ok(on(Some("dac"))));
+        assert_eq!(listed(), before + 2);
+    }
+
+    #[test]
+    fn a_failure_calls_off_a_song_that_is_still_opening() {
+        let (mut app, spy) = ending_song(true);
+        let stops = || spy.stop_calls.load(std::sync::atomic::Ordering::SeqCst);
+        app.defer_spawns = true;
+        app.next();
+        app.fail_playback(None);
+        assert_eq!(app.status.state, PlayerState::Error);
+        assert_eq!(spy.superseded.lock().unwrap().last(), Some(&app.play_seq));
+        assert_eq!(stops(), 1);
+    }
+
+    #[test]
+    fn the_player_hears_of_pause_and_play_in_the_order_they_were_pressed() {
+        let (mut app, spy) = ending_song(true);
+        spy.wanted_paused.lock().unwrap().clear();
+        app.toggle_play();
+        app.toggle_play();
+        app.toggle_play();
+        assert_eq!(*spy.wanted_paused.lock().unwrap(), [true, false, true]);
+        app.next();
+        assert_eq!(spy.wanted_paused.lock().unwrap().last(), Some(&false));
     }
 
     #[test]

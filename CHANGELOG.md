@@ -20,6 +20,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - In full-screen Now Playing, clicking the selected Playing Next button closes the list, like the Lyrics button does.
 - After a device refuses a song in bit-perfect mode, choosing another output waits for you to press Play.
+- Switching Bit-perfect audio, playing, pausing and seeking in quick succession always ends with what you did last. An earlier step could finish late and start the music again, at full volume.
 - Settings changed just before you quit Lyra are no longer lost.
 - The equalizer no longer takes about 1 dB off loud songs on top of what your curve needs.
 - Album cards show the explicit mark, also in Other Versions, Latest Release and search results. The clean and explicit versions of an album used to look the same there. (#125)

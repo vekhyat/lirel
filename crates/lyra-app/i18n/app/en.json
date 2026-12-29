@@ -838,7 +838,7 @@
   "sound.band": "{{frequency}} Hz",
   "sound.bit_perfect": "Bit-perfect audio",
   "sound.bit_perfect_bypassed": "Not available with bit-perfect audio.",
-  "sound.bit_perfect_note": "Uses exclusive output at the track’s native format. Set volume on your device. Lyra bypasses its volume, Sound Check, EQ, Sing-Along, Dolby Atmos, and mixing between tracks.",
+  "sound.bit_perfect_note": "Uses exclusive output at the track’s native format, at full volume. Set the volume on your device. Lyra bypasses its volume, Sound Check, EQ, Sing-Along, Dolby Atmos, and mixing between tracks.",
   "sound.bit_perfect_short": "Plays at full volume. Set it on your device.",
   "sound.bits_rate": " {{bits}}-bit/{{rate}}",
   "sound.check": "Sound Check",

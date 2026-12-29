@@ -304,7 +304,7 @@ pub(super) fn play(mut decoder: Decoder, mut output: Output, controls: &Controls
                 meter: measured,
             } => {
                 result?;
-                if controls.stopped.load(Ordering::Acquire) {
+                if controls.is_stopped() {
                     return Ok(());
                 }
                 let next_format = next.format();
@@ -337,7 +337,7 @@ pub(super) fn play(mut decoder: Decoder, mut output: Output, controls: &Controls
                 track_gen,
             } => {
                 result?;
-                if controls.stopped.load(Ordering::Acquire) {
+                if controls.is_stopped() {
                     return Ok(());
                 }
                 let next_format = next.decoder.format();
@@ -464,7 +464,7 @@ fn play_at_format(
             Ok(worker) => worker,
             Err(e) => return (Err(e.into()), Ok(())),
         };
-        let result = if controls.stopped.load(Ordering::Acquire) {
+        let result = if controls.is_stopped() {
             drop(reader);
             drop(gain_sched_rx);
             Ok(())
@@ -832,7 +832,7 @@ fn feed(
             break;
         };
 
-        if controls.stopped.load(Ordering::Acquire) {
+        if controls.is_stopped() {
             return Ok(Fed::End);
         }
 
@@ -1100,7 +1100,7 @@ fn push(
 ) -> bool {
     let mut remaining = &samples[..samples.len() - samples.len() % channels];
     while !remaining.is_empty() {
-        if controls.stopped.load(Ordering::Acquire) || writer.is_abandoned() {
+        if controls.is_stopped() || writer.is_abandoned() {
             return false;
         }
         let fit = (writer.slots() / channels) * channels;
@@ -1191,7 +1191,7 @@ impl RenderState {
         let frames = self.in_flight.submitted.load(Ordering::Acquire);
         let submitted = self.last_reported.swap(frames, Ordering::Relaxed) != frames;
         let heard = controls.heard();
-        if controls.advance_boundaries(heard) && !controls.stopped.load(Ordering::Acquire) {
+        if controls.advance_boundaries(heard) && !controls.is_stopped() {
             (controls.notify)();
         }
         controls.announce_overlap(heard);
@@ -1341,11 +1341,11 @@ fn render(
     loop {
         while output.bit_perfect
             && controls.paused.load(Ordering::Acquire)
-            && !controls.stopped.load(Ordering::Acquire)
+            && !controls.is_stopped()
         {
             thread::park_timeout(Duration::from_millis(20));
         }
-        if controls.stopped.load(Ordering::Acquire) {
+        if controls.is_stopped() {
             return Ok(());
         }
         let Some((description, remaining)) = render_stream(
@@ -1374,14 +1374,14 @@ fn render(
             controls.paused.store(true, Ordering::Release);
             (controls.notify)();
         }
-        while controls.paused.load(Ordering::Acquire) && !controls.stopped.load(Ordering::Acquire) {
+        while controls.paused.load(Ordering::Acquire) && !controls.is_stopped() {
             if controls.waiting.load(Ordering::Acquire) {
                 controls.stopped.store(true, Ordering::Release);
                 return Ok(());
             }
             thread::park();
         }
-        if controls.stopped.load(Ordering::Acquire) {
+        if controls.is_stopped() {
             return Ok(());
         }
         current = still_connected(output.clone());
@@ -1455,11 +1455,11 @@ fn render_stream(
             // Let decoder errors win if playback fails before any audio is produced.
             while !sync.prefill_ready.load(Ordering::Acquire)
                 && !sync.done.load(Ordering::Acquire)
-                && !controls.stopped.load(Ordering::Acquire)
+                && !controls.is_stopped()
             {
                 thread::park_timeout(Duration::from_millis(10));
             }
-            if controls.stopped.load(Ordering::Acquire) || !sync.has_audio.load(Ordering::Acquire) {
+            if controls.is_stopped() || !sync.has_audio.load(Ordering::Acquire) {
                 return Ok(None);
             }
             return Err(err);
@@ -1770,7 +1770,7 @@ fn render_stream(
     let mut draining = false;
     let mut underruns_seen = 0u32;
     loop {
-        if controls.stopped.load(Ordering::Acquire) {
+        if controls.is_stopped() {
             return Ok(None);
         }
         if !active
