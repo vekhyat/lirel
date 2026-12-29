@@ -188,9 +188,14 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
     } else {
         0.0
     };
+    let content = pin_fill(el().key("content"));
+    // Rune can replace the root fill with a render-target clear. On Windows the clear can
+    // appear black during scrolling, so paint the canvas underneath the moving page too.
+    #[cfg(windows)]
+    let content = content.fill(t.bg);
     let mut root = root
         .child(
-            pin_fill(el().key("content"))
+            content
                 .transition(Transition::opacity())
                 .motion(theme::GLIDE)
                 .child(pages::page(
@@ -1039,6 +1044,54 @@ mod tests {
     use crate::app::Saved;
     use crate::backend::Backend;
     use rune::{Env, Runtime};
+
+    #[cfg(windows)]
+    #[test]
+    fn light_pages_paint_the_canvas_even_when_the_root_clear_is_lost() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Settings);
+        let mut rt = Runtime::new(app, view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        for theme in ["midnight", "catppuccin-latte"] {
+            rt.update(|s, tx| s.select_custom_theme(Some(theme.into()), tx));
+            for _ in 0..30 {
+                rt.frame(0.02);
+            }
+        }
+        let latte = Color::srgb(0xEFF1F5);
+        let expected = if rt.srgb_blend() {
+            latte.premul_srgb(1.0)
+        } else {
+            latte.premul(1.0)
+        };
+        let check_canvas = |rt: &Runtime<Lyra>| {
+            // Rune may omit the first rectangle when it matches the render target clear.
+            // The page still needs an opaque background behind the scrolled cards and text.
+            assert!(
+                rt.instances().iter().skip(1).any(|i| {
+                    i.kind() == Some(rune::render::Kind::Rect)
+                        && i.rect == [0.0, 0.0, 1280.0, 800.0]
+                        && i.fill
+                            .iter()
+                            .zip(expected)
+                            .all(|(a, b)| (a - b).abs() < 0.001)
+                }),
+                "missing light canvas on {:?}",
+                rt.state.page
+            );
+        };
+        rt.wheel_event(rune::WheelEvent::new(0.0, -240.0).at(850.0, 400.0));
+        for _ in 0..10 {
+            rt.frame(0.016);
+            check_canvas(&rt);
+        }
+        assert!(rt.scroll_offset_f64("scroll").is_some_and(|p| p.1 > 0.0));
+        rt.update(|s, _| s.go(Page::Home));
+        rt.frame(0.016);
+        check_canvas(&rt);
+    }
 
     #[test]
     fn collapsed_sidebar_unmounts_and_remounts_on_toggle() {
