@@ -1482,38 +1482,19 @@ fn eq_fader(
         })
         .on_drag(move |s: &mut Lyra, d: &mut Drag, _tx: &mut Tx| {
             let travel = (d.h - thumb).max(1.0);
-            let current = target.get(s);
-            let current_cy = target.position(current) * travel + thumb / 2.0;
-            let (offset, moved) = match d.phase {
-                Phase::Down => {
-                    let delta = d.y - current_cy;
-                    // Grabbing inside the thumb preserves the pointer offset and leaves an
-                    // inherited tenth-dB value untouched until the pointer moves; clicking
-                    // elsewhere on the track jumps straight to the pointer.
-                    let state = if delta.abs() <= thumb / 2.0 {
-                        (delta, d.y, false)
-                    } else {
-                        (0.0, d.y, true)
-                    };
-                    s.eq_drag = Some(state);
-                    (state.0, state.2)
+            let current_cy = target.position(target.get(s)) * travel + thumb / 2.0;
+            let (offset, start_y, mut moved) = if d.phase == Phase::Down {
+                let delta = d.y - current_cy;
+                if delta.abs() <= thumb / 2.0 {
+                    (delta, d.y, false)
+                } else {
+                    (0.0, d.y, true)
                 }
-                Phase::Move => {
-                    let (offset, start_y, mut moved) = s.eq_drag.unwrap_or((0.0, d.y, true));
-                    if !moved && (d.y - start_y).abs() >= 1.0 {
-                        moved = true;
-                    }
-                    s.eq_drag = Some((offset, start_y, moved));
-                    (offset, moved)
-                }
-                Phase::Up => {
-                    let (offset, start_y, mut moved) = s.eq_drag.take().unwrap_or((0.0, d.y, true));
-                    if !moved && (d.y - start_y).abs() >= 1.0 {
-                        moved = true;
-                    }
-                    (offset, moved)
-                }
+            } else {
+                s.eq_drag.unwrap_or((0.0, d.y, true))
             };
+            moved |= (d.y - start_y).abs() >= 1.0;
+            s.eq_drag = (d.phase != Phase::Up).then_some((offset, start_y, moved));
             if !moved {
                 return;
             }

@@ -1688,20 +1688,8 @@ fn eq_peak_db_for_rate(bands: &[f32; 10], rate: u32) -> f64 {
         return 0.0;
     }
     let rate = f64::from(rate);
-    struct ActiveBand {
-        g: f64,
-        inv_g: f64,
-        num_c: f64,
-        den_c: f64,
-    }
-    let mut active = [const {
-        ActiveBand {
-            g: 0.0,
-            inv_g: 0.0,
-            num_c: 0.0,
-            den_c: 0.0,
-        }
-    }; 10];
+    // `(g, 1/g, (amp/Q)^2, (1/(amp*Q))^2)` for each non-zero band below Nyquist.
+    let mut active = [(0.0f64, 0.0f64, 0.0f64, 0.0f64); 10];
     let mut len = 0usize;
     let mut any_boost = false;
     for (&centre, &raw_gain) in EQ_BANDS_HZ.iter().zip(bands) {
@@ -1709,21 +1697,18 @@ fn eq_peak_db_for_rate(bands: &[f32; 10], rate: u32) -> f64 {
             continue;
         }
         let gain = sanitize_eq_gain(raw_gain);
-        if gain == 0.0 {
+        let g = (std::f64::consts::PI * centre / rate).tan();
+        if gain == 0.0 || !g.is_finite() || g <= 0.0 {
             continue;
         }
         any_boost |= gain > 0.0;
-        let g = (std::f64::consts::PI * centre / rate).tan();
-        if !g.is_finite() || g <= 0.0 {
-            continue;
-        }
         let amp = 10f64.powf(gain / 40.0);
-        active[len] = ActiveBand {
+        active[len] = (
             g,
-            inv_g: 1.0 / g,
-            num_c: (amp / EQ_BAND_Q).powi(2),
-            den_c: (1.0 / (amp * EQ_BAND_Q)).powi(2),
-        };
+            1.0 / g,
+            (amp / EQ_BAND_Q).powi(2),
+            (1.0 / (amp * EQ_BAND_Q)).powi(2),
+        );
         len += 1;
     }
     if !any_boost || len == 0 {
@@ -1731,35 +1716,25 @@ fn eq_peak_db_for_rate(bands: &[f32; 10], rate: u32) -> f64 {
     }
     let active = &active[..len];
     let power_at = |u: f64| -> f64 {
-        let mut power = 1.0;
-        for b in active {
-            let w = u * b.inv_g;
-            let w2 = w * w;
-            let off = (1.0 - w2) * (1.0 - w2);
-            power *= (off + w2 * b.num_c) / (off + w2 * b.den_c);
-        }
-        power
+        active.iter().fold(1.0, |power, &(_, inv_g, num_c, den_c)| {
+            let w2 = (u * inv_g).powi(2);
+            let off = (1.0 - w2).powi(2);
+            power * (off + w2 * num_c) / (off + w2 * den_c)
+        })
     };
 
     const INV_PHI: f64 = 0.618_033_988_749_894_9;
     let refine = |lo: f64, hi: f64| -> f64 {
-        let mut a = lo.ln();
-        let mut b = hi.ln();
-        let mut c = b - (b - a) * INV_PHI;
-        let mut d = a + (b - a) * INV_PHI;
-        let mut fc = power_at(c.exp());
-        let mut fd = power_at(d.exp());
+        let (mut a, mut b) = (lo.ln(), hi.ln());
+        let (mut c, mut d) = (b - (b - a) * INV_PHI, a + (b - a) * INV_PHI);
+        let (mut fc, mut fd) = (power_at(c.exp()), power_at(d.exp()));
         for _ in 0..12 {
             if fc >= fd {
-                b = d;
-                d = c;
-                fd = fc;
+                (b, d, fd) = (d, c, fc);
                 c = b - (b - a) * INV_PHI;
                 fc = power_at(c.exp());
             } else {
-                a = c;
-                c = d;
-                fc = fd;
+                (a, c, fc) = (c, d, fd);
                 d = a + (b - a) * INV_PHI;
                 fd = power_at(d.exp());
             }
@@ -1767,22 +1742,14 @@ fn eq_peak_db_for_rate(bands: &[f32; 10], rate: u32) -> f64 {
         fc.max(fd)
     };
 
-    // Active bands are strictly ascending in warped frequency g = tan(pi * f / rate).
-    // Sweep logarithmically across [g_min / 8, g_max * 8] and refine every local maximum.
+    // Sweep logarithmically in warped frequency across [g_min / 8, g_max * 8], refining every
+    // local maximum and around each active band centre (including warped near-Nyquist bands).
     const STEPS: usize = 256;
-    let u_lo = active[0].g / 8.0;
-    let u_hi = active[len - 1].g * 8.0;
+    let (u_lo, u_hi) = (active[0].0 / 8.0, active[len - 1].0 * 8.0);
     let ratio = (u_hi / u_lo).powf(1.0 / STEPS as f64);
-
-    let mut max_power = 1.0f64;
-    let mut prev_u = u_lo;
-    let mut prev_p = power_at(prev_u);
-    max_power = max_power.max(prev_p);
-
-    let mut cur_u = prev_u * ratio;
-    let mut cur_p = power_at(cur_u);
-    max_power = max_power.max(cur_p);
-
+    let (mut prev_u, mut cur_u) = (u_lo, u_lo * ratio);
+    let (mut prev_p, mut cur_p) = (power_at(prev_u), power_at(cur_u));
+    let mut max_power = 1.0f64.max(prev_p).max(cur_p);
     for step in 2..=STEPS {
         let next_u = if step == STEPS { u_hi } else { cur_u * ratio };
         let next_p = power_at(next_u);
@@ -1790,19 +1757,11 @@ fn eq_peak_db_for_rate(bands: &[f32; 10], rate: u32) -> f64 {
         if cur_p >= prev_p && cur_p >= next_p && cur_p > 1.0 {
             max_power = max_power.max(refine(prev_u, next_u));
         }
-        prev_u = cur_u;
-        prev_p = cur_p;
-        cur_u = next_u;
-        cur_p = next_p;
+        (prev_u, prev_p, cur_u, cur_p) = (cur_u, cur_p, next_u, next_p);
     }
-
-    // Also probe around each active band centre directly so extreme warping near Nyquist
-    // (for example 16 kHz at 32001 Hz) cannot fall between coarse log-grid points.
-    for b in active {
-        max_power = max_power.max(power_at(b.g));
-        max_power = max_power.max(refine(b.g * 0.85, b.g * 1.18));
+    for &(g, ..) in active {
+        max_power = max_power.max(power_at(g)).max(refine(g * 0.85, g * 1.18));
     }
-
     if max_power <= 1.0 {
         0.0
     } else {

@@ -14,11 +14,14 @@ const MAX_DB: f32 = 24.0;
 const MAX_CHANNELS: usize = 8;
 /// Frames between denormal sweeps.
 const SWEEP_BLOCK: usize = 64;
-/// Time constant of band glides and downward preamp moves.
+/// Time constant of band glides and manual preamp moves.
 const GLIDE_SECS: f64 = 0.020;
-/// Slower time constant when automatic headroom relaxes upward, so low-frequency SVF
-/// resonators (down to 31.25 Hz) finish ringing down before the preamp rises.
-const PREAMP_RISE_SECS: f64 = 0.055;
+/// Faster downward time constant when headroom tightens, staying ahead of rising boosts and
+/// released cuts.
+const PREAMP_DOWN_SECS: f64 = 0.012;
+/// Slower upward time constant when headroom relaxes, so low-frequency SVF resonators (down to
+/// 31.25 Hz) finish ringing down before the preamp rises.
+const PREAMP_UP_SECS: f64 = 0.055;
 /// Glides this close to their target in dB land on it.
 const SETTLED_DB: f64 = 1e-6;
 /// Filter states below this are inaudible. Zeroing them keeps silence from decaying into
@@ -181,14 +184,10 @@ fn round_i32(x: f64) -> i32 {
 pub struct EqFilter {
     rate: u32,
     speed: f64,
-    preamp_rise_speed: f64,
+    preamp_down_speed: f64,
+    preamp_up_speed: f64,
     preamp_speed: f64,
     preamp_db: Glide,
-    /// Smooth transient headroom dip (<= 0 dB) peaking mid-glide when releasing a cut next to a
-    /// boost causes the interpolated curve peak to rise slightly above the preamp trajectory.
-    preamp_dip_db: f64,
-    /// Exponential glide fraction remaining (1.0 -> 0.0) matching `Glide::step`.
-    glide_rem: f64,
     preamp_linear: f64,
     bands: [Band; 10],
     /// Prefix of `bands` strictly below Nyquist (`g > 0.0`). Every usable band stays warm while
@@ -204,15 +203,15 @@ impl EqFilter {
     pub fn new(rate: u32) -> Self {
         let bands = EQ_BANDS_HZ.map(|freq| Band::new(rate, freq));
         let usable_len = bands.iter().take_while(|b| b.g > 0.0).count();
-        let speed = smoothing(f64::from(rate), GLIDE_SECS);
+        let rate_f = f64::from(rate);
+        let speed = smoothing(rate_f, GLIDE_SECS);
         Self {
             rate,
             speed,
-            preamp_rise_speed: smoothing(f64::from(rate), PREAMP_RISE_SECS),
+            preamp_down_speed: smoothing(rate_f, PREAMP_DOWN_SECS),
+            preamp_up_speed: smoothing(rate_f, PREAMP_UP_SECS),
             preamp_speed: speed,
             preamp_db: Glide::at(0.0),
-            preamp_dip_db: 0.0,
-            glide_rem: 0.0,
             preamp_linear: 1.0,
             bands,
             usable_len,
@@ -227,8 +226,6 @@ impl EqFilter {
         let mut filter = Self::new(rate);
         filter.set(eq);
         filter.preamp_db.now = filter.preamp_db.target;
-        filter.preamp_dip_db = 0.0;
-        filter.glide_rem = 0.0;
         filter.preamp_linear = db_to_linear(filter.preamp_db.now);
         for band in &mut filter.bands[..filter.usable_len] {
             band.gain_db.now = band.gain_db.target;
@@ -237,11 +234,6 @@ impl EqFilter {
         filter.gliding = false;
         filter.bypassed = filter.is_settled_flat();
         filter
-    }
-
-    #[inline(always)]
-    fn current_preamp_db(&self) -> f64 {
-        self.preamp_db.now + 4.0 * self.glide_rem * (1.0 - self.glide_rem) * self.preamp_dip_db
     }
 
     /// Moves to new settings without a click. None, or a flat equalizer, moves to an exact
@@ -272,12 +264,6 @@ impl EqFilter {
             }
         }
 
-        // Fold any active transient dip into `preamp_db.now` so interrupted glides stay continuous.
-        let start_preamp = self.current_preamp_db();
-        self.preamp_db.now = start_preamp;
-        self.preamp_dip_db = 0.0;
-        let start_bands = self.bands.map(|b| b.gain_db.now as f32);
-
         self.preamp_db.target = target_preamp;
         for (band, &target) in self.bands[..self.usable_len].iter_mut().zip(&target_bands) {
             band.set_target(f64::from(target));
@@ -288,43 +274,17 @@ impl EqFilter {
                 .iter()
                 .any(|b| !b.gain_db.settled());
         let target_needed = f64::from(lyra_core::auto_preamp_db_for_rate(&target_bands, self.rate));
-        let headroom_safe = eq.auto_preamp || target_preamp <= target_needed + 1e-6;
-        if needs_glide && headroom_safe {
-            let rising = target_preamp > start_preamp;
-            self.preamp_speed = if rising {
-                self.preamp_rise_speed
+        self.preamp_speed = if eq.auto_preamp || target_preamp <= target_needed + 1e-6 {
+            if target_preamp > self.preamp_db.now {
+                self.preamp_up_speed
             } else {
-                self.speed
-            };
-            let preamp_tau = if rising { PREAMP_RISE_SECS } else { GLIDE_SECS };
-            let start_needed =
-                f64::from(lyra_core::auto_preamp_db_for_rate(&start_bands, self.rate));
-            let start_excess = (start_preamp - start_needed).max(0.0);
-            let mut dip_db = 0.0f64;
-            for alpha in [0.25_f64, 0.5, 0.75] {
-                let mut mid = [0.0f32; 10];
-                for ((m, &s), &t) in mid.iter_mut().zip(&start_bands).zip(&target_bands) {
-                    *m = ((1.0 - alpha) * f64::from(s) + alpha * f64::from(t)) as f32;
-                }
-                let needed = f64::from(lyra_core::auto_preamp_db_for_rate(&mid, self.rate));
-                let elapsed = -GLIDE_SECS * (1.0 - alpha).ln();
-                let preamp_alpha = 1.0 - (-elapsed / preamp_tau).exp();
-                let interp = (1.0 - preamp_alpha) * start_preamp + preamp_alpha * target_preamp;
-                let allowed_excess = start_excess * (1.0 - alpha);
-                let shortfall = (needed + allowed_excess) - interp;
-                if shortfall < 0.0 {
-                    dip_db = dip_db.min(shortfall / (4.0 * alpha * (1.0 - alpha)));
-                }
+                self.preamp_down_speed
             }
-            self.preamp_dip_db = dip_db;
-            self.glide_rem = 1.0;
         } else {
-            self.preamp_speed = self.speed;
-            self.glide_rem = 0.0;
-        }
+            self.speed
+        };
         self.gliding = needs_glide;
         self.bypassed = !needs_glide && self.is_settled_flat();
-        self.preamp_linear = db_to_linear(self.current_preamp_db());
     }
 
     fn is_settled_flat(&self) -> bool {
@@ -399,12 +359,7 @@ impl EqFilter {
     #[inline(never)]
     fn glide(&mut self) {
         self.preamp_db.step(self.preamp_speed);
-        self.glide_rem *= 1.0 - self.speed;
-        if self.glide_rem <= 1e-6 {
-            self.glide_rem = 0.0;
-        }
-        let mut settled =
-            self.preamp_db.settled() && (self.preamp_dip_db == 0.0 || self.glide_rem == 0.0);
+        let mut settled = self.preamp_db.settled();
         for band in &mut self.bands[..self.usable_len] {
             if !band.gain_db.settled() {
                 band.gain_db.step(self.speed);
@@ -413,12 +368,10 @@ impl EqFilter {
             }
         }
         if settled {
-            self.glide_rem = 0.0;
-            self.preamp_dip_db = 0.0;
             self.gliding = false;
             self.bypassed = self.is_settled_flat();
         }
-        self.preamp_linear = db_to_linear(self.current_preamp_db());
+        self.preamp_linear = db_to_linear(self.preamp_db.now);
     }
 
     #[cold]
