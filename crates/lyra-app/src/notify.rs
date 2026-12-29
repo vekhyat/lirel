@@ -6,7 +6,11 @@
 //! headless, and reuse the previous notification id so skipping tracks updates in place rather
 //! than stacking popups.
 
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
 use std::sync::atomic::AtomicU32;
 #[cfg(any(target_os = "linux", windows))]
 use std::sync::atomic::Ordering;
@@ -104,9 +108,8 @@ pub struct Notifier {
     /// Counts the songs. One whose cover loads slowly must not cover up a newer one.
     #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     latest: Arc<AtomicU32>,
-    /// The desktop's id of the notification on screen, to replace it.
     #[cfg(target_os = "linux")]
-    last_id: Arc<AtomicU32>,
+    desktop: Arc<Mutex<Desktop>>,
 }
 
 impl Notifier {
@@ -120,10 +123,9 @@ impl Notifier {
         #[cfg(target_os = "linux")]
         {
             let be = be.clone();
-            let last_id = Arc::clone(&self.last_id);
+            let desktop = Arc::clone(&self.desktop);
             if let Err(e) = rune::task::spawn("notify", move || {
-                if let Err(err) = send_freedesktop(&be, &last_id, &notice, is_latest) {
-                    *SESSION_BUS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                if let Err(err) = send_freedesktop(&be, &desktop, &notice, is_latest) {
                     log::debug!("desktop notification unavailable: {err}");
                 }
             }) {
@@ -174,87 +176,159 @@ fn post_toast(be: &Backend, notice: TrackNotice, is_latest: impl Fn() -> bool) {
     }
 }
 
+/// The notification on screen, to replace it with the next.
+///
+/// An id means something only to the notification service that gave it out. To the one that takes
+/// over after a restart, the same id can be another app's notification.
 #[cfg(target_os = "linux")]
-static SESSION_BUS: std::sync::Mutex<Option<zbus::Connection>> = std::sync::Mutex::new(None);
+#[derive(Default)]
+struct Shown(Option<(String, u32)>);
 
 #[cfg(target_os = "linux")]
-fn session_bus() -> Result<zbus::Connection, String> {
-    let mut guard = SESSION_BUS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(conn) = guard.as_ref() {
-        return Ok(conn.clone());
+impl Shown {
+    /// The id to replace on the service at bus address `owner`, or 0 for a new notification.
+    fn replaces_id(&self, owner: Option<&str>) -> u32 {
+        match &self.0 {
+            Some((from, id)) if owner == Some(from.as_str()) => *id,
+            _ => 0,
+        }
     }
-    let conn = zbus::block_on(zbus::Connection::session()).map_err(|e| e.to_string())?;
-    *guard = Some(conn.clone());
-    Ok(conn)
+
+    fn set(&mut self, owner: String, id: u32) {
+        self.0 = Some((owner, id));
+    }
+}
+
+/// The session bus and what is shown over it. They are reset together: a new bus can give an old
+/// address to another service.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Desktop {
+    bus: Option<zbus::Connection>,
+    shown: Shown,
+}
+
+#[cfg(target_os = "linux")]
+impl Desktop {
+    const SERVICE: &str = "org.freedesktop.Notifications";
+    const PATH: &str = "/org/freedesktop/Notifications";
+
+    fn bus(&mut self) -> zbus::Result<zbus::Connection> {
+        if let Some(bus) = &self.bus {
+            return Ok(bus.clone());
+        }
+        let bus = zbus::block_on(zbus::Connection::session())?;
+        Ok(self.bus.insert(bus).clone())
+    }
+
+    /// Shows `notice` in place of the last one. After an error the next one starts over with a
+    /// new connection and a new notification.
+    fn show(
+        &mut self,
+        notice: &TrackNotice,
+        hints: HashMap<&str, zbus::Variant<'_>>,
+    ) -> zbus::Result<()> {
+        let result = self.try_show(notice, hints);
+        if result.is_err() {
+            *self = Self::default();
+        }
+        result
+    }
+
+    fn try_show(
+        &mut self,
+        notice: &TrackNotice,
+        hints: HashMap<&str, zbus::Variant<'_>>,
+    ) -> zbus::Result<()> {
+        use zbus::{block_on, fdo, names::BusName};
+
+        let bus = self.bus()?;
+        let owner = block_on(async {
+            fdo::DBusProxy::new(&bus)
+                .await?
+                .get_name_owner(BusName::try_from(Self::SERVICE)?)
+                .await
+        });
+        let owner = match owner {
+            Ok(owner) => Some(owner.to_string()),
+            // Not running yet. The bus starts it for the first call to its name.
+            Err(fdo::Error::NameHasNoOwner(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let replaces_id = self.shown.replaces_id(owner.as_deref());
+        // By address, so that a service that takes over right now can't get the old one's id.
+        let service = owner.as_deref().unwrap_or(Self::SERVICE);
+
+        // Desktops that draw markup in the text would read a name like "Simon & Garfunkel" as such.
+        let markup = block_on(bus.call_method(
+            Some(service),
+            Self::PATH,
+            Some(Self::SERVICE),
+            "GetCapabilities",
+            &(),
+        ))
+        .and_then(|reply| reply.body().deserialize::<Vec<String>>())
+        .is_ok_and(|all| all.iter().any(|one| one == "body-markup"));
+        let body = if markup {
+            escape_markup(&notice.body)
+        } else {
+            notice.body.clone()
+        };
+        let actions: Vec<&str> = Vec::new();
+        let reply = block_on(bus.call_method(
+            Some(service),
+            Self::PATH,
+            Some(Self::SERVICE),
+            "Notify",
+            &(
+                "Lyra",
+                replaces_id,
+                lyra_core::DESKTOP_ID,
+                notice.title.as_str(),
+                body.as_str(),
+                actions,
+                hints,
+                4000i32,
+            ),
+        ))?;
+        let id = reply.body().deserialize::<u32>()?;
+        // The bus fills in the sender, also where this call started the service.
+        if let Some(from) = reply.header().sender() {
+            self.shown.set(from.to_string(), id);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn send_freedesktop(
     be: &Backend,
-    last_id: &AtomicU32,
+    desktop: &Mutex<Desktop>,
     notice: &TrackNotice,
     is_latest: impl Fn() -> bool,
-) -> Result<(), String> {
-    use std::collections::HashMap;
-    use zbus::Variant;
-    use zbus::{Proxy, block_on};
+) -> zbus::Result<()> {
+    let desktop = || desktop.lock().unwrap_or_else(|e| e.into_inner());
+    // Without a bus there is no need for the cover.
+    drop(desktop().bus()?);
 
-    let conn = session_bus()?;
-    let proxy = block_on(Proxy::new(
-        &conn,
-        "org.freedesktop.Notifications",
-        "/org/freedesktop/Notifications",
-        "org.freedesktop.Notifications",
-    ))
-    .map_err(|e| e.to_string())?;
-
-    let mut hints: HashMap<&str, Variant<'_>> = HashMap::new();
-    hints.insert("desktop-entry", Variant::from(lyra_core::DESKTOP_ID));
-    hints.insert("category", Variant::from("x-gnome.music"));
-    hints.insert("transient", Variant::from(true));
-
+    let mut hints: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
+    hints.insert("desktop-entry", lyra_core::DESKTOP_ID.into());
+    hints.insert("category", "x-gnome.music".into());
+    hints.insert("transient", true.into());
     if let Some(url) = &notice.art_url
         && let Ok(bytes) = be.catalog.image(url)
         && let Ok(rgba) =
             rune::image::raster_rgba_cover(&bytes, ART_SIDE, rune::image::ImageLimits::default())
     {
-        hints.insert("image-data", image_data(rgba).map_err(|e| e.to_string())?);
+        hints.insert("image-data", image_data(rgba)?);
     }
 
     // One at a time from here: the next song's has to see this one's id to replace it.
-    static SENDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut desktop = desktop();
     if !is_latest() {
         return Ok(());
     }
-    // Desktops that draw markup in the text would read a name like "Simon & Garfunkel" as such.
-    let markup = block_on(proxy.call::<_, _, Vec<String>>("GetCapabilities", &()))
-        .is_ok_and(|all| all.iter().any(|one| one == "body-markup"));
-    let body = if markup {
-        escape_markup(&notice.body)
-    } else {
-        notice.body.clone()
-    };
-    let replaces_id = last_id.load(Ordering::Relaxed);
-    let actions: Vec<&str> = Vec::new();
-    let id: u32 = block_on(proxy.call(
-        "Notify",
-        &(
-            "Lyra",
-            replaces_id,
-            lyra_core::DESKTOP_ID,
-            notice.title.as_str(),
-            body.as_str(),
-            actions,
-            hints,
-            4000i32,
-        ),
-    ))
-    .map_err(|e| e.to_string())?;
-    if id != 0 {
-        last_id.store(id, Ordering::Relaxed);
-    }
-    Ok(())
+    desktop.show(notice, hints)
 }
 
 #[cfg(target_os = "linux")]
@@ -295,6 +369,122 @@ mod tests {
                 .to_string(),
             "(iiibiiay)"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use std::collections::HashMap;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use zbus::{Connection, block_on, connection, fdo};
+
+        use super::super::{Desktop, Shown, TrackNotice};
+
+        #[test]
+        fn only_the_service_that_gave_an_id_gets_it_back() {
+            let mut shown = Shown::default();
+            assert_eq!(shown.replaces_id(Some(":1.5")), 0);
+
+            shown.set(":1.5".into(), 7);
+            assert_eq!(shown.replaces_id(Some(":1.5")), 7);
+            assert_eq!(shown.replaces_id(Some(":1.9")), 0, "another service");
+            assert_eq!(shown.replaces_id(None), 0, "no service is running");
+
+            shown.set(":1.9".into(), 2);
+            assert_eq!(shown.replaces_id(Some(":1.9")), 2);
+            assert_eq!(shown.replaces_id(Some(":1.5")), 0);
+        }
+
+        /// Gives out `id`, or fails without one, and tells the `replaces_id` it was sent.
+        struct Service {
+            id: Option<u32>,
+            replaced: mpsc::Sender<u32>,
+        }
+
+        #[zbus::interface(name = "org.freedesktop.Notifications")]
+        impl Service {
+            fn get_capabilities(&self) -> Vec<String> {
+                Vec::new()
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn notify(
+                &self,
+                _app: &str,
+                replaces_id: u32,
+                _icon: &str,
+                _title: &str,
+                _body: &str,
+                _actions: Vec<String>,
+                _hints: HashMap<String, zbus::OwnedVariant>,
+                _timeout: i32,
+            ) -> fdo::Result<u32> {
+                self.replaced.send(replaces_id).unwrap();
+                self.id.ok_or_else(|| fdo::Error::Failed("no".into()))
+            }
+        }
+
+        /// Takes the service's name, and waits for the one before to let go of it.
+        fn serve(id: Option<u32>) -> (Connection, mpsc::Receiver<u32>) {
+            let (replaced, seen) = mpsc::channel();
+            let conn = block_on(async {
+                connection::Builder::session()
+                    .serve_at(Desktop::PATH, Service { id, replaced })
+                    .name(Desktop::SERVICE)
+                    .build()
+                    .await
+            })
+            .expect("own the notification service's name");
+            (conn, seen)
+        }
+
+        fn stop(service: Connection) {
+            block_on(async {
+                service.release_name(Desktop::SERVICE).await.unwrap();
+                service.close().await.unwrap();
+            });
+        }
+
+        #[test]
+        #[ignore = "requires a private D-Bus session bus; run with `dbus-run-session`"]
+        fn a_new_notification_service_never_gets_the_old_ones_id() {
+            let notice = TrackNotice {
+                title: "Nights".into(),
+                body: "Frank Ocean".into(),
+                art_url: None,
+            };
+            let mut desktop = Desktop::default();
+            let replaced = |seen: &mpsc::Receiver<u32>| {
+                seen.recv_timeout(Duration::from_secs(2)).expect("Notify")
+            };
+
+            let (first, seen) = serve(Some(7));
+            for expected in [0, 7] {
+                desktop.show(&notice, HashMap::new()).unwrap();
+                assert_eq!(replaced(&seen), expected);
+            }
+            stop(first);
+
+            let (second, seen) = serve(Some(9));
+            for expected in [0, 9] {
+                desktop.show(&notice, HashMap::new()).unwrap();
+                assert_eq!(replaced(&seen), expected);
+            }
+            stop(second);
+
+            // An error leaves nothing to replace, and no connection to reuse.
+            let (failing, seen) = serve(None);
+            desktop.show(&notice, HashMap::new()).unwrap_err();
+            assert_eq!(replaced(&seen), 0);
+            assert!(desktop.bus.is_none() && desktop.shown.0.is_none());
+            stop(failing);
+
+            let (last, seen) = serve(Some(3));
+            desktop.show(&notice, HashMap::new()).unwrap();
+            assert_eq!(replaced(&seen), 0);
+            stop(last);
+        }
     }
 
     #[test]

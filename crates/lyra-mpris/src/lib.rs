@@ -234,6 +234,8 @@ pub enum MprisError {
     #[cfg_attr(windows, error("system media controls: {0}"))]
     #[cfg_attr(not(windows), error("session D-Bus error: {0}"))]
     Bus(String),
+    #[error("could not start the media command thread: {0}")]
+    Dispatcher(std::io::Error),
 }
 
 /// Handle to the running MPRIS2 D-Bus service.
@@ -246,8 +248,12 @@ pub struct Mpris {
 }
 
 impl Mpris {
-    /// Registers `org.mpris.MediaPlayer2.lyra` on the session bus. Commands are delivered on the
-    /// D-Bus thread.
+    /// Registers `org.mpris.MediaPlayer2.lyra` on the session bus. Commands are delivered
+    /// one at a time and in order. On Linux they arrive on a thread of their own, so `on_command`
+    /// may call [`Mpris::update`] and [`Mpris::update_control`], and may drop the last handle.
+    ///
+    /// A handle that `on_command` owns keeps the service running. Take it out of the handler, or
+    /// drop it there, to end the service.
     ///
     /// Failure to reach a session bus returns [`Err(MprisError)`] and never panics so the
     /// application can run without MPRIS. On non-Linux targets this is a no-op returning `Ok`.

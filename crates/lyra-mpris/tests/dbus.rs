@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
 use futures_lite::StreamExt;
@@ -596,4 +596,169 @@ fn idle_service_remains_reachable_after_start_returns() {
         .expect("client did not panic")
         .expect("idle MPRIS responds");
     drop(mpris);
+}
+
+/// Where a command handler finds the handle of the service it was given to.
+type Slot = Arc<Mutex<Option<Mpris>>>;
+
+fn player_proxy(client: &Connection) -> Proxy<'static> {
+    block_on(
+        zbus::proxy::Builder::<Proxy<'_>>::new(client)
+            .destination(BUS_NAME)
+            .path(OBJECT_PATH)
+            .interface("org.mpris.MediaPlayer2.Player")
+            .cache_properties(CacheProperties::No)
+            .build(),
+    )
+    .expect("player proxy")
+}
+
+fn client() -> Connection {
+    block_on(
+        zbus::connection::Builder::session()
+            .method_timeout(Duration::from_secs(2))
+            .build(),
+    )
+    .expect("client bus")
+}
+
+/// The handler's thread has ended once the handler, and the sender in it, is dropped.
+fn assert_handler_dropped<T>(alive: &mpsc::Receiver<T>) {
+    assert!(
+        matches!(
+            alive.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ),
+        "the command thread is still running"
+    );
+}
+
+#[test]
+#[ignore = "requires a D-Bus session bus; run with dbus-run-session"]
+fn command_handler_can_update_the_service() {
+    let _bus = bus_lock();
+    let playing = PlayerStatus {
+        state: PlayerState::Playing,
+        position: Duration::from_secs(30),
+        duration: Duration::from_secs(215),
+        ..Default::default()
+    };
+    let slot = Slot::default();
+    let (done, handled) = mpsc::channel();
+    let mpris = {
+        let slot = Arc::clone(&slot);
+        Mpris::start(move |cmd| {
+            let mpris = slot.lock().unwrap().clone().expect("handle is set");
+            let track = sample_track();
+            let volume = match &cmd {
+                Command::SetVolume(volume) => *volume,
+                _ => 0.5,
+            };
+            mpris.update(Some(&track), &playing, volume, true, false);
+            mpris.update_control(true, RepeatMode::All, Some(&track), &[]);
+            done.send(cmd).unwrap();
+        })
+        .expect("register MPRIS")
+    };
+    *slot.lock().unwrap() = Some(mpris);
+
+    let client = client();
+    let player = player_proxy(&client);
+    let properties = block_on(Proxy::new(
+        &client,
+        BUS_NAME,
+        OBJECT_PATH,
+        "org.freedesktop.DBus.Properties",
+    ))
+    .expect("properties proxy");
+    let mut signals =
+        block_on(properties.receive_signal("PropertiesChanged")).expect("subscribe to changes");
+
+    block_on(player.call::<_, _, ()>("PlayPause", &())).expect("PlayPause returns");
+    assert_eq!(recv_cmd(&handled), Command::PlayPause);
+    let mut changed: HashMap<String, OwnedVariant> = HashMap::new();
+    // One signal is from update(), the other from update_control().
+    for _ in 0..2 {
+        let signal = block_on(signals.next()).expect("PropertiesChanged");
+        let (_, values, _): (String, HashMap<String, OwnedVariant>, Vec<String>) =
+            signal.body().deserialize().unwrap();
+        changed.extend(values);
+    }
+    assert_eq!(
+        String::try_from(changed["PlaybackStatus"].try_clone().unwrap()).unwrap(),
+        "Playing"
+    );
+    assert!(bool::try_from(&changed["Shuffle"]).unwrap());
+    assert_eq!(
+        String::try_from(changed["LoopStatus"].try_clone().unwrap()).unwrap(),
+        "Playlist"
+    );
+
+    block_on(player.set_property("Volume", 0.25f64)).expect("Volume is set");
+    block_on(player.call::<_, _, ()>("Seek", &(5_000_000i64,))).expect("Seek returns");
+    block_on(player.call::<_, _, ()>("Next", &())).expect("Next returns");
+    assert_eq!(recv_cmd(&handled), Command::SetVolume(0.25));
+    assert_eq!(recv_cmd(&handled), Command::Seek(5_000_000));
+    assert_eq!(recv_cmd(&handled), Command::Next);
+    assert_eq!(
+        block_on(player.get_property::<String>("PlaybackStatus")).unwrap(),
+        "Playing"
+    );
+
+    drop(slot.lock().unwrap().take());
+    assert_handler_dropped(&handled);
+}
+
+#[test]
+#[ignore = "requires a D-Bus session bus; run with dbus-run-session"]
+fn command_handler_can_drop_the_last_handle() {
+    let _bus = bus_lock();
+    let slot = Slot::default();
+    let (alive, handler) = mpsc::channel::<()>();
+    let mpris = {
+        let slot = Arc::clone(&slot);
+        Mpris::start(move |_| {
+            let _alive = &alive;
+            drop(slot.lock().unwrap().take());
+        })
+        .expect("register MPRIS")
+    };
+    *slot.lock().unwrap() = Some(mpris);
+
+    let client = client();
+    block_on(player_proxy(&client).call_noreply("Stop", &())).unwrap();
+    assert_handler_dropped(&handler);
+}
+
+#[test]
+#[ignore = "requires a D-Bus session bus; run with dbus-run-session"]
+fn dropping_the_last_handle_does_not_wait_for_the_handler() {
+    let _bus = bus_lock();
+    let slot = Slot::default();
+    let (alive, handler) = mpsc::channel::<()>();
+    let (entered, waiting) = mpsc::channel();
+    let mpris = {
+        let slot = Arc::clone(&slot);
+        Mpris::start(move |cmd| {
+            let _alive = &alive;
+            entered.send(cmd).unwrap();
+            drop(slot.lock().unwrap());
+        })
+        .expect("register MPRIS")
+    };
+
+    // The handler waits for this lock while the handle is dropped under it.
+    let held = slot.lock().unwrap();
+    let client = client();
+    block_on(player_proxy(&client).call_noreply("Stop", &())).unwrap();
+    assert_eq!(recv_cmd(&waiting), Command::Stop);
+    let (dropped, done) = mpsc::channel();
+    std::thread::spawn(move || {
+        drop(mpris);
+        dropped.send(()).unwrap();
+    });
+    done.recv_timeout(Duration::from_secs(2))
+        .expect("the drop does not wait for the handler");
+    drop(held);
+    assert_handler_dropped(&handler);
 }

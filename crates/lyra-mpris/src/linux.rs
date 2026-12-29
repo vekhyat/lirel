@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -16,7 +17,36 @@ use crate::{BUS_NAME, Command, MprisError, OBJECT_PATH, RepeatMode, validate_pla
 const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
 
-type CommandHandler = Arc<dyn Fn(Command) + Send + Sync>;
+/// Queues commands for the dispatcher thread, in the order the interface methods run.
+///
+/// The methods run on zbus's executor, where `block_on` panics. The application's handler may
+/// call [`PlatformMpris::update`], which needs `block_on`, so it has to run on another thread.
+///
+/// Only the served interfaces hold one, so the dispatcher ends when the connection drops them.
+#[derive(Clone)]
+struct CommandQueue(Sender<Command>);
+
+impl CommandQueue {
+    fn push(&self, command: Command) {
+        if let Err(mpsc::SendError(command)) = self.0.send(command) {
+            log::warn!("MPRIS2 command handler has stopped; ignoring {command:?}");
+        }
+    }
+}
+
+/// Runs `on_command` for each queued command until every [`CommandQueue`] is gone.
+///
+/// Nothing joins this thread. The last handle can be dropped by the handler itself, or by a
+/// caller holding a lock the handler is waiting for, and a join would deadlock in both cases.
+fn spawn_dispatcher(
+    commands: Receiver<Command>,
+    on_command: impl Fn(Command) + Send + 'static,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("mpris-commands".into())
+        .spawn(move || commands.into_iter().for_each(on_command))
+        .map(drop)
+}
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -81,16 +111,16 @@ fn metadata_to_dbus_map(meta: &MetadataSnapshot) -> HashMap<String, OwnedVariant
 // ── org.mpris.MediaPlayer2 ───────────────────────────────────────────────────
 
 struct MediaPlayer2 {
-    on_command: CommandHandler,
+    commands: CommandQueue,
 }
 
 #[zbus::interface(name = "org.mpris.MediaPlayer2")]
 impl MediaPlayer2 {
     fn raise(&self) {
-        (self.on_command)(Command::Raise);
+        self.commands.push(Command::Raise);
     }
     fn quit(&self) {
-        (self.on_command)(Command::Quit);
+        self.commands.push(Command::Quit);
     }
 
     #[zbus(property(emits_changed_signal = "const"))]
@@ -134,28 +164,28 @@ impl MediaPlayer2 {
 struct MediaPlayer2Player {
     state: Arc<Mutex<PlayerSnapshot>>,
     emit_lock: Arc<async_lock::Mutex<()>>,
-    on_command: CommandHandler,
+    commands: CommandQueue,
 }
 
 #[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
 impl MediaPlayer2Player {
     fn next(&self) {
-        (self.on_command)(Command::Next);
+        self.commands.push(Command::Next);
     }
     fn previous(&self) {
-        (self.on_command)(Command::Previous);
+        self.commands.push(Command::Previous);
     }
     fn pause(&self) {
-        (self.on_command)(Command::Pause);
+        self.commands.push(Command::Pause);
     }
     fn play_pause(&self) {
-        (self.on_command)(Command::PlayPause);
+        self.commands.push(Command::PlayPause);
     }
     fn stop(&self) {
-        (self.on_command)(Command::Stop);
+        self.commands.push(Command::Stop);
     }
     fn play(&self) {
-        (self.on_command)(Command::Play);
+        self.commands.push(Command::Play);
     }
 
     async fn seek(&self, offset: i64) {
@@ -164,7 +194,7 @@ impl MediaPlayer2Player {
             lock_unpoisoned(&self.state).seek(offset, Instant::now())
         };
         if let Some(command) = command {
-            (self.on_command)(command);
+            self.commands.push(command);
         }
     }
 
@@ -179,7 +209,7 @@ impl MediaPlayer2Player {
             valid
         };
         if let Some(pos) = valid_pos {
-            (self.on_command)(Command::SetPosition(pos));
+            self.commands.push(Command::SetPosition(pos));
         }
     }
 
@@ -210,7 +240,7 @@ impl MediaPlayer2Player {
     fn set_shuffle(&self, on: bool) {
         // zbus announces the value right after this. The player corrects it if it refuses.
         lock_unpoisoned(&self.state).shuffle = on;
-        (self.on_command)(Command::SetShuffle(on));
+        self.commands.push(Command::SetShuffle(on));
     }
 
     #[zbus(property)]
@@ -223,7 +253,7 @@ impl MediaPlayer2Player {
         let repeat = RepeatMode::from_loop_status(value)
             .ok_or_else(|| zbus::fdo::Error::InvalidArgs("unknown LoopStatus".into()))?;
         lock_unpoisoned(&self.state).repeat = repeat;
-        (self.on_command)(Command::SetRepeat(repeat));
+        self.commands.push(Command::SetRepeat(repeat));
         Ok(())
     }
 
@@ -260,7 +290,7 @@ impl MediaPlayer2Player {
             let _emit = self.emit_lock.lock().await;
             lock_unpoisoned(&self.state).hold_volume(clamped, Instant::now());
         }
-        (self.on_command)(Command::SetVolume(clamped));
+        self.commands.push(Command::SetVolume(clamped));
         Ok(())
     }
 
@@ -304,7 +334,7 @@ impl MediaPlayer2Player {
 
 struct LyraControl {
     state: Arc<Mutex<PlayerSnapshot>>,
-    on_command: CommandHandler,
+    commands: CommandQueue,
 }
 
 #[zbus::interface(name = "org.lyra.Control")]
@@ -326,14 +356,14 @@ impl LyraControl {
                 "track_id must not be empty".into(),
             ));
         }
-        (self.on_command)(Command::PlayTrack(id.to_string()));
+        self.commands.push(Command::PlayTrack(id.to_string()));
         Ok(())
     }
 
     fn play_tracks(&self, track_ids: Vec<String>, start: u32) -> zbus::fdo::Result<()> {
         let (ids, start_idx) = validate_play_tracks(&track_ids, start)
             .map_err(|msg| zbus::fdo::Error::InvalidArgs(msg.into()))?;
-        (self.on_command)(Command::PlayTracks {
+        self.commands.push(Command::PlayTracks {
             track_ids: ids,
             start: start_idx,
         });
@@ -341,7 +371,7 @@ impl LyraControl {
     }
 
     fn play_queue_item(&self, shown: Vec<String>) {
-        (self.on_command)(Command::PlayQueueItem(shown));
+        self.commands.push(Command::PlayQueueItem(shown));
     }
 
     fn set_volume(&self, volume: f64) -> zbus::fdo::Result<()> {
@@ -357,7 +387,7 @@ impl LyraControl {
             // Unlike for the MPRIS property, zbus announces nothing here.
             state.announce_volume = true;
         }
-        (self.on_command)(Command::SetVolume(clamped));
+        self.commands.push(Command::SetVolume(clamped));
         Ok(())
     }
 }
@@ -392,7 +422,8 @@ impl PlatformMpris {
     pub(crate) fn start(
         on_command: impl Fn(Command) + Send + Sync + 'static,
     ) -> Result<Self, MprisError> {
-        let on_command: CommandHandler = Arc::new(on_command);
+        let (commands, queued) = mpsc::channel();
+        let commands = CommandQueue(commands);
         let state = Arc::new(Mutex::new(PlayerSnapshot::default()));
         // Signal writes can drive service callbacks on this same runtime. A
         // synchronous mutex across an awaited write could deadlock Seek or
@@ -400,16 +431,16 @@ impl PlatformMpris {
         let emit_lock = Arc::new(async_lock::Mutex::new(()));
 
         let root_iface = MediaPlayer2 {
-            on_command: Arc::clone(&on_command),
+            commands: commands.clone(),
         };
         let player_iface = MediaPlayer2Player {
             state: Arc::clone(&state),
             emit_lock: Arc::clone(&emit_lock),
-            on_command: Arc::clone(&on_command),
+            commands: commands.clone(),
         };
         let control_iface = LyraControl {
             state: Arc::clone(&state),
-            on_command,
+            commands,
         };
 
         // zbus 6.9 transfers live connections to its helper thread when
@@ -424,6 +455,8 @@ impl PlatformMpris {
                 .await
         })
         .map_err(bus_err)?;
+        // Commands that arrived since the name was taken are waiting in the queue.
+        spawn_dispatcher(queued, on_command).map_err(MprisError::Dispatcher)?;
 
         log::debug!("MPRIS2 service registered on session bus as {BUS_NAME}");
         Ok(Self {
