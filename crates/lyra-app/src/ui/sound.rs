@@ -1484,27 +1484,40 @@ fn eq_fader(
             let travel = (d.h - thumb).max(1.0);
             let current = target.get(s);
             let current_cy = target.position(current) * travel + thumb / 2.0;
-            match d.phase {
+            let (offset, moved) = match d.phase {
                 Phase::Down => {
-                    // Preserve an inherited tenth-dB value when clicking directly on the thumb
-                    // without moving; clicking elsewhere on the track jumps immediately.
-                    s.eq_drag_moved = (d.y - current_cy).abs() > thumb / 2.0;
+                    let delta = d.y - current_cy;
+                    // Grabbing inside the thumb preserves the pointer offset and leaves an
+                    // inherited tenth-dB value untouched until the pointer moves; clicking
+                    // elsewhere on the track jumps straight to the pointer.
+                    let state = if delta.abs() <= thumb / 2.0 {
+                        (delta, d.y, false)
+                    } else {
+                        (0.0, d.y, true)
+                    };
+                    s.eq_drag = Some(state);
+                    (state.0, state.2)
                 }
                 Phase::Move => {
-                    if d.dy.abs() >= 1.0 {
-                        s.eq_drag_moved = true;
+                    let (offset, start_y, mut moved) = s.eq_drag.unwrap_or((0.0, d.y, true));
+                    if !moved && (d.y - start_y).abs() >= 1.0 {
+                        moved = true;
                     }
+                    s.eq_drag = Some((offset, start_y, moved));
+                    (offset, moved)
                 }
-                Phase::Up => {}
-            }
-            let moved = s.eq_drag_moved;
-            if d.phase == Phase::Up {
-                s.eq_drag_moved = false;
-            }
+                Phase::Up => {
+                    let (offset, start_y, mut moved) = s.eq_drag.take().unwrap_or((0.0, d.y, true));
+                    if !moved && (d.y - start_y).abs() >= 1.0 {
+                        moved = true;
+                    }
+                    (offset, moved)
+                }
+            };
             if !moved {
                 return;
             }
-            let fraction = ((d.y - thumb / 2.0) / travel).clamp(0.0, 1.0);
+            let fraction = ((d.y - offset - thumb / 2.0) / travel).clamp(0.0, 1.0);
             target.apply(s, target.db_at(fraction), d.phase == Phase::Up);
         })
         .child(
@@ -1814,8 +1827,10 @@ mod tests {
             );
         }
 
-        // Clicking the thumb of a fractional inherited preamp (e.g. Dance's -8.7 dB) without
-        // moving preserves the exact tenth-dB value rather than snapping to 0.5 dB steps.
+        // Clicking the thumb of a fractional inherited preamp (e.g. Dance's -8.8 dB) without
+        // moving preserves the exact tenth-dB value rather than snapping to 0.5 dB steps, and
+        // grabbing off-center inside the thumb preserves the grab offset so dragging down never
+        // jumps upward.
         rt.update(|s, _| {
             s.stop_playback();
             s.select_equalizer_preset(lyra_core::EqualizerPreset::Dance);
@@ -1836,10 +1851,20 @@ mod tests {
             .rect;
         let cx = rect[0] + rect[2] / 2.0;
         let cy = rect[1] + EqTarget::Preamp.position(inherited) * (rect[3] - thumb) + thumb / 2.0;
-        rt.pointer_down(cx, cy);
-        rt.pointer_up(cx, cy);
+        rt.pointer_down(cx, cy - 6.0);
+        rt.pointer_up(cx, cy - 6.0);
         rt.frame(0.05);
         assert_eq!(rt.state.equalizer.preamp, inherited);
+
+        rt.pointer_down(cx, cy - 6.0);
+        rt.pointer_move(cx, cy - 4.0);
+        rt.pointer_up(cx, cy - 4.0);
+        rt.frame(0.05);
+        assert!(
+            rt.state.equalizer.preamp < inherited,
+            "dragging down 2 px from 6 px above thumb center jumped up: {inherited} -> {}",
+            rt.state.equalizer.preamp
+        );
 
         // Both ranges share a zero line and round-trip their endpoints and midpoint.
         for target in [EqTarget::Preamp, EqTarget::Band(0)] {

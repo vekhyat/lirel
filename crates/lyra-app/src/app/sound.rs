@@ -454,7 +454,7 @@ impl Lyra {
     pub fn close_equalizer(&mut self) {
         self.eq_open = false;
         self.eq_preset_menu_open = false;
-        self.eq_drag_moved = false;
+        self.eq_drag = None;
     }
 
     pub fn set_equalizer_enabled(&mut self, enabled: bool) {

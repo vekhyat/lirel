@@ -3632,14 +3632,18 @@ mod tests {
             auto_preamp: true,
             bands_db: lyra_core::EqualizerPreset::Dance.bands(),
         };
-        // A hot 60 Hz tone, wider than mono so Sing-Along stays on.
-        let source: Vec<i32> = (0..48_000)
-            .flat_map(|i| {
-                let phase = 2.0 * std::f64::consts::PI * 60.0 * f64::from(i) / 48_000.0;
-                [phase.sin(), phase.cos()].map(|x| (x * f64::from(i32::MAX)) as i32)
-            })
-            .collect();
-        for gain_db in [-9.0, 0.0, 12.0] {
+        // A 60 Hz stereo tone wider than mono so Sing-Along stays on.
+        // At +12 dB Sound Check boost, a track has headroom (compute_gain_db caps boost to
+        // keep peaks under -1 dBFS); driving a 0 dBFS sine +12 dB turns it into a square wave.
+        for (gain_db, amplitude, min_peak) in
+            [(-9.0, 0.999, 0.3), (0.0, 0.999, 0.7), (12.0, 0.22, 0.7)]
+        {
+            let source: Vec<i32> = (0..48_000)
+                .flat_map(|i| {
+                    let phase = 2.0 * std::f64::consts::PI * 60.0 * f64::from(i) / 48_000.0;
+                    [phase.sin(), phase.cos()].map(|x| (x * amplitude * f64::from(i32::MAX)) as i32)
+                })
+                .collect();
             let sing_along = SingAlongSettings {
                 enabled: true,
                 vocal_level: 0.2,
@@ -3654,10 +3658,14 @@ mod tests {
                 |_, _, _| {},
             );
             assert_eq!(played.len(), source.len());
+            let clipped = played[played.len() / 2..]
+                .iter()
+                .filter(|&&s| s == i32::MAX || s == i32::MIN)
+                .count();
+            assert_eq!(clipped, 0, "{gain_db} dB clipped {clipped} samples");
             let peak = played.iter().map(|s| s.unsigned_abs()).max().unwrap();
             let peak = f64::from(peak) / 2_147_483_648.0;
             assert!(peak <= 1.0, "{peak}");
-            let min_peak = if gain_db < 0.0 { 0.3 } else { 0.7 };
             assert!(peak > min_peak, "{gain_db} dB: only {peak}");
         }
     }

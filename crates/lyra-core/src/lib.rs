@@ -1652,7 +1652,7 @@ fn preamp_for_peak_db(peak: f64) -> f32 {
     if peak <= 0.0 {
         return 0.0;
     }
-    let tenths = (peak * 10.0 - 1e-6).ceil().max(0.0);
+    let tenths = (peak * 10.0 - 1e-9).ceil().max(0.0);
     if tenths == 0.0 {
         0.0
     } else {
@@ -1953,6 +1953,13 @@ mod tests {
         assert_eq!(auto_preamp_db_for_rate(&high_only, 32_000), 0.0);
         assert_eq!(auto_preamp_db_for_rate(&high_only, 32_001), -12.0);
         assert_eq!(auto_preamp_db_for_rate(&high_only, 384_000), -12.0);
+
+        // Adjacent boosts near Nyquist with a tiny skirt overlap round up strictly so
+        // steady-state gain never exceeds 0 dB, while an isolated boost stays exact.
+        let near_nyquist_pair = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, 12.0, 0.0];
+        assert_eq!(auto_preamp_db_for_rate(&near_nyquist_pair, 16_001), -12.1);
+        let isolated_8k = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, 0.0];
+        assert_eq!(auto_preamp_db_for_rate(&isolated_8k, 16_001), -12.0);
 
         // Non-finite gains are ignored and zero rate yields 0 dB without panicking.
         let nan_bands = [

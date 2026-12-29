@@ -226,10 +226,11 @@ fn every_preset_plays_full_scale_audio_without_distortion_at_96_khz() {
 }
 
 fn every_preset_is_clean(rate: u32) {
-    // Long enough for the gain to settle after the onset; distortion is measured at the end.
-    let sines = [40.0, 64.0, 2000.0].map(|freq| (freq, mix(rate, &[(freq, 1.0)], 1.5)));
-    // Bass, mids and treble that reach full scale together.
-    let tones = [(60.0, 0.5), (1000.0, 0.3), (8000.0, 0.2)];
+    // Run at 0.999 full scale so any steady-state clipping shows up as i32 rail hits instead
+    // of hiding behind saturating conversion.
+    let sines = [40.0, 64.0, 2000.0].map(|freq| (freq, mix(rate, &[(freq, 0.999)], 1.5)));
+    // Bass, mids and treble that reach 0.999 full scale together.
+    let tones = [(60.0, 0.4995), (1000.0, 0.2997), (8000.0, 0.1998)];
     let chord = mix(rate, &tones, 2.0);
     let noise = crushed_noise(rate as usize / 10);
     std::thread::scope(|scope| {
@@ -249,13 +250,27 @@ fn every_preset_is_clean(rate: u32) {
                     samples
                 };
                 for (freq, sine) in sines {
-                    let distortion = distortion_db(&play(sine), rate, &[*freq]);
+                    let out = play(sine);
+                    let tail = &out[out.len() / 2..];
+                    let clipped = tail
+                        .iter()
+                        .filter(|&&s| s == i32::MAX || s == i32::MIN)
+                        .count();
+                    assert_eq!(clipped, 0, "{preset:?} {rate} Hz, {freq} Hz clipped");
+                    let distortion = distortion_db(&out, rate, &[*freq]);
                     assert!(
                         distortion < -80.0,
                         "{preset:?} {rate} Hz, {freq} Hz: {distortion:.1} dB"
                     );
                 }
-                let distortion = distortion_db(&play(chord), rate, &tones.map(|(freq, _)| freq));
+                let out = play(chord);
+                let tail = &out[out.len() / 2..];
+                let clipped = tail
+                    .iter()
+                    .filter(|&&s| s == i32::MAX || s == i32::MIN)
+                    .count();
+                assert_eq!(clipped, 0, "{preset:?} {rate} Hz, three tones clipped");
+                let distortion = distortion_db(&out, rate, &tones.map(|(freq, _)| freq));
                 assert!(
                     distortion < -75.0,
                     "{preset:?} {rate} Hz, three tones: {distortion:.1} dB"

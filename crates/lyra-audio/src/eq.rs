@@ -14,8 +14,11 @@ const MAX_DB: f32 = 24.0;
 const MAX_CHANNELS: usize = 8;
 /// Frames between denormal sweeps.
 const SWEEP_BLOCK: usize = 64;
-/// Time constant of every change to the sliders, the preamp and the on/off switch.
+/// Time constant of band glides and downward preamp moves.
 const GLIDE_SECS: f64 = 0.020;
+/// Slower time constant when automatic headroom relaxes upward, so low-frequency SVF
+/// resonators (down to 31.25 Hz) finish ringing down before the preamp rises.
+const PREAMP_RISE_SECS: f64 = 0.055;
 /// Glides this close to their target in dB land on it.
 const SETTLED_DB: f64 = 1e-6;
 /// Filter states below this are inaudible. Zeroing them keeps silence from decaying into
@@ -178,35 +181,43 @@ fn round_i32(x: f64) -> i32 {
 pub struct EqFilter {
     rate: u32,
     speed: f64,
+    preamp_rise_speed: f64,
+    preamp_speed: f64,
     preamp_db: Glide,
     /// Smooth transient headroom dip (<= 0 dB) peaking mid-glide when releasing a cut next to a
-    /// boost causes the interpolated curve peak to rise slightly above linear dB interpolation.
+    /// boost causes the interpolated curve peak to rise slightly above the preamp trajectory.
     preamp_dip_db: f64,
     /// Exponential glide fraction remaining (1.0 -> 0.0) matching `Glide::step`.
     glide_rem: f64,
     preamp_linear: f64,
     bands: [Band; 10],
-    /// Bands that are not at 0 dB, first `active_len` entries.
-    active: [u8; 10],
-    active_len: usize,
+    /// Prefix of `bands` strictly below Nyquist (`g > 0.0`). Every usable band stays warm while
+    /// the filter is active so bringing a 0 dB band up has no cold-start transient.
+    usable_len: usize,
     gliding: bool,
+    bypassed: bool,
     until_sweep: usize,
 }
 
 impl EqFilter {
     /// A bypassed filter.
     pub fn new(rate: u32) -> Self {
+        let bands = EQ_BANDS_HZ.map(|freq| Band::new(rate, freq));
+        let usable_len = bands.iter().take_while(|b| b.g > 0.0).count();
+        let speed = smoothing(f64::from(rate), GLIDE_SECS);
         Self {
             rate,
-            speed: smoothing(f64::from(rate), GLIDE_SECS),
+            speed,
+            preamp_rise_speed: smoothing(f64::from(rate), PREAMP_RISE_SECS),
+            preamp_speed: speed,
             preamp_db: Glide::at(0.0),
             preamp_dip_db: 0.0,
             glide_rem: 0.0,
             preamp_linear: 1.0,
-            bands: EQ_BANDS_HZ.map(|freq| Band::new(rate, freq)),
-            active: [0; 10],
-            active_len: 0,
+            bands,
+            usable_len,
             gliding: false,
+            bypassed: true,
             until_sweep: SWEEP_BLOCK,
         }
     }
@@ -219,11 +230,12 @@ impl EqFilter {
         filter.preamp_dip_db = 0.0;
         filter.glide_rem = 0.0;
         filter.preamp_linear = db_to_linear(filter.preamp_db.now);
-        for band in &mut filter.bands {
+        for band in &mut filter.bands[..filter.usable_len] {
             band.gain_db.now = band.gain_db.target;
             band.tune();
         }
         filter.gliding = false;
+        filter.bypassed = filter.is_settled_flat();
         filter
     }
 
@@ -235,36 +247,56 @@ impl EqFilter {
     /// Moves to new settings without a click. None, or a flat equalizer, moves to an exact
     /// bypass.
     pub fn set(&mut self, eq: Option<&Equalizer>) {
-        // Fold any active transient dip into `preamp_db.now` so interrupted glides stay continuous.
-        let start_preamp = self.current_preamp_db();
-        self.preamp_db.now = start_preamp;
-        self.preamp_dip_db = 0.0;
-        let start_bands = self.bands.map(|b| b.gain_db.now as f32);
-
         let eq = eq.copied().unwrap_or_default();
         let target_preamp = if eq.auto_preamp {
             f64::from(lyra_core::auto_preamp_db_for_rate(&eq.bands_db, self.rate))
         } else {
             db(eq.preamp_db)
         };
-        self.preamp_db.target = target_preamp;
-        self.active_len = 0;
-        for (i, (band, &gain)) in self.bands.iter_mut().zip(&eq.bands_db).enumerate() {
-            if band.is_identity() {
+        let mut target_bands = [0.0f32; 10];
+        let mut unchanged = target_preamp == self.preamp_db.target;
+        for (i, (&band, &raw)) in self.bands.iter().zip(&eq.bands_db).enumerate() {
+            let target = if band.g > 0.0 { db(raw) } else { 0.0 };
+            target_bands[i] = target as f32;
+            unchanged &= target == band.gain_db.target;
+        }
+        // Switching auto -> manual at the same inherited target gain is a no-op for the DSP;
+        // keep any in-progress headroom glide running undisturbed.
+        if unchanged {
+            return;
+        }
+
+        if self.bypassed {
+            for band in &mut self.bands[..self.usable_len] {
                 band.state = [[0.0; MAX_CHANNELS]; 2];
             }
-            band.set_target(db(gain));
-            if !band.is_identity() {
-                self.active[self.active_len] = i as u8;
-                self.active_len += 1;
-            }
         }
-        let target_bands = self.bands.map(|b| b.gain_db.target as f32);
+
+        // Fold any active transient dip into `preamp_db.now` so interrupted glides stay continuous.
+        let start_preamp = self.current_preamp_db();
+        self.preamp_db.now = start_preamp;
+        self.preamp_dip_db = 0.0;
+        let start_bands = self.bands.map(|b| b.gain_db.now as f32);
+
+        self.preamp_db.target = target_preamp;
+        for (band, &target) in self.bands[..self.usable_len].iter_mut().zip(&target_bands) {
+            band.set_target(f64::from(target));
+        }
+
         let needs_glide = !self.preamp_db.settled()
-            || self.active[..self.active_len]
+            || self.bands[..self.usable_len]
                 .iter()
-                .any(|&i| !self.bands[usize::from(i)].gain_db.settled());
-        if needs_glide && (eq.auto_preamp || self.is_target_flat()) {
+                .any(|b| !b.gain_db.settled());
+        let target_needed = f64::from(lyra_core::auto_preamp_db_for_rate(&target_bands, self.rate));
+        let headroom_safe = eq.auto_preamp || target_preamp <= target_needed + 1e-6;
+        if needs_glide && headroom_safe {
+            let rising = target_preamp > start_preamp;
+            self.preamp_speed = if rising {
+                self.preamp_rise_speed
+            } else {
+                self.speed
+            };
+            let preamp_tau = if rising { PREAMP_RISE_SECS } else { GLIDE_SECS };
             let start_needed =
                 f64::from(lyra_core::auto_preamp_db_for_rate(&start_bands, self.rate));
             let start_excess = (start_preamp - start_needed).max(0.0);
@@ -275,53 +307,50 @@ impl EqFilter {
                     *m = ((1.0 - alpha) * f64::from(s) + alpha * f64::from(t)) as f32;
                 }
                 let needed = f64::from(lyra_core::auto_preamp_db_for_rate(&mid, self.rate));
-                let interp = (1.0 - alpha) * start_preamp + alpha * target_preamp;
+                let elapsed = -GLIDE_SECS * (1.0 - alpha).ln();
+                let preamp_alpha = 1.0 - (-elapsed / preamp_tau).exp();
+                let interp = (1.0 - preamp_alpha) * start_preamp + preamp_alpha * target_preamp;
                 let allowed_excess = start_excess * (1.0 - alpha);
                 let shortfall = (needed + allowed_excess) - interp;
                 if shortfall < 0.0 {
                     dip_db = dip_db.min(shortfall / (4.0 * alpha * (1.0 - alpha)));
                 }
             }
-            // When automatic preamp rises as boosts come down, low-frequency SVF resonators
-            // ring down slightly behind the glide; hold a small smooth dip mid-glide so the
-            // rising preamp does not push their decaying tail past full scale.
-            if target_preamp > start_preamp {
-                dip_db -= 0.15 * (target_preamp - start_preamp);
-            }
             self.preamp_dip_db = dip_db;
             self.glide_rem = 1.0;
         } else {
+            self.preamp_speed = self.speed;
             self.glide_rem = 0.0;
         }
         self.gliding = needs_glide;
+        self.bypassed = !needs_glide && self.is_settled_flat();
         self.preamp_linear = db_to_linear(self.current_preamp_db());
     }
 
-    fn is_target_flat(&self) -> bool {
-        self.preamp_db.target == 0.0 && self.bands.iter().all(|band| band.gain_db.target == 0.0)
+    fn is_settled_flat(&self) -> bool {
+        self.preamp_db.now == 0.0
+            && self.preamp_db.target == 0.0
+            && self.bands[..self.usable_len].iter().all(Band::is_identity)
     }
 
     /// True when frames go straight past the filter.
     pub fn is_bypassed(&self) -> bool {
-        !self.gliding
-            && self.active_len == 0
-            && self.preamp_db.now == 0.0
-            && self.preamp_db.target == 0.0
+        self.bypassed
     }
 
     #[inline(always)]
     fn process_frame(&mut self, frame: &mut [f64]) -> bool {
         if self.gliding {
             self.glide();
-            if self.is_bypassed() {
+            if self.bypassed {
                 return false;
             }
         }
         // Apply preamp after the linear f64 band cascade so a dropping automatic preamp
         // attenuates stored bass-filter resonator energy immediately instead of letting
         // earlier higher-preamp samples ring out at the new higher band gain.
-        for &band in &self.active[..self.active_len] {
-            self.bands[usize::from(band)].step(frame);
+        for band in &mut self.bands[..self.usable_len] {
+            band.step(frame);
         }
         for x in frame {
             *x *= self.preamp_linear;
@@ -369,32 +398,25 @@ impl EqFilter {
     #[cold]
     #[inline(never)]
     fn glide(&mut self) {
-        self.preamp_db.step(self.speed);
+        self.preamp_db.step(self.preamp_speed);
         self.glide_rem *= 1.0 - self.speed;
         if self.glide_rem <= 1e-6 {
             self.glide_rem = 0.0;
         }
         let mut settled =
             self.preamp_db.settled() && (self.preamp_dip_db == 0.0 || self.glide_rem == 0.0);
-        for &i in &self.active[..self.active_len] {
-            let band = &mut self.bands[usize::from(i)];
-            band.gain_db.step(self.speed);
-            band.tune();
-            settled &= band.gain_db.settled();
+        for band in &mut self.bands[..self.usable_len] {
+            if !band.gain_db.settled() {
+                band.gain_db.step(self.speed);
+                band.tune();
+                settled &= band.gain_db.settled();
+            }
         }
         if settled {
             self.glide_rem = 0.0;
             self.preamp_dip_db = 0.0;
             self.gliding = false;
-            let mut kept = 0;
-            for slot in 0..self.active_len {
-                let i = self.active[slot];
-                if !self.bands[usize::from(i)].is_identity() {
-                    self.active[kept] = i;
-                    kept += 1;
-                }
-            }
-            self.active_len = kept;
+            self.bypassed = self.is_settled_flat();
         }
         self.preamp_linear = db_to_linear(self.current_preamp_db());
     }
@@ -655,10 +677,27 @@ mod tests {
             ..Equalizer::default()
         };
 
-        // Switch live from flat -> boost, boost -> flat, and releasing a cut beside a boost,
-        // including low bass bands whose resonator time constant rivals the glide duration.
-        // Run at 0.999 full scale so any overshoot above unity shows up as clipping.
-        let cases: [(&str, f64, Option<Equalizer>, Option<Equalizer>); 10] = [
+        let bass_32_plus_6 = Equalizer {
+            auto_preamp: true,
+            bands_db: [6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..Equalizer::default()
+        };
+        let bass_32_plus_3 = Equalizer {
+            auto_preamp: true,
+            bands_db: [3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..Equalizer::default()
+        };
+        let bass_32_and_64 = Equalizer {
+            auto_preamp: true,
+            bands_db: [12.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..Equalizer::default()
+        };
+
+        // Switch live from flat -> boost, boost -> flat, partial bass reductions, neighboring
+        // boosts, and releasing a cut beside a boost, including low bass bands whose resonator
+        // time constant rivals the glide duration. Run at 0.999 full scale so any overshoot above
+        // unity shows up as rail hits.
+        let cases: [(&str, f64, Option<Equalizer>, Option<Equalizer>); 13] = [
             ("flat to 1k +12", 1000.0, None, Some(single_boost)),
             ("flat to all +12", 1000.0, None, Some(all_boost)),
             ("all +12 to flat @ 1k", 1000.0, Some(all_boost), None),
@@ -674,6 +713,24 @@ mod tests {
             ("flat to 31.25 Hz +12", 31.25, None, Some(bass_32_alone)),
             ("31.25 Hz +12 to flat", 31.25, Some(bass_32_alone), None),
             (
+                "partial bass reduction +12 to +6",
+                31.25,
+                Some(bass_32_alone),
+                Some(bass_32_plus_6),
+            ),
+            (
+                "partial bass reduction +12 to +3",
+                31.25,
+                Some(bass_32_alone),
+                Some(bass_32_plus_3),
+            ),
+            (
+                "add neighboring 62.5 Hz +12 beside 31.25 Hz +12",
+                31.25,
+                Some(bass_32_alone),
+                Some(bass_32_and_64),
+            ),
+            (
                 "release 62.5 Hz cut beside 31.25 Hz +12",
                 31.25,
                 Some(bass_32_with_64_cut),
@@ -681,7 +738,7 @@ mod tests {
             ),
         ];
         for (name, freq, from, to) in cases {
-            let source = tone(rate, freq, 0.999, rate as usize / 2, 2);
+            let source = tone(rate, freq, 0.999, rate as usize, 2);
             let mut filter = EqFilter::with_settings(rate, from.as_ref());
             let switch_at = 4096;
             let out = stream(&mut filter, &source, 2, |frame, filter| {
@@ -695,11 +752,11 @@ mod tests {
                 .filter(|&&s| s == i32::MAX || s == i32::MIN)
                 .count();
             assert_eq!(clipped, 0, "{name}: {clipped} clipped samples during glide");
-            // Steady-state RMS 200..350 ms after the switch matches a freshly settled filter.
+            // Steady-state RMS 450..650 ms after the switch matches a freshly settled filter.
             let mut reference = source.clone();
             EqFilter::with_settings(rate, to.as_ref()).process(&mut reference);
-            let start = (switch_at + rate as usize / 5) * 2;
-            let end = (switch_at + rate as usize * 7 / 20) * 2;
+            let start = (switch_at + rate as usize * 9 / 20) * 2;
+            let end = (switch_at + rate as usize * 13 / 20) * 2;
             let rms = |buf: &[i32]| {
                 let s: f64 = buf
                     .iter()
@@ -712,6 +769,34 @@ mod tests {
             assert!(
                 diff_db.abs() < 0.05,
                 "{name}: post-transition level drifted by {diff_db:+.2} dB"
+            );
+        }
+
+        // Switching from automatic preamp to manual takeover at the inherited gain (or lower)
+        // mid-glide must preserve headroom compensation without clipping.
+        for manual_preamp in [-3.0f32, -3.5] {
+            let source = tone(rate, 31.25, 0.999, rate as usize, 2);
+            let mut filter = EqFilter::with_settings(rate, Some(&bass_32_alone));
+            let manual_takeover = Equalizer {
+                preamp_db: manual_preamp,
+                auto_preamp: false,
+                bands_db: bass_32_plus_3.bands_db,
+            };
+            let mut out = source.clone();
+            let switch_at = 4096;
+            let takeover_at = switch_at + 960;
+            filter.process_channels(&mut out[..switch_at * 2], 2);
+            filter.set(Some(&bass_32_plus_3));
+            filter.process_channels(&mut out[switch_at * 2..takeover_at * 2], 2);
+            filter.set(Some(&manual_takeover));
+            filter.process_channels(&mut out[takeover_at * 2..], 2);
+            let clipped = out[switch_at * 2..]
+                .iter()
+                .filter(|&&s| s == i32::MAX || s == i32::MIN)
+                .count();
+            assert_eq!(
+                clipped, 0,
+                "manual takeover at {manual_preamp} dB mid-glide clipped {clipped} samples"
             );
         }
     }
