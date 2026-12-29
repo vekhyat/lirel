@@ -175,16 +175,15 @@ fn post_toast(be: &Backend, notice: TrackNotice, is_latest: impl Fn() -> bool) {
 }
 
 #[cfg(target_os = "linux")]
-static SESSION_BUS: std::sync::Mutex<Option<zbus::blocking::Connection>> =
-    std::sync::Mutex::new(None);
+static SESSION_BUS: std::sync::Mutex<Option<zbus::Connection>> = std::sync::Mutex::new(None);
 
 #[cfg(target_os = "linux")]
-fn session_bus() -> Result<zbus::blocking::Connection, String> {
+fn session_bus() -> Result<zbus::Connection, String> {
     let mut guard = SESSION_BUS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(conn) = guard.as_ref() {
         return Ok(conn.clone());
     }
-    let conn = zbus::blocking::Connection::session().map_err(|e| e.to_string())?;
+    let conn = zbus::block_on(zbus::Connection::session()).map_err(|e| e.to_string())?;
     *guard = Some(conn.clone());
     Ok(conn)
 }
@@ -197,43 +196,29 @@ fn send_freedesktop(
     is_latest: impl Fn() -> bool,
 ) -> Result<(), String> {
     use std::collections::HashMap;
-    use zbus::blocking::Proxy;
-    use zbus::zvariant::{OwnedValue, StructureBuilder, Value};
+    use zbus::Variant;
+    use zbus::{Proxy, block_on};
 
     let conn = session_bus()?;
-    let proxy = Proxy::new(
+    let proxy = block_on(Proxy::new(
         &conn,
         "org.freedesktop.Notifications",
         "/org/freedesktop/Notifications",
         "org.freedesktop.Notifications",
-    )
+    ))
     .map_err(|e| e.to_string())?;
 
-    let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
-    hints.insert("desktop-entry", Value::from(lyra_core::DESKTOP_ID));
-    hints.insert("category", Value::from("x-gnome.music"));
-    hints.insert("transient", Value::from(true));
+    let mut hints: HashMap<&str, Variant<'_>> = HashMap::new();
+    hints.insert("desktop-entry", Variant::from(lyra_core::DESKTOP_ID));
+    hints.insert("category", Variant::from("x-gnome.music"));
+    hints.insert("transient", Variant::from(true));
 
     if let Some(url) = &notice.art_url
         && let Ok(bytes) = be.catalog.image(url)
         && let Ok(rgba) =
             rune::image::raster_rgba_cover(&bytes, ART_SIDE, rune::image::ImageLimits::default())
     {
-        let side = ART_SIDE as i32;
-        let rowstride = side * 4;
-        // Freedesktop `image-data` signature `(iiibiiay)`:
-        // width, height, rowstride, has_alpha, bits_per_sample, channels, data.
-        let image_struct = StructureBuilder::new()
-            .add_field(side)
-            .add_field(side)
-            .add_field(rowstride)
-            .add_field(true)
-            .add_field(8i32)
-            .add_field(4i32)
-            .add_field(rgba)
-            .build()
-            .map_err(|e| e.to_string())?;
-        hints.insert("image-data", Value::from(image_struct));
+        hints.insert("image-data", image_data(rgba).map_err(|e| e.to_string())?);
     }
 
     // One at a time from here: the next song's has to see this one's id to replace it.
@@ -243,8 +228,7 @@ fn send_freedesktop(
         return Ok(());
     }
     // Desktops that draw markup in the text would read a name like "Simon & Garfunkel" as such.
-    let markup = proxy
-        .call::<_, _, Vec<String>>("GetCapabilities", &())
+    let markup = block_on(proxy.call::<_, _, Vec<String>>("GetCapabilities", &()))
         .is_ok_and(|all| all.iter().any(|one| one == "body-markup"));
     let body = if markup {
         escape_markup(&notice.body)
@@ -253,27 +237,42 @@ fn send_freedesktop(
     };
     let replaces_id = last_id.load(Ordering::Relaxed);
     let actions: Vec<&str> = Vec::new();
-    let returned: OwnedValue = proxy
-        .call(
-            "Notify",
-            &(
-                "Lyra",
-                replaces_id,
-                lyra_core::DESKTOP_ID,
-                notice.title.as_str(),
-                body.as_str(),
-                actions,
-                hints,
-                4000i32,
-            ),
-        )
-        .map_err(|e| e.to_string())?;
-    if let Ok(id) = u32::try_from(returned)
-        && id != 0
-    {
+    let id: u32 = block_on(proxy.call(
+        "Notify",
+        &(
+            "Lyra",
+            replaces_id,
+            lyra_core::DESKTOP_ID,
+            notice.title.as_str(),
+            body.as_str(),
+            actions,
+            hints,
+            4000i32,
+        ),
+    ))
+    .map_err(|e| e.to_string())?;
+    if id != 0 {
         last_id.store(id, Ordering::Relaxed);
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn image_data(rgba: Vec<u8>) -> zbus::Result<zbus::Variant<'static>> {
+    let side = ART_SIDE as i32;
+    // Freedesktop `image-data` signature `(iiibiiay)`:
+    // width, height, rowstride, has_alpha, bits_per_sample, channels, data.
+    Ok(zbus::Variant::from(
+        zbus::wire::StructureBuilder::new()
+            .add_field(side)
+            .add_field(side)
+            .add_field(side * 4)
+            .add_field(true)
+            .add_field(8i32)
+            .add_field(4i32)
+            .add_field(rgba)
+            .build()?,
+    ))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -285,6 +284,19 @@ fn escape_markup(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn notification_image_data_preserves_freedesktop_wire_signature() {
+        let pixels = vec![0; (super::ART_SIDE * super::ART_SIDE * 4) as usize];
+        assert_eq!(
+            super::image_data(pixels)
+                .unwrap()
+                .value_signature()
+                .to_string(),
+            "(iiibiiay)"
+        );
+    }
+
     #[test]
     fn markup_in_names_is_shown_as_text() {
         assert_eq!(super::escape_markup("A & <3"), "A &amp; &lt;3");

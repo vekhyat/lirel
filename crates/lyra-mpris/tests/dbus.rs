@@ -11,13 +11,14 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
+use futures_lite::StreamExt;
 use lyra_core::{Artwork, AudioTraits, PlayerState, PlayerStatus, StreamQuality, Track};
 use lyra_mpris::{
     BUS_NAME, CONTROL_INTERFACE, Command, ControlStatus, Mpris, OBJECT_PATH, QueueEntry, RepeatMode,
 };
-use zbus::blocking::{Connection, Proxy};
 use zbus::proxy::CacheProperties;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
+use zbus::{Connection, Proxy, block_on};
+use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant};
 
 fn sample_track() -> Track {
     Track {
@@ -93,65 +94,62 @@ fn dbus_mpris_service_roundtrip_and_commands() {
     mpris.update(Some(&track), &lossless_status, 0.75, true, false);
 
     // Connect an independent client to the session bus and inspect our service.
-    let client = Connection::session().expect("failed to connect client to session bus");
+    let client = block_on(Connection::session()).expect("failed to connect client to session bus");
 
-    let root_proxy = zbus::blocking::proxy::Builder::<Proxy<'_>>::new(&client)
-        .destination(BUS_NAME)
-        .unwrap()
-        .path(OBJECT_PATH)
-        .unwrap()
-        .interface("org.mpris.MediaPlayer2")
-        .unwrap()
-        .cache_properties(CacheProperties::No)
-        .build()
-        .expect("failed to construct root proxy");
-    let player_proxy = zbus::blocking::proxy::Builder::<Proxy<'_>>::new(&client)
-        .destination(BUS_NAME)
-        .unwrap()
-        .path(OBJECT_PATH)
-        .unwrap()
-        .interface("org.mpris.MediaPlayer2.Player")
-        .unwrap()
-        .cache_properties(CacheProperties::No)
-        .build()
-        .expect("failed to construct player proxy");
+    let root_proxy = block_on(
+        zbus::proxy::Builder::<Proxy<'_>>::new(&client)
+            .destination(BUS_NAME)
+            .path(OBJECT_PATH)
+            .interface("org.mpris.MediaPlayer2")
+            .cache_properties(CacheProperties::No)
+            .build(),
+    )
+    .expect("failed to construct root proxy");
+    let player_proxy = block_on(
+        zbus::proxy::Builder::<Proxy<'_>>::new(&client)
+            .destination(BUS_NAME)
+            .path(OBJECT_PATH)
+            .interface("org.mpris.MediaPlayer2.Player")
+            .cache_properties(CacheProperties::No)
+            .build(),
+    )
+    .expect("failed to construct player proxy");
 
     // ── org.mpris.MediaPlayer2 properties ────────────────────────────────────
     assert_eq!(
-        root_proxy.get_property::<String>("Identity").unwrap(),
+        block_on(root_proxy.get_property::<String>("Identity")).unwrap(),
         "Lyra"
     );
     assert_eq!(
-        root_proxy.get_property::<String>("DesktopEntry").unwrap(),
+        block_on(root_proxy.get_property::<String>("DesktopEntry")).unwrap(),
         "lyra"
     );
-    assert!(root_proxy.get_property::<bool>("CanRaise").unwrap());
-    assert!(root_proxy.get_property::<bool>("CanQuit").unwrap());
-    assert!(!root_proxy.get_property::<bool>("HasTrackList").unwrap());
+    assert!(block_on(root_proxy.get_property::<bool>("CanRaise")).unwrap());
+    assert!(block_on(root_proxy.get_property::<bool>("CanQuit")).unwrap());
+    assert!(!block_on(root_proxy.get_property::<bool>("HasTrackList")).unwrap());
 
     // ── org.mpris.MediaPlayer2.Player properties ─────────────────────────────
     assert_eq!(
-        player_proxy
-            .get_property::<String>("PlaybackStatus")
-            .unwrap(),
+        block_on(player_proxy.get_property::<String>("PlaybackStatus")).unwrap(),
         "Playing"
     );
-    assert!((player_proxy.get_property::<f64>("Volume").unwrap() - 0.75).abs() < 1e-6);
-    assert!((player_proxy.get_property::<f64>("Rate").unwrap() - 1.0).abs() < 1e-6);
-    assert!(player_proxy.get_property::<bool>("CanGoNext").unwrap());
-    assert!(!player_proxy.get_property::<bool>("CanGoPrevious").unwrap());
-    assert!(player_proxy.get_property::<bool>("CanPlay").unwrap());
-    assert!(player_proxy.get_property::<bool>("CanPause").unwrap());
-    assert!(player_proxy.get_property::<bool>("CanSeek").unwrap());
-    assert!(player_proxy.get_property::<bool>("CanControl").unwrap());
+    assert!((block_on(player_proxy.get_property::<f64>("Volume")).unwrap() - 0.75).abs() < 1e-6);
+    assert!((block_on(player_proxy.get_property::<f64>("Rate")).unwrap() - 1.0).abs() < 1e-6);
+    assert!(block_on(player_proxy.get_property::<bool>("CanGoNext")).unwrap());
+    assert!(!block_on(player_proxy.get_property::<bool>("CanGoPrevious")).unwrap());
+    assert!(block_on(player_proxy.get_property::<bool>("CanPlay")).unwrap());
+    assert!(block_on(player_proxy.get_property::<bool>("CanPause")).unwrap());
+    assert!(block_on(player_proxy.get_property::<bool>("CanSeek")).unwrap());
+    assert!(block_on(player_proxy.get_property::<bool>("CanControl")).unwrap());
 
-    let pos_us: i64 = player_proxy.get_property("Position").unwrap();
+    let pos_us: i64 = block_on(player_proxy.get_property("Position")).unwrap();
     assert!(
         (30_000_000..35_000_000).contains(&pos_us),
         "unexpected live Position: {pos_us}"
     );
 
-    let metadata: HashMap<String, OwnedValue> = player_proxy.get_property("Metadata").unwrap();
+    let metadata: HashMap<String, OwnedVariant> =
+        block_on(player_proxy.get_property("Metadata")).unwrap();
     let track_id = OwnedObjectPath::try_from(metadata["mpris:trackid"].try_clone().unwrap())
         .expect("mpris:trackid must be an ObjectPath");
     assert_eq!(track_id.as_str(), "/app/lyra/track/1440935467");
@@ -202,76 +200,66 @@ fn dbus_mpris_service_roundtrip_and_commands() {
     }
 
     // ── Subscribe to PropertiesChanged + Seeked signals before triggering updates ──
-    let props_proxy = Proxy::new(
+    let props_proxy = block_on(Proxy::new(
         &client,
         BUS_NAME,
         OBJECT_PATH,
         "org.freedesktop.DBus.Properties",
-    )
+    ))
     .expect("failed to construct Properties proxy");
-    let mut props_signals = props_proxy
-        .receive_signal("PropertiesChanged")
+    let mut props_signals = block_on(props_proxy.receive_signal("PropertiesChanged"))
         .expect("failed to subscribe to PropertiesChanged");
-    let mut seeked_signals = player_proxy
-        .receive_signal("Seeked")
-        .expect("failed to subscribe to Seeked");
+    let mut seeked_signals =
+        block_on(player_proxy.receive_signal("Seeked")).expect("failed to subscribe to Seeked");
 
     // ── Fire D-Bus commands and verify callback delivery ─────────────────────
-    player_proxy.call_noreply("PlayPause", &()).unwrap();
+    block_on(player_proxy.call_noreply("PlayPause", &())).unwrap();
     assert_eq!(recv_cmd(&rx), Command::PlayPause);
 
-    player_proxy.call_noreply("Seek", &(5_000_000i64,)).unwrap();
+    block_on(player_proxy.call_noreply("Seek", &(5_000_000i64,))).unwrap();
     assert_eq!(recv_cmd(&rx), Command::Seek(5_000_000));
 
-    player_proxy
-        .call_noreply("Seek", &(-2_500_000i64,))
-        .unwrap();
+    block_on(player_proxy.call_noreply("Seek", &(-2_500_000i64,))).unwrap();
     assert_eq!(recv_cmd(&rx), Command::Seek(-2_500_000));
 
     let valid_path = ObjectPath::try_from("/app/lyra/track/1440935467").unwrap();
-    player_proxy
-        .call_noreply("SetPosition", &(&valid_path, 90_000_000i64))
-        .unwrap();
+    block_on(player_proxy.call_noreply("SetPosition", &(&valid_path, 90_000_000i64))).unwrap();
     assert_eq!(recv_cmd(&rx), Command::SetPosition(Duration::from_secs(90)));
 
     // Mismatched track id must be ignored per MPRIS2 spec.
     let wrong_path = ObjectPath::try_from("/app/lyra/track/different").unwrap();
-    player_proxy
-        .call_noreply("SetPosition", &(&wrong_path, 90_000_000i64))
-        .unwrap();
+    block_on(player_proxy.call_noreply("SetPosition", &(&wrong_path, 90_000_000i64))).unwrap();
 
-    player_proxy.call_noreply("Play", &()).unwrap();
+    block_on(player_proxy.call_noreply("Play", &())).unwrap();
     assert_eq!(recv_cmd(&rx), Command::Play);
 
-    player_proxy.call_noreply("Pause", &()).unwrap();
+    block_on(player_proxy.call_noreply("Pause", &())).unwrap();
     assert_eq!(recv_cmd(&rx), Command::Pause);
 
-    player_proxy.call_noreply("Stop", &()).unwrap();
+    block_on(player_proxy.call_noreply("Stop", &())).unwrap();
     assert_eq!(recv_cmd(&rx), Command::Stop);
 
-    player_proxy.call_noreply("Next", &()).unwrap();
+    block_on(player_proxy.call_noreply("Next", &())).unwrap();
     assert_eq!(recv_cmd(&rx), Command::Next);
 
-    player_proxy.call_noreply("Previous", &()).unwrap();
+    block_on(player_proxy.call_noreply("Previous", &())).unwrap();
     assert_eq!(recv_cmd(&rx), Command::Previous);
 
-    player_proxy.set_property("Volume", 0.42f64).unwrap();
+    block_on(player_proxy.set_property("Volume", 0.42f64)).unwrap();
     assert_eq!(recv_cmd(&rx), Command::SetVolume(0.42));
-    assert!((player_proxy.get_property::<f64>("Volume").unwrap() - 0.42).abs() < 1e-6);
+    assert!((block_on(player_proxy.get_property::<f64>("Volume")).unwrap() - 0.42).abs() < 1e-6);
 
     // Consume the Volume PropertiesChanged emitted by set_property.
-    let vol_sig = props_signals
-        .next()
-        .expect("expected Volume PropertiesChanged");
-    let (iface, changed, _invalidated): (String, HashMap<String, OwnedValue>, Vec<String>) =
+    let vol_sig = block_on(props_signals.next()).expect("expected Volume PropertiesChanged");
+    let (iface, changed, _invalidated): (String, HashMap<String, OwnedVariant>, Vec<String>) =
         vol_sig.body().deserialize().unwrap();
     assert_eq!(iface, "org.mpris.MediaPlayer2.Player");
     assert!(changed.contains_key("Volume"));
 
-    root_proxy.call_noreply("Raise", &()).unwrap();
+    block_on(root_proxy.call_noreply("Raise", &())).unwrap();
     assert_eq!(recv_cmd(&rx), Command::Raise);
 
-    root_proxy.call_noreply("Quit", &()).unwrap();
+    block_on(root_proxy.call_noreply("Quit", &())).unwrap();
     assert_eq!(recv_cmd(&rx), Command::Quit);
 
     // ── Verify PropertiesChanged diffing + Seeked signal on update() ─────────
@@ -293,10 +281,8 @@ fn dbus_mpris_service_roundtrip_and_commands() {
     };
     mpris.update(Some(&track), &seeked_paused_status, 0.42, true, false);
 
-    let sig = props_signals
-        .next()
-        .expect("expected PlaybackStatus PropertiesChanged");
-    let (iface, changed, invalidated): (String, HashMap<String, OwnedValue>, Vec<String>) =
+    let sig = block_on(props_signals.next()).expect("expected PlaybackStatus PropertiesChanged");
+    let (iface, changed, invalidated): (String, HashMap<String, OwnedVariant>, Vec<String>) =
         sig.body().deserialize().unwrap();
     assert_eq!(iface, "org.mpris.MediaPlayer2.Player");
     assert!(invalidated.is_empty());
@@ -311,7 +297,7 @@ fn dbus_mpris_service_roundtrip_and_commands() {
         "Paused"
     );
 
-    let seek_sig = seeked_signals.next().expect("expected Seeked signal");
+    let seek_sig = block_on(seeked_signals.next()).expect("expected Seeked signal");
     let seek_pos: i64 = seek_sig.body().deserialize().unwrap();
     assert_eq!(seek_pos, 95_000_000);
 
@@ -329,16 +315,15 @@ fn dbus_mpris_service_roundtrip_and_commands() {
     };
     mpris.update(Some(&track), &aac_status, 0.42, true, false);
 
-    let meta_sig = props_signals
-        .next()
-        .expect("expected Metadata PropertiesChanged");
-    let (_iface, changed, _inv): (String, HashMap<String, OwnedValue>, Vec<String>) =
+    let meta_sig = block_on(props_signals.next()).expect("expected Metadata PropertiesChanged");
+    let (_iface, changed, _inv): (String, HashMap<String, OwnedVariant>, Vec<String>) =
         meta_sig.body().deserialize().unwrap();
     assert_eq!(
         changed.keys().cloned().collect::<Vec<_>>(),
         vec!["Metadata".to_string()]
     );
-    let updated_meta: HashMap<String, OwnedValue> = player_proxy.get_property("Metadata").unwrap();
+    let updated_meta: HashMap<String, OwnedVariant> =
+        block_on(player_proxy.get_property("Metadata")).unwrap();
     assert!(
         !updated_meta.contains_key("xesam:comment"),
         "xesam:comment must be omitted for lossy AAC"
@@ -367,49 +352,42 @@ fn stale_status_does_not_rewind_volume_or_seek() {
     };
     mpris.update(Some(&track), &playing, 0.8, false, false);
 
-    let client = Connection::session().expect("client bus");
-    let player_proxy = zbus::blocking::proxy::Builder::<Proxy<'_>>::new(&client)
-        .destination(BUS_NAME)
-        .unwrap()
-        .path(OBJECT_PATH)
-        .unwrap()
-        .interface("org.mpris.MediaPlayer2.Player")
-        .unwrap()
-        .cache_properties(CacheProperties::No)
-        .build()
-        .expect("player proxy");
+    let client = block_on(Connection::session()).expect("client bus");
+    let player_proxy = block_on(
+        zbus::proxy::Builder::<Proxy<'_>>::new(&client)
+            .destination(BUS_NAME)
+            .path(OBJECT_PATH)
+            .interface("org.mpris.MediaPlayer2.Player")
+            .cache_properties(CacheProperties::No)
+            .build(),
+    )
+    .expect("player proxy");
 
-    player_proxy.set_property("Volume", 0.25f64).unwrap();
+    block_on(player_proxy.set_property("Volume", 0.25f64)).unwrap();
     assert_eq!(recv_cmd(&rx), Command::SetVolume(0.25));
 
     // Status tick still carrying the pre-command slider value.
     mpris.update(Some(&track), &playing, 0.8, false, false);
-    let volume: f64 = player_proxy.get_property("Volume").unwrap();
+    let volume: f64 = block_on(player_proxy.get_property("Volume")).unwrap();
     assert!(
         (volume - 0.25).abs() < 1e-6,
         "stale tick rewound Volume to {volume}"
     );
 
     let path = ObjectPath::try_from("/app/lyra/track/1440935467").unwrap();
-    player_proxy
-        .call_noreply("SetPosition", &(&path, 80_000_000i64))
-        .unwrap();
+    block_on(player_proxy.call_noreply("SetPosition", &(&path, 80_000_000i64))).unwrap();
     assert_eq!(recv_cmd(&rx), Command::SetPosition(Duration::from_secs(80)));
 
-    let mut seeked = player_proxy
-        .receive_signal("Seeked")
-        .expect("subscribe Seeked");
+    let mut seeked = block_on(player_proxy.receive_signal("Seeked")).expect("subscribe Seeked");
     let stale = PlayerStatus {
         position: Duration::from_secs(30),
         ..playing
     };
     mpris.update(Some(&track), &stale, 0.25, false, false);
-    let sig = seeked
-        .next()
-        .expect("expected Seeked for the commanded position");
+    let sig = block_on(seeked.next()).expect("expected Seeked for the commanded position");
     let pos: i64 = sig.body().deserialize().unwrap();
     assert_eq!(pos, 80_000_000, "stale poll must not Seeked back to {pos}");
-    let live: i64 = player_proxy.get_property("Position").unwrap();
+    let live: i64 = block_on(player_proxy.get_property("Position")).unwrap();
     assert!(
         (79_000_000..85_000_000).contains(&live),
         "Position rewound to {live}"
@@ -451,20 +429,19 @@ fn dbus_lyra_control_interface_roundtrip() {
 
     mpris.update(Some(&track), &status, 0.80, true, false);
 
-    let client = Connection::session().expect("failed to connect client to session bus");
-    let control_proxy = zbus::blocking::proxy::Builder::<Proxy<'_>>::new(&client)
-        .destination(BUS_NAME)
-        .unwrap()
-        .path(OBJECT_PATH)
-        .unwrap()
-        .interface(CONTROL_INTERFACE)
-        .unwrap()
-        .cache_properties(CacheProperties::No)
-        .build()
-        .expect("failed to construct control proxy");
+    let client = block_on(Connection::session()).expect("failed to connect client to session bus");
+    let control_proxy = block_on(
+        zbus::proxy::Builder::<Proxy<'_>>::new(&client)
+            .destination(BUS_NAME)
+            .path(OBJECT_PATH)
+            .interface(CONTROL_INTERFACE)
+            .cache_properties(CacheProperties::No)
+            .build(),
+    )
+    .expect("failed to construct control proxy");
 
     // Backwards-compatible fallback before update_control() is ever called.
-    let initial_queue_json: String = control_proxy.call("QueueJson", &()).unwrap();
+    let initial_queue_json: String = block_on(control_proxy.call("QueueJson", &())).unwrap();
     let initial_queue: Vec<QueueEntry> = serde_json::from_str(&initial_queue_json).unwrap();
     assert_eq!(initial_queue.len(), 1);
     assert_eq!(initial_queue[0].id, "1440935467");
@@ -473,7 +450,7 @@ fn dbus_lyra_control_interface_roundtrip() {
     // Populate shuffle/repeat + full queue snapshot via update_control().
     mpris.update_control(true, RepeatMode::All, Some(&track), &[&next_track]);
 
-    let status_json: String = control_proxy.call("StatusJson", &()).unwrap();
+    let status_json: String = block_on(control_proxy.call("StatusJson", &())).unwrap();
     let parsed: ControlStatus = serde_json::from_str(&status_json).unwrap();
     assert_eq!(parsed.state, "Playing");
     assert_eq!(parsed.track_id.as_deref(), Some("1440935467"));
@@ -499,7 +476,7 @@ fn dbus_lyra_control_interface_roundtrip() {
     assert_eq!(q.channels, Some(2));
     assert!(!q.spatial);
 
-    let queue_json: String = control_proxy.call("QueueJson", &()).unwrap();
+    let queue_json: String = block_on(control_proxy.call("QueueJson", &())).unwrap();
     let queue: Vec<QueueEntry> = serde_json::from_str(&queue_json).unwrap();
     assert_eq!(queue.len(), 2);
     assert_eq!(queue[0].id, "1440935467");
@@ -511,20 +488,15 @@ fn dbus_lyra_control_interface_roundtrip() {
     assert!(!queue[1].current);
 
     // PlayTrack delivers Command::PlayTrack and rejects empty track ids.
-    control_proxy
-        .call::<_, _, ()>("PlayTrack", &("987654321",))
-        .unwrap();
+    block_on(control_proxy.call::<_, _, ()>("PlayTrack", &("987654321",))).unwrap();
     assert_eq!(recv_cmd(&rx), Command::PlayTrack("987654321".to_string()));
-    assert!(
-        control_proxy
-            .call::<_, _, ()>("PlayTrack", &("   ",))
-            .is_err()
-    );
+    assert!(block_on(control_proxy.call::<_, _, ()>("PlayTrack", &("   ",))).is_err());
 
     // PlayTracks delivers Command::PlayTracks with full queue and start index, and rejects invalid args.
-    control_proxy
-        .call::<_, _, ()>("PlayTracks", &(vec![" 1440935467 ", "987654321"], 1u32))
-        .unwrap();
+    block_on(
+        control_proxy.call::<_, _, ()>("PlayTracks", &(vec![" 1440935467 ", "987654321"], 1u32)),
+    )
+    .unwrap();
     assert_eq!(
         recv_cmd(&rx),
         Command::PlayTracks {
@@ -533,27 +505,22 @@ fn dbus_lyra_control_interface_roundtrip() {
         }
     );
     assert!(
-        control_proxy
-            .call::<_, _, ()>("PlayTracks", &(Vec::<String>::new(), 0u32))
+        block_on(control_proxy.call::<_, _, ()>("PlayTracks", &(Vec::<String>::new(), 0u32)))
             .is_err()
     );
     assert!(
-        control_proxy
-            .call::<_, _, ()>("PlayTracks", &(vec!["1440935467", "  "], 0u32))
+        block_on(control_proxy.call::<_, _, ()>("PlayTracks", &(vec!["1440935467", "  "], 0u32)))
             .is_err()
     );
     assert!(
-        control_proxy
-            .call::<_, _, ()>("PlayTracks", &(vec!["1440935467"], 1u32))
+        block_on(control_proxy.call::<_, _, ()>("PlayTracks", &(vec!["1440935467"], 1u32)))
             .is_err()
     );
 
     // SetVolume delivers Command::SetVolume and clamps to [0.0, 1.0].
-    control_proxy
-        .call::<_, _, ()>("SetVolume", &(0.35f64,))
-        .unwrap();
+    block_on(control_proxy.call::<_, _, ()>("SetVolume", &(0.35f64,))).unwrap();
     assert_eq!(recv_cmd(&rx), Command::SetVolume(0.35));
-    let updated_json: String = control_proxy.call("StatusJson", &()).unwrap();
+    let updated_json: String = block_on(control_proxy.call("StatusJson", &())).unwrap();
     let updated: ControlStatus = serde_json::from_str(&updated_json).unwrap();
     assert!((updated.volume - 0.35).abs() < 1e-6);
 }
@@ -586,4 +553,47 @@ fn start_without_session_bus_returns_error_and_never_panics() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+#[ignore = "requires a D-Bus session bus; run with dbus-run-session"]
+fn idle_service_remains_reachable_after_start_returns() {
+    let _bus = bus_lock();
+    let (tx, rx) = mpsc::channel();
+    // The application starts MPRIS on a worker and transfers the handle to
+    // the UI thread. The creating worker must be able to exit while the
+    // connection remains active.
+    let mpris = std::thread::spawn(move || {
+        Mpris::start(move |cmd| {
+            let _ = tx.send(cmd);
+        })
+        .expect("register MPRIS")
+    })
+    .join()
+    .expect("MPRIS start worker did not panic");
+    // Do not call update, which would temporarily drive the runtime and hide a
+    // stalled server. A different thread owns the client's runtime.
+    let client = std::thread::spawn(|| {
+        block_on(async {
+            let conn = zbus::connection::Builder::session()
+                .method_timeout(Duration::from_secs(2))
+                .build()
+                .await?;
+            let proxy = Proxy::new(
+                &conn,
+                BUS_NAME,
+                OBJECT_PATH,
+                "org.mpris.MediaPlayer2.Player",
+            )
+            .await?;
+            proxy.call::<_, _, ()>("PlayPause", &()).await?;
+            zbus::Result::Ok(())
+        })
+    });
+    assert_eq!(recv_cmd(&rx), Command::PlayPause);
+    client
+        .join()
+        .expect("client did not panic")
+        .expect("idle MPRIS responds");
+    drop(mpris);
 }
