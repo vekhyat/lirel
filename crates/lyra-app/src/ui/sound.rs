@@ -1482,6 +1482,28 @@ fn eq_fader(
         })
         .on_drag(move |s: &mut Lyra, d: &mut Drag, _tx: &mut Tx| {
             let travel = (d.h - thumb).max(1.0);
+            let current = target.get(s);
+            let current_cy = target.position(current) * travel + thumb / 2.0;
+            match d.phase {
+                Phase::Down => {
+                    // Preserve an inherited tenth-dB value when clicking directly on the thumb
+                    // without moving; clicking elsewhere on the track jumps immediately.
+                    s.eq_drag_moved = (d.y - current_cy).abs() > thumb / 2.0;
+                }
+                Phase::Move => {
+                    if d.dy.abs() >= 1.0 {
+                        s.eq_drag_moved = true;
+                    }
+                }
+                Phase::Up => {}
+            }
+            let moved = s.eq_drag_moved;
+            if d.phase == Phase::Up {
+                s.eq_drag_moved = false;
+            }
+            if !moved {
+                return;
+            }
             let fraction = ((d.y - thumb / 2.0) / travel).clamp(0.0, 1.0);
             target.apply(s, target.db_at(fraction), d.phase == Phase::Up);
         })
@@ -1791,6 +1813,33 @@ mod tests {
                 target.get(&rt.state)
             );
         }
+
+        // Clicking the thumb of a fractional inherited preamp (e.g. Dance's -8.7 dB) without
+        // moving preserves the exact tenth-dB value rather than snapping to 0.5 dB steps.
+        rt.update(|s, _| {
+            s.stop_playback();
+            s.select_equalizer_preset(lyra_core::EqualizerPreset::Dance);
+            s.set_equalizer_auto_preamp(true);
+            s.set_equalizer_auto_preamp(false);
+        });
+        rt.frame(0.05);
+        let inherited = rt.state.equalizer.preamp;
+        assert!(
+            ((inherited * 2.0) - (inherited * 2.0).round()).abs() > 0.05,
+            "expected a fractional tenth-dB preamp, got {inherited}"
+        );
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("eq-preamp"))
+            .expect("eq-preamp")
+            .rect;
+        let cx = rect[0] + rect[2] / 2.0;
+        let cy = rect[1] + EqTarget::Preamp.position(inherited) * (rect[3] - thumb) + thumb / 2.0;
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.05);
+        assert_eq!(rt.state.equalizer.preamp, inherited);
 
         // Both ranges share a zero line and round-trip their endpoints and midpoint.
         for target in [EqTarget::Preamp, EqTarget::Band(0)] {

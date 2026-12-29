@@ -189,6 +189,8 @@ pub struct EqFilter {
     /// Exponential glide fraction remaining (1.0 -> 0.0) matching `Glide::step`.
     glide_rem: f64,
     preamp_linear: f64,
+    /// Whether the current target uses automatic headroom.
+    auto_preamp: bool,
     /// Whether the limiter lets go quickly, for a bypass.
     relax: bool,
     bands: [Band; 10],
@@ -229,6 +231,7 @@ impl EqFilter {
             preamp_dip_db: 0.0,
             glide_rem: 0.0,
             preamp_linear: 1.0,
+            auto_preamp: false,
             relax: true,
             bands: EQ_BANDS_HZ.map(|freq| Band::new(rate, freq)),
             active: [0; 10],
@@ -321,6 +324,7 @@ impl EqFilter {
         } else {
             self.glide_rem = 0.0;
         }
+        self.auto_preamp = eq.auto_preamp;
         self.relax = self.is_target_flat();
         self.gliding = needs_glide;
         self.limiter.forget_sustained();
@@ -397,11 +401,14 @@ impl EqFilter {
             if self.gliding {
                 self.glide();
             }
-            for x in &mut frame[..channels] {
-                *x *= self.preamp_linear;
-            }
+            // Apply preamp after the linear f64 band cascade so a dropping automatic preamp
+            // attenuates stored bass-filter resonator energy immediately instead of letting
+            // earlier higher-preamp samples ring out at the new higher band gain.
             for &band in &self.active[..self.active_len] {
                 self.bands[usize::from(band)].step(&mut frame[..channels]);
+            }
+            for x in &mut frame[..channels] {
+                *x *= self.preamp_linear;
             }
             let peak = frame[..channels]
                 .iter()
@@ -415,7 +422,11 @@ impl EqFilter {
             let tail = self.head + self.held_frames();
             self.frames[tail & mask] = frame;
             self.waiting += 1;
-            self.advance_limiter(allowed, self.relax, channels);
+            self.advance_limiter(
+                allowed,
+                self.relax || (self.gliding && self.auto_preamp),
+                channels,
+            );
             self.until_sweep -= 1;
             if self.until_sweep == 0 {
                 self.sweep();
@@ -747,10 +758,25 @@ mod tests {
             bands_db: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, 0.0],
             ..Equalizer::default()
         };
+        let bass_64 = Equalizer {
+            auto_preamp: true,
+            bands_db: [0.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..Equalizer::default()
+        };
+        let bass_32_with_64_cut = Equalizer {
+            auto_preamp: true,
+            bands_db: [12.0, -12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..Equalizer::default()
+        };
+        let bass_32_alone = Equalizer {
+            auto_preamp: true,
+            bands_db: [12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..Equalizer::default()
+        };
 
-        // Switch live from flat -> boost, boost -> flat, and releasing a cut beside a boost.
-        // Without coordinated dB gliding the limiter ducks full-scale audio by 2.5-4.7 dB afterward.
-        let cases: [(&str, f64, Option<Equalizer>, Option<Equalizer>); 4] = [
+        // Switch live from flat -> boost, boost -> flat, and releasing a cut beside a boost,
+        // including low bass bands whose resonator time constant rivals the glide duration.
+        let cases: [(&str, f64, Option<Equalizer>, Option<Equalizer>); 7] = [
             ("flat to 1k +12", 1000.0, None, Some(single_boost)),
             ("flat to all +12", 1000.0, None, Some(all_boost)),
             ("all +12 to flat", 1000.0, Some(all_boost), None),
@@ -759,6 +785,14 @@ mod tests {
                 8000.0,
                 Some(cut_beside_boost),
                 Some(boost_alone),
+            ),
+            ("flat to 62.5 Hz +12", 62.5, None, Some(bass_64)),
+            ("62.5 Hz +12 to flat", 62.5, Some(bass_64), None),
+            (
+                "release 62.5 Hz cut beside 31.25 Hz +12",
+                31.25,
+                Some(bass_32_with_64_cut),
+                Some(bass_32_alone),
             ),
         ];
         for (name, freq, from, to) in cases {
