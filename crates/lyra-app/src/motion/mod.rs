@@ -52,7 +52,8 @@ pub(crate) fn decoder_available() -> Option<bool> {
     let path = dir.path().join("probe.mp4");
     std::fs::write(&path, include_bytes!("probe.mp4")).ok()?;
     let player = Player::video_only(path);
-    for _ in 0..100 {
+    // A slow system can take many seconds to load its decoder.
+    for _ in 0..600 {
         player.preload();
         // On Windows, `preload` starts the decoder without reconciling its news until a
         // control call runs `apply()`.
@@ -170,6 +171,13 @@ impl Lyra {
             "animated cover",
             move |be| load(be, &key, &song, side, offline, || job.strong_count() != 0),
             move |s, result| {
+                // Also when the cover itself is no longer wanted.
+                #[cfg(all(target_os = "linux", feature = "real"))]
+                if s.films.decoder_missing()
+                    && matches!(s.cover_codec_setup, crate::motion::CodecSetup::Idle)
+                {
+                    s.ensure_cover_codecs();
+                }
                 let Some(token) = completion.upgrade() else {
                     return false;
                 };
@@ -190,12 +198,6 @@ impl Lyra {
                     Ok(None) => State::Absent,
                     Err(()) => State::Failed(Instant::now() + Duration::from_secs(60)),
                 };
-                #[cfg(all(target_os = "linux", feature = "real"))]
-                if s.films.decoder_missing()
-                    && matches!(s.cover_codec_setup, crate::motion::CodecSetup::Idle)
-                {
-                    s.ensure_cover_codecs();
-                }
                 true
             },
         );
