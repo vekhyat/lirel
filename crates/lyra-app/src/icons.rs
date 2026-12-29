@@ -26,6 +26,61 @@ macro_rules! fill {
 }
 
 fill!(
+    HEART,
+    "heart",
+    "M12 20.6C11.7 20.6 11.4 20.5 11.2 20.3C6.4 16.4 3 13.3 3 9.4C3 6.5 5.2 4.3 8 4.3C9.6 4.3 11.1 5.1 12 6.3C12.9 5.1 14.4 4.3 16 4.3C18.8 4.3 21 6.5 21 9.4C21 13.3 17.6 16.4 12.8 20.3C12.6 20.5 12.3 20.6 12 20.6Z"
+);
+stroke!(
+    SCAN_CODE,
+    "scan-code",
+    "M3 8V5Q3 3 5 3H8M16 3H19Q21 3 21 5V8M21 16V19Q21 21 19 21H16M8 21H5Q3 21 3 19V16M7 7H10V10H7ZM14 7H17V10H14ZM7 14H10V17H7ZM14 14H17V17M14 17H14.1"
+);
+stroke!(
+    COFFEE,
+    "coffee",
+    "M3 9H17V14A6 6 0 0 1 11 20H9A6 6 0 0 1 3 14ZM17 10H18.5A3 3 0 0 1 18.5 16H17M6 3V5M10 3V5M14 3V5"
+);
+stroke!(
+    COPY,
+    "copy",
+    "M10 8H19Q21 8 21 10V19Q21 21 19 21H10Q8 21 8 19V10Q8 8 10 8ZM4 15Q3 15 3 13V5Q3 3 5 3H13Q15 3 15 5"
+);
+
+/// The app's own icon, in its own colours.
+pub static LYRA: Icon = Icon {
+    name: "lyra",
+    view: 512.0,
+    body: include_str!("../../../packaging/lyra.svg"),
+};
+
+pub static RIBBON: Icon = Icon {
+    name: "ribbon",
+    view: 380.0,
+    body: r##"
+    <defs>
+      <path id="wave" d="M-10 150C72 150 75 229 180 195S307 144 390 192"/>
+      <path id="glint" d="M0 -11Q1 -1 9 0Q1 1 0 11Q-1 1 -9 0Q-1 -1 0 -11"/>
+    </defs>
+    <g fill="none" stroke-width="11">
+      <use href="#wave" y="-15" stroke="#ffce63"/>
+      <use href="#wave" y="-5" stroke="#ff755b"/>
+      <use href="#wave" y="5" stroke="#fc4092"/>
+      <use href="#wave" y="15" stroke="#ac71ff"/>
+    </g>
+    <g fill="#fff3b9">
+      <use href="#glint" transform="translate(105 152)"/>
+      <use href="#glint" transform="translate(294 222) scale(1.2)"/>
+      <use href="#glint" transform="translate(34 218) scale(.7)"/>
+      <use href="#glint" transform="translate(345 136) scale(.6)"/>
+    </g>
+    <g fill="#ff8ba8">
+      <use href="#glint" transform="translate(82 138) scale(.53)"/>
+      <use href="#glint" transform="translate(260 243) scale(.6)"/>
+      <circle cx="53" cy="246" r="2.5"/><circle cx="315" cy="210" r="2.5"/>
+    </g>"##,
+};
+
+fill!(
     PLAY,
     "play",
     "M7.2 4.6C7.2 3.8 8.1 3.3 8.8 3.7L19.6 10.6C20.3 11 20.3 12 19.6 12.4L8.8 19.3C8.1 19.7 7.2 19.2 7.2 18.4Z"

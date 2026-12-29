@@ -107,24 +107,7 @@ fn is_allowed_release_page(url: &str) -> bool {
 
 fn is_valid_version_tag(tag: &str) -> bool {
     let ver = tag.strip_prefix('v').unwrap_or(tag);
-    if ver.is_empty() || ver.len() > 64 || ver.contains("..") {
-        return false;
-    }
-    let (core, suffix) = match ver.find(['-', '+']) {
-        Some(i) => (&ver[..i], Some(&ver[i + 1..])),
-        None => (ver, None),
-    };
-    if version_triple(core).is_none() {
-        return false;
-    }
-    match suffix {
-        None => true,
-        Some(s) => {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-        }
-    }
+    ver.len() <= 64 && parse_version(ver).is_some()
 }
 
 fn resolve_redirect_url(current: &str, location: &str) -> Option<String> {
@@ -338,7 +321,7 @@ fn parse_release(body: &str) -> Option<Release> {
         .strip_prefix('v')
         .unwrap_or(&gh.tag_name)
         .to_string();
-    version_triple(&version)?;
+    parse_version(&version)?;
     let page = gh
         .html_url
         .filter(|u| is_allowed_release_page(u))
@@ -357,19 +340,40 @@ fn parse_release(body: &str) -> Option<Release> {
     })
 }
 
-fn version_triple(v: &str) -> Option<(u64, u64, u64)> {
-    let core = v.split(['-', '+']).next()?;
-    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
-    let triple = (parts.next()??, parts.next()??, parts.next()??);
-    parts.next().is_none().then_some(triple)
+/// Major, minor and patch, then whether it is a release: a pre-release sorts before its own.
+/// Build metadata says nothing about the order.
+fn parse_version(v: &str) -> Option<(u64, u64, u64, bool)> {
+    let split = |v, at| str::split_once(v, at).map_or((v, None), |(v, tag)| (v, Some(tag)));
+    let (v, build) = split(v, '+');
+    let (core, pre) = split(v, '-');
+    let named =
+        |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if ![pre, build]
+        .into_iter()
+        .flatten()
+        .all(|tag| tag.split('.').all(named))
+    {
+        return None;
+    }
+    let number = |p: &str| {
+        let plain = p == "0" || !p.starts_with('0');
+        p.parse::<u64>().ok().filter(|_| plain)
+    };
+    let mut parts = core.split('.').map(number);
+    let version = (
+        parts.next()??,
+        parts.next()??,
+        parts.next()??,
+        pre.is_none(),
+    );
+    parts.next().is_none().then_some(version)
 }
 
 /// `latest` is a later release than `current`. A pre-release of `current` is older than it.
 pub fn newer(current: &str, latest: &str) -> bool {
-    match (version_triple(current), version_triple(latest)) {
-        (Some(c), Some(l)) => l > c || (l == c && current.contains('-') && !latest.contains('-')),
-        _ => false,
-    }
+    parse_version(current)
+        .zip(parse_version(latest))
+        .is_some_and(|(current, latest)| latest > current)
 }
 
 /// Downloads the release's package for `install`, checks it against `SHA256SUMS`, and puts
@@ -1096,6 +1100,16 @@ mod tests {
         assert!(!newer("0.2.0", "0.2.0-rc.1"));
         assert!(!newer("0.2.0", "garbage"));
         assert!(!newer("0.2.0", "1.2"));
+        assert!(newer("0.2.0-rc.1+build-5", "0.2.0"));
+        for same in [
+            "0.2.0+build-5",
+            "0.2.0-",
+            "0.2.0+",
+            "0.2.0-rc..1",
+            "0.2.0-rc_1",
+        ] {
+            assert!(!newer(same, "0.2.0"), "{same}");
+        }
     }
 
     #[test]
@@ -1438,6 +1452,8 @@ mod tests {
         }
         assert!(is_valid_version_tag("v0.5.0"));
         assert!(is_valid_version_tag("0.5.0-rc.1"));
+        assert!(is_valid_version_tag("v0.5.0-rc.1+build.5"));
+        assert!(!is_valid_version_tag("v00.5.0"));
         assert!(!is_valid_version_tag("v0.5.0/../../evil"));
         assert!(!is_valid_version_tag("v0.5.0..1"));
         assert!(!is_valid_version_tag("v0.5.0;id"));

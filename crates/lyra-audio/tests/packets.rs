@@ -1,9 +1,12 @@
 //! Decoder::alac over raw packets must match Decoder::open on the same file bit for bit.
 
-use lyra_audio::{Decoder, Error, Format, Handoff, PacketSource};
+use lyra_audio::{Decoder, Error, Format, Handoff, Output, PacketSource, Player, Request};
 use std::{fs::File, path::PathBuf};
 use std::{
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use symphonia::core::{
@@ -166,6 +169,43 @@ fn output_failure_wakes_the_transport_after_publishing_status() {
         .unwrap();
     wake.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(matches!(player.state(), lyra_audio::PlayerState::Failed(_)));
+}
+
+/// Holds back its packets until it is told to go on.
+struct Held {
+    inner: Mp4Packets,
+    go: std::sync::mpsc::Receiver<()>,
+}
+
+impl PacketSource for Held {
+    fn next_packet(&mut self) -> SourceResult {
+        let _ = self.go.recv();
+        self.inner.next_packet()
+    }
+}
+
+#[test]
+fn a_player_follows_its_caller_before_its_first_sound() {
+    let (inner, cookie) = Mp4Packets::open(44100, 16);
+    let (release, go) = std::sync::mpsc::channel();
+    let decoder = Decoder::alac(&cookie, Box::new(Held { inner, go })).unwrap();
+    let newest = Arc::new(AtomicU64::new(1));
+    let hold = Arc::new(AtomicBool::new(false));
+    let output = Output {
+        request: Request::new(newest.clone(), 1, hold.clone()),
+        ..Output::default()
+    };
+    let player = Player::open_decoder(decoder, output).unwrap();
+    assert!(!player.is_stopped() && !player.is_paused());
+    // Nobody calls `pause` or `stop`: both are only announced.
+    hold.store(true, Ordering::Release);
+    assert!(player.is_paused());
+    hold.store(false, Ordering::Release);
+    assert!(!player.is_paused());
+    newest.store(2, Ordering::Release);
+    drop(release);
+    assert!(player.is_stopped());
+    assert_eq!(player.wait().unwrap(), 0);
 }
 
 fn alac(rate: u32, bits: u32) -> Decoder {

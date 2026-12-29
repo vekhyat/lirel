@@ -285,7 +285,8 @@ if the rate is in `default.clock.allowed-rates`, and resamples otherwise. The st
 
 On Windows, shared mode uses the output format selected in Windows sound settings.
 
-To bypass that format on Windows, turn on **Bit-perfect audio** in **Settings → Playback**.
+To bypass that format on Windows, turn on **Bit-perfect audio** in **Settings → Playback**
+or in the output list of the player bar.
 Lyra then sends lossless stereo music to the device in WASAPI exclusive mode, at the song's
 own sample rate and with its full bit depth, but without Lyra's volume, EQ, Sound Check,
 Sing-Along or mixing between songs. AAC has no bit depth of its own and uses the widest

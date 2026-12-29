@@ -88,7 +88,6 @@ impl Lyra {
 
     // ── Audio output, transitions, equalizer & Get Info ─────────────────────
 
-    #[cfg(windows)]
     pub fn toggle_bit_perfect(&mut self) {
         self.bit_perfect = !self.bit_perfect;
         self.sync_mpris();
@@ -320,9 +319,7 @@ impl Lyra {
             self.menu = None;
             self.playlist_menu = None;
             self.output_picker_open = false;
-            if self.output_devices.is_idle() {
-                self.refresh_output_devices();
-            }
+            self.refresh_output_devices();
         }
     }
 
@@ -337,17 +334,25 @@ impl Lyra {
         self.go(super::Page::Settings);
     }
 
+    /// Whether something on screen names the output in use.
+    pub(super) fn shows_outputs(&self) -> bool {
+        self.output_picker_open || self.quality_popover_open || self.page == super::Page::Settings
+    }
+
     pub fn refresh_output_devices(&mut self) {
-        if matches!(self.output_devices, Load::Loading) {
-            return;
-        }
         if self.output_devices.is_idle() {
             self.output_devices = Load::Loading;
         }
+        self.outputs_seq += 1;
+        let seq = self.outputs_seq;
         self.spawn(
             "output devices",
             |be| be.playback.output_devices(),
-            |s, res| {
+            move |s, res| {
+                // An older answer can be from before the song moved.
+                if seq != s.outputs_seq {
+                    return false;
+                }
                 s.output_devices = Load::from(res);
                 true
             },
@@ -378,6 +383,9 @@ impl Lyra {
         let latest = Arc::clone(&self.output_choice);
         let choice = latest.fetch_add(1, Ordering::AcqRel) + 1;
         self.switching_output = Some(play);
+        // Lists asked for before this are from before the switch.
+        self.outputs_seq += 1;
+        let seq = self.outputs_seq;
         let lost = Arc::clone(&self.output_lost);
         self.spawn(
             "set output device",
@@ -411,7 +419,10 @@ impl Lyra {
                         if lost && s.now.is_some() {
                             s.reopen_lost_song();
                         }
-                        if let Some(devices) = list {
+                        if seq != s.outputs_seq {
+                            // Another request went out meanwhile, and may have come too early.
+                            s.refresh_output_devices();
+                        } else if let Some(devices) = list {
                             s.output_devices = Load::Ready(devices);
                         }
                         // The next song may need another rendition here too.

@@ -1401,6 +1401,7 @@ pub(super) fn volume_slider(
         .key("volume")
         .gap(4.0)
         .center_y()
+        .opacity(if bit_perfect { kit::BYPASSED } else { 1.0 })
         .child(
             button_box(
                 "mute",
@@ -2514,6 +2515,7 @@ fn fs_top_bar(s: &Lyra, chrome_lead: f32, chrome_trail: f32, t: Theme) -> El {
             s.lyrics_options_open,
             s.sing_along.enabled,
             s.status.sing_along_bypassed,
+            s.bit_perfect_enabled(),
         ),
         s.accent,
         t.hair.to_bits(),
@@ -2585,6 +2587,7 @@ fn fs_tabs(s: &Lyra) -> El {
             .label(label)
             .checked(active)
             .focusable(true)
+            .on_press(move |s: &mut Lyra| s.toggle_fs_panel(target))
             .child_opt(
                 active
                     .then(|| kit::sliding_pill("fs-tab-pill", 14.0).fill(Color::WHITE.alpha(0.18))),
@@ -2600,13 +2603,8 @@ fn fs_tabs(s: &Lyra) -> El {
         .gap(2.0)
         .padding(3.0)
         .center_y()
-        .child(
-            tab("fs-tab-lyrics", tr!("label.lyrics"), Panel::Lyrics).on_press(Lyra::toggle_lyrics),
-        )
-        .child(
-            tab("fs-tab-queue", tr!("label.playing_next"), Panel::Queue)
-                .on_press(|s: &mut Lyra| s.set_fs_panel(Panel::Queue)),
-        )
+        .child(tab("fs-tab-lyrics", tr!("label.lyrics"), Panel::Lyrics))
+        .child(tab("fs-tab-queue", tr!("label.playing_next"), Panel::Queue))
 }
 
 /// The current song's buttons: lyrics options on the lyrics tab, and the track menu.
@@ -2804,22 +2802,26 @@ mod tests {
     }
 
     #[test]
-    fn dismissing_narrow_fullscreen_lyrics_enlarges_the_cover() {
-        let dismissals: [fn(&mut Runtime<Lyra>); 2] = [
-            |rt| {
-                rt.key(rune::KeyEvent {
-                    key: rune::Key::Escape,
-                    mods: rune::Mods::default(),
-                });
-            },
-            |rt| rt.click("fs-tab-lyrics"),
+    fn dismissing_a_narrow_fullscreen_panel_enlarges_the_cover() {
+        type Dismiss = fn(&mut Runtime<Lyra>);
+        let escape: Dismiss = |rt| {
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Escape,
+                mods: rune::Mods::default(),
+            });
+        };
+        let dismissals: [(Panel, Dismiss); 4] = [
+            (Panel::Lyrics, escape),
+            (Panel::Lyrics, |rt| rt.click("fs-tab-lyrics")),
+            (Panel::Queue, escape),
+            (Panel::Queue, |rt| rt.click("fs-tab-queue")),
         ];
         for (w, h) in [(560.0, 520.0), (700.0, 800.0)] {
             for layout in [FullscreenLayout::Immersive, FullscreenLayout::Classic] {
-                for dismiss in dismissals {
+                for (panel, dismiss) in dismissals {
                     let mut s = fullscreen_player();
                     s.fullscreen_layout = layout;
-                    s.fs_panel = Panel::Lyrics;
+                    s.fs_panel = panel;
                     let mut rt = Runtime::new(s, crate::ui::view, (w, h), Env::default());
                     rt.on_key = Some(crate::keys::on_key);
                     rt.frame(0.0);
@@ -2831,7 +2833,7 @@ mod tests {
                     }
                     assert!(rt.state.fullscreen);
                     assert_eq!(rt.state.fs_panel, Panel::None);
-                    assert!(rt.find("fs-panel-Lyrics").is_none());
+                    assert!(rt.find(&format!("fs-panel-{panel:?}")).is_none());
 
                     let [x, y, art_w, art_h] = rt.presented("fs-art").unwrap().0;
                     assert!(art_w >= thumbnail[2] * 2.0, "{layout:?} at {w}x{h}");

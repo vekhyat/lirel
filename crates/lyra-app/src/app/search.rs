@@ -1355,7 +1355,7 @@ mod tests {
         let mut settings_rt = Runtime::new(
             Lyra::new(Backend::mock(), Saved::default()),
             crate::ui::view,
-            (1060.0, 3400.0),
+            (1060.0, 3600.0),
             Env::default(),
         );
         settings_rt.state.sync = true;

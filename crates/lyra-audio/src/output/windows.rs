@@ -944,7 +944,7 @@ pub(super) fn render_stream(
     );
     // Let decoder errors win if playback fails before any audio is produced.
     while !sync.prefill_ready.load(Ordering::Acquire) && !sync.done.load(Ordering::Acquire) {
-        if controls.stopped.load(Ordering::Acquire) {
+        if controls.is_stopped() {
             return Ok(None);
         }
         thread::park_timeout(Duration::from_millis(10));
@@ -1029,11 +1029,11 @@ fn play(
         }
         false
     };
-    while !controls.stopped.load(Ordering::Acquire) {
+    while !controls.is_stopped() {
         if !output.bit_perfect {
             settings.sync(controls);
         }
-        let paused = controls.paused.load(Ordering::Acquire);
+        let paused = controls.is_paused();
         if paused {
             ended = None;
         }
@@ -1080,7 +1080,9 @@ fn play(
                         return stream.check();
                     }
                 }
-                shared.hold.store(false, Ordering::Release);
+                // Bit-perfect playback is at full volume. Prime with silence so a pause or a
+                // newer playback request during startup cannot leak or skip any of the song.
+                shared.hold.store(output.bit_perfect, Ordering::Release);
                 // The volume may have changed during the pause; there is no sound to ramp from.
                 gain = Gain(volume_gain(controls.volume()));
                 let initial_frames = if stream.exclusive {
@@ -1096,6 +1098,10 @@ fn play(
                     &mut scratch,
                     &mut gain.to(controls.volume()),
                 )?;
+                // Opening and priming the device can take longer than the next button press.
+                if controls.is_stopped() || (output.bit_perfect && controls.is_paused()) {
+                    return Ok(());
+                }
                 // SAFETY: a live client.
                 unsafe { stream.client.Start() }?;
                 playing = true;
@@ -1154,7 +1160,7 @@ fn play(
             }
             Err(e) => return Err(e.into()),
         };
-        if controls.stopped.load(Ordering::Acquire) {
+        if controls.is_stopped() {
             break;
         }
         if late_wakeups != late_wakeups_seen {
@@ -1192,7 +1198,7 @@ fn play(
         {
             continue;
         }
-        if output.bit_perfect && !playing && controls.paused.load(Ordering::Acquire) {
+        if output.bit_perfect && !playing && controls.is_paused() {
             drop(rt);
             let rest = returned
                 .take()
