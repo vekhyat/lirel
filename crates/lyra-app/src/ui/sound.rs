@@ -1481,7 +1481,9 @@ fn eq_fader(
             target.apply(s, if max { 12.0 } else { min_db }, true);
         })
         .on_drag(move |s: &mut Lyra, d: &mut Drag, _tx: &mut Tx| {
-            target.apply(s, target.db_at(d.y / d.h.max(1.0)), d.phase == Phase::Up);
+            let travel = (d.h - thumb).max(1.0);
+            let fraction = ((d.y - thumb / 2.0) / travel).clamp(0.0, 1.0);
+            target.apply(s, target.db_at(fraction), d.phase == Phase::Up);
         })
         .child(
             el().absolute(track_x, 0.0)
@@ -1723,9 +1725,11 @@ mod tests {
         assert!(!rt.state.equalizer.auto_preamp);
         assert_eq!(rt.state.equalizer.preamp_db(), automatic);
 
-        // Active stream sample rate governs automatic display and manual takeover.
+        // Active stream sample rate governs automatic display and manual takeover,
+        // and stopping playback falls back to the rate-independent curve.
         rt.update(|s, _| {
-            s.equalizer.bands = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, -12.0];
+            s.equalizer.bands = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0];
+            s.status.state = lyra_core::PlayerState::Playing;
             s.quality = Some(lyra_core::StreamQuality {
                 codec: "alac".into(),
                 sample_rate: Some(32_000),
@@ -1737,11 +1741,56 @@ mod tests {
             s.set_equalizer_auto_preamp(true);
         });
         rt.frame(0.1);
+        assert_eq!(rt.state.equalizer_preamp_db(), 0.0);
+        rt.update(|s, _| s.stop_playback());
+        rt.frame(0.1);
         assert_eq!(rt.state.equalizer_preamp_db(), -12.0);
         rt.click("eq-auto-preamp");
         rt.frame(0.1);
         assert!(!rt.state.equalizer.auto_preamp);
         assert_eq!(rt.state.equalizer.preamp, -12.0);
+
+        // Active 32 kHz stream takeover preserves the active 32 kHz level.
+        rt.update(|s, _| {
+            s.equalizer.bands = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, -12.0];
+            s.status.state = lyra_core::PlayerState::Playing;
+            s.set_equalizer_auto_preamp(true);
+        });
+        rt.frame(0.1);
+        assert_eq!(rt.state.equalizer_preamp_db(), -12.0);
+        rt.click("eq-auto-preamp");
+        rt.frame(0.1);
+        assert!(!rt.state.equalizer.auto_preamp);
+        assert_eq!(rt.state.equalizer.preamp, -12.0);
+
+        // Clicking the exact center of a slider thumb preserves its value without jumping.
+        let thumb = 14.0;
+        for (key, target, db) in [
+            ("eq-preamp", EqTarget::Preamp, lyra_core::EQ_PREAMP_MIN_DB),
+            ("eq-preamp", EqTarget::Preamp, 0.0),
+            ("eq-preamp", EqTarget::Preamp, 12.0),
+            ("eq-band-0", EqTarget::Band(0), -12.0),
+            ("eq-band-0", EqTarget::Band(0), 12.0),
+        ] {
+            rt.update(|s, _| target.apply(s, db, true));
+            rt.frame(0.05);
+            let rect = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .expect(key)
+                .rect;
+            let cx = rect[0] + rect[2] / 2.0;
+            let cy = rect[1] + target.position(db) * (rect[3] - thumb) + thumb / 2.0;
+            rt.pointer_down(cx, cy);
+            rt.pointer_up(cx, cy);
+            rt.frame(0.05);
+            assert!(
+                (target.get(&rt.state) - db).abs() < 1e-4,
+                "{key} at {db} dB jumped to {}",
+                target.get(&rt.state)
+            );
+        }
 
         // Both ranges share a zero line and round-trip their endpoints and midpoint.
         for target in [EqTarget::Preamp, EqTarget::Band(0)] {
