@@ -46,6 +46,21 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+/// Plays a short sound file of the app itself to its end, mixed with other apps at the volume of
+/// the slider and never in bit-perfect mode.
+pub fn play_sound(
+    file: &std::path::Path,
+    volume: f32,
+    target: Option<String>,
+) -> lyra_audio::Result<()> {
+    let output = Output {
+        target,
+        volume,
+        ..Output::default()
+    };
+    Player::open(file, output)?.wait().map(drop)
+}
+
 /// End the process without running the FairPlay libraries' exit handlers.
 pub fn exit(code: i32) -> ! {
     lyra_fairplay::exit(code)

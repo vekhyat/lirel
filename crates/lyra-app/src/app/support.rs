@@ -1,7 +1,11 @@
 //! When Lyra asks for a donation: once after an update, and not again for a while.
 
+#[cfg(feature = "real")]
+use std::io::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "real")]
+use lyra_core::PlayerState;
 use rune::Tx;
 
 use super::{Load, Lyra, Saved};
@@ -79,6 +83,10 @@ impl Lyra {
         if self.support.unsealed || !self.asks_for_support() {
             return false;
         }
+        if self.support.shown.is_none() {
+            #[cfg(feature = "real")]
+            self.play_letter_sound();
+        }
         let left = SEALED - (t - *self.support.shown.get_or_insert(t));
         if left > 0.0 {
             tx.wake_after(Duration::from_secs_f64(left));
@@ -86,6 +94,37 @@ impl Lyra {
         }
         self.unseal_support_prompt();
         true
+    }
+
+    /// The sound of the envelope and its letter, from when the envelope comes up. Not over music,
+    /// and not where bit-perfect audio is on: its devices are often set to full volume.
+    #[cfg(feature = "real")]
+    fn play_letter_sound(&mut self) {
+        let quiet = self.be.mock
+            || self.reduce_motion
+            || self.volume <= 0.0
+            || self.bit_perfect_enabled()
+            || matches!(
+                self.status.state,
+                PlayerState::Playing | PlayerState::Loading
+            );
+        if quiet {
+            return;
+        }
+        let (volume, target) = (self.volume, self.output_device.clone());
+        self.spawn(
+            "letter sound",
+            move |_| {
+                let played = tempfile::NamedTempFile::new().and_then(|mut file| {
+                    file.write_all(include_bytes!("../../assets/sounds/letter.mp3"))?;
+                    lyra_player::play_sound(file.path(), volume, target).map_err(io::Error::other)
+                });
+                if let Err(e) = played {
+                    log::debug!("letter sound: {e}");
+                }
+            },
+            |_, ()| false,
+        );
     }
 
     pub fn unseal_support_prompt(&mut self) {
