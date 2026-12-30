@@ -230,16 +230,22 @@ pub(crate) fn rescale_frames(frames: u64, from_rate: u32, to_rate: u32) -> u64 {
     u64::try_from(scaled).unwrap_or(u64::MAX)
 }
 
-/// The device that `output` plays bit-perfect sound to. A new session starts on the system default
-/// while the chosen device is unplugged, like other playback.
+/// Selects the endpoint for a new bit-perfect session. An explicitly selected endpoint stays
+/// selected even if it disappears while Play is queued. Opening it detects loss and refuses
+/// the session rather than starting at full level on another device.
+#[cfg(any(windows, test))]
+fn session_device_with(
+    output: &Output,
+    default_id: impl FnOnce() -> Result<String>,
+) -> Result<String> {
+    output
+        .session
+        .device(|| output.target.clone().map_or_else(default_id, Ok))
+}
+
 #[cfg(windows)]
 fn session_device(output: &Output) -> Result<String> {
-    let chosen = output.target.clone();
-    output.session.device(|| {
-        chosen
-            .filter(|id| crate::devices::is_active(id))
-            .map_or_else(crate::devices::default_id, Ok)
-    })
+    session_device_with(output, crate::devices::default_id)
 }
 
 #[cfg(not(windows))]
@@ -2221,6 +2227,46 @@ mod tests {
         assert_eq!(refused, "output: DAC disconnected");
         // One that the user starts.
         assert_eq!(device(&Output::default(), "speakers").unwrap(), "speakers");
+    }
+
+    #[test]
+    fn bit_perfect_open_never_substitutes_default_for_a_selected_endpoint() {
+        let output = Output {
+            target: Some("disconnected-dac".into()),
+            bit_perfect: true,
+            ..Output::default()
+        };
+        // Endpoint availability is decided by the actual open. Resolving the target
+        // cannot silently turn an explicit selection into the system default.
+        let chosen = session_device_with(&output, || panic!("unexpected default lookup")).unwrap();
+        assert_eq!(chosen, "disconnected-dac");
+        // A failed open is terminal for this session, just as in play_at_format.
+        let refused = output
+            .session
+            .refuse(Error::Output("DAC disconnected".into()));
+        assert!(output.session.has_ended());
+        assert_eq!(
+            session_device_with(&output, || panic!("refused session restarted"))
+                .unwrap_err()
+                .to_string(),
+            refused.to_string()
+        );
+    }
+
+    #[test]
+    fn bit_perfect_system_default_is_resolved_once_per_session() {
+        let output = Output {
+            bit_perfect: true,
+            ..Output::default()
+        };
+        assert_eq!(
+            session_device_with(&output, || Ok("default-dac".into())).unwrap(),
+            "default-dac"
+        );
+        assert_eq!(
+            session_device_with(&output, || panic!("default changed")).unwrap(),
+            "default-dac"
+        );
     }
 
     #[test]
