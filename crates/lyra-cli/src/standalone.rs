@@ -275,7 +275,7 @@ impl Standalone {
                     })?
                 } else {
                     format!(
-                        "▶ Playing {} — {} ({}) [{}]\n",
+                        "▶ Playing: {} · {} ({}) [{}]\n",
                         sanitize_terminal(&tracks[idx].title),
                         sanitize_terminal(&tracks[idx].artist),
                         sanitize_terminal(&first_quality.label()),
@@ -385,7 +385,7 @@ pub fn resolve_play_target(
                     if !track.playable() {
                         return Err(format!("track `{id}` is unavailable"));
                     }
-                    let label = format!("{} — {}", track.title, track.artist);
+                    let label = format!("{} · {}", track.title, track.artist);
                     return Ok((label, vec![track]));
                 }
                 Err(CoreError::NotFound) if lyra_core::is_library_song_id(id) => {
@@ -397,7 +397,7 @@ pub fn resolve_play_target(
                         if !track.playable() {
                             return Err(format!("track `{id}` is unavailable"));
                         }
-                        let label = format!("{} — {}", track.title, track.artist);
+                        let label = format!("{} · {}", track.title, track.artist);
                         return Ok((label, vec![track]));
                     }
                     last_err = Some(CoreError::NotFound);
@@ -411,7 +411,7 @@ pub fn resolve_play_target(
                     if tracks.is_empty() {
                         return Err(format!("album `{id}` has no playable tracks"));
                     }
-                    let label = format!("{} — {}", album.title, album.artist);
+                    let label = format!("{} · {}", album.title, album.artist);
                     return Ok((label, tracks));
                 }
                 Err(e) => last_err = Some(e),
@@ -572,7 +572,7 @@ fn play_non_tty_loop(
         let track = &tracks[idx];
         let _ = writeln!(
             io::stdout().lock(),
-            "▶ [{}/{}] {} — {} ({})",
+            "▶ [{}/{}] {} · {} ({})",
             idx + 1,
             tracks.len(),
             sanitize_terminal(&track.title),
@@ -812,12 +812,12 @@ fn draw_inline_bar(
     let quality_label = sanitize_terminal(quality_label);
     let line1 = if total > 1 {
         format!(
-            "{icon} [{}/{}] {title} — {artist}  ({label})",
+            "{icon} [{}/{}] {title} · {artist}  ({label})",
             idx + 1,
             total
         )
     } else {
-        format!("{icon} {title} — {artist} · {album}")
+        format!("{icon} {title} · {artist} · {album}")
     };
     let time = format!(
         "{} / {}",
@@ -900,6 +900,7 @@ mod tests {
                 false,
             )
             .expect("human search");
+        assert!(!human.contains('\u{2014}'), "{human}");
         assert!(human.contains("Midnight Arcade"));
         assert!(human.contains("Neon Tides"));
 

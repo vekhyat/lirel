@@ -1214,7 +1214,7 @@ pub enum Error {
     /// The signed-in developer token and media-user token were rejected or are past `exp`.
     /// Callers drop that pair once and ask the user to sign in again. The DRM session is
     /// separate and is not cleared by this error.
-    #[error("Your Apple Music session expired — sign in again")]
+    #[error("Your Apple Music session expired. Sign in again.")]
     SessionExpired,
     #[error("The requested item could not be found.")]
     NotFound,

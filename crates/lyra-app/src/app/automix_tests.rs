@@ -507,7 +507,7 @@ fn a_crossfade_moves_the_cover_and_the_names_but_does_not_say_mixing() {
     let mut rt = runtime(player());
     poll(&mut rt.state, crossfade(0.25));
     settle(&mut rt);
-    assert!(shows(&rt, "Alpha Artist — Alpha Album") || shows(&rt, "Alpha Artist"));
+    assert!(shows(&rt, "Alpha Artist"));
     assert!(!shows(&rt, "Mixing"));
     poll(&mut rt.state, crossfade(0.75));
     settle(&mut rt);

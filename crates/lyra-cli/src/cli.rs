@@ -167,7 +167,7 @@ pub fn version_string() -> String {
 
 pub fn help_text() -> &'static str {
     "\
-lirel — Command-line controller, headless player, and terminal UI for Lirel
+lirel: Command-line controller, headless player, and terminal UI for Lirel
 
 USAGE:
     lirel [OPTIONS] [COMMAND]       (`lyra-cli` is the same command, and the only one on Windows)
@@ -873,6 +873,7 @@ mod tests {
     #[test]
     fn help_text_marks_interactive_tui_and_standalone_playback_as_beta() {
         let help = help_text();
+        assert!(!help.contains('\u{2014}'));
         assert!(help.contains("INTERACTIVE TERMINAL UI (Beta)"));
         assert!(help.contains("(Beta; default on a TTY)"));
         assert!(help.contains(

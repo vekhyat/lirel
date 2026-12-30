@@ -1668,7 +1668,7 @@ impl TuiApp {
                     DetailView::Album {
                         id, title, artist, ..
                     } => format!(
-                        " Album: {} — {} [{}]  (Esc/Backspace to go back)",
+                        " Album: {} · {} [{}]  (Esc/Backspace to go back)",
                         sanitize_terminal(title),
                         sanitize_terminal(artist),
                         sanitize_terminal(id)
@@ -1688,7 +1688,7 @@ impl TuiApp {
                             format!(" Playlist: {title} [{id}]  (Esc/Backspace to go back)")
                         } else {
                             format!(
-                                " Playlist: {title} — {curator} [{id}]  (Esc/Backspace to go back)"
+                                " Playlist: {title} · {curator} [{id}]  (Esc/Backspace to go back)"
                             )
                         }
                     }
@@ -1704,7 +1704,7 @@ impl TuiApp {
                 )
             } else if let Some(msg) = &self.notice {
                 (
-                    format!(" Search: {query}  —  {}", sanitize_terminal(msg)),
+                    format!(" Search: {query} ({})", sanitize_terminal(msg)),
                     "\x1b[33m",
                 )
             } else {
@@ -1816,9 +1816,9 @@ impl TuiApp {
                     let title = sanitize_terminal(title);
                     let artist = sanitize_terminal(np.artist.as_deref().unwrap_or(""));
                     if artist.is_empty() {
-                        format!(" ! Playback error — {title}")
+                        format!(" ! Playback error: {title}")
                     } else {
-                        format!(" ! Playback error — {title} — {artist}")
+                        format!(" ! Playback error: {title} · {artist}")
                     }
                 }
                 None => " ! Playback error".to_string(),
@@ -1830,12 +1830,12 @@ impl TuiApp {
                     let artist = sanitize_terminal(np.artist.as_deref().unwrap_or(""));
                     let album = sanitize_terminal(np.album.as_deref().unwrap_or(""));
                     if album.is_empty() {
-                        format!(" {icon} {title} — {artist}")
+                        format!(" {icon} {title} · {artist}")
                     } else {
-                        format!(" {icon} {title} — {artist} · {album}")
+                        format!(" {icon} {title} · {artist} · {album}")
                     }
                 }
-                None => format!(" {icon} Stopped — Nothing playing"),
+                None => format!(" {icon} Stopped: Nothing playing"),
             }
         };
         let left_color = if is_error { "\x1b[1;31m" } else { "\x1b[1m" };
@@ -2610,12 +2610,13 @@ mod tests {
         assert_eq!(calls, vec![first_id, second_id]);
 
         let plain = strip_ansi(&app.render_frame(100, 24));
+        assert!(!plain.contains('\u{2014}'), "{plain}");
         assert!(
             plain.contains("! Playback error: Auto-advance failed"),
             "expected playback error in status bar, got:\n{plain}"
         );
         assert!(
-            !plain.contains("Stopped — Nothing playing"),
+            !plain.contains("Stopped: Nothing playing"),
             "must not silently show Stopped on playback error:\n{plain}"
         );
 

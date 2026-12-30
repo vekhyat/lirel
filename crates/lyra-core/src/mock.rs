@@ -172,7 +172,7 @@ fn artist_extra_top_song(i: usize, k: usize) -> Track {
     let (album_id, album_title, rel_year) = match k % 3 {
         0 => (
             format!("album-{i}-lp2"),
-            format!("{artist} — Northwater"),
+            format!("{artist} · Northwater"),
             2019,
         ),
         1 => (format!("album-{i}-lp3"), "Open Channel".to_string(), 2016),
@@ -422,7 +422,7 @@ fn mock_artist(i: usize) -> Artist {
             primary,
             own(
                 &format!("album-{i}-lp2"),
-                format!("{name} — Northwater"),
+                format!("{name} · Northwater"),
                 1,
                 2019,
             ),

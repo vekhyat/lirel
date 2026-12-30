@@ -677,18 +677,16 @@ mod tests {
         app.toggle_offline_mode();
         assert!(app.offline_mode);
         assert!(app.prefs_save_at.is_some());
-        assert!(
-            app.toast
-                .as_ref()
-                .is_some_and(|t| t.text.contains("Offline Mode on"))
+        assert_eq!(
+            app.toast.as_ref().map(|t| t.text.as_str()),
+            Some(tr!("toast.offline_on"))
         );
 
         app.toggle_offline_mode();
         assert!(!app.offline_mode);
-        assert!(
-            app.toast
-                .as_ref()
-                .is_some_and(|t| t.text.contains("Offline Mode off"))
+        assert_eq!(
+            app.toast.as_ref().map(|t| t.text.as_str()),
+            Some(tr!("toast.offline_off"))
         );
     }
 

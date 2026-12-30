@@ -7,6 +7,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- The window title, notifications, tray and terminal player now separate names with a middle dot, as in "Song · Artist". Messages use ordinary punctuation instead of long dashes.
+
 ## [0.8.0] - 2026-12-29
 
 Lyra is now called Lirel. Your account, settings and downloads stay where they are. Update as you always do: in Settings on Linux, or with the new installer on Windows.
