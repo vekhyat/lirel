@@ -52,17 +52,17 @@ makepkg -si
     Vulkan driver such as `vulkan-radeon`, `vulkan-intel`, `nvidia-utils`, or
     `vulkan-asahi`).
 - **Optional:**
-  - `libsecret` — system keyring storage for Apple Music and Last.fm credentials
-  - `xdg-desktop-portal` — Wayland file pickers and opening external links
+  - `libsecret`: system keyring storage for Apple Music and Last.fm credentials
+  - `xdg-desktop-portal`: Wayland file pickers and opening external links
 
 ## What gets installed
 
-- `/usr/lib/lyra/` — `lyra`, `lyra-cli`, `libhybris-core.so`, `hybris-linker/q.so`,
+- `/usr/lib/lyra/`: `lyra`, `lyra-cli`, `libhybris-core.so`, `hybris-linker/q.so`,
   `android-stubs/`, `fetch-fairplay-libs.sh`, `fairplay-libs.lock`, `NOTICE.libhybris`
-- `/usr/bin/lirel` — the terminal player, `/usr/bin/lirel-desktop` — the window, and the earlier names `lyra`, `lyra-cli` and `lyra-desktop`; symlinks into `/usr/lib/lyra/`
-- `/usr/share/applications/lyra.desktop` — application menu launcher (`Exec=/usr/bin/lyra-desktop %U`)
-- `/usr/share/icons/hicolor/` — scalable SVG and 64/128/256/512 px PNG icons
-- `/usr/share/licenses/<pkgname>/` — MIT `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `NOTICE.libhybris`
+- Symlinks into `/usr/lib/lyra/`: `/usr/bin/lirel` (terminal player), `/usr/bin/lirel-desktop` (desktop app), and the earlier names `lyra`, `lyra-cli`, and `lyra-desktop`.
+- `/usr/share/applications/lyra.desktop`: application menu launcher (`Exec=/usr/bin/lyra-desktop %U`)
+- `/usr/share/icons/hicolor/`: scalable SVG and 64/128/256/512 px PNG icons
+- `/usr/share/licenses/<pkgname>/`: MIT `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `NOTICE.libhybris`
 
 Because `/usr/lib/lyra` is owned by `pacman` (read-only for normal users), Lirel detects
 the install as system-managed and disables its built-in self-updater; upgrades are

@@ -198,8 +198,8 @@ pub static SCENES: &[Scene] = &[
     ("playlist-long", |s| {
         play72(s, Some(Page::Playlist("pl-1".into())));
         if let Some(Load::Ready(p)) = s.playlists.get_mut("pl-1") {
-            p.title = "Late Night Ambient & Analog Synthesisers — Extended Studio Sessions Vol. IV"
-                .into();
+            p.title =
+                "Late Night Ambient & Analog Synthesisers: Extended Studio Sessions Vol. IV".into();
             p.curator = "Lirel Curated Editorial & Spatial Audio Mixes".into();
             if let Some(tr) = p.tracks.first_mut() {
                 tr.title =

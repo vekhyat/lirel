@@ -131,7 +131,7 @@ pub fn format_status_human(status: &ControlStatus) -> String {
     let artist = sanitize_terminal(status.artist.as_deref().unwrap_or("Unknown Artist"));
     let album = sanitize_terminal(status.album.as_deref().unwrap_or(""));
 
-    let _ = writeln!(out, "{icon} {state} — {title}");
+    let _ = writeln!(out, "{icon} {state}: {title}");
     if album.is_empty() {
         let _ = writeln!(out, "  Artist:   {artist}");
     } else {
@@ -173,7 +173,7 @@ pub fn format_queue_human(entries: &[QueueEntry]) -> String {
         let dur = format_duration_ms(entry.duration_ms);
         let _ = writeln!(
             out,
-            "{marker} {:>2}. {} — {} ({}) [{}]",
+            "{marker} {:>2}. {} · {} ({}) [{}]",
             idx + 1,
             sanitize_terminal(&entry.title),
             sanitize_terminal(&entry.artist),
@@ -196,7 +196,7 @@ pub fn format_search_human(results: &SearchResults, kind: SearchType, limit: usi
         for (i, t) in results.songs.iter().take(limit).enumerate() {
             let _ = writeln!(
                 out,
-                "  {:>2}. {} — {} ({}) [{}]",
+                "  {:>2}. {} · {} ({}) [{}]",
                 i + 1,
                 sanitize_terminal(&t.title),
                 sanitize_terminal(&t.artist),
@@ -217,7 +217,7 @@ pub fn format_search_human(results: &SearchResults, kind: SearchType, limit: usi
                 .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "  {:>2}. {} — {}{year} [{}]",
+                "  {:>2}. {} · {}{year} [{}]",
                 i + 1,
                 sanitize_terminal(&a.title),
                 sanitize_terminal(&a.artist),
@@ -255,7 +255,7 @@ pub fn format_search_human(results: &SearchResults, kind: SearchType, limit: usi
             let curator = if curator.is_empty() {
                 String::new()
             } else {
-                format!(" — {curator}")
+                format!(" · {curator}")
             };
             let _ = writeln!(
                 out,
@@ -286,7 +286,7 @@ pub fn format_tracks_human(heading: &str, tracks: &[Track]) -> String {
         let avail = if t.playable() { "" } else { " [unavailable]" };
         let _ = writeln!(
             out,
-            "  {:>2}. {} — {} ({}){} [{}]",
+            "  {:>2}. {} · {} ({}){} [{}]",
             num,
             sanitize_terminal(&t.title),
             sanitize_terminal(&t.artist),
@@ -312,7 +312,7 @@ pub fn format_albums_human(heading: &str, albums: &[Album]) -> String {
             .unwrap_or_default();
         let _ = writeln!(
             out,
-            "  {:>2}. {} — {}{year} [{}]",
+            "  {:>2}. {} · {}{year} [{}]",
             i + 1,
             sanitize_terminal(&a.title),
             sanitize_terminal(&a.artist),
@@ -358,7 +358,7 @@ pub fn format_playlists_human(heading: &str, playlists: &[Playlist]) -> String {
         let curator = if curator.is_empty() {
             String::new()
         } else {
-            format!(" — {curator}")
+            format!(" · {curator}")
         };
         let _ = writeln!(
             out,
@@ -375,7 +375,7 @@ pub fn format_album_detail_human(album: &Album) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{} — {} [{}]",
+        "{} · {} [{}]",
         sanitize_terminal(&album.title),
         sanitize_terminal(&album.artist),
         sanitize_terminal(&album.id)
@@ -419,7 +419,7 @@ pub fn format_playlist_detail_human(playlist: &Playlist) -> String {
     if curator.is_empty() {
         let _ = writeln!(out, "{title} [{id}]");
     } else {
-        let _ = writeln!(out, "{title} — {curator} [{id}]");
+        let _ = writeln!(out, "{title} · {curator} [{id}]");
     }
     if let Some(desc) = &playlist.description
         && !desc.trim().is_empty()
@@ -554,7 +554,8 @@ mod tests {
             can_prev: false,
         };
         let rendered = format_status_human(&status);
-        assert!(rendered.contains("▶ Playing — Nights"));
+        assert!(!rendered.contains('\u{2014}'), "{rendered}");
+        assert!(rendered.contains("▶ Playing: Nights"));
         assert!(rendered.contains("Frank Ocean"));
         assert!(rendered.contains("Blonde"));
         assert!(rendered.contains("1:30 / 5:00"));
@@ -581,8 +582,9 @@ mod tests {
                 current: false,
             },
         ]);
-        assert!(q.contains("▶  1. First — Artist A (3:00) [1]"));
-        assert!(q.contains("   2. Second — Artist B (3:30) [2]"));
+        assert!(!q.contains('\u{2014}'), "{q}");
+        assert!(q.contains("▶  1. First · Artist A (3:00) [1]"));
+        assert!(q.contains("   2. Second · Artist B (3:30) [2]"));
         assert_eq!(format_queue_human(&[]), "Queue is empty.\n");
     }
 

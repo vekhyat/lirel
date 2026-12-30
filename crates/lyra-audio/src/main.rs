@@ -360,7 +360,7 @@ fn open_apple(
         _ => "unlabelled".into(),
     };
     println!(
-        "{} — {}: {} {label} (master label), {:.1} s",
+        "{} · {}: {} {label} (master label), {:.1} s",
         track.song.name,
         track.song.artist,
         f.codec.as_str().to_ascii_uppercase(),

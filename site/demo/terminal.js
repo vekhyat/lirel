@@ -77,7 +77,7 @@ export function mountTerminal(host) {
     const now = `${track.id} ${at} ${state.playing} ${state.muted} ${state.volume} ${cols}`;
     if (now === drawn || !host.querySelector(".np")) return;
     drawn = now;
-    host.querySelector(".np").textContent = ` ${state.playing ? "▶" : "⏸"} ${track.title} — ${track.artist} · ${track.album.name}`;
+    host.querySelector(".np").textContent = ` ${state.playing ? "▶" : "⏸"} ${track.title} · ${track.artist} · ${track.album.name}`;
     host.querySelector(".vol").textContent = `${cols >= 80 && track.album === player.CURRENTS ? "[24-bit/44.1 kHz ALAC]  " : ""}Vol ${state.muted ? 0 : Math.round(state.volume * 100)}% `;
     host.querySelector(".progress").textContent = `  [${"█".repeat(done)}${"░".repeat(width - done)}]${time}`;
   }
@@ -87,7 +87,7 @@ export function mountTerminal(host) {
     const items = list(), item = items[selected];
     if (item === undefined) return;
     if (!detail && tab === "queue") return selected === state.index ? player.toggle() : player.playAt(selected);
-    if (!detail && tab === "albums" || item.artist && item.songs) return open(`Album: ${item.name} — ${item.artist}`, item.songs);
+    if (!detail && tab === "albums" || item.artist && item.songs) return open(`Album: ${item.name} · ${item.artist}`, item.songs);
     if (!detail && tab === "playlists") return open(`Playlist: ${item.name}`, item.songs);
     const ids = items.filter(entry => typeof entry === "number");
     player.play(ids, ids.indexOf(item));

@@ -29,7 +29,7 @@ impl TrayState {
         } else if artist.is_empty() {
             title.to_string()
         } else {
-            format!("{title} — {artist}")
+            format!("{title} · {artist}")
         }
     }
 
@@ -37,7 +37,7 @@ impl TrayState {
         if !self.has_track || self.title.trim().is_empty() {
             "Lirel".into()
         } else {
-            format!("Lirel — {}", self.track_summary())
+            format!("Lirel: {}", self.track_summary())
         }
     }
 }
@@ -244,11 +244,11 @@ mod tests {
             can_next: true,
             miniplayer: true,
         };
-        assert_eq!(playing.tooltip(), "Lirel — Midnight City — M83");
+        assert_eq!(playing.tooltip(), "Lirel: Midnight City · M83");
         let items = build_menu(&playing);
         assert!(matches!(
             &items[0],
-            TrayItem::Action { label, enabled: false, .. } if label == "Midnight City — M83"
+            TrayItem::Action { label, enabled: false, .. } if label == "Midnight City · M83"
         ));
         assert!(matches!(
             &items[2],

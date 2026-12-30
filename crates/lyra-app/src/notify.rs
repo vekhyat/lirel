@@ -31,7 +31,9 @@ pub struct TrackNotice {
     pub art_url: Option<String>,
 }
 
-/// Formats the window title for the currently loaded track (`"Song — Artist"` or `"Lyra"`).
+const TRACK_SEPARATOR: &str = " · ";
+
+/// Formats the window title for the currently loaded track (`"Song · Artist"` or `"Lirel"`).
 pub fn format_window_title(track: Option<&Track>) -> String {
     let Some(tr) = track else {
         return "Lirel".into();
@@ -44,7 +46,7 @@ pub fn format_window_title(track: Option<&Track>) -> String {
     if artist.is_empty() {
         title.to_string()
     } else {
-        format!("{title} — {artist}")
+        format!("{title}{TRACK_SEPARATOR}{artist}")
     }
 }
 
@@ -63,7 +65,7 @@ pub fn window_title_matches(current: &str, track: Option<&Track>) -> bool {
     } else {
         current
             .strip_prefix(title)
-            .and_then(|rest| rest.strip_prefix(" — "))
+            .and_then(|rest| rest.strip_prefix(TRACK_SEPARATOR))
             == Some(artist)
     }
 }
@@ -74,7 +76,7 @@ pub fn notice_for(track: &Track) -> TrackNotice {
     let artist = track.artist.trim();
     let album = track.album.trim();
     let body = match (artist.is_empty(), album.is_empty()) {
-        (false, false) => format!("{artist} — {album}"),
+        (false, false) => format!("{artist}{TRACK_SEPARATOR}{album}"),
         (false, true) => artist.to_string(),
         (true, false) => album.to_string(),
         (true, true) => String::new(),
@@ -494,7 +496,8 @@ mod tests {
 
     use lyra_core::{Artwork, Track};
 
-    use super::{format_window_title, notice_for, should_notify};
+    use super::{format_window_title, notice_for, should_notify, window_title_matches};
+    use crate::tray::TrayState;
 
     fn sample_track() -> Track {
         Track {
@@ -511,10 +514,45 @@ mod tests {
     }
 
     #[test]
+    fn generated_english_display_text_has_no_em_dashes() {
+        let messages: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../i18n/app/en.json")).unwrap();
+        for (key, message) in messages {
+            assert!(!message.contains('\u{2014}'), "{key}: {message}");
+        }
+
+        let mut track = sample_track();
+        let tray = TrayState {
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            has_track: true,
+            ..Default::default()
+        };
+        let window_title = format_window_title(Some(&track));
+        let notice = notice_for(&track);
+        for displayed in [
+            window_title.clone(),
+            notice.title,
+            notice.body,
+            tray.tooltip(),
+            tray.track_summary(),
+        ] {
+            assert!(!displayed.contains('\u{2014}'), "{displayed}");
+        }
+        assert!(window_title_matches(&window_title, Some(&track)));
+
+        track.title.push_str(" — Live");
+        let window_title = format_window_title(Some(&track));
+        assert_eq!(window_title, "Midnight City — Live · M83");
+        assert!(window_title_matches(&window_title, Some(&track)));
+        assert_eq!(notice_for(&track).title, "Midnight City — Live");
+    }
+
+    #[test]
     fn window_title_formats_song_and_artist() {
         assert_eq!(format_window_title(None), "Lirel");
         let mut tr = sample_track();
-        assert_eq!(format_window_title(Some(&tr)), "Midnight City — M83");
+        assert_eq!(format_window_title(Some(&tr)), "Midnight City · M83");
         tr.artist.clear();
         assert_eq!(format_window_title(Some(&tr)), "Midnight City");
         tr.title.clear();
@@ -526,7 +564,7 @@ mod tests {
         let mut tr = sample_track();
         let n = notice_for(&tr);
         assert_eq!(n.title, "Midnight City");
-        assert_eq!(n.body, "M83 — Hurry Up, We're Dreaming");
+        assert_eq!(n.body, "M83 · Hurry Up, We're Dreaming");
         assert_eq!(
             n.art_url.as_deref(),
             Some("https://example.test/360x360.jpg")
