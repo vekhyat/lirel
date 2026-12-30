@@ -45,6 +45,8 @@ fn write_stdout_line(text: &str) {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    #[cfg(feature = "real")]
+    lyra_player::init_runtime();
 
     let action = match cli::parse_args(std::env::args().skip(1)) {
         Ok(action) => action,

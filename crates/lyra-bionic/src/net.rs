@@ -5,12 +5,14 @@ use crate::fs::{EAGAIN, EINVAL, EIO};
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Networking::WinSock as ws;
 
 const AF_INET: u16 = 2;
 /// Linux's number; Windows has [`ws::AF_INET6`].
 const AF_INET6: u16 = 10;
 const EINPROGRESS: i64 = 115;
+const EALREADY: i64 = 114;
 const ENOTCONN: i64 = 107;
 const ENOPROTOOPT: i64 = 92;
 const EAFNOSUPPORT: i64 = 97;
@@ -72,6 +74,9 @@ pub(crate) fn start() {
 
 pub(crate) struct Socket {
     socket: ws::SOCKET,
+    /// A non-blocking `connect` is in flight: use `select` while polling so Windows 10 builds
+    /// before 2004 (1809-1909) report refused connects instead of stalling in `WSAPoll`.
+    connecting: AtomicBool,
 }
 
 impl Drop for Socket {
@@ -123,7 +128,10 @@ const MSG_COMMON: u64 = 7;
 
 impl Socket {
     fn adopt(socket: ws::SOCKET) -> Socket {
-        Socket { socket }
+        Socket {
+            socket,
+            connecting: AtomicBool::new(false),
+        }
     }
 
     pub(crate) fn new(family: u64, kind: u64, protocol: u64) -> Result<Socket, i64> {
@@ -182,6 +190,13 @@ impl Socket {
     /// The `events` (`poll`'s numbers) that are ready within `ms` milliseconds, below zero for
     /// no limit.
     pub(crate) fn poll(&self, events: u32, ms: i32) -> u32 {
+        if self.connecting.load(Ordering::Acquire) {
+            return self.poll_connecting(events, ms);
+        }
+        self.poll_wsapoll(events, ms)
+    }
+
+    fn poll_wsapoll(&self, events: u32, ms: i32) -> u32 {
         let mut want = 0;
         if events & IN != 0 {
             want |= ws::POLLRDNORM;
@@ -206,6 +221,47 @@ impl Socket {
             | has(ws::POLLHUP, HUP | events & IN)
     }
 
+    /// Waits for a non-blocking `connect` to complete using Winsock `select()`, which reports
+    /// refused connects via `exceptfds` on all Windows 10 builds (including 1809-1909, where
+    /// `WSAPoll` silently times out). Always monitors `writefds` regardless of `events` so
+    /// completion is detected even for `events == 0` or `IN`, then delegates established-socket
+    /// readiness (including hangups and OOB) to `WSAPoll`.
+    fn poll_connecting(&self, events: u32, ms: i32) -> u32 {
+        let start = (ms > 0).then(std::time::Instant::now);
+        let mut write = ws::FD_SET::default();
+        let mut except = ws::FD_SET::default();
+        write.fd_count = 1;
+        write.fd_array[0] = self.socket;
+        except.fd_count = 1;
+        except.fd_array[0] = self.socket;
+        let tv = (ms >= 0).then(|| ws::TIMEVAL {
+            tv_sec: ms / 1000,
+            tv_usec: (ms % 1000) * 1000,
+        });
+        let tv_ptr = tv.as_ref().map_or(ptr::null(), ptr::from_ref);
+        // SAFETY: valid FD_SETs containing one open socket and an optional TIMEVAL.
+        let n = unsafe { ws::select(0, ptr::null_mut(), &raw mut write, &raw mut except, tv_ptr) };
+        if n < 0 {
+            self.connecting.store(false, Ordering::Release);
+            return ERR;
+        }
+        if n == 0 {
+            return 0;
+        }
+        self.connecting.store(false, Ordering::Release);
+        if write.fd_count != 0 {
+            let left = match start {
+                Some(t) => {
+                    let elapsed = t.elapsed().as_millis().min(ms as u128) as i32;
+                    ms - elapsed
+                }
+                None => ms,
+            };
+            return self.poll_wsapoll(events, left);
+        }
+        ERR | HUP | (events & OUT)
+    }
+
     pub(crate) unsafe fn connect(&self, at: *const c_void, len: usize) -> i64 {
         // SAFETY: the caller's address.
         let (address, len) = match unsafe { to_windows(at, len) } {
@@ -215,8 +271,15 @@ impl Socket {
         // SAFETY: an open socket and a whole address.
         match result(unsafe { ws::connect(self.socket, address.as_ptr().cast(), len) }) {
             // Windows says "would block" where Linux says "in progress".
-            e if e == -EAGAIN => -EINPROGRESS,
-            r => r,
+            e if e == -EAGAIN => {
+                self.connecting.store(true, Ordering::Release);
+                -EINPROGRESS
+            }
+            e if e == -EALREADY => e,
+            r => {
+                self.connecting.store(false, Ordering::Release);
+                r
+            }
         }
     }
 
@@ -284,22 +347,27 @@ impl Socket {
         let (at, len) = (data.as_ptr(), data.len().min(i32::MAX as usize) as i32);
         let flags = (flags & MSG_COMMON) as i32;
         // SAFETY: an open socket, the caller's data and address.
-        unsafe {
+        let r = unsafe {
             if to.is_null() {
-                return result(ws::send(self.socket, at, len, flags));
+                result(ws::send(self.socket, at, len, flags))
+            } else {
+                match to_windows(to, to_len) {
+                    Ok((a, n)) => result(ws::sendto(
+                        self.socket,
+                        at,
+                        len,
+                        flags,
+                        a.as_ptr().cast(),
+                        n,
+                    )),
+                    Err(e) => e,
+                }
             }
-            match to_windows(to, to_len) {
-                Ok((a, n)) => result(ws::sendto(
-                    self.socket,
-                    at,
-                    len,
-                    flags,
-                    a.as_ptr().cast(),
-                    n,
-                )),
-                Err(e) => e,
-            }
+        };
+        if r >= 0 {
+            self.connecting.store(false, Ordering::Release);
         }
+        r
     }
 
     pub(crate) unsafe fn receive(
@@ -316,17 +384,22 @@ impl Socket {
         let flags = (flags & MSG_COMMON) as i32;
         let (mut a, mut n): (Address, i32) = ([0; 128], 128);
         // SAFETY: an open socket and the caller's buffers.
-        unsafe {
+        let r = unsafe {
             if from.is_null() {
-                return result(ws::recv(self.socket, at, len, flags));
+                result(ws::recv(self.socket, at, len, flags))
+            } else {
+                let to = a.as_mut_ptr().cast();
+                let r = result(ws::recvfrom(self.socket, at, len, flags, to, &mut n));
+                if r >= 0 {
+                    from_windows(a, n, from, from_len);
+                }
+                r
             }
-            let to = a.as_mut_ptr().cast();
-            let r = result(ws::recvfrom(self.socket, at, len, flags, to, &mut n));
-            if r >= 0 {
-                from_windows(a, n, from, from_len);
-            }
-            r
+        };
+        if r >= 0 {
+            self.connecting.store(false, Ordering::Release);
         }
+        r
     }
 
     pub(crate) fn shutdown(&self, how: i32) -> i64 {
@@ -452,4 +525,223 @@ pub(crate) unsafe extern "sysv64" fn gethostbyname(name: *const c_char) -> *mut 
     // SAFETY: a NUL-terminated name.
     log::debug!("gethostbyname({:?})", unsafe { CStr::from_ptr(name) });
     ptr::null_mut()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_reports_readable_writable_and_eof() {
+        let (a, b) = pair().unwrap();
+        assert_ne!(a.poll(OUT, 0) & OUT, 0);
+        assert_eq!(b.poll(IN, 0), 0);
+
+        // SAFETY: no destination address for a connected socket.
+        assert_eq!(unsafe { a.send(b"hi", 0, ptr::null(), 0) }, 2);
+        assert_ne!(b.poll(IN, 1000) & IN, 0);
+
+        let mut buf = [0u8; 4];
+        // SAFETY: writable buffer of 4 bytes, no peer address requested.
+        assert_eq!(
+            unsafe { b.receive(&mut buf, 0, ptr::null_mut(), ptr::null_mut()) },
+            2
+        );
+        assert_eq!(&buf[..2], b"hi");
+
+        drop(a);
+        assert_ne!(b.poll(IN, 1000) & IN, 0);
+        // SAFETY: writable buffer of 4 bytes, no peer address requested.
+        assert_eq!(
+            unsafe { b.receive(&mut buf, 0, ptr::null_mut(), ptr::null_mut()) },
+            0
+        );
+        // Established sockets keep `WSAPoll`, so hangups are still reported even with `events == 0`.
+        assert_eq!(b.shutdown(1), 0);
+        assert_ne!(b.poll(0, 1000) & HUP, 0);
+    }
+
+    #[test]
+    fn poll_transitions_connected_nonblocking_socket_back_to_wsapoll() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let client = Socket::new(
+            u64::from(AF_INET),
+            ws::SOCK_STREAM as u64 | SOCK_NONBLOCK,
+            0,
+        )
+        .unwrap();
+        let mut addr = [0u8; 16];
+        addr[..2].copy_from_slice(&AF_INET.to_le_bytes());
+        addr[2..4].copy_from_slice(&port.to_be_bytes());
+        addr[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        // SAFETY: valid 16-byte Linux sockaddr_in for the listening loopback socket.
+        let rc = unsafe { client.connect(addr.as_ptr().cast(), addr.len()) };
+        assert_eq!(rc, -EINPROGRESS, "expected non-blocking connect in flight");
+        assert!(client.connecting.load(Ordering::Acquire));
+        let (server, _) = listener.accept().unwrap();
+        let revents = client.poll(OUT, 2000);
+        assert_ne!(revents & OUT, 0, "expected OUT, got {revents:#x}");
+        assert_eq!(revents & ERR, 0, "unexpected ERR: {revents:#x}");
+        assert!(!client.connecting.load(Ordering::Acquire));
+
+        drop(server);
+        assert_ne!(client.poll(IN, 1000) & IN, 0);
+        assert_eq!(client.shutdown(1), 0);
+        assert_ne!(client.poll(0, 1000) & HUP, 0);
+    }
+
+    #[test]
+    fn poll_reports_hangup_when_peer_closes_before_first_poll() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let client = Socket::new(
+            u64::from(AF_INET),
+            ws::SOCK_STREAM as u64 | SOCK_NONBLOCK,
+            0,
+        )
+        .unwrap();
+        let mut addr = [0u8; 16];
+        addr[..2].copy_from_slice(&AF_INET.to_le_bytes());
+        addr[2..4].copy_from_slice(&port.to_be_bytes());
+        addr[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        // SAFETY: valid 16-byte Linux sockaddr_in for the listening loopback socket.
+        let rc = unsafe { client.connect(addr.as_ptr().cast(), addr.len()) };
+        assert_eq!(rc, -EINPROGRESS, "expected non-blocking connect in flight");
+        assert!(client.connecting.load(Ordering::Acquire));
+        let (server, _) = listener.accept().unwrap();
+        drop(server);
+
+        let revents = client.poll(0, 1000);
+        assert_ne!(revents & HUP, 0, "expected HUP, got {revents:#x}");
+        assert!(!client.connecting.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn poll_does_not_misreport_oob_data_before_first_poll_as_connect_error() {
+        use std::os::windows::io::AsRawSocket;
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let client = Socket::new(
+            u64::from(AF_INET),
+            ws::SOCK_STREAM as u64 | SOCK_NONBLOCK,
+            0,
+        )
+        .unwrap();
+        let mut addr = [0u8; 16];
+        addr[..2].copy_from_slice(&AF_INET.to_le_bytes());
+        addr[2..4].copy_from_slice(&port.to_be_bytes());
+        addr[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        // SAFETY: valid 16-byte Linux sockaddr_in for the listening loopback socket.
+        let rc = unsafe { client.connect(addr.as_ptr().cast(), addr.len()) };
+        assert_eq!(rc, -EINPROGRESS, "expected non-blocking connect in flight");
+        assert!(client.connecting.load(Ordering::Acquire));
+        let (server, _) = listener.accept().unwrap();
+        // SAFETY: live server socket and 1-byte urgent payload.
+        assert_eq!(
+            unsafe {
+                ws::send(
+                    server.as_raw_socket() as ws::SOCKET,
+                    b"!".as_ptr(),
+                    1,
+                    ws::MSG_OOB,
+                )
+            },
+            1
+        );
+        // Wait deterministically for the urgent byte to arrive before calling `client.poll`.
+        let mut oob = ws::FD_SET {
+            fd_count: 1,
+            ..Default::default()
+        };
+        oob.fd_array[0] = client.socket;
+        let tv = ws::TIMEVAL {
+            tv_sec: 1,
+            tv_usec: 0,
+        };
+        // SAFETY: valid FD_SET containing the live client socket and a 1s TIMEVAL.
+        assert_eq!(
+            unsafe {
+                ws::select(
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &raw mut oob,
+                    &raw const tv,
+                )
+            },
+            1
+        );
+
+        let revents = client.poll(OUT, 1000);
+        assert_ne!(revents & OUT, 0, "expected OUT, got {revents:#x}");
+        assert_eq!(
+            revents & (ERR | HUP),
+            0,
+            "unexpected error flags: {revents:#x}"
+        );
+        assert!(!client.connecting.load(Ordering::Acquire));
+
+        let (mut err, mut len) = (0i32, size_of::<i32>() as u32);
+        // SAFETY: valid output buffer for SO_ERROR.
+        assert_eq!(
+            unsafe { client.option(1, 4, (&raw mut err).cast(), &mut len) },
+            0
+        );
+        assert_eq!(err, 0);
+        drop(server);
+    }
+
+    #[test]
+    fn poll_reports_refused_nonblocking_connect() {
+        const ECONNREFUSED: i32 = 111;
+
+        // Bind a TCP socket without calling `listen()` so the port stays reserved (no reuse race)
+        // while rejecting incoming connections with RST.
+        let holder = Socket::new(u64::from(AF_INET), ws::SOCK_STREAM as u64, 0).unwrap();
+        let mut bind_addr = [0u8; 16];
+        bind_addr[..2].copy_from_slice(&AF_INET.to_le_bytes());
+        bind_addr[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        // SAFETY: valid 16-byte Linux sockaddr_in for 127.0.0.1:0.
+        assert_eq!(
+            unsafe { holder.bind(bind_addr.as_ptr().cast(), bind_addr.len()) },
+            0
+        );
+        let (mut bound, mut bound_len) = ([0u8; 16], 16u32);
+        // SAFETY: valid 16-byte output buffer for getsockname.
+        assert_eq!(
+            unsafe { holder.name(false, bound.as_mut_ptr().cast(), &mut bound_len) },
+            0
+        );
+
+        let s = Socket::new(
+            u64::from(AF_INET),
+            ws::SOCK_STREAM as u64 | SOCK_NONBLOCK,
+            0,
+        )
+        .unwrap();
+        // SAFETY: valid 16-byte Linux sockaddr_in returned by `holder.name`.
+        let rc = unsafe { s.connect(bound.as_ptr().cast(), bound_len as usize) };
+        assert_eq!(rc, -EINPROGRESS, "expected non-blocking connect in flight");
+        assert!(s.connecting.load(Ordering::Acquire));
+
+        let revents = s.poll(OUT, 5000);
+        assert_ne!(revents & ERR, 0, "expected ERR, got {revents:#x}");
+        assert_ne!(revents & HUP, 0, "expected HUP, got {revents:#x}");
+        assert_ne!(revents & OUT, 0, "expected OUT with ERR, got {revents:#x}");
+        assert!(!s.connecting.load(Ordering::Acquire));
+
+        let (mut err, mut len) = (0i32, size_of::<i32>() as u32);
+        // SAFETY: valid output buffer for SO_ERROR.
+        assert_eq!(
+            unsafe { s.option(1, 4, (&raw mut err).cast(), &mut len) },
+            0
+        );
+        assert_eq!(err, ECONNREFUSED);
+        drop(holder);
+    }
 }

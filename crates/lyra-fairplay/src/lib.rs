@@ -74,6 +74,15 @@ unsafe extern "C" {
     fn _exit(status: c_int) -> !;
 }
 
+/// Reserves process-wide runtime resources needed by the Android compatibility layer before
+/// GUI frameworks, GPU drivers, or other libraries allocate them. Safe to call repeatedly.
+pub fn init_runtime() {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Err(err) = lyra_bionic::init() {
+        log::warn!("FairPlay runtime init: {err}");
+    }
+}
+
 /// End the process without atexit handlers or C++ static destructors: once FairPlay
 /// has started, those in Apple's Android libraries block a normal exit. Flushes stdout
 /// and stderr first.

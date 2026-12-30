@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CreateThread, GetCurrentProcessId, GetCurrentThreadStackLimits, INFINITE,
-    ResumeThread, TlsAlloc, TlsGetValue, TlsSetValue, WaitForSingleObject,
+    ResumeThread, TLS_OUT_OF_INDEXES, TlsAlloc, TlsFree, TlsGetValue, TlsSetValue,
+    WaitForSingleObject,
 };
 
 /// Where Windows keeps `TlsAlloc`'s first 64 words, from `gs`.
@@ -81,21 +82,52 @@ fn new_tid() -> i32 {
     free as i32 + 1
 }
 
-/// Takes the two thread-local words. Call before any Android code is patched or run.
+/// Takes the two thread-local words. Call early at startup before GPU drivers or other libraries
+/// fill Windows' 64 direct TLS slots, and before any Android code is patched or run.
 pub fn init() -> Result<(), String> {
-    if WORDS.get().is_some() {
+    static INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    init_in(
+        &WORDS,
+        &INIT,
+        // SAFETY: no preconditions.
+        || unsafe { TlsAlloc() },
+        // SAFETY: caller only passes slots allocated by `TlsAlloc`.
+        |slot| unsafe {
+            TlsFree(slot);
+        },
+        crate::fs::try_random,
+    )
+}
+
+fn init_in(
+    words: &OnceLock<Words>,
+    gate: &std::sync::Mutex<()>,
+    mut alloc: impl FnMut() -> u32,
+    mut free: impl FnMut(u32),
+    mut fill_random: impl FnMut(&mut [u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    if words.get().is_some() {
         return Ok(());
     }
-    // SAFETY: no preconditions.
-    let (table, canary) = unsafe { (TlsAlloc(), TlsAlloc()) };
-    if table >= 64 || canary >= 64 {
-        return Err("Windows has no thread-local words left for the Android libraries".into());
+    let _guard = crate::lock(gate);
+    if words.get().is_some() {
+        return Ok(());
     }
     let mut value = [0; 8];
-    crate::fs::random(&mut value);
+    fill_random(&mut value)?;
     // The first byte stays zero, as on Android, so that a string can't run over it.
     value[0] = 0;
-    let _ = WORDS.set(Words {
+    let (table, canary) = (alloc(), alloc());
+    if table >= 64 || canary >= 64 {
+        if table != TLS_OUT_OF_INDEXES {
+            free(table);
+        }
+        if canary != TLS_OUT_OF_INDEXES {
+            free(canary);
+        }
+        return Err("Windows has no thread-local words left for the Android libraries".into());
+    }
+    let _ = words.set(Words {
         table,
         canary,
         canary_value: usize::from_le_bytes(value),
@@ -544,5 +576,102 @@ mod tests {
             .unwrap();
         assert_eq!(CLEANED.load(Ordering::SeqCst), 42);
         assert_eq!((key_delete(3), key_set(3, 1)), (EINVAL, EINVAL));
+    }
+
+    #[test]
+    fn init_synchronizes_allocations_and_cleans_up_on_failure() {
+        use std::sync::{Arc, Barrier, Mutex};
+
+        // Concurrent callers only allocate two slots total.
+        let words = Arc::new(OnceLock::new());
+        let gate = Arc::new(Mutex::new(()));
+        let next = Arc::new(AtomicUsize::new(10));
+        let allocs = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let (words, gate, next, allocs, barrier) = (
+                    Arc::clone(&words),
+                    Arc::clone(&gate),
+                    Arc::clone(&next),
+                    Arc::clone(&allocs),
+                    Arc::clone(&barrier),
+                );
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    init_in(
+                        &words,
+                        &gate,
+                        || {
+                            allocs.fetch_add(1, Ordering::SeqCst);
+                            next.fetch_add(1, Ordering::SeqCst) as u32
+                        },
+                        |_| panic!("unexpected free on success"),
+                        |buf| {
+                            buf.fill(0x5a);
+                            Ok(())
+                        },
+                    )
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        assert_eq!(allocs.load(Ordering::SeqCst), 2);
+        let initialized = words.get().expect("initialized");
+        assert_eq!((initialized.table, initialized.canary), (10, 11));
+        assert_eq!(initialized.canary_value & 0xff, 0);
+
+        // Partial slot allocation (>= 64 or TLS_OUT_OF_INDEXES) frees valid slots and leaves
+        // `words` unset so a retry can succeed.
+        let words = OnceLock::new();
+        let gate = Mutex::new(());
+        let mut seq = [63u32, 64, 5, TLS_OUT_OF_INDEXES].into_iter();
+        let mut freed = Vec::new();
+        assert!(
+            init_in(
+                &words,
+                &gate,
+                || seq.next().unwrap(),
+                |slot| freed.push(slot),
+                |_| Ok(()),
+            )
+            .is_err()
+        );
+        assert_eq!(freed, vec![63, 64]);
+        assert!(words.get().is_none());
+
+        freed.clear();
+        assert!(
+            init_in(
+                &words,
+                &gate,
+                || seq.next().unwrap(),
+                |slot| freed.push(slot),
+                |_| Ok(()),
+            )
+            .is_err()
+        );
+        assert_eq!(freed, vec![5]);
+        assert!(words.get().is_none());
+
+        // RNG failure does not panic and allocates no TLS slots.
+        let mut called_alloc = false;
+        assert!(
+            init_in(
+                &words,
+                &gate,
+                || {
+                    called_alloc = true;
+                    0
+                },
+                |_| panic!("unexpected free"),
+                |_| Err("rng failed".into()),
+            )
+            .is_err()
+        );
+        assert!(!called_alloc);
+        assert!(words.get().is_none());
     }
 }

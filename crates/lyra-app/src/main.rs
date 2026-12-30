@@ -60,6 +60,8 @@ use ui::mini::MiniStyle;
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    #[cfg(feature = "real")]
+    lyra_player::init_runtime();
     #[cfg(all(target_os = "linux", feature = "real"))]
     if std::env::args_os()
         .nth(1)

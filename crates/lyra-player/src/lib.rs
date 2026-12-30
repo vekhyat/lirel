@@ -47,6 +47,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+/// Reserves process-wide runtime resources needed before FairPlay loads. Call early in `main`.
+pub fn init_runtime() {
+    lyra_fairplay::init_runtime();
+}
+
 /// End the process without running the FairPlay libraries' exit handlers.
 pub fn exit(code: i32) -> ! {
     lyra_fairplay::exit(code)
