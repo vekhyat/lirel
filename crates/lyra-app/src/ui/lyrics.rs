@@ -25,9 +25,9 @@ pub const DRAWER_GAP: f32 = 12.0;
 const DRAWER_DOT: f32 = 6.0;
 pub const DRAWER_ANCHOR: f32 = 96.0;
 
-const BIG_GAP: f32 = 22.0;
+const BIG_GAP: f32 = 20.0;
 const BIG_DOT: f32 = 11.0;
-const BIG_ANCHOR: f32 = 0.36;
+const BIG_ANCHOR: f32 = 0.40;
 const FEATHER: f32 = 1.8;
 pub const HOLD_SECS: f64 = 5.0;
 pub const FS_SCROLL: &str = "fs-lyric-scroll";
@@ -312,21 +312,18 @@ fn fs_metrics(
     ty: theme::LyricsType,
     layout: FullscreenLayout,
 ) -> (rune::TextStyle, f32, f32) {
-    let compact = h < 360.0 || w < 440.0;
-    if compact {
-        (ty.fullscreen_style(true), 16.0, 0.42)
-    } else if layout == FullscreenLayout::Classic {
-        (ty.fullscreen_style(false), BIG_GAP, BIG_ANCHOR)
-    } else {
-        // Larger in a larger window, in steps, so that dragging its edge seldom draws new letters.
-        let k = (w / 560.0).min(h / 700.0).clamp(1.0, 1.6);
-        let k = (k * 10.0).floor() / 10.0;
-        (
-            scaled(ty.fullscreen_style(false), k),
-            BIG_GAP * k,
-            BIG_ANCHOR,
-        )
+    if h < 360.0 || w < 400.0 {
+        return (ty.fullscreen_style(true), 16.0, 0.42);
     }
+    // Keep a similar number of words per row and leave room for neighbouring lines. Round
+    // before applying the listener's font and size so resizing reuses the same glyphs.
+    let (ems, gap, anchor) = match layout {
+        FullscreenLayout::Classic => (14.75, 22.0, 0.36),
+        FullscreenLayout::Immersive => (16.5, BIG_GAP, BIG_ANCHOR),
+    };
+    let size = (w / ems).min(h / 16.0).clamp(24.0, 56.0);
+    let k = ((size / 2.0).round() * 2.0) / 32.0;
+    (scaled(ty.fullscreen_style(false), k), gap * k, anchor)
 }
 
 pub fn fs_scroll_y(
@@ -405,10 +402,8 @@ fn unlit(cur: Option<usize>, i: usize, reduced: bool) -> (f32, f32) {
         0.0
     } else {
         match current.abs_diff(i) {
-            0 => 0.0,
-            1 => 0.65,
-            2 => 1.15,
-            3..=6 => 1.65,
+            2 => 0.55,
+            3..=6 => 1.10,
             _ => 0.0,
         }
     };
@@ -807,16 +802,12 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
     let ends_right = ends_right(&ly.lines);
     let ink = |i: usize, l: &LyricLine, lit, note, opacity| Ink {
         lit,
-        dim: Color::WHITE.alpha(0.48),
+        dim: Color::WHITE.alpha(0.58),
         note,
         opacity,
         style: line_style(l, style),
         width: w,
-        wrap: if layout == FullscreenLayout::Classic {
-            w
-        } else {
-            wraps[i]
-        },
+        wrap: wraps[i],
         end: ends_right.get(i) == Some(&true),
     };
     if !ly.synced {
@@ -1047,6 +1038,59 @@ mod tests {
         let lines = vec![a.clone(), b, a];
         assert_eq!(ends_right(&lines), vec![false, true, false]);
         assert!(ends_right(&lines[..1]).is_empty());
+    }
+
+    #[test]
+    fn classic_size_steps_keep_a_duets_words_inside_their_column() {
+        use theme::LyricsSize;
+
+        let width = 619.0;
+        let mut previous = 0.0;
+        for size in LyricsSize::OPTIONS {
+            let ty = theme::LyricsType {
+                size,
+                ..Default::default()
+            };
+            let (style, _, _) = fs_metrics(width, 806.0, ty, FullscreenLayout::Classic);
+            assert!(style.size > previous);
+            previous = style.size;
+            if size == LyricsSize::Default {
+                assert_eq!(style.size, 42.0);
+            } else if size == LyricsSize::Large {
+                assert!((style.size - 48.0).abs() < 0.5);
+            }
+            let text = "Every window holds a light, every light a name";
+            let wrap = balanced(text, style, width);
+            for end in [false, true] {
+                let ink = Ink {
+                    style,
+                    width,
+                    wrap,
+                    end,
+                    opacity: 1.0,
+                    lit: Color::WHITE,
+                    dim: Color::BLACK,
+                    note: Color::WHITE,
+                };
+                let mut start = 0;
+                for word in text.split_inclusive(' ') {
+                    let timed = LyricWord {
+                        text: word.into(),
+                        start_ms: 0,
+                        end_ms: 400,
+                    };
+                    let g = ink.sweep_geometry(text, start, &timed).unwrap();
+                    assert!(g.x >= -1.0 && g.x + g.width <= width + 1.0);
+                    start += word.len();
+                    if !end && word == "Every " {
+                        assert!(g.x.abs() < 1.0);
+                    }
+                    if end && start == text.len() {
+                        assert!((g.x + g.width - width).abs() < 1.0);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1287,6 +1331,44 @@ mod tests {
                 rt.frame(1.0 / 60.0);
             }
             assert!(rt.scroll_offset_f64(FS_SCROLL).unwrap().1 < 1.0);
+        }
+    }
+
+    #[test]
+    fn opening_mid_song_shows_the_current_verse_as_the_panel_appears() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        s.play_tracks(
+            vec![lyra_core::Track {
+                id: "t1".into(),
+                title: "Song".into(),
+                duration_ms: 180_000,
+                ..Default::default()
+            }],
+            Start::Track(0),
+        );
+        s.seek_ms(33_000.0);
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.poll = Some(|s, t, tx| s.tick(t, tx));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        for trigger in ["bar-meta", "fs-tab-lyrics"] {
+            rt.click(trigger);
+            for _ in 0..6 {
+                rt.frame(1.0 / 60.0);
+            }
+            let view = rt.presented(FS_SCROLL).unwrap().0;
+            let line = rt.presented("L8").unwrap().0;
+            let anchor = (line[1] + 0.5 * line[3] - view[1]) / view[3];
+            assert!((anchor - BIG_ANCHOR).abs() < 0.02, "{trigger}: {anchor}");
+            rt.click("fs-tab-queue");
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
         }
     }
 

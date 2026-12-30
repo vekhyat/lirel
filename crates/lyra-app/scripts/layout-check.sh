@@ -46,6 +46,9 @@ ALL_SCENES = [
     "settings",
     "settings-code",
     "now-playing",
+    "now-playing-classic",
+    "now-playing-classic-duet",
+    "now-playing-scripts",
     "now-playing-queue",
     "queue-drawer",
     "lyrics-drawer",
@@ -85,6 +88,9 @@ SCALE_SCENES = [
     "artist",
     "settings-code",
     "now-playing",
+    "now-playing-classic",
+    "now-playing-classic-duet",
+    "now-playing-scripts",
     "queue-drawer",
     "sidebar-collapsed",
     "sidebar-overlay",
@@ -324,7 +330,10 @@ def check_one(job):
         e
         for e in elems
         if not is_hidden(e)
-        and e.get("key") in ("fs-top", "fs-left", "fs-controls", "fs-lyrics", "fs-queue")
+        and e.get("key") in (
+            "fs-top", "fs-left", "fs-heading", "fs-caption", "fs-thumb", "fs-controls",
+            "fs-lyrics", "fs-lyric-scroll", "fs-queue",
+        )
     ]
     for i in range(len(fs_sections)):
         for j in range(i + 1, len(fs_sections)):

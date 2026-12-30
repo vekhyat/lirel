@@ -331,16 +331,20 @@ impl Lyra {
         (Some(at), wake.filter(|_| playing))
     }
 
-    /// The fullscreen lyric viewport changed size. Follow once the width is known.
+    /// Start at the current verse on the first layout, including a remount at the same size.
+    /// The next playback tick may not have restored the hidden panel's line index yet.
     pub fn note_fs_lyric_box(&mut self, w: f32, h: f32, tx: &mut Tx) {
-        if (self.fs_lyric_w - w).abs() < 0.5 && (self.fs_lyric_h - h).abs() < 0.5 {
-            tx.live_only();
-            return;
-        }
         self.fs_lyric_w = w;
         self.fs_lyric_h = h;
-        self.lyric_scroll_pending = true;
-        self.follow_lyrics(tx);
+        tx.live_only();
+        if self.lyric_hand.held(self.clock) {
+            self.lyric_scroll_pending = true;
+            return;
+        }
+        let pos = self.lyric_time(self.progress.position_ms(self.clock));
+        if let Some(y) = self.fs_lyric_target(self.lyric_index(pos)) {
+            tx.scroll_to_instant(crate::ui::lyrics::FS_SCROLL, 0.0, y);
+        }
     }
 
     /// The lyrics drawer viewport changed size (in logical points). Follow once size is known.
@@ -392,20 +396,22 @@ impl Lyra {
 
     /// False when the fullscreen column has not been measured yet, so the caller keeps pending.
     fn follow_fs_lyrics(&self, tx: &mut Tx) -> bool {
-        use crate::ui::lyrics as ly;
         if self.fs_lyric_w < 1.0 || self.fs_lyric_h < 1.0 {
             return false;
         }
-        let Some(lyrics) = self.current_lyrics().filter(|ly| ly.synced) else {
-            return true;
+        if let Some(y) = self.fs_lyric_target(self.lyric_line) {
+            self.scroll_lyrics(tx, crate::ui::lyrics::FS_SCROLL, y);
+        }
+        true
+    }
+
+    fn fs_lyric_target(&self, line: Option<usize>) -> Option<f32> {
+        let lyrics = self.current_lyrics().filter(|ly| ly.synced)?;
+        let Some(i) = line else {
+            return Some(0.0);
         };
-        let Some(i) = self.lyric_line else {
-            // Before the first line, such as after a seek back from the last verse.
-            self.scroll_lyrics(tx, ly::FS_SCROLL, 0.0);
-            return true;
-        };
-        let y = self.lyric_target(i, |n| {
-            ly::fs_scroll_y(
+        Some(self.lyric_target(i, |n| {
+            crate::ui::lyrics::fs_scroll_y(
                 lyrics,
                 self.fs_lyric_w,
                 self.fs_lyric_h,
@@ -413,9 +419,7 @@ impl Lyra {
                 self.lyrics_type(),
                 self.fullscreen_lyrics_layout(),
             )
-        });
-        self.scroll_lyrics(tx, ly::FS_SCROLL, y);
-        true
+        }))
     }
 
     fn follow_drawer_lyrics(&self, tx: &mut Tx) -> bool {
