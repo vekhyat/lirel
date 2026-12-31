@@ -78,7 +78,8 @@ struct PieceGeometry {
 #[derive(Clone)]
 struct LineGeometry {
     key: u64,
-    pieces: Option<Arc<[PieceGeometry]>>,
+    /// None for a piece whose word does not fit on one row.
+    pieces: Arc<[Option<PieceGeometry>]>,
 }
 
 thread_local! {
@@ -466,7 +467,7 @@ fn word_spans(words: &[LyricWord], pos: f64, lit: Color, dim: Color, whole: bool
     for w in words {
         let len = w.text.len();
         let s = w.start_ms as f64;
-        let e = (w.end_ms.max(w.start_ms + 1)) as f64;
+        let e = w.end_ms.max(w.start_ms.saturating_add(1)) as f64;
         if pos >= e || (whole && pos >= s) {
             spans.push(Span::new(at, at + len).color(lit));
         } else if pos <= s {
@@ -528,7 +529,7 @@ impl Ink {
         }
     }
 
-    fn line_geometry(&self, line: &str, parts: &[Piece]) -> Option<Arc<[PieceGeometry]>> {
+    fn line_geometry(&self, line: &str, parts: &[Piece]) -> Arc<[Option<PieceGeometry>]> {
         let mut h = DefaultHasher::new();
         line.hash(&mut h);
         self.end.hash(&mut h);
@@ -544,7 +545,7 @@ impl Ink {
         if let Some(hit) = lru_get(&SWEEP_MEMO, |g| g.key == key) {
             return hit.pieces;
         }
-        let geometry = self.measure_line_geometry(line, parts).map(Arc::from);
+        let geometry: Arc<[_]> = self.measure_line_geometry(line, parts).into();
         lru_put(
             &SWEEP_MEMO,
             LineGeometry {
@@ -555,81 +556,65 @@ impl Ink {
         geometry
     }
 
-    fn measure_line_geometry(&self, line: &str, parts: &[Piece]) -> Option<Vec<PieceGeometry>> {
-        if line
-            .chars()
-            .any(|c| matches!(c as u32, 0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff))
-        {
-            return None;
-        }
+    fn measure_line_geometry(&self, line: &str, parts: &[Piece]) -> Vec<Option<PieceGeometry>> {
         let rows = rune::text::measure_line_metrics(line, self.style, Some(self.wrap));
         let caret =
             |s: &str, i| rune::text::measure_byte_x_with(s, i, self.style, Default::default());
-        let mut out: Vec<PieceGeometry> = Vec::with_capacity(parts.len());
-        let mut last: Option<(usize, f32)> = None;
-        for (i, piece) in parts.iter().enumerate() {
-            let (a, b) = (piece.range.start, piece.range.end);
-            let (word_a, word_b) = (piece.word.range.start, piece.word.range.end);
-            if a >= b || word_b > line.len() {
-                return None;
-            }
-            let (row_i, row) = rows
+        // The one piece of a word, or its letters if it is held.
+        let place = |letters: &[Piece]| -> Option<Vec<PieceGeometry>> {
+            let word = &letters[0].word;
+            let (a, b) = (word.range.start, word.range.end);
+            let content = line.get(a..b)?;
+            let row = rows
                 .iter()
-                .enumerate()
-                .find(|(_, r)| r.range.start <= word_a && word_b <= r.range.end)?;
+                .find(|r| r.range.start <= a && b <= r.range.end)?;
             let row_text = line[row.range.clone()].trim_end();
-            if word_b - row.range.start > row_text.len() {
-                return None;
-            }
             let inset = if self.end {
                 (self.width - rune::text::advance(row_text, self.style)).max(0.0)
             } else {
                 0.0
             };
-            // The letters of a held word follow each other and share its geometry.
-            let word = if i > 0 && parts[i - 1].word.range == piece.word.range {
-                Arc::clone(&out[i - 1].word)
-            } else {
-                let content = &line[word_a..word_b];
-                let x = inset + caret(row_text, word_a - row.range.start);
-                let width = rune::text::advance(content, self.style);
-                if width < 1.0 || x + width > self.width + 2.0 {
-                    return None;
-                }
-                let at = |byte| {
-                    if byte == word_b {
-                        width
-                    } else {
-                        caret(content, byte - word_a)
-                    }
-                };
-                let slices = piece.word.slices.iter();
-                Arc::new(WordGeometry {
-                    x,
-                    width,
-                    slices: slices
-                        .map(|s| (at(s.range.start), at(s.range.end)))
-                        .collect(),
-                })
-            };
-            let x = inset + caret(row_text, a - row.range.start);
-            if let Some((last_row, last_x)) = last
-                && last_row == row_i
-                && x <= last_x
-            {
+            let x_at = |byte: usize| inset + caret(row_text, byte - row.range.start);
+            let (x, width) = (x_at(a), rune::text::advance(content, self.style));
+            if width < 1.0 || x + width > self.width + 2.0 {
                 return None;
             }
-            last = Some((row_i, x));
-            let content = &line[a..b];
-            let own = rune::text::measure_line_metrics(content, self.style, None)[0].baseline;
-            out.push(PieceGeometry {
+            let at = |byte| {
+                if byte == b {
+                    width
+                } else {
+                    caret(content, byte - a)
+                }
+            };
+            let slices = word.slices.iter();
+            let word = Arc::new(WordGeometry {
                 x,
-                width: rune::text::advance(content, self.style).max(1.0),
-                top: row.baseline - own,
-                word,
+                width,
+                slices: slices
+                    .map(|s| (at(s.range.start), at(s.range.end)))
+                    .collect(),
             });
+            let mut placed: Vec<PieceGeometry> = Vec::with_capacity(letters.len());
+            for letter in letters {
+                let content = &line[letter.range.clone()];
+                let own = rune::text::measure_line_metrics(content, self.style, None)[0].baseline;
+                placed.push(PieceGeometry {
+                    x: x_at(letter.range.start),
+                    width: rune::text::advance(content, self.style).max(1.0),
+                    top: row.baseline - own,
+                    word: Arc::clone(&word),
+                });
+            }
+            Some(placed)
+        };
+        let mut out = Vec::with_capacity(parts.len());
+        for letters in parts.chunk_by(|a, b| a.word.range == b.word.range) {
+            match place(letters) {
+                Some(placed) => out.extend(placed.into_iter().map(Some)),
+                None => out.extend(letters.iter().map(|_| None)),
+            }
         }
-        Some(out)
+        out
     }
 
     fn sweep_gradient(&self, piece: &Piece, g: &PieceGeometry, pos: f64) -> Option<rune::Gradient> {
@@ -725,18 +710,37 @@ impl Ink {
         overlay
     }
 
+    /// Whether the letters of `word` look the same when each is drawn alone. A joined pair such
+    /// as "fl" is wider or narrower than its letters.
+    fn apart(&self, word: &str) -> bool {
+        let loose = self.style.features("'liga' 0, 'clig' 0, 'calt' 0");
+        let width = |style| rune::text::advance(word, style);
+        !theme::letters_join(self.style)
+            && (width(self.style) - width(loose)).abs() < self.style.size * 0.001
+    }
+
     fn sweep(&self, line: &str, words: &[LyricWord], pos: f64) -> Option<El> {
-        let parts = pieces(words);
+        let parts = pieces(words, |word| self.apart(word));
         if parts.is_empty() {
             return None;
         }
-        let geometry = self.line_geometry(line, &parts)?;
+        let geometry = self.line_geometry(line, &parts);
         let mut spans = Vec::new();
         let mut overlays = Vec::new();
         for (piece, g) in parts.iter().zip(geometry.iter()) {
             if !piece.begun(pos) {
                 continue;
             }
+            let Some(g) = g else {
+                let word = &piece.word.range;
+                if piece.range.start == word.start {
+                    let all = word_spans(words, pos, self.lit, self.dim, false);
+                    let (start, end) = (word.start as u32, word.end as u32);
+                    let of_word = |s: &Span| s.start < end && start < s.end;
+                    spans.extend(all.into_iter().filter(of_word));
+                }
+                continue;
+            };
             spans.push(Span::new(piece.range.start, piece.range.end).color(self.lit.alpha(0.0)));
             overlays.push(self.piece_overlay(line, piece, g, pos));
         }
@@ -944,7 +948,7 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
         for (i, l) in ly.lines.iter().enumerate() {
             c = c.child(memo(
                 format!("L{i}"),
-                (fp, i, w.to_bits(), ty, style.size.to_bits(), layout),
+                (fp, i, w.to_bits(), ty, style_hash(style), layout),
                 || {
                     let white = Color::WHITE.alpha(0.82);
                     ink(i, l, white, white, 1.0, 1.0)
@@ -986,7 +990,7 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
                 i,
                 w.to_bits(),
                 ty,
-                style.size.to_bits(),
+                style_hash(style),
                 layout,
                 opacity.to_bits(),
                 blur.to_bits(),
@@ -1135,6 +1139,15 @@ mod tests {
         }
     }
 
+    fn pieces(words: &[LyricWord]) -> Vec<Piece> {
+        crate::app::pieces(words, |_| true)
+    }
+
+    fn placed(ink: &Ink, text: &str, parts: &[Piece]) -> Vec<PieceGeometry> {
+        let geometry = ink.line_geometry(text, parts);
+        geometry.iter().cloned().collect::<Option<_>>().unwrap()
+    }
+
     #[test]
     fn a_word_rises_for_a_fixed_time_and_stays_raised() {
         let words = [timed("One ", 1_000, 1_400), timed("two", 2_000, 2_600)];
@@ -1216,6 +1229,67 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_syllables_share_one_sweep_and_the_whole_time() {
+        let parts = pieces(&[timed("ho", 1_000, 2_200), timed("me", 1_700, 1_900)]);
+        assert_eq!(parts.len(), 4, "held for 1.2 s");
+        let sweeps: Vec<_> = parts[0].word.slices.iter().map(|s| s.sweep).collect();
+        assert_eq!(sweeps, [(1_000.0, 1_700.0), (1_700.0, 1_900.0)]);
+    }
+
+    #[test]
+    fn a_held_word_in_a_handwritten_font_rises_whole() {
+        let ink = |font| Ink {
+            lit: Color::WHITE,
+            dim: Color::BLACK,
+            note: Color::WHITE,
+            opacity: 1.0,
+            line_light: 1.0,
+            style: theme::LyricsType {
+                font,
+                ..Default::default()
+            }
+            .fullscreen_style(false),
+            width: 420.0,
+            wrap: 420.0,
+            end: false,
+        };
+        assert!(ink(theme::LyricsFont::Sans).apart("someday"));
+        assert!(!ink(theme::LyricsFont::Script).apart("flow"));
+        let whole = crate::app::pieces(&[timed("flow", 0, 1_200)], |_| false);
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0].swell(), 0.0);
+    }
+
+    #[test]
+    fn a_word_at_the_end_of_time_does_not_overflow() {
+        let words = [timed("One", u64::MAX, u64::MAX)];
+        let spans = word_spans(&words, 1_000.0, Color::WHITE, Color::BLACK, true);
+        assert_eq!(spans[0].color, Some(Color::BLACK));
+    }
+
+    #[test]
+    fn a_word_that_wraps_leaves_the_others_raised() {
+        let phrase = "窓ごとに灯りがともる夜の海辺";
+        let words = [timed("Go ", 0, 300), timed(phrase, 300, 2_000)];
+        let text = format!("Go {phrase}");
+        let ink = Ink {
+            lit: Color::WHITE,
+            dim: Color::BLACK,
+            note: Color::WHITE,
+            opacity: 1.0,
+            line_light: 1.0,
+            style: theme::LyricsType::default().fullscreen_style(false),
+            width: 180.0,
+            wrap: 180.0,
+            end: false,
+        };
+        let geometry = ink.line_geometry(&text, &pieces(&words));
+        assert_eq!(geometry.len(), 2);
+        assert!(geometry[0].is_some() && geometry[1].is_none());
+        assert!(ink.sweep(&text, &words, 1_000.0).is_some());
+    }
+
+    #[test]
     fn held_envelope_peaks_and_returns_to_zero() {
         let parts = pieces(&[timed("Home", 1_000, 2_000)]);
         let p = &parts[0];
@@ -1245,6 +1319,8 @@ mod tests {
         let cjk_held = pieces(&[timed("窓ごと", 0, 1_500)]);
         assert_eq!(cjk_held.len(), 3);
         assert!(cjk_held.iter().all(|p| p.swell() > 0.0));
+        let half_width = [timed("ｷ", 0, 350), timed("ﾐ", 350, 700)];
+        assert_eq!(pieces(&half_width).len(), 2);
         let hangul = [timed("한", 0, 400), timed("글", 400, 800)];
         let parts = pieces(&hangul);
         assert_eq!(parts.len(), 1);
@@ -1270,7 +1346,7 @@ mod tests {
         let words = [timed("some", 0, 444), timed("day", 444, 1_384)];
         let parts = pieces(&words);
         assert_eq!(parts.len(), 7);
-        let geometry = ink.line_geometry(text, &parts).unwrap();
+        let geometry = placed(&ink, text, &parts);
         for i in 0..parts.len() - 1 {
             let left = ink.sweep_gradient(&parts[i], &geometry[i], 300.0).unwrap();
             let right = ink
@@ -1313,7 +1389,7 @@ mod tests {
             .collect();
         let parts = pieces(&words);
         assert_eq!(parts.len(), text.chars().count());
-        let geometry = ink.line_geometry(text, &parts).unwrap();
+        let geometry = placed(&ink, text, &parts);
         assert_eq!(geometry.len(), parts.len());
         let rows = rune::text::measure_line_metrics(text, style, Some(ink.wrap));
         assert!(rows.len() > 1);
@@ -1421,7 +1497,7 @@ mod tests {
                     dim: Color::BLACK,
                     note: Color::WHITE,
                 };
-                let geometry = ink.line_geometry(text, &parts).unwrap();
+                let geometry = placed(&ink, text, &parts);
                 let mut start = 0;
                 for (i, word) in text.split_inclusive(' ').enumerate() {
                     let g = &geometry[i];
@@ -1590,7 +1666,7 @@ mod tests {
             })
             .collect();
         let parts = pieces(&words);
-        let at = |end| ink(end).line_geometry(text, &parts).unwrap();
+        let at = |end| placed(&ink(end), text, &parts);
         // The line's last word ends at the edge of the column it is aligned to.
         let right = at(true);
         let last = right.len() - 1;

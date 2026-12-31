@@ -952,6 +952,11 @@ impl LyricsFont {
     }
 }
 
+/// Whether the letters of this font change with the ones next to them, as handwriting does.
+pub fn letters_join(style: TextStyle) -> bool {
+    style.family == Family::Named(SCRIPT_FAMILIES)
+}
+
 /// Lyrics text size, relative to the chosen font's own size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LyricsSize {

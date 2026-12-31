@@ -188,6 +188,7 @@ fn no_space_script(c: char) -> bool {
             | 0x1780..=0x17FF
             | 0x2E80..=0x9FFF
             | 0xF900..=0xFAFF
+            | 0xFF66..=0xFF9F
             | 0x20000..=0x3FFFF
     )
 }
@@ -200,13 +201,31 @@ fn has_indic(text: &str) -> bool {
     text.chars().any(|c| matches!(c as u32, 0x0900..=0x0DFF))
 }
 
-/// Splits a line's timed slices into the pieces that rise on their own.
-pub fn pieces(words: &[LyricWord]) -> Vec<Piece> {
+fn has_rtl(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x0590..=0x08FF
+                | 0xFB1D..=0xFDFF
+                | 0xFE70..=0xFEFC
+                | 0x10800..=0x10FFF
+                | 0x1E800..=0x1EFFF
+        )
+    })
+}
+
+/// Splits a line's timed slices into the pieces that rise on their own. A line with text that
+/// runs from right to left has none. `apart` tells whether the letters of a word can be drawn
+/// one by one.
+pub fn pieces(words: &[LyricWord], apart: impl Fn(&str) -> bool) -> Vec<Piece> {
     struct Slice<'a> {
         range: Range<usize>,
         text: &'a str,
         start: f64,
         end: f64,
+    }
+    if words.iter().any(|w| has_rtl(&w.text)) {
+        return Vec::new();
     }
     let mut timed = Vec::with_capacity(words.len());
     let mut byte = 0;
@@ -245,23 +264,29 @@ pub fn pieces(words: &[LyricWord]) -> Vec<Piece> {
             joined.as_str()
         };
         let range = cluster[0].range.start..cluster[cluster.len() - 1].range.end;
-        let slices = cluster
+        let mut slices = cluster
             .iter()
             .map(|s| PieceSlice {
                 range: s.range.clone(),
                 sweep: (s.start, s.end),
             })
             .collect::<Vec<_>>();
+        // One sweep crosses the word, so an overlapping slice hands over to the next one.
+        for k in 1..slices.len() {
+            let next = slices[k].sweep.0;
+            let (start, end) = slices[k - 1].sweep;
+            slices[k - 1].sweep.1 = end.min(next).max(start);
+        }
         let word = Rc::new(Word {
             range: range.clone(),
             slices,
         });
         let start = cluster[0].start;
-        let end = cluster[cluster.len() - 1].end;
+        let end = cluster.iter().map(|s| s.end).fold(start, f64::max);
         let duration = end - start;
         let graphemes = text.graphemes(true).count();
         let indic = cluster.iter().any(|s| has_indic(s.text));
-        if !indic && duration >= HOLD_MS && graphemes <= HOLD_GRAPHEMES {
+        if !indic && duration >= HOLD_MS && graphemes <= HOLD_GRAPHEMES && apart(text) {
             let total = duration / 1000.0;
             let n = graphemes.max(1) as f64;
             let held = Held {
@@ -356,25 +381,28 @@ fn moment(ly: &Lyrics, pos: f64, ty: LyricsType, reduce_motion: bool) -> (f64, O
             }
         }
         let shown_line = shown(line, ty);
-        let lit = !reduce_motion && light(ly, i, pos, ty, reduce_motion).text > 0.0;
-        if lit {
-            let mut word = None;
-            for piece in pieces(shown_line.words) {
-                let key = (piece.word.range.start, piece.word.range.end);
-                if word != Some(key) {
-                    word = Some(key);
-                    for slice in &piece.word.slices {
-                        period(slice.sweep.0, slice.sweep.1);
-                    }
-                }
-                period(piece.start, piece.start + RISE_MS);
-                if let Some(end) = piece.envelope_end() {
-                    period(piece.start, end);
+        // The words of a line only show while it is lit.
+        if light(ly, i, pos, ty, reduce_motion).text > 0.0 {
+            let parts = if reduce_motion {
+                Vec::new()
+            } else {
+                pieces(shown_line.words, |_| true)
+            };
+            if parts.is_empty() {
+                for word in shown_line.words {
+                    period(word.start_ms as f64, word.end_ms as f64);
                 }
             }
-        } else {
-            for word in shown_line.words {
-                period(word.start_ms as f64, word.end_ms as f64);
+            for letters in parts.chunk_by(|a, b| a.word.range == b.word.range) {
+                for slice in &letters[0].word.slices {
+                    period(slice.sweep.0, slice.sweep.1);
+                }
+                for piece in letters {
+                    period(piece.start, piece.start + RISE_MS);
+                    if let Some(end) = piece.envelope_end() {
+                        period(piece.start, end);
+                    }
+                }
             }
         }
         change(line.start_ms as f64);
@@ -865,10 +893,13 @@ mod tests {
         assert_eq!(moment(&held, 1_500.0, ty, true), (1_000.0, Some(500.0)));
         let unlit = single(10_000, 20_000, "Home", vec![word("Home", 1_000, 2_000)]);
         assert_eq!(
-            moment(&unlit, 2_020.0, ty, false),
-            (2_000.0, Some(7_750.0)),
-            "an unlit line has no piece times"
+            moment(&unlit, 1_500.0, ty, false),
+            (f64::NEG_INFINITY, Some(8_270.0)),
+            "the words of an unlit line ask for nothing"
         );
+        let hebrew = single(1_000, 2_000, "לא", vec![word("לא", 1_000, 2_000)]);
+        assert_eq!(moment(&hebrew, 1_500.0, ty, false), (1_500.0, Some(0.0)));
+        assert_eq!(moment(&hebrew, 2_100.0, ty, false), (2_000.0, None));
     }
 
     #[test]
