@@ -2,8 +2,8 @@
 # Note: `lyra` (a C++ command line parser) and `lyra-music-bin` on the AUR are unrelated projects,
 # so this package neither provides nor conflicts with them.
 
-pkgname=lyra-bin
-pkgver=0.8.0
+pkgname=lirel-bin
+pkgver=0.8.1
 pkgrel=1
 pkgdesc='Native Linux Apple Music desktop client with lossless ALAC playback'
 # Add 'aarch64' once GitHub Releases publish prebuilt ARM64 tarballs.
@@ -28,12 +28,12 @@ optdepends=(
     'xdg-desktop-portal: Wayland file pickers and link opening'
 )
 provides=('lyra-cli')
-conflicts=('lyra-git')
+conflicts=('lyra-git' 'lyra-bin')
 options=('!strip' '!debug')
 install="${pkgname}.install"
 
-source_x86_64=("Lyra-${pkgver}-x86_64.tar.gz::${url}/releases/download/v${pkgver}/Lyra-${pkgver}-x86_64.tar.gz")
-sha256sums_x86_64=('5f980fa552b7017edef75900f463a67236fc1442742689dbdc8b57399bd275d9')
+source_x86_64=("${url}/releases/download/v${pkgver}/Lirel-${pkgver}-x86_64.tar.gz")
+sha256sums_x86_64=('a486ae9b42fd5c2a0954178e4a321b9e65a08c57a6bf63f0c42573176fac204d')
 
 package() {
     local src="$srcdir/lyra"

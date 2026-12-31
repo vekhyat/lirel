@@ -1,35 +1,42 @@
-# Arch Linux & CachyOS AUR Packaging
+# Local packages for Arch Linux and CachyOS
 
-This directory contains ready-to-publish Arch User Repository (AUR) packaging files for
-Lirel on Arch Linux, CachyOS, EndeavourOS, and other Arch-based distributions (`x86_64`
-prebuilt releases via `lyra-bin`, and `x86_64` / experimental `aarch64` source builds via
-`lyra-git`).
+Use these recipes to install Lirel on Arch Linux, CachyOS, EndeavourOS and other
+Arch-based distributions. Install `base-devel` and `git` first. Run the commands below
+from the root of your Lirel checkout.
 
-## Package names
+| Directory | Installs from |
+| --- | --- |
+| [`lirel-bin/`](lirel-bin/) | Prebuilt GitHub release tarball (`Lirel-0.8.1-x86_64.tar.gz`) |
+| [`lyra-git/`](lyra-git/) | Latest `main` via `scripts/build-lyra.sh` (`x86_64` and experimental `aarch64`) |
 
-| Directory | AUR package | Installs from |
-| --- | --- | --- |
-| [`lyra-bin/`](lyra-bin/) | `lyra-bin` | Prebuilt GitHub Release tarball (`Lyra-<version>-x86_64.tar.gz`, `x86_64` only until ARM64 release assets are published) |
-| [`lyra-git/`](lyra-git/) | `lyra-git` | Builds latest `main` directly from source via `scripts/build-lyra.sh` (`x86_64` and experimental `aarch64`) |
+Both packages provide `lyra-cli` and conflict with each other. Install only one.
 
-> **Why `lyra-bin` and `lyra-git` (and not `lyra` or `lyra-music-bin`)?**
-> Unrelated projects already use both names on the AUR: `lyra` is a C++ command line
-> parser library, and `lyra-music-bin` is a different music app. These packages neither
-> provide nor conflict with either one. `lyra-bin` and `lyra-git` both provide `lyra-cli`
-> and conflict with each other, so only one can be installed at a time.
+## Switching from `lyra-bin`
+
+The prebuilt package in this repository used to be called `lyra-bin`. The public
+AUR package with that name is a different app that also installs `/usr/bin/lyra`
+and `lyra.desktop`.
+
+1. Run `pacman -Qi lyra-bin` and check the description and project URL. If it is
+   the unrelated app, keep it installed and use the [Lirel AppImage](../../README.md#appimage)
+   to run both apps.
+2. If you installed the Apple Music client from this repository, update your
+   checkout and follow the `lirel-bin` instructions below. When `pacman` asks to
+   remove the conflicting `lyra-bin`, confirm the removal as part of this one-time
+   switch. Your commands and settings in `~/.config/lyra` stay the same.
 
 ## Building and installing locally with `makepkg`
 
-### Prebuilt release (`lyra-bin`)
+### Prebuilt release (`lirel-bin`)
 
 ```bash
-cd packaging/aur/lyra-bin
+cd packaging/aur/lirel-bin
 makepkg -si
 ```
 
-> **Maintainer note:** Before publishing a new release to the AUR, bump `pkgver`, replace
-> the hash in `sha256sums_x86_64` with the one from the release's `SHA256SUMS` asset, and
-> regenerate `.SRCINFO` with `makepkg --printsrcinfo > .SRCINFO`.
+To update the recipe, bump `pkgver` in `PKGBUILD`, copy the checksum for
+`Lirel-<version>-x86_64.tar.gz` from the release's `SHA256SUMS` into
+`sha256sums_x86_64`, then run `makepkg --printsrcinfo > .SRCINFO`.
 
 ### From source (`lyra-git`)
 
@@ -65,8 +72,8 @@ makepkg -si
 - `/usr/share/licenses/<pkgname>/`: MIT `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `NOTICE.libhybris`
 
 Because `/usr/lib/lyra` is owned by `pacman` (read-only for normal users), Lirel detects
-the install as system-managed and disables its built-in self-updater; upgrades are
-handled cleanly through `pacman` / your AUR helper.
+the install as system-managed and disables its built-in self-updater. To upgrade,
+update your checkout and rerun `makepkg -si` in the same package directory.
 
 ## Terminal control (`lyra-cli`)
 
@@ -79,7 +86,7 @@ Both packages install `lyra-cli` alongside the desktop app:
 ## First-run FairPlay setup
 
 Apple's Android FairPlay libraries are proprietary and cannot be redistributed inside
-the AUR package. On first launch, Lirel automatically downloads and SHA-256-verifies them
+the package. On first launch, Lirel automatically downloads and SHA-256-verifies them
 into `~/.config/lyra/fairplay/rootfs/system/lib64` using the lockfile pinned for your
 architecture (`x86_64` or `aarch64`).
 

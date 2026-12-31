@@ -226,11 +226,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          # Lyra 0.7.6 and older update to files under the old name, and install.sh asks for it.
-          for file in Lirel-*-x86_64.AppImage Lirel-*-x86_64.tar.gz; do
-            cp -- "$file" "Lyra-${file#Lirel-}"
-          done
-          sha256sum -- L*-x86_64.AppImage L*-x86_64.tar.gz Lirel-*-x86_64-cover-codecs.tar.gz > SHA256SUMS
+          sha256sum -- Lirel-*-x86_64.AppImage Lirel-*-x86_64.tar.gz Lirel-*-x86_64-cover-codecs.tar.gz > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
 
@@ -239,8 +235,8 @@ jobs:
         with:
           name: release-packages
           path: |
-            dist/L*-x86_64.AppImage
-            dist/L*-x86_64.tar.gz
+            dist/Lirel-*-x86_64.AppImage
+            dist/Lirel-*-x86_64.tar.gz
             dist/Lirel-*-x86_64-cover-codecs.tar.gz
             dist/SHA256SUMS
           if-no-files-found: error
@@ -328,8 +324,6 @@ jobs:
           files=(
             "dist/Lirel-$ver-x86_64.AppImage"
             "dist/Lirel-$ver-x86_64.tar.gz"
-            "dist/Lyra-$ver-x86_64.AppImage"
-            "dist/Lyra-$ver-x86_64.tar.gz"
             "dist/Lirel-$ver-x86_64-cover-codecs.tar.gz"
             "dist/Lirel-$ver-x86_64-setup.exe"
             dist/SHA256SUMS

@@ -31,6 +31,7 @@ pkgbase = lyra-git
 	optdepends = libsecret: system keyring storage for Apple Music & Last.fm credentials
 	optdepends = xdg-desktop-portal: Wayland file pickers and link opening
 	provides = lyra-cli
+	conflicts = lirel-bin
 	conflicts = lyra-bin
 	options = !lto
 	options = !strip
