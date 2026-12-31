@@ -1606,7 +1606,10 @@ impl TuiApp {
     ) {
         self.notice = Some(format!("Opening {name}…"));
         self.load(Slot::Detail, backend, move |catalog, send| {
-            let artist = catalog.artist(&id).map_err(format_core_err);
+            let artist = catalog
+                .artist_summary(&id)
+                .and_then(|summary| summary.map_or_else(|| catalog.artist(&id), Ok))
+                .map_err(format_core_err);
             send(Loaded::Artist(return_to, artist));
         });
     }

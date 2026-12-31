@@ -13,6 +13,8 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub mod downloads;
@@ -486,6 +488,9 @@ pub struct Artist {
     pub artwork: Option<Artwork>,
     pub top_songs: Vec<Track>,
     pub albums: Vec<Album>,
+    /// Only the quick summary (name, pictures, Top Songs) has arrived so far.
+    #[serde(skip)]
+    pub partial: bool,
     /// Every `genreNames` entry. `genre` stays the first one, for shelves.
     #[serde(default)]
     pub genres: Vec<String>,
@@ -1251,10 +1256,34 @@ pub enum LibraryAdd {
     MusicVideo,
 }
 
+/// Cancellation for a live search that a newer query or Enter replaced. A catalog may stop
+/// retrying once it is cancelled; the caller drops the answer.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// Apple Music catalog + library. Implemented by `lyra_apple::AppleMusic`.
 pub trait Catalog: Send + Sync {
     fn home(&self) -> Result<Vec<Shelf>>;
     fn search(&self, query: &str) -> Result<SearchResults>;
+    /// [`Catalog::search`] that stops retrying when `cancel` is set. The default ignores it.
+    fn search_cancellable(&self, query: &str, cancel: &CancelToken) -> Result<SearchResults> {
+        let _ = cancel;
+        self.search(query)
+    }
     /// Live suggestions while typing. Terms only; [`Catalog::suggest`] adds top results.
     fn suggestions(&self, query: &str) -> Result<Vec<String>>;
     /// `GET /v1/catalog/{storefront}/search/suggestions` with `kinds=terms,topResults`.
@@ -1282,7 +1311,17 @@ pub trait Catalog: Send + Sync {
     }
     fn album(&self, id: &str) -> Result<Album>;
     fn playlist(&self, id: &str) -> Result<Playlist>;
+    /// An artist with every album.
     fn artist(&self, id: &str) -> Result<Artist>;
+    /// Whether [`Catalog::artist_summary`] has a quick separate request for the artist page.
+    fn splits_artist_summary(&self) -> bool {
+        false
+    }
+    /// The quick first answer for an artist page: name, pictures and Top Songs. A catalog
+    /// without a quick request answers with its full artist.
+    fn artist_summary(&self, id: &str) -> Result<Option<Artist>> {
+        Ok(Some(self.artist(id)?))
+    }
     /// Full Top Songs list for an artist (used when expanding Top Songs on an artist page).
     fn artist_top_songs(&self, _id: &str) -> Result<Vec<Track>> {
         Ok(Vec::new())

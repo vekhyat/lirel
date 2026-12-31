@@ -13,6 +13,9 @@ use crate::wire::{RawAttrs, RawResource, RawViews};
 /// `views` query for the artist page. `featured-music-videos` backs up
 /// `top-music-videos` when that list is empty.
 pub(crate) const VIEWS: &str = "latest-release,top-songs,full-albums,singles,compilation-albums,appears-on-albums,featured-playlists,similar-artists,top-music-videos,featured-music-videos";
+/// The quick first artist request: attributes, extensions and the Top Songs view, with the
+/// latest release that shares the top block so the shelves below cannot move it.
+pub(crate) const SUMMARY_VIEWS: &str = "top-songs,latest-release";
 
 /// Attribute extensions requested on Get a Catalog Artist.
 pub(crate) const EXTEND: &str =
@@ -41,7 +44,6 @@ pub(crate) fn apply(artist: &mut Artist, attrs: &mut RawAttrs, views: Option<Raw
     if artist.music_videos.is_empty() {
         artist.music_videos = videos_from_vec(views.featured_music_videos.data);
     }
-
     let shelf_ids: HashSet<&str> = artist
         .singles
         .iter()

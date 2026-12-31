@@ -223,6 +223,30 @@ fn ready(s: &Lyra, artist: &Artist, header: Header<'_>, w: f32, t: Theme) -> El 
             top_block(s, artist, w, show_songs, show_latest, t),
         );
     }
+    let details_failed = s.artist_details_failed(&artist.id);
+    if details_failed {
+        let retry_id = artist.id.clone();
+        let missing = tr!("artist.details_partial");
+        push(
+            &mut sections,
+            row()
+                .key("artist-details-partial")
+                .w_full()
+                .flex_wrap()
+                .gaps(12.0, 8.0)
+                .items_center()
+                .child(kit::label(missing, theme::BODY, t.text2))
+                .child(
+                    kit::secondary_btn(
+                        "artist-details-partial-retry",
+                        None,
+                        tr!("action.try_again_button"),
+                        t,
+                    )
+                    .on_press(move |s: &mut Lyra| s.retry_artist_details(&retry_id)),
+                ),
+        );
+    }
 
     let shelf_prefix = format!("artist-{}", artist.id);
     let albums = studio_albums(artist);
@@ -304,7 +328,9 @@ fn ready(s: &Lyra, artist: &Artist, header: Header<'_>, w: f32, t: Theme) -> El 
         );
     }
     let facts = about_facts(artist);
-    if about_text(&artist.bio).is_some() || !facts.is_empty() {
+    if (!artist.partial || details_failed)
+        && (about_text(&artist.bio).is_some() || !facts.is_empty())
+    {
         push(&mut sections, about(artist, &facts, t));
     }
 
@@ -3036,7 +3062,7 @@ mod tests {
         app.artists.insert("artist-b".into(), Load::Ready(artist_b));
         app.go(Page::Artist("artist-a".into()));
 
-        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 1400.0), Env::default());
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 900.0), Env::default());
         rt.frame(0.0);
         for _ in 0..45 {
             rt.frame(0.02);
@@ -3553,6 +3579,117 @@ mod tests {
         assert!(
             rt.drawn_above("artist-play").is_empty(),
             "fresh artist-hero-art flight must remain in-place underneath hero buttons"
+        );
+    }
+    #[test]
+    fn artist_shelves_arriving_after_summary_keep_scroll_expansion_and_actions() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let full = tall_test_artist("artist-split", "Split Artist", vec![]);
+        let mut partial = full.clone();
+        partial.partial = true;
+        partial.albums.clear();
+        partial.singles.clear();
+        partial.compilations.clear();
+        partial.appears_on.clear();
+        partial.playlists.clear();
+        partial.music_videos.clear();
+        partial.similar_artists.clear();
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        // Keep the summary standing without starting the mock full artist request.
+        app.sync = false;
+        app.artists
+            .insert("artist-split".into(), Load::Ready(partial));
+        app.go(Page::Artist("artist-split".into()));
+        app.expanded_shelf = Some(TOP_SONGS_SHELF.into());
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 640.0), Env::default());
+        settle_artist_nav(&mut rt);
+        assert!(rt.find("artist-play").is_some());
+        assert!(rt.find("artist-shuffle").is_some());
+        assert!(
+            rt.find("about").is_none(),
+            "About must wait for the full answer so the shelves do not push it down"
+        );
+        scroll_artist_wheel(&mut rt, (760.0, 320.0), -90.0, 3);
+        let before = rt.scroll_offset_f64("scroll").expect("artist scroll").1;
+        assert!(
+            before > 100.0,
+            "expected to scroll the expanded summary: {before}"
+        );
+        let hero_before = rt.presented("artist-hero").expect("artist hero").0;
+        let top_before = rt.presented("artist-top").expect("artist top block").0;
+        let songs_before = rt.presented("artist-songs").expect("artist songs").0;
+        let song_rows_before: Vec<_> = rt.state.artists["artist-split"]
+            .ready()
+            .unwrap()
+            .top_songs
+            .iter()
+            .take(6)
+            .enumerate()
+            .map(|(i, track)| {
+                rt.presented(&format!("row-{}-{i}", track.id))
+                    .expect("visible song row")
+                    .0
+            })
+            .collect();
+
+        let arrived = full.clone();
+        rt.update(move |s, _| {
+            s.artists
+                .insert("artist-split".into(), Load::Ready(arrived));
+        });
+        settle_artist_nav(&mut rt);
+        let after = rt.scroll_offset_f64("scroll").expect("artist scroll").1;
+        assert!(
+            (after - before).abs() < 2.0,
+            "shelves arriving moved the scroll from {before} to {after}"
+        );
+        assert_eq!(rt.state.expanded_shelf.as_deref(), Some(TOP_SONGS_SHELF));
+        assert!(rt.find("artist-play").is_some());
+        assert!(rt.find("artist-shuffle").is_some());
+        assert_eq!(
+            rt.presented("artist-hero").expect("artist hero").0,
+            hero_before
+        );
+        assert_eq!(
+            rt.presented("artist-top").expect("artist top block").0,
+            top_before
+        );
+        assert_eq!(
+            rt.presented("artist-songs").expect("artist songs").0,
+            songs_before
+        );
+        let song_rows_after: Vec<_> = rt.state.artists["artist-split"]
+            .ready()
+            .unwrap()
+            .top_songs
+            .iter()
+            .take(6)
+            .enumerate()
+            .map(|(i, track)| {
+                rt.presented(&format!("row-{}-{i}", track.id))
+                    .expect("visible song row")
+                    .0
+            })
+            .collect();
+        assert_eq!(song_rows_after, song_rows_before);
+        let about = rt
+            .presented("about")
+            .expect("About after the full answer")
+            .0;
+        assert!(about[1] > songs_before[1], "About sits below the songs");
+        assert!(rt.find("artist-artist-split-albums").is_some());
+        assert_eq!(
+            rt.state.artists["artist-split"]
+                .ready()
+                .unwrap()
+                .albums
+                .len(),
+            6
         );
     }
 }
