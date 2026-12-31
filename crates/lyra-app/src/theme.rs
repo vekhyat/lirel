@@ -66,8 +66,7 @@ impl Accent {
         self.colors_on(dark, bg, surface)
     }
 
-    /// Derives `(fill, accent_text)` guaranteed to be legible on solid controls (white foreground)
-    /// and over the active theme's `bg` and `surface` colors.
+    /// Derives the solid accent fill and accent text for the active background and surface.
     pub fn colors_on(self, dark: bool, bg: Color, surface: Color) -> (Color, Color) {
         match self {
             Self::Custom(rgb) => custom_accent_colors(rgb & RGB_MASK, dark, bg, surface),
@@ -1337,6 +1336,18 @@ mod tests {
                 );
                 assert!(contrast_ratio(Color::WHITE, t.accent) >= 3.0, "{name}");
             }
+        }
+    }
+
+    #[test]
+    fn red_and_orange_keep_the_081_accent_fills() {
+        for (accent, dark, rgb) in [
+            (Accent::Red, true, 0xFA2D48),
+            (Accent::Red, false, 0xE8243E),
+            (Accent::Orange, true, 0xC55305),
+            (Accent::Orange, false, 0xC55305),
+        ] {
+            assert_eq!(Theme::resolve(dark, 1.0, accent).accent, Color::srgb(rgb));
         }
     }
 

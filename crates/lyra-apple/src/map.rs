@@ -904,6 +904,8 @@ pub(crate) fn banner_artwork(entries: &[(String, RawArtwork)]) -> Option<Artwork
         "centeredFullscreenBackground",
         "storeFlowcase",
         "bannerUber",
+        "superHeroWide",
+        "originalFlowcaseBrick",
     ];
     for key in KEYS {
         if let Some((_, raw)) = entries.iter().find(|(k, _)| k == key)

@@ -10,6 +10,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 - Sung words in lyrics rise and stay raised until the line ends, and long held words glow softly letter by letter, as in the Apple Music app.
 
+### Fixed
+- Artists with only a square photo have it across the full header, and going back from their page fades cleanly.
+- Both Play buttons on an artist page follow the accent colour you picked.
+
 ## [0.8.1] - 2026-12-31
 
 ### Added

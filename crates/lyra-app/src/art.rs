@@ -151,6 +151,13 @@ pub struct Art {
     bytes: usize,
 }
 
+impl Art {
+    /// Returns the extracted image palette once computed (for `LARGE` and artist hero decodes).
+    pub fn computed_palette(&self) -> Option<Palette> {
+        self.palette_computed.then_some(self.palette)
+    }
+}
+
 /// A decoded image built on a worker thread.
 pub struct Decoded {
     px: Pixels,
@@ -349,6 +356,15 @@ impl ArtCache {
         {
             return false;
         }
+        // Apple may serve a smaller native photo than its metadata promises.
+        let decoded = decoded.filter(|new| {
+            !template.starts_with(ARTIST_PREFIX)
+                || self
+                    .map
+                    .get(&template)
+                    .and_then(Entry::best)
+                    .is_none_or(|old| old.px.size().0 <= new.px.size().0)
+        });
         let slot = decoded.map_or(Slot::Missing(Instant::now()), |d| {
             let (palette, palette_computed) = match d.palette {
                 Some(p) => (p, true),
@@ -397,11 +413,8 @@ impl ArtCache {
         self.map.get(&art.url_template)?.best()
     }
 
-    /// Show the first decode until a display-sized replacement succeeds.
-    pub fn artist_picture(&self, art: &Artwork, display_px: f32) -> ArtistPicture<'_> {
-        let entry = self.map.get(&artist_key(art));
-        let picture = entry.and_then(Entry::best);
-        let target = if picture.is_none() || display_px <= LARGE as f32 {
+    fn artist_target_side(art: &Artwork, has_image: bool, display_px: f32) -> u32 {
+        if !has_image || display_px <= LARGE as f32 {
             LARGE
         } else if display_px <= FULLSCREEN as f32 || art.width > 0 && art.width <= FULLSCREEN {
             FULLSCREEN
@@ -409,7 +422,23 @@ impl ArtCache {
             BANNER_MAX
         } else {
             ARTIST_MAX
+        }
+    }
+
+    fn artist_picture_with<'a>(
+        &'a self,
+        art: &Artwork,
+        display_px: f32,
+        fallback: Option<&'a Art>,
+        allow_pending: bool,
+    ) -> ArtistPicture<'a> {
+        let entry = self.map.get(&artist_key(art));
+        let picture = entry.and_then(Entry::best);
+        let image = match (picture, fallback) {
+            (Some(photo), Some(cover)) if cover.px.size().0 > photo.px.size().0 => Some(cover),
+            _ => picture.or(fallback),
         };
+        let target = Self::artist_target_side(art, image.is_some(), display_px);
         let ready = entry.and_then(Entry::highest_ready_tier);
         let failed = entry.is_some_and(|entry| {
             matches!(
@@ -418,12 +447,29 @@ impl ArtCache {
         });
         let upgrade = !failed
             && ready.is_none_or(|tier| tier < tier_for(target))
-            && picture.is_none_or(|p| p.px.size().0 < artist_size(art, target).0);
+            && image.is_none_or(|p| p.px.size().0 < artist_size(art, target).0);
         ArtistPicture {
-            image: picture,
+            image,
             request: upgrade.then_some(target),
-            pending: picture.is_none() && !entry.is_some_and(|e| e.failed_banner),
+            pending: allow_pending && picture.is_none() && !entry.is_some_and(|e| e.failed_banner),
         }
+    }
+
+    /// Show the first decode until a display-sized replacement succeeds.
+    pub fn artist_picture(&self, art: &Artwork, display_px: f32) -> ArtistPicture<'_> {
+        self.artist_picture_with(art, display_px, None, true)
+    }
+
+    /// Full-width hero image backed by an artist's square `artwork` when no banner exists.
+    /// Shows any cached avatar immediately while upgrading asynchronously under `artist:{url}`
+    /// so square heroes stay sharp on wide and HiDPI screens.
+    pub fn artist_avatar_picture(&self, art: &Artwork, display_px: f32) -> ArtistPicture<'_> {
+        let display_px = if (1..=LARGE).contains(&art.width) && (1..=LARGE).contains(&art.height) {
+            display_px.min(LARGE as f32)
+        } else {
+            display_px
+        };
+        self.artist_picture_with(art, display_px, self.get(Some(art)), false)
     }
 
     /// The palette to tint with: the image's own extracted colours once `LARGE` decoded,
@@ -1414,9 +1460,6 @@ pub fn decode_artist(bytes: &[u8], side: u32) -> Option<Decoded> {
     let (w, h, rgba) =
         rune::image::raster_rgba_contain(bytes, max_w, max_h, rune::image::ImageLimits::default())
             .ok()?;
-    if side > LARGE && w.max(h) <= LARGE {
-        return None;
-    }
     Some(Decoded {
         bytes: rgba.len(),
         palette: Some(dominant(&rgba)),
@@ -1922,6 +1965,94 @@ mod tests {
             (600, 150)
         );
         assert!(cache.get(Some(&art)).is_none());
+    }
+
+    #[test]
+    fn artist_avatar_picture_shows_cached_preview_and_upgrades_to_display_resolution() {
+        let art = Artwork {
+            width: 2048,
+            height: 2048,
+            url_template: "https://test/akon/{w}x{h}bb.jpg".into(),
+            ..Artwork::default()
+        };
+        let mut cache = ArtCache::default();
+        let cold = cache.artist_avatar_picture(&art, 2000.0);
+        assert!(cold.image.is_none() && !cold.pending && cold.request == Some(LARGE));
+
+        cache.finish(art.url_template.clone(), LARGE, dummy(LARGE));
+        let cached = cache.artist_avatar_picture(&art, 2000.0);
+        assert_eq!(cached.image.unwrap().px.size(), (LARGE, LARGE));
+        assert!(!cached.pending);
+        assert_eq!(cached.request, Some(super::ARTIST_MAX));
+        assert_eq!(super::artist_size(&art, super::ARTIST_MAX), (2048, 2048));
+
+        let key = super::artist_key(&art);
+        cache.finish(key.clone(), super::ARTIST_MAX, None);
+        let failed = cache.artist_avatar_picture(&art, 2000.0);
+        assert_eq!(failed.image.unwrap().px.size(), (LARGE, LARGE));
+        assert!(failed.request.is_none());
+
+        cache.clear_missing();
+        cache.finish(key, super::ARTIST_MAX, dummy(2048));
+        let upgraded = cache.artist_avatar_picture(&art, 2000.0);
+        assert_eq!(upgraded.image.unwrap().px.size(), (2048, 2048));
+        assert!(upgraded.request.is_none());
+
+        let florence = Artwork {
+            width: 1200,
+            height: 1200,
+            url_template: "https://test/florence/{w}x{h}bb.jpg".into(),
+            ..Artwork::default()
+        };
+        cache.finish(florence.url_template.clone(), LARGE, dummy(LARGE));
+        let fl_req = cache.artist_avatar_picture(&florence, 2560.0);
+        assert_eq!(fl_req.request, Some(FULLSCREEN));
+        assert_eq!(super::artist_size(&florence, FULLSCREEN), (1200, 1200));
+    }
+
+    #[test]
+    fn native_large_artist_avatar_replaces_the_cached_thumbnail() {
+        let art = Artwork {
+            width: LARGE,
+            height: LARGE,
+            url_template: "https://test/artist/{w}x{h}bb.jpg".into(),
+            ..Artwork::default()
+        };
+        let mut cache = ArtCache::default();
+        cache.finish(art.url_template.clone(), SMALL, dummy(SMALL));
+        let preview = cache.artist_avatar_picture(&art, 1440.0);
+        assert_eq!(preview.image.unwrap().px.size(), (SMALL, SMALL));
+
+        let side = preview.request.unwrap();
+        assert_eq!(side, LARGE);
+        let key = super::artist_key(&art);
+        let decoded = super::decode_request(&key, &test_png([92, 117, 133], LARGE, LARGE), side);
+        cache.finish(key, side, decoded);
+        let hero = cache.artist_avatar_picture(&art, 1440.0);
+        assert_eq!(hero.image.unwrap().px.size(), (LARGE, LARGE));
+        assert!(hero.request.is_none());
+    }
+
+    #[test]
+    fn native_large_avatar_survives_missing_or_overstated_dimensions() {
+        for (size, native) in [(0, LARGE), (2048, LARGE), (0, 480), (2048, 240)] {
+            let bytes = test_png([92, 117, 133], native, native);
+            let art = Artwork {
+                width: size,
+                height: size,
+                url_template: "https://test/artist/{w}x{h}bb.jpg".into(),
+                ..Artwork::default()
+            };
+            let mut cache = ArtCache::default();
+            cache.finish(art.url_template.clone(), SMALL, dummy(SMALL));
+            let side = cache.artist_avatar_picture(&art, 1440.0).request.unwrap();
+            let key = super::artist_key(&art);
+            cache.finish(key.clone(), side, super::decode_request(&key, &bytes, side));
+            let hero = cache.artist_avatar_picture(&art, 1440.0);
+            let best = native.max(SMALL);
+            assert_eq!(hero.image.unwrap().px.size(), (best, best));
+            assert!(hero.request.is_none());
+        }
     }
 
     fn test_png_1x1(rgb: [u8; 3]) -> Vec<u8> {

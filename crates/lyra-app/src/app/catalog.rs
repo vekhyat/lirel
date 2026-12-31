@@ -1160,10 +1160,10 @@ impl Lyra {
                 if s.record_popular_tracks(&a.top_songs) {
                     s.propagate_popular_to_loaded_albums();
                 }
-                if let Some(banner) = &a.banner {
+                if let Some(banner) = a.banner.as_ref().filter(|b| !b.url_template.is_empty()) {
                     s.want_artist_picture(banner, crate::art::LARGE);
+                    s.want_art(a.artwork.as_ref(), crate::art::LARGE);
                 }
-                s.want_art(a.artwork.as_ref(), crate::art::LARGE);
                 let arts = a
                     .top_songs
                     .iter()

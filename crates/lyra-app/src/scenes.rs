@@ -553,25 +553,36 @@ fn artist_scene(s: &mut Lyra, scene: ArtistScene) {
     if let Some(avatar) = &mut artist.artwork
         && let Some(path) = std::env::var_os("LIREL_MOCK_ARTIST_IMAGE")
         && let Ok(bytes) = std::fs::read(path)
+        && let Ok(info) = rune::image::probe_raster(&bytes, rune::image::ImageLimits::default())
     {
+        let [w, h] = info.encoded_size;
+        let side = if w.max(h) <= art::LARGE {
+            art::LARGE
+        } else {
+            art::ARTIST_MAX
+        };
         avatar.url_template = "mock://artist/avatar".into();
+        let cover_side = art::FULLSCREEN.min(side);
         let decoded = art::fetch_with(
             |_| Some(bytes.clone()),
             |_| None,
             &avatar.url_template,
             "",
-            art::FULLSCREEN,
+            cover_side,
             true,
         );
         s.art
-            .finish(avatar.url_template.clone(), art::FULLSCREEN, decoded);
+            .finish(avatar.url_template.clone(), cover_side, decoded);
+        avatar.width = w;
+        avatar.height = h;
+        let key = art::artist_key(avatar);
+        s.art.finish(key, side, art::decode_artist(&bytes, side));
         if let Some(banner) = &mut artist.banner {
             banner.url_template = "mock://artist/editorial".into();
-            s.art.finish(
-                art::artist_key(banner),
-                art::ARTIST_MAX,
-                art::decode_artist(&bytes, art::ARTIST_MAX),
-            );
+            banner.width = w;
+            banner.height = h;
+            let key = art::artist_key(banner);
+            s.art.finish(key, side, art::decode_artist(&bytes, side));
         }
     }
     if matches!(scene, ArtistScene::Card) {
