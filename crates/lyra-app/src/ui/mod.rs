@@ -2,7 +2,7 @@
 //! (inset sidebar, back/forward capsules, player capsule, lyrics/queue inspector).
 
 pub mod add_playlist;
-mod artist;
+pub(crate) mod artist;
 mod automix;
 mod browse;
 pub mod caption;
@@ -192,16 +192,7 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
     #[cfg(windows)]
     let content = content.fill(t.bg);
     let row_dragging = s.row_drag.is_some();
-    let mut top_bar = top_controls(
-        s,
-        w - sh.lead,
-        sh.lead,
-        sh.sidebar_docked,
-        sh.overlay_mode,
-        chrome_lead,
-        t,
-    )
-    .raise();
+    let mut top_bar = top_controls(s, w, &sh, panel_w, chrome_lead, t).raise();
     let mut drag_strip = el()
         .key("drag")
         .pin(Some(sh.lead), Some(0.0), Some(0.0), None)
@@ -604,13 +595,15 @@ fn leading_inset(insets_leading: f32, simulated: f32) -> f32 {
 
 fn top_controls(
     s: &Lyra,
-    avail_w: f32,
-    lead: f32,
-    docked: bool,
-    overlay: bool,
+    width: f32,
+    shell: &ShellLayout,
+    panel_w: f32,
     chrome_lead: f32,
     t: Theme,
 ) -> El {
+    let docked = shell.sidebar_docked;
+    let overlay = shell.overlay_mode;
+    let avail_w = width - shell.lead;
     let disabled_ink = t.text3.alpha(if t.dark { 0.36 } else { 0.38 });
     let nav_btn = |key: &str, i: &'static rune::Icon, title: &str, on: bool| {
         let direction = if key == "back" { 1.0 } else { -1.0 };
@@ -730,17 +723,26 @@ fn top_controls(
     });
     let page_pad = if avail_w < 700.0 { 20.0 } else { 32.0 };
     let leading = if docked {
-        lead + page_pad
+        shell.lead + page_pad
     } else {
         (chrome_lead + 8.0).max(INSET + 8.0)
     };
+    // Leave the page padding and navigation fixed when an inspector opens.
+    let nav = left.child(nav).child_opt(offline_pill);
+    let nav_w = 72.0 + t.hair + 8.0 + if docked { 0.0 } else { 2.0 * (34.0 + 8.0) };
+    let trailing = if panel_w > 0.0 {
+        panel_w + INSET + 8.0
+    } else {
+        84.0
+    };
+    let room = width - leading - nav_w - trailing - if s.offline_mode { 150.0 } else { 0.0 };
     row()
         .key("top-controls")
         .pin(Some(leading), Some(INSET), None, None)
         .h(34.0)
         .center_y()
         .motion(theme::GLIDE)
-        .child(left.child(nav).child_opt(offline_pill))
+        .child(nav.child_opt(artist::pill(s, room, t)))
 }
 
 const BROWSE_NAV: [(&str, rune_i18n::Key, &rune::Icon, Page); 3] = [

@@ -171,9 +171,8 @@ mod tests {
             Some("French duo of Thomas Bangalter and Guy-Manuel de Homem-Christo.")
         );
         let banner = artist.banner.expect("banner");
-        assert_eq!(banner.width, 4320);
-        assert_eq!(banner.height, 1080);
-        assert!(banner.width > artist.artwork.as_ref().unwrap().width);
+        assert_eq!((banner.width, banner.height), (2400, 2400));
+        assert!(banner.url_template.contains("/hero/"));
         assert_eq!(artist.top_songs.len(), 2);
         assert!(artist.top_songs.iter().all(|track| track.playable()));
         assert_eq!(artist.top_songs[0].title, "One More Time");
@@ -234,6 +233,15 @@ mod tests {
         )
         .unwrap();
         assert!(track.composer.is_none());
+    }
+
+    #[test]
+    fn empty_editorial_url_falls_back_to_the_wide_banner() {
+        let mut value = resource("artist_views.json");
+        value["attributes"]["editorialArtwork"]["subscriptionHero"]["url"] =
+            Value::String(" ".into());
+        let banner = map::map_artist_resource(&value).unwrap().banner.unwrap();
+        assert_eq!((banner.width, banner.height), (4320, 1080));
     }
 
     #[test]

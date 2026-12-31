@@ -16,8 +16,10 @@ use crate::ui::kit::{self, ItemRef, accent_btn, artwork, ic, rise, section_title
 use crate::ui::pages::{self, failed};
 use crate::ui::{BOTTOM_CLEAR, TOP};
 
-const HERO_NAME: TextStyle = TextStyle::new(44.0, 650.0).tracking(-0.9).lh(48.0);
-const HERO_NAME_NARROW: TextStyle = TextStyle::new(32.0, 650.0).tracking(-0.6).lh(36.0);
+const HERO_NAME: TextStyle = TextStyle::new(48.0, 730.0).tracking(-1.4).lh(50.0);
+const HERO_NAME_NARROW: TextStyle = TextStyle::new(40.0, 730.0).tracking(-1.2).lh(42.0);
+const PORTRAIT_NAME: TextStyle = TextStyle::new(56.0, 720.0).tracking(-1.7).lh(58.0);
+const CAPTION_COVERAGE: f32 = 0.87;
 const LATEST_W: f32 = 208.0;
 const TOP_SONGS_SHELF: &str = "artist-top-songs";
 
@@ -58,18 +60,113 @@ pub(crate) fn visible_sections(artist: &Artist) -> Vec<&'static str> {
     sections
 }
 
-pub(crate) fn page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t: Theme) -> El {
+/// These bindings change paint and hit testing without a view commit. Each
+/// navigation starts fresh bindings so the outgoing hero keeps its last pose.
+#[derive(Clone)]
+pub(crate) struct ArtistScroll {
+    offset: rune::Live<[f32; 2]>,
+    scale: rune::Live<f32>,
+    photo: rune::Live<f32>,
+    caption: rune::Live<f32>,
+    pill: rune::Live<f32>,
+}
+
+impl Default for ArtistScroll {
+    fn default() -> Self {
+        Self {
+            offset: rune::Live::new([0.0, 0.0]),
+            scale: rune::Live::new(1.0),
+            photo: rune::Live::new(1.0),
+            caption: rune::Live::new(1.0),
+            pill: rune::Live::new(0.0),
+        }
+    }
+}
+
+impl ArtistScroll {
+    fn update(&self, y: f32, height: f32, reduced: bool) {
+        let y = y.clamp(0.0, height);
+        let switch = (height - 140.0).max(88.0);
+        let progress = if reduced { 0.0 } else { y / height };
+        self.offset.set([0.0, progress * height * 0.36]);
+        self.scale.set(1.0 + progress * 0.045);
+        self.photo.set(1.0 - 0.9 * progress);
+        let end = switch.min(330.0);
+        self.caption
+            .set(((end - y) / end.min(210.0)).clamp(0.0, 1.0));
+        self.pill.set(((y - switch + 24.0) / 48.0).clamp(0.0, 1.0));
+    }
+}
+
+pub(super) fn pill(s: &Lyra, room: f32, t: Theme) -> Option<El> {
+    let Page::Artist(id) = &s.page else {
+        return None;
+    };
+    let artist = s.artists.get(id)?.ready()?;
+    if room < 100.0 {
+        return None;
+    }
+    let mut pill = row()
+        .key("artist-pill")
+        .h(34.0)
+        .w(room.min(192.0))
+        .px(5.0)
+        .gap(7.0)
+        .center_y()
+        .live_opacity(&s.artist_scroll.pill);
+    if let Some(art) = artist.artwork.as_ref().filter(|_| room >= 158.0) {
+        pill = pill.child(artwork(s, Some(art), 24.0, 24.0, 12.0, t));
+    }
+    pill = pill.child(col().w(0.0).min_w(0.0).grow(1.0).child(kit::label_trunc(
+        artist.name.as_str(),
+        theme::SMALL_STRONG,
+        t.text,
+    )));
+    if !artist.top_songs.is_empty() {
+        let id = artist.id.clone();
+        pill = pill.child(
+            kit::icon_btn(
+                "artist-pill-play",
+                &icons::PLAY,
+                11.0,
+                Color::WHITE,
+                tr!("action.play"),
+                t,
+            )
+            .size(24.0, 24.0)
+            .radius(12.0)
+            .fill(play_color())
+            .on_press(move |s: &mut Lyra| s.play_artist_top_songs(&id, false, Start::Play)),
+        );
+    }
+    Some(kit::glass(
+        pill.child(more(artist, "artist-pill-more", t.text, t)),
+        17.0,
+        kit::Tint::Button,
+        t,
+    ))
+}
+
+pub(crate) fn page(s: &Lyra, id: &str, pad: f32, trail: f32, w: f32, t: Theme) -> El {
+    let mut follow = None;
     let body = match s.artists.get(id) {
-        Some(Load::Ready(artist)) => ready(s, artist, pad, trail, w, t),
-        Some(Load::Failed(err)) => failed("artist-failed", err, t).pt(TOP),
-        _ => loading(s, id, pad, trail, w, t).pt(TOP),
+        Some(Load::Ready(artist)) => {
+            let header = Header::new(s, artist, pad, trail, w, t);
+            let motion = s.artist_scroll.clone();
+            let reduced = t.reduced_motion || s.reduce_motion;
+            follow = Some(move |pos: rune::ScrollPos| {
+                motion.update(pos.offset[1], header.height, reduced)
+            });
+            ready(s, artist, header, w, t)
+        }
+        Some(Load::Failed(err)) => failed("artist-failed", err, t).pt(TOP).pl(pad),
+        _ => loading(s, id, pad, trail, w, t),
     };
     let inner = pages::attach_scroll_restore_body(
         s,
         col()
             .key("scroll-body")
             .w_full()
-            .pl(lead)
             .pb(BOTTOM_CLEAR)
             .motion(rune::Spring::NONE)
             .child(body),
@@ -84,18 +181,23 @@ pub(crate) fn page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, 
             stick_bottom: false,
         })
         .child(inner);
+    let viewport = if let Some(follow) = follow {
+        viewport.chain_scroll_offset(follow)
+    } else {
+        viewport
+    };
     pages::attach_scroll_restore_viewport(s, viewport, false)
 }
 
-fn ready(s: &Lyra, artist: &Artist, pad: f32, trail: f32, w: f32, t: Theme) -> El {
-    let column_w = w + pad + trail;
+fn ready(s: &Lyra, artist: &Artist, header: Header<'_>, w: f32, t: Theme) -> El {
+    let (pad, trail) = (header.left, header.right);
     let mut sections = col()
         .key("artist")
         .w_full()
         .pl(pad)
         .pr(trail)
-        .pt(28.0)
-        .gap(32.0);
+        .pt(30.0)
+        .gap(34.0);
     let mut n = 0usize;
     let mut push = |sections: &mut El, block: El| {
         let prev = std::mem::replace(sections, el());
@@ -196,18 +298,246 @@ fn ready(s: &Lyra, artist: &Artist, pad: f32, trail: f32, w: f32, t: Theme) -> E
         push(&mut sections, about(artist, &facts, t));
     }
 
+    with_hero(header, hero(s, artist, header, t), sections, t)
+}
+
+// Keep the matched photo on the same path when metadata replaces the skeleton.
+fn with_hero(header: Header<'_>, hero: El, sections: El, t: Theme) -> El {
     col()
         .w_full()
-        .child(hero(s, artist, column_w, pad, trail, w, t))
+        .child(
+            el().key("artist-hero-feather")
+                .pin(Some(0.0), Some(header.height), Some(0.0), None)
+                .h(990.0)
+                .a11y_hidden()
+                .linear_gradient(std::f32::consts::PI, [(0.0, header.tint), (1.0, t.bg)]),
+        )
+        .child(hero)
         .child(sections)
 }
 
-fn hero(s: &Lyra, artist: &Artist, column_w: f32, pad: f32, trail: f32, w: f32, t: Theme) -> El {
-    let narrow = w < 700.0;
-    let banner_h = if narrow { 300.0 } else { 380.0 };
-    s.note_hero_bottom(banner_h);
-    let art = artist.banner.as_ref().or(artist.artwork.as_ref());
-    let mut image = artwork(s, art, column_w, banner_h, 0.0, t).key("artist-hero-art");
+#[derive(Clone, Copy)]
+struct Header<'a> {
+    picture: Option<&'a crate::art::Art>,
+    request: Option<u32>,
+    pending: bool,
+    width: f32,
+    left: f32,
+    right: f32,
+    height: f32,
+    stacked: bool,
+    square: bool,
+    tint: Color,
+}
+
+fn page_tint(bg: Color, dark: bool) -> Color {
+    // Hold lightness steady so pale photos cannot wash out the white caption.
+    let [_, chroma, hue] = theme::to_oklch(bg);
+    let lightness = if dark { 0.21 } else { 0.97 };
+    theme::oklch_gamut(lightness, (chroma * 0.6).min(0.035), hue)
+}
+
+fn picture_height(width: f32) -> f32 {
+    (width * 0.255 + 189.0).clamp(358.0, 556.0)
+}
+
+impl<'a> Header<'a> {
+    fn new(s: &'a Lyra, artist: &Artist, left: f32, right: f32, w: f32, t: Theme) -> Self {
+        let width = left + w + right;
+        let banner = artist
+            .banner
+            .as_ref()
+            .filter(|a| !a.url_template.is_empty())
+            .map(|art| {
+                // A wide photo fills the height and crops at the sides.
+                let aspect = if art.height > 0 {
+                    art.width as f32 / art.height as f32
+                } else {
+                    0.0
+                };
+                let displayed = width.max(picture_height(width) * aspect);
+                s.art.artist_picture(art, displayed / t.hair)
+            })
+            .unwrap_or_default();
+        let avatar = artist
+            .artwork
+            .as_ref()
+            .filter(|a| !a.url_template.is_empty());
+        let square = !banner.pending && banner.image.is_none() && avatar.is_some();
+        let stacked = w < 555.0 || square;
+        let height = if square {
+            picture_height(width).min(524.0)
+        } else if banner.pending || banner.image.is_some() {
+            picture_height(width)
+        } else if stacked {
+            216.0
+        } else {
+            166.0
+        };
+        let picture = banner.image.or_else(|| s.art.get(avatar)).or_else(|| {
+            if banner.pending {
+                s.art.get(s.artist_preview.as_ref())
+            } else {
+                None
+            }
+        });
+        let palette = picture.map_or_else(
+            || s.art.palette(artist.banner.as_ref().or(avatar)),
+            |a| a.palette,
+        );
+        Self {
+            picture,
+            request: banner.request,
+            pending: banner.pending,
+            width,
+            left,
+            right,
+            height,
+            stacked,
+            square,
+            tint: page_tint(palette.bg, t.dark),
+        }
+    }
+}
+
+fn crop(px: &rune::Pixels, width: f32, height: f32) -> El {
+    let (w, h) = px.size();
+    // Let Rune crop horizontal overflow inside the stage. Move only 5 to 6% of
+    // the excess height above it, so a portrait keeps its headroom.
+    let anchor = if height <= 444.0 { 0.05 } else { 0.06 };
+    let lift = (width * h as f32 / w as f32 - height).max(0.0) * anchor;
+    el().pin(Some(0.0), Some(-lift), None, None)
+        .size(width, height + lift)
+        .pixels_fit(px, rune::SurfaceFit::Fill)
+        .surface_anchor(rune::Align::Center, rune::Align::Start)
+}
+
+fn media(s: &Lyra, artist: &Artist, header: Header<'_>, t: Theme) -> El {
+    let Header {
+        width,
+        height,
+        left,
+        square,
+        ..
+    } = header;
+    // Match the sharp photo itself. Matching the full window would recenter
+    // the portrait and include the blurred sidebar in the returning card.
+    let (inset, stage) = if square && s.panel != crate::app::Panel::None {
+        // Keep the sharp portrait inside the caption column. The blurred copy still
+        // fills the whole window behind both glass panels.
+        let right = width - header.right;
+        let side = height.min(right - left);
+        (right - side, side)
+    } else if square {
+        let margin = if width > 1120.0 { 64.0 } else { 16.0 };
+        let right = width - margin;
+        let side = height.min(right);
+        (right - side, side)
+    } else {
+        let inset = (left - 112.0).max(0.0);
+        (inset, width - inset)
+    };
+    let photo_h = if square { stage } else { height };
+    let top = (height - photo_h).min(TOP);
+    // Parallax moves the pixels inside this clip. The caption and pill still
+    // follow the full header, which can outlast a compact portrait.
+    s.note_hero_bottom(top + photo_h);
+    let mut media = el().key("artist-media").size(width, height).a11y_hidden();
+    let mut image = el()
+        .key("artist-hero-art")
+        .pin(Some(inset), Some(top), None, None)
+        .size(stage, photo_h)
+        .clip_rounded(0.0);
+    if square {
+        image = image.frame_motion(theme::GLIDE);
+        if top > 0.0 {
+            image = image.mask_fade_y(0.12, 0.18);
+        }
+    }
+    if let (Some(art), Some(side)) = (&artist.banner, header.request) {
+        let art = art.clone();
+        media = media.child(
+            kit::pin_fill(el().key(format!("artist-load-{side}-{}", art.url_template))).on_visible(
+                move |s: &mut Lyra, visible, tx| {
+                    if visible {
+                        s.want_artist_picture(&art, side);
+                    }
+                    if !s.sync {
+                        tx.live_only();
+                    }
+                },
+            ),
+        );
+    }
+    if square
+        && let Some(art) = &artist.artwork
+        && let Some(side) = crate::art::fullscreen_side(
+            art,
+            height / t.hair,
+            header.picture.map_or(0, |a| a.px.size().0),
+        )
+    {
+        image = image.child(kit::artwork_loader(art, side));
+    }
+    if header.pending {
+        if let Some(a) = header.picture {
+            // The matched card fades into a wash of its own colours. Its
+            // square pixels never have to stand in for an editorial banner.
+            if !t.glass.solid {
+                media = media.child(
+                    kit::pin_fill(el().key("artist-preview"))
+                        .clip_soft(0.0)
+                        .child(crop(&a.px, width, height).blur(36.0))
+                        .child(kit::pin_fill(el()).fill(header.tint.alpha(0.55))),
+                );
+            }
+            image = image
+                .pixels_fit(&a.px, rune::SurfaceFit::Fill)
+                .surface_anchor(rune::Align::Center, rune::Align::Start)
+                .opacity(0.0);
+        }
+    } else if let Some(a) = header.picture {
+        let moving = |el: El| {
+            el.live_offset(&s.artist_scroll.offset)
+                .live_scale(&s.artist_scroll.scale)
+                .live_opacity(&s.artist_scroll.photo)
+        };
+        if inset > 0.0 && !t.glass.solid {
+            let bleed = moving(el().size(width, height))
+                .child(crop(&a.px, width, height).blur(36.0))
+                .child(kit::pin_fill(el()).fill(header.tint.alpha(if square {
+                    0.8
+                } else {
+                    0.14
+                })));
+            media = media.child(
+                el().pin(Some(0.0), Some(0.0), None, None)
+                    .size(if square { width } else { inset + 84.0 }, height)
+                    .clip_soft(0.0)
+                    .child(bleed),
+            );
+        }
+        let feather = if square {
+            0.32
+        } else if inset > 0.0 {
+            84.0 / stage
+        } else {
+            0.0
+        };
+        image = image.child(
+            moving(
+                el().key("artist-photo")
+                    .size(stage, photo_h)
+                    .frame_motion(theme::GLIDE),
+            )
+            .mask_fade_x(feather, if square { 0.16 } else { 0.0 })
+            .child(
+                crop(&a.px, stage, photo_h)
+                    .key("artist-crop")
+                    .frame_motion(theme::GLIDE),
+            ),
+        );
+    }
     if !artist.id.is_empty() {
         let mid = s
             .hero_match
@@ -219,137 +549,170 @@ fn hero(s: &Lyra, artist: &Artist, column_w: f32, pad: f32, trail: f32, w: f32, 
             image = image.matched_in_place();
         }
     }
-    let scrim = kit::pin_fill(el().key("artist-hero-scrim"))
-        .a11y_hidden()
-        .linear_gradient(
-            std::f32::consts::PI,
-            [
-                (0.0, Color::BLACK.alpha(0.18)),
-                (0.38, Color::BLACK.alpha(0.0)),
-                (0.62, Color::BLACK.alpha(0.28)),
-                (1.0, Color::BLACK.alpha(0.72)),
-            ],
-        );
-    let feather = el()
-        .key("artist-hero-feather")
-        .pin(Some(0.0), None, Some(0.0), Some(0.0))
-        .h(if t.dark { 130.0 } else { 44.0 })
-        .a11y_hidden()
-        .linear_gradient(
-            std::f32::consts::PI,
-            if t.dark {
-                [
-                    (0.0, t.bg.alpha(0.0)),
-                    (0.35, t.bg.alpha(0.22)),
-                    (0.68, t.bg.alpha(0.62)),
-                    (0.88, t.bg.alpha(0.90)),
-                    (1.0, t.bg),
-                ]
-            } else {
-                [
-                    (0.0, t.bg.alpha(0.0)),
-                    (0.30, t.bg.alpha(0.14)),
-                    (0.62, t.bg.alpha(0.46)),
-                    (0.86, t.bg.alpha(0.82)),
-                    (1.0, t.bg),
-                ]
-            },
-        );
-    let artist_id: Rc<str> = Rc::from(artist.id.as_str());
-    let more_id = Rc::clone(&artist_id);
-    let more_btn = kit::icon_btn(
-        "artist-more",
-        &icons::MORE,
-        16.0,
-        Color::WHITE,
-        tr!("label.more"),
-        t,
-    )
-    .size(34.0, 34.0)
-    .radius(17.0)
-    .cursor(Cursor::Pointer)
-    .hover(Color::WHITE.alpha(0.14))
-    .press(Color::WHITE.alpha(0.22))
-    .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| {
-        crate::ui::menu::open(
-            s,
-            tx,
-            crate::ui::menu::MenuTarget::Artist(more_id.to_string()),
-            "artist-more".into(),
-        );
-    });
-    let mut actions = row()
-        .key("artist-actions")
-        .w_full()
-        .flex_wrap()
-        .gap(10.0)
-        .pt(8.0)
-        .center_y();
-    if !artist.top_songs.is_empty() {
-        let play_id = Rc::clone(&artist_id);
-        let shuffle_id = artist_id;
-        actions = actions
-            .child(
-                accent_btn("artist-play", Some(&icons::PLAY), tr!("action.play"), t).on_press(
-                    move |s: &mut Lyra| s.play_artist_top_songs(&play_id, false, Start::Play),
-                ),
-            )
-            .child(shuffle_btn(t).on_press(move |s: &mut Lyra| {
-                s.play_artist_top_songs(&shuffle_id, false, Start::Shuffle)
-            }));
-    }
-    actions = actions.child(more_btn);
-
-    let caption = col()
-        .key("artist-caption")
-        .pin(Some(pad), None, Some(trail), Some(30.0))
-        .gap(6.0)
-        .child(
-            text(artist.name.as_str())
-                .font(if narrow { HERO_NAME_NARROW } else { HERO_NAME })
-                .color(Color::WHITE)
-                .w_full()
-                .wrap()
-                .max_lines(2),
-        )
-        .child(kit::label_trunc(
-            artist.genre.as_deref().unwrap_or(tr!("label.artist")),
-            theme::BODY,
-            Color::WHITE.alpha(0.82),
-        ))
-        .child(actions);
-
-    el().key("artist-hero")
-        .w_full()
-        .h(banner_h)
-        .child(image)
-        .child(scrim)
-        .child(feather)
-        .child(caption)
+    media.child(image)
 }
 
-fn shuffle_btn(t: Theme) -> El {
-    row()
-        .key("artist-shuffle")
-        .h(34.0)
-        .px(16.0)
-        .gap(7.0)
-        .center_y()
-        .radius(7.0)
-        .fill(Color::WHITE.alpha(0.16))
-        .border(t.hair, Color::WHITE.alpha(0.28))
-        .role("button")
-        .label(tr!("action.shuffle"))
-        .focusable(true)
-        .hover(Color::WHITE.alpha(0.08))
-        .press_scale(0.97)
-        .motion(theme::SNAP)
-        .child(ic(&icons::SHUFFLE, 14.0, Color::WHITE))
+fn play_color() -> Color {
+    Color::srgb(0xd8183c)
+}
+
+fn more(artist: &Artist, key: &'static str, ink: Color, t: Theme) -> El {
+    let id = artist.id.clone();
+    kit::icon_btn(key, &icons::MORE, 16.0, ink, tr!("label.more"), t).on_press(
+        move |s: &mut Lyra, tx: &mut rune::Tx| {
+            super::menu::open(
+                s,
+                tx,
+                super::menu::MenuTarget::Artist(id.clone()),
+                key.into(),
+            );
+        },
+    )
+}
+
+fn actions(artist: &Artist, ink: Color, t: Theme) -> El {
+    let fill = if t.glass.solid {
+        t.glass.opaque
+    } else if t.dark {
+        Color::BLACK.alpha(0.26)
+    } else {
+        Color::WHITE.alpha(0.8)
+    };
+    let rim = ink.alpha(0.23);
+    let mut actions = row().key("artist-actions").gap(10.0).center_y();
+    if !artist.top_songs.is_empty() {
+        let id = artist.id.clone();
+        let shuffle_id = id.clone();
+        actions = actions
+            .child(
+                accent_btn("artist-play", Some(&icons::PLAY), tr!("action.play"), t)
+                    .h(36.0)
+                    .px(20.0)
+                    .radius(18.0)
+                    .fill(play_color())
+                    .hover(Color::BLACK.alpha(0.08))
+                    .on_press(move |s: &mut Lyra| s.play_artist_top_songs(&id, false, Start::Play)),
+            )
+            .child(
+                kit::pill_btn(
+                    "artist-shuffle",
+                    Some(&icons::SHUFFLE),
+                    tr!("action.shuffle"),
+                    18.0,
+                    fill,
+                    ink,
+                    t.hover,
+                    t.press,
+                    Some((t.hair, rim)),
+                )
+                .h(36.0)
+                .radius(18.0)
+                .on_press(move |s: &mut Lyra| {
+                    s.play_artist_top_songs(&shuffle_id, false, Start::Shuffle)
+                }),
+            );
+    }
+    actions.child(
+        more(artist, "artist-more", ink, t)
+            .size(36.0, 36.0)
+            .radius(18.0)
+            .fill(fill)
+            .border(t.hair, rim),
+    )
+}
+
+fn hero(s: &Lyra, artist: &Artist, header: Header<'_>, t: Theme) -> El {
+    let Header {
+        width,
+        left,
+        right,
+        height,
+        stacked,
+        tint,
+        ..
+    } = header;
+
+    let ink = if t.dark {
+        Color::WHITE
+    } else {
+        Color::srgb(0x1d1d1f)
+    };
+    let (name, bottom) = match (header.square, width > 1120.0) {
+        (true, true) => (PORTRAIT_NAME, 34.0),
+        (true, false) => (HERO_NAME_NARROW, 26.0),
+        (false, true) => (HERO_NAME, 24.0),
+        (false, false) => (HERO_NAME_NARROW, 20.0),
+    };
+    let mut identity = col()
+        .key("artist-identity")
+        .gap(5.0)
+        .child(kit::label_wrap(artist.name.as_str(), name, ink).max_lines(2));
+    let genre = genre_line(artist);
+    let meta = [genre.as_deref(), about_text(&artist.origin)]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if !meta.is_empty() {
+        identity = identity.child(kit::label_trunc(meta, theme::BODY, ink));
+    }
+    let caption = if stacked {
+        col().items_start().gap(8.0).child(identity.w_full())
+    } else {
+        row()
+            .items_end()
+            .gap(24.0)
+            .child(identity.w(0.0).min_w(0.0).grow(1.0))
+    }
+    .key("artist-caption")
+    .live_opacity(&s.artist_scroll.caption)
+    .child(actions(artist, ink, t));
+
+    // Anchor the fade to the top of the actual caption. Wrapping the name
+    // adds another protected line without changing the crop or moving the buttons.
+    let blend = (height * 0.48 - bottom - if stacked { 132.0 } else { 78.0 }).max(0.0);
+    let shade = tint.alpha(CAPTION_COVERAGE);
+    let footer = col()
+        .w_full()
         .child(
-            text(tr!("action.shuffle"))
-                .font(theme::BODY_STRONG)
-                .color(Color::WHITE),
+            el().key("artist-hero-scrim")
+                .w_full()
+                .h(blend)
+                .a11y_hidden()
+                .linear_gradient(
+                    std::f32::consts::PI,
+                    [
+                        (0.0, tint.alpha(0.0)),
+                        (0.55, tint.alpha(if t.dark { 0.4 } else { 0.25 })),
+                        (1.0, shade),
+                    ],
+                ),
         )
+        .child(
+            col()
+                .w_full()
+                .pl(left)
+                .pr(right)
+                .pb(bottom)
+                .linear_gradient(
+                    std::f32::consts::PI,
+                    [(0.0, shade), (0.8, tint), (1.0, tint)],
+                )
+                .child(caption),
+        );
+    hero_frame(s, artist, header, t).child(footer)
+}
+
+fn hero_frame(s: &Lyra, artist: &Artist, header: Header<'_>, t: Theme) -> El {
+    // With no picture, let a wrapped name make room below navigation.
+    col()
+        .key("artist-hero")
+        .w_full()
+        .min_h(header.height)
+        .pt(TOP)
+        .justify_end()
+        .fill(header.tint)
+        .child(media(s, artist, header, t).pin(Some(0.0), Some(0.0), None, None))
 }
 
 fn top_block(
@@ -772,8 +1135,7 @@ fn genre_line(artist: &Artist) -> Option<String> {
 }
 
 fn loading(s: &Lyra, id: &str, pad: f32, trail: f32, w: f32, t: Theme) -> El {
-    let h = if w < 700.0 { 240.0 } else { 320.0 };
-    s.note_hero_bottom(TOP + h);
+    let h = picture_height(w + pad + trail);
     let column_w = w + pad + trail;
 
     let mut song_rows = col().key("sk-songs").w_full().gap(8.0);
@@ -865,46 +1227,683 @@ fn loading(s: &Lyra, id: &str, pad: f32, trail: f32, w: f32, t: Theme) -> El {
         );
     }
 
-    let mut hero_sk = kit::skeleton("sk-hero", column_w, h, 0.0, t);
-    if !id.is_empty() {
-        let mid = s
-            .hero_match
-            .clone()
-            .unwrap_or_else(|| kit::matched_id("hero", id));
-        hero_sk = kit::apply_flight_match(hero_sk, s, mid);
+    let art = s.artist_preview.as_ref();
+    let header = Header {
+        picture: s.art.get(art),
+        request: None,
+        pending: true,
+        width: column_w,
+        left: pad,
+        right: trail,
+        height: h,
+        stacked: false,
+        square: false,
+        tint: page_tint(s.art.palette(art).bg, t.dark),
+    };
+    let artist = Artist {
+        id: id.into(),
+        ..Artist::default()
+    };
+    let mut hero = hero_frame(s, &artist, header, t);
+    if header.picture.is_none() {
+        hero = hero.child(kit::pin_fill(kit::skeleton("sk-hero", column_w, h, 0.0, t)));
     }
-
-    col()
+    let sections = col()
         .key("artist-loading")
         .w_full()
-        .gap(26.0)
-        .child(hero_sk)
+        .pt(26.0)
+        .pl(pad)
+        .pr(trail)
+        .gap(28.0)
         .child(
             col()
                 .w_full()
-                .pl(pad)
-                .pr(trail)
-                .gap(28.0)
-                .child(
-                    col()
-                        .w_full()
-                        .gap(12.0)
-                        .child(kit::skeleton("sk-songs-hd", 140.0, 22.0, 6.0, t))
-                        .child(song_rows),
-                )
-                .child(
-                    col()
-                        .w_full()
-                        .gap(12.0)
-                        .child(kit::skeleton("sk-albums-hd", 120.0, 22.0, 6.0, t))
-                        .child(album_cards),
-                ),
+                .gap(12.0)
+                .child(kit::skeleton("sk-songs-hd", 140.0, 22.0, 6.0, t))
+                .child(song_rows),
         )
+        .child(
+            col()
+                .w_full()
+                .gap(12.0)
+                .child(kit::skeleton("sk-albums-hd", 120.0, 22.0, 6.0, t))
+                .child(album_cards),
+        );
+    with_hero(header, hero, sections, t)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_artist() -> Lyra {
+        let mut app = Lyra::new(
+            crate::backend::Backend::mock(),
+            crate::app::Saved::default(),
+        );
+        app.sync = true;
+        app.boot();
+        app.go(Page::Artist("artist-2".into()));
+        app
+    }
+
+    #[test]
+    fn banner_resolution_covers_the_height_at_both_scales() {
+        let mut app = sample_artist();
+        let mut artist = app.artists["artist-2"].ready().unwrap().clone();
+        let banner = artist.banner.as_mut().unwrap();
+        banner.width = 4320;
+        banner.height = 1080;
+        let banner = banner.clone();
+        for scale in [1.0, 2.0] {
+            let t = Theme::resolve(true, scale, Default::default());
+            let header = Header::new(&app, &artist, 270.0, 32.0, 1138.0, t);
+            let side = header.request.expect("upgrade the preview");
+            let (w, h) = crate::art::artist_size(&banner, side);
+            assert_eq!(w, 4 * h);
+            assert!(
+                h >= (header.height * scale).min(1080.0) as u32,
+                "{scale}x: {w}x{h}"
+            );
+            if scale == 1.0 {
+                app.want_artist_picture(&banner, side);
+            }
+        }
+    }
+
+    #[test]
+    fn long_artist_names_wrap_above_the_metadata() {
+        for (width, name) in [
+            (1000.0, "The Smashing Pumpkins"),
+            (640.0, "The Smashing Pumpkins"),
+        ] {
+            let mut app = sample_artist();
+            let Some(Load::Ready(artist)) = app.artists.get_mut("artist-2") else {
+                unreachable!()
+            };
+            artist.name = name.into();
+            let mut rt =
+                rune::Runtime::new(app, crate::ui::view, (width, 800.0), rune::Env::default());
+            settle_artist_nav(&mut rt);
+            let [_, y, _, h] = rt.presented("artist-identity").unwrap().0;
+            let hero = rt.presented("artist-hero").unwrap().0;
+            assert!(h >= 2.0 * HERO_NAME_NARROW.line_height, "{width}: {h}");
+            assert!(y > hero[3] * 0.6 && y + h < hero[3]);
+            let fade = rt.presented("artist-hero-scrim").unwrap().0;
+            assert!((fade[1] + fade[3] - y).abs() < 1.0);
+        }
+    }
+
+    fn pending_banner(app: &mut Lyra) -> Artist {
+        let Some(Load::Ready(mut artist)) = app.artists.insert("artist-2".into(), Load::Loading)
+        else {
+            panic!("expected mock artist");
+        };
+        let banner = artist.banner.as_mut().unwrap();
+        banner.url_template = "mock://art/902/{w}x{h}".into();
+        artist
+    }
+
+    fn finish_banner(app: &mut Lyra, banner: &lyra_core::Artwork) {
+        use crate::art::{LARGE, artist_key};
+        let key = artist_key(banner);
+        let decoded = crate::art::fetch(
+            &app.be,
+            &key,
+            &banner.url_for_size(600, 300),
+            LARGE,
+            false,
+            false,
+        );
+        app.art.finish(key, LARGE, decoded);
+    }
+
+    #[test]
+    fn first_banner_keeps_the_loading_height_and_inline_actions() {
+        let mut app = sample_artist();
+        let artist = pending_banner(&mut app);
+        let banner = artist.banner.clone().unwrap();
+        let mut rt =
+            rune::Runtime::new(app, crate::ui::view, (1440.0, 900.0), rune::Env::default());
+        settle_artist_nav(&mut rt);
+        let loading_height = rt.presented("sk-hero").unwrap().0[3];
+        rt.update(|s, _| {
+            assert!(
+                s.art
+                    .claim(&crate::art::artist_key(&banner), crate::art::LARGE)
+            );
+            s.artists.insert(artist.id.clone(), Load::Ready(artist));
+        });
+        settle_artist_nav(&mut rt);
+        let hero = rt.presented("artist-hero").unwrap().0;
+        let play = rt.presented("artist-play").unwrap().0;
+        assert_eq!(hero[3], loading_height);
+        assert!(play[0] > 1000.0);
+        assert!(rt.find("artist-photo").is_none());
+        rt.update(|s, _| finish_banner(s, &banner));
+        settle_artist_nav(&mut rt);
+        assert!(rt.find("artist-photo").is_some());
+        assert_eq!(rt.presented("artist-hero").unwrap().0, hero);
+        assert_eq!(rt.presented("artist-play").unwrap().0, play);
+    }
+
+    #[test]
+    fn banner_retry_keeps_the_portrait_until_the_image_arrives() {
+        use crate::art::{LARGE, artist_key};
+        let mut app = sample_artist();
+        let artist = pending_banner(&mut app);
+        let banner = artist.banner.as_ref().unwrap();
+        let key = artist_key(banner);
+        fn header<'a>(app: &'a Lyra, artist: &Artist) -> Header<'a> {
+            let t = Theme::resolve(true, 1.0, Default::default());
+            Header::new(app, artist, 270.0, 32.0, 1138.0, t)
+        }
+        assert!(!header(&app, &artist).square);
+        assert!(app.art.claim(&key, LARGE));
+        assert!(!header(&app, &artist).square);
+        for _ in 0..2 {
+            app.art.finish(key.clone(), LARGE, None);
+            let portrait = header(&app, &artist);
+            assert!(portrait.square && portrait.request.is_none());
+            let height = portrait.height;
+            app.art.expire_missing(&key, LARGE);
+            assert_eq!(header(&app, &artist).request, Some(LARGE));
+            assert!(app.art.claim(&key, LARGE));
+            assert!(header(&app, &artist).square);
+            assert_eq!(header(&app, &artist).height, height);
+        }
+        finish_banner(&mut app, banner);
+        assert!(!header(&app, &artist).square);
+        assert_eq!(header(&app, &artist).picture.unwrap().px.size(), (600, 300));
+        assert!(!app.art.claim(&key, LARGE));
+    }
+
+    fn artist_scene(name: &str) -> Lyra {
+        let mut app = Lyra::new(
+            crate::backend::Backend::mock(),
+            crate::app::Saved::default(),
+        );
+        app.sync = true;
+        crate::scenes::SCENES
+            .iter()
+            .find(|(scene, _)| *scene == name)
+            .unwrap()
+            .1(&mut app);
+        app
+    }
+
+    #[test]
+    fn portrait_tracks_the_inspector_and_reverses_from_its_visible_frame() {
+        use crate::app::{Panel, PlaybarStyle};
+        for (width, panel, reduced) in [
+            (560.0, Panel::Lyrics, false),
+            (640.0, Panel::Queue, false),
+            (760.0, Panel::Lyrics, false),
+            (1000.0, Panel::Queue, true),
+            (1440.0, Panel::Lyrics, false),
+        ] {
+            let mut app = artist_scene("artist-square");
+            app.reduce_motion = reduced;
+            app.playbar_style = PlaybarStyle::MacOs;
+            let mut rt =
+                rune::Runtime::new(app, crate::ui::view, (width, 800.0), rune::Env::default());
+            settle_artist_nav(&mut rt);
+            let photo = |rt: &rune::Runtime<Lyra>| rt.presented("artist-hero-art").unwrap().0;
+            let closed = photo(&rt);
+            let change = |rt: &mut rune::Runtime<Lyra>, panel| {
+                rt.update(|s, tx| {
+                    tx.animated();
+                    s.panel = panel;
+                });
+                rt.frame(0.0);
+            };
+            change(&mut rt, panel);
+            if !reduced {
+                rt.frame(0.09);
+                let mid = photo(&rt);
+                assert!(
+                    mid[0] < closed[0] - 1.0,
+                    "portrait did not move at {width}: {mid:?}"
+                );
+                let panel_x = rt.presented("inspector").unwrap().0[0];
+                assert!(
+                    mid[0] + mid[2] <= panel_x + 1.0,
+                    "portrait crossed inspector at {width}: {mid:?} vs {panel_x}"
+                );
+                change(&mut rt, Panel::None);
+                assert!(
+                    (photo(&rt)[0] - mid[0]).abs() < 1.0,
+                    "jump on reversal at {width}"
+                );
+                rt.frame(0.06);
+                let returning = photo(&rt);
+                if let Some((inspector, _)) = rt.presented("inspector") {
+                    assert!(
+                        returning[0] + returning[2] <= inspector[0] + 1.0,
+                        "portrait crossed closing inspector at {width}: {returning:?} vs {inspector:?}"
+                    );
+                }
+                change(&mut rt, panel);
+            }
+            let start = photo(&rt);
+            settle_artist_nav(&mut rt);
+            let open = photo(&rt);
+            let inspector = rt.presented("inspector").unwrap().0;
+            let caption = rt.presented("artist-caption").unwrap().0;
+            assert!(
+                open[0] >= caption[0] - 1.0 && open[0] + open[2] <= inspector[0],
+                "portrait under chrome at {width}: {open:?}, {inspector:?}"
+            );
+            assert!((open[2] - open[3]).abs() < 1.0 && open[2] >= 200.0);
+            assert_eq!(rt.presented("artist-media").unwrap().0[2], width);
+            if reduced {
+                assert_eq!(start, open);
+            } else {
+                assert!(start[0] > open[0] + 1.0);
+            }
+            change(&mut rt, Panel::None);
+            if reduced {
+                rt.frame(0.04);
+                assert_eq!(photo(&rt), closed);
+                assert!(
+                    rt.presented("inspector")
+                        .is_none_or(|(_, opacity)| opacity < 0.01),
+                    "departing inspector obscures the restored portrait"
+                );
+            }
+            settle_artist_nav(&mut rt);
+            assert_eq!(photo(&rt), closed);
+        }
+    }
+
+    #[test]
+    fn artist_back_flies_only_when_the_card_matches_the_displayed_banner() {
+        let card = "card-artist-peers-similar-artist-2";
+        for different in [true, false] {
+            let mut app = artist_scene("artist-card");
+            if different {
+                let artist = pending_banner(&mut app);
+                finish_banner(&mut app, artist.banner.as_ref().unwrap());
+                app.artists.insert(artist.id.clone(), Load::Ready(artist));
+            }
+            let mut rt =
+                rune::Runtime::new(app, crate::ui::view, (1440.0, 900.0), rune::Env::default());
+            settle_artist_nav(&mut rt);
+            let rest = artist_card_art_rect(&rt, card);
+            rt.click(card);
+            settle_artist_nav(&mut rt);
+            assert!(rt.find("artist-photo").is_some());
+            rt.click("back");
+            assert_eq!(
+                rt.matched_handovers().is_empty(),
+                different,
+                "different={different}"
+            );
+            rt.frame(0.06);
+            let width = artist_card_art_rect(&rt, card)[2];
+            if different {
+                assert!((width - rest[2]).abs() < 1.0, "enlarged avatar: {width}");
+            } else {
+                assert!(width > rest[2] + 20.0, "same artwork should fly: {width}");
+            }
+            settle_artist_nav(&mut rt);
+            assert_eq!(artist_card_art_rect(&rt, card), rest);
+        }
+    }
+
+    #[test]
+    fn portrait_return_uses_the_clipped_photo_bottom_while_the_header_still_scrolls() {
+        let card = "card-artist-peers-similar-artist-2";
+        for (scroll, visible) in [(250.0, true), (330.0, false), (314.0, false)] {
+            let mut app = portrait_card();
+            app.panel = crate::app::Panel::Lyrics;
+            let mut rt =
+                rune::Runtime::new(app, crate::ui::view, (560.0, 520.0), rune::Env::default());
+            settle_artist_nav(&mut rt);
+            let rest = artist_card_art_rect(&rt, card);
+            rt.click(card);
+            settle_artist_nav(&mut rt);
+            let bottom = |key: &str, rt: &rune::Runtime<Lyra>| {
+                let [_, y, _, h] = rt.presented(key).unwrap().0;
+                y + h
+            };
+            assert_eq!(bottom("artist-hero-art", &rt), 314.0);
+            assert_eq!(bottom("artist-hero", &rt), 358.0);
+            scroll_artist_wheel(&mut rt, (200.0, 300.0), -scroll / 4.0, 4);
+            assert!((rt.state.current_scroll_y() - f64::from(scroll)).abs() < 0.01);
+            assert!(bottom("artist-hero", &rt) > 0.0);
+            assert_eq!(bottom("artist-hero-art", &rt) > 0.0, visible);
+            // Parallax moves the pixels inside the clip, not the matched frame.
+            assert!(bottom("artist-photo", &rt) > 0.0);
+            assert_eq!(rt.state.artist_scroll.pill.get(), 1.0);
+            rt.click("back");
+            assert_eq!(
+                rt.matched_handovers().iter().any(|h| h.to.contains(card)),
+                visible,
+                "scroll={scroll}"
+            );
+            rt.frame(0.05);
+            let moving = artist_card_art_rect(&rt, card);
+            assert_eq!(
+                moving[2] > rest[2] + 1.0,
+                visible,
+                "scroll={scroll}: {moving:?}"
+            );
+            settle_artist_nav(&mut rt);
+            assert_eq!(artist_card_art_rect(&rt, card), rest);
+        }
+    }
+
+    fn portrait_card() -> Lyra {
+        let mut app = artist_scene("artist-card");
+        let Some(Load::Ready(artist)) = app.artists.get_mut("artist-2") else {
+            panic!("missing artist")
+        };
+        artist.banner = None;
+        app
+    }
+
+    fn failed_banner_card() -> Lyra {
+        let mut app = artist_scene("artist-card");
+        let artist = pending_banner(&mut app);
+        let key = crate::art::artist_key(artist.banner.as_ref().unwrap());
+        app.art.finish(key, crate::art::LARGE, None);
+        app.artists.insert(artist.id.clone(), Load::Ready(artist));
+        app
+    }
+
+    #[test]
+    fn portrait_return_fades_a_stale_card_without_a_banner() {
+        check_card_history(portrait_card(), true);
+    }
+
+    #[test]
+    fn portrait_return_fades_a_stale_card_after_banner_failure() {
+        check_card_history(failed_banner_card(), true);
+    }
+
+    #[test]
+    fn portrait_return_keeps_a_matching_card_through_back_and_forward() {
+        check_card_history(portrait_card(), false);
+        check_card_history(failed_banner_card(), false);
+    }
+
+    #[test]
+    fn artist_return_remembers_the_original_card_after_visiting_an_album() {
+        check_card_history(artist_scene("artist-card"), true);
+    }
+
+    fn check_card_history(mut app: Lyra, stale: bool) {
+        let Some(Load::Ready(peers)) = app.artists.get_mut("peers") else {
+            panic!("missing artist shelf")
+        };
+        let origin = &mut peers.similar_artists[1].artwork;
+        if stale {
+            *origin = lyra_core::mock::album(3).artwork;
+        }
+        let original = origin.clone();
+        let mut rt =
+            rune::Runtime::new(app, crate::ui::view, (1440.0, 900.0), rune::Env::default());
+        settle_artist_nav(&mut rt);
+        let card = "card-artist-peers-similar-artist-2";
+        let rest = artist_card_art_rect(&rt, card);
+        rt.click(card);
+        settle_artist_nav(&mut rt);
+        rt.click("latest-vertical");
+        settle_artist_nav(&mut rt);
+        assert!(matches!(rt.state.page, Page::Album(_)));
+        rt.click("back");
+        settle_artist_nav(&mut rt);
+        for visit in 0..2 {
+            assert_eq!(rt.state.artist_preview, original);
+            assert!(rt.find("artist-photo").is_some());
+            rt.click("back");
+            assert_eq!(
+                rt.matched_handovers().iter().any(|h| h.to.contains(card)),
+                !stale
+            );
+            rt.frame(0.05);
+            let width = artist_card_art_rect(&rt, card)[2];
+            assert_eq!(width > rest[2] + 1.0, !stale, "return width {width}");
+            settle_artist_nav(&mut rt);
+            assert_eq!(artist_card_art_rect(&rt, card), rest);
+            if visit == 0 {
+                rt.click("forward");
+                settle_artist_nav(&mut rt);
+            }
+        }
+    }
+
+    #[test]
+    fn card_flight_keeps_one_target_while_the_banner_loads() {
+        let mut app = artist_scene("artist-card");
+        let artist = pending_banner(&mut app);
+        let banner = artist.banner.clone().unwrap();
+        let mut rt =
+            rune::Runtime::new(app, crate::ui::view, (1440.0, 900.0), rune::Env::default());
+        settle_artist_nav(&mut rt);
+        let card = "card-artist-peers-similar-artist-2";
+        let start = artist_card_art_rect(&rt, card);
+        rt.click(card);
+        rt.frame(0.05);
+        let flying = rt
+            .presented("artist-hero-art")
+            .expect("flight before metadata")
+            .0;
+        assert!(flying[2] > start[2] && flying[2] < 1282.0);
+        rt.update(|s, _| {
+            assert!(
+                s.art
+                    .claim(&crate::art::artist_key(&banner), crate::art::LARGE)
+            );
+            s.artists.insert(artist.id.clone(), Load::Ready(artist));
+        });
+        rt.frame(0.0);
+        let continued = rt.presented("artist-hero-art").unwrap().0;
+        assert!(
+            (continued[2] - flying[2]).abs() < 1.0,
+            "{flying:?} -> {continued:?}"
+        );
+        settle_artist_nav(&mut rt);
+        let landed = rt.presented("artist-hero-art").unwrap().0;
+        assert_eq!(landed, [158.0, 0.0, 1282.0, 556.0]);
+        rt.update(|s, _| finish_banner(s, &banner));
+        settle_artist_nav(&mut rt);
+        assert_eq!(rt.presented("artist-hero-art").unwrap().0, landed);
+    }
+
+    #[test]
+    fn back_from_latest_release_fades_in_the_artist() {
+        let app = artist_scene("artist-card");
+        let mut rt =
+            rune::Runtime::new(app, crate::ui::view, (1440.0, 900.0), rune::Env::default());
+        settle_artist_nav(&mut rt);
+        rt.click("card-artist-peers-similar-artist-2");
+        settle_artist_nav(&mut rt);
+        rt.click("latest-vertical");
+        settle_artist_nav(&mut rt);
+        assert!(matches!(rt.state.page, Page::Album(_)));
+        rt.click("back");
+        rt.frame(0.0);
+        rt.frame(0.04);
+        assert_eq!(rt.state.page, Page::Artist("artist-2".into()));
+        assert!(rt.presented("artist-hero").unwrap().1 < 0.99);
+        settle_artist_nav(&mut rt);
+        assert_eq!(rt.presented("artist-hero").unwrap().1, 1.0);
+    }
+
+    #[test]
+    fn artist_pill_stays_beside_the_inspector() {
+        use crate::app::Panel;
+        for width in [640.0, 560.0] {
+            for panel in [Panel::Lyrics, Panel::Queue] {
+                let mut app = sample_artist();
+                app.panel = panel;
+                let mut rt =
+                    rune::Runtime::new(app, crate::ui::view, (width, 700.0), rune::Env::default());
+                settle_artist_nav(&mut rt);
+                scroll_artist_wheel(&mut rt, (215.0, 300.0), -25.0, 20);
+                let (pill, opacity) = rt.presented("artist-pill").expect("visible artist pill");
+                let inspector = rt.presented("inspector").unwrap().0;
+                assert!(opacity > 0.99);
+                assert!(
+                    pill[0] + pill[2] < inspector[0],
+                    "{width}: {pill:?} {inspector:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn caption_contrast_holds_for_the_brightest_and_darkest_photos() {
+        for dark in [true, false] {
+            let ink = if dark {
+                Color::WHITE
+            } else {
+                Color::srgb(0x1d1d1f)
+            };
+            for bg in [Color::WHITE, Color::BLACK] {
+                let tint = page_tint(bg, dark);
+                for photo in [Color::WHITE, Color::BLACK] {
+                    let under_caption = photo.mix(tint, CAPTION_COVERAGE);
+                    assert!(theme::contrast_ratio(ink, under_caption) >= 4.5);
+                }
+            }
+        }
+        assert!(theme::contrast_ratio(Color::WHITE, play_color()) >= 4.5);
+    }
+
+    #[test]
+    fn artist_scroll_moves_only_paint_and_the_pill_can_play() {
+        let mut app = Lyra::new(
+            crate::backend::Backend::mock(),
+            crate::app::Saved::default(),
+        );
+        app.sync = true;
+        app.boot();
+        app.go(Page::Artist("artist-2".into()));
+        let mut rt =
+            rune::Runtime::new(app, crate::ui::view, (1440.0, 900.0), rune::Env::default());
+        rt.check_live_only(false);
+        settle_artist_nav(&mut rt);
+        assert_eq!(rt.state.artist_scroll.pill.get(), 0.0);
+        let before = rt.present_view_commits();
+        let rebuilds = rt.stats.rebuilds;
+        for _ in 0..120 {
+            rt.wheel_event(
+                rune::WheelEvent::new(0.0, -4.0)
+                    .at(800.0, 320.0)
+                    .precise(true),
+            );
+            rt.frame(1.0 / 120.0);
+        }
+        assert_eq!(rt.present_view_commits(), before);
+        assert_eq!(rt.stats.rebuilds, rebuilds);
+        assert!(rt.state.artist_scroll.offset.get()[1] > 100.0);
+        assert_eq!(rt.state.artist_scroll.caption.get(), 0.0);
+        assert_eq!(rt.state.artist_scroll.pill.get(), 1.0);
+        settle_artist_nav(&mut rt);
+        assert!(!rt.frame(1.0 / 120.0));
+        rt.click("artist-pill-play");
+        assert!(rt.state.now.is_some());
+    }
+
+    #[test]
+    fn artist_crop_and_caption_fit_the_window() {
+        // The mock banner is 2:1. At desktop size it needs a small upward
+        // shift. Narrower stages must crop horizontally inside their bounds.
+        for (width, height, stage_x, hero_h, lift) in [
+            (1440.0, 900.0, 158.0, 556.0, 5.1),
+            (1000.0, 800.0, 158.0, 444.0, 0.0),
+            (640.0, 700.0, 0.0, 358.0, 0.0),
+        ] {
+            let mut app = Lyra::new(
+                crate::backend::Backend::mock(),
+                crate::app::Saved::default(),
+            );
+            app.sync = true;
+            app.boot();
+            app.go(Page::Artist("artist-2".into()));
+            let mut rt =
+                rune::Runtime::new(app, crate::ui::view, (width, height), rune::Env::default());
+            settle_artist_nav(&mut rt);
+            let rect = |key: &str| rt.presented(key).unwrap().0;
+            let hero = rect("artist-hero");
+            let stage = rect("artist-hero-art");
+            let crop = rect("artist-crop");
+            assert_eq!(hero, [0.0, 0.0, width, hero_h]);
+            assert_eq!(stage, [stage_x, 0.0, width - stage_x, hero_h]);
+            assert_eq!(crop[2], stage[2]);
+            assert!((crop[1] + lift).abs() < 0.6, "crop at {width}: {crop:?}");
+            assert!((crop[1] + crop[3] - hero_h).abs() < 0.6);
+            let [x, y, w, h] = rect("artist-identity");
+            let play = rect("artist-play");
+            let more = rect("artist-more");
+            assert!(x >= stage_x && y > hero_h * 0.65 && y + h < hero_h);
+            assert!(x + w < play[0] && play[1] >= y && play[1] < y + h);
+            assert!(more[0] + more[2] <= width && more[1] == play[1]);
+        }
+    }
+
+    #[test]
+    fn compact_header_and_portrait_keep_actions_in_bounds() {
+        for (scene, width) in [
+            ("artist-square", 1440.0),
+            ("artist-square", 640.0),
+            ("artist-missing", 560.0),
+            ("artist-missing", 640.0),
+        ] {
+            let mut app = artist_scene(scene);
+            if scene == "artist-missing"
+                && let Some(Load::Ready(artist)) = app.artists.get_mut("artist-2")
+            {
+                artist.name = "The Smashing Pumpkins".into();
+            }
+            let mut rt =
+                rune::Runtime::new(app, crate::ui::view, (width, 700.0), rune::Env::default());
+            settle_artist_nav(&mut rt);
+            let hero = rt.presented("artist-hero").unwrap().0;
+            assert_eq!(hero[2], width);
+            if scene == "artist-missing" {
+                assert!(hero[3] < 220.0 && rt.find("artist-photo").is_none());
+                assert!(rt.presented("artist-identity").unwrap().0[1] >= TOP);
+            } else {
+                let [x, y, w, h] = rt.presented("artist-hero-art").unwrap().0;
+                assert_eq!([y, w, h], [0.0, hero[3], hero[3]]);
+                assert_eq!(x + w, width - if width > 1120.0 { 64.0 } else { 16.0 });
+            }
+            for key in ["artist-play", "artist-shuffle", "artist-more"] {
+                let [x, y, w, h] = rt.presented(key).unwrap().0;
+                assert!(
+                    x >= 0.0 && x + w <= width && y > TOP && y + h <= hero[3],
+                    "{scene} {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reduced_motion_fades_the_caption_without_moving_the_photo() {
+        let mut app = Lyra::new(
+            crate::backend::Backend::mock(),
+            crate::app::Saved::default(),
+        );
+        app.sync = true;
+        app.boot();
+        app.reduce_motion = true;
+        app.go(Page::Artist("artist-2".into()));
+        let mut rt =
+            rune::Runtime::new(app, crate::ui::view, (1440.0, 900.0), rune::Env::default());
+        settle_artist_nav(&mut rt);
+        scroll_artist_wheel(&mut rt, (800.0, 320.0), -20.0, 10);
+        let scroll = &rt.state.artist_scroll;
+        assert!(scroll.caption.get() > 0.0 && scroll.caption.get() < 1.0);
+        assert_eq!(scroll.offset.get(), [0.0, 0.0]);
+        assert_eq!(scroll.scale.get(), 1.0);
+        assert_eq!(scroll.photo.get(), 1.0);
+        scroll_artist_wheel(&mut rt, (800.0, 320.0), -20.0, 15);
+        assert_eq!(rt.state.artist_scroll.pill.get(), 1.0);
+    }
 
     fn named(title: &str) -> Album {
         Album {
@@ -1319,13 +2318,13 @@ mod tests {
         use lyra_core::{Item, SearchSuggestions};
         use rune::{Env, Runtime, TextEdit};
 
-        // 1. Open Artist page from a Similar Artists card (artist-2 -> artist-5 / Sable).
+        // 1. Open the first visible Similar Artists card after scrolling down.
         let mut app = Lyra::new(Backend::mock(), Saved::default());
         app.sync = true;
         app.boot();
         app.go(Page::Artist("artist-2".into()));
 
-        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 2600.0), Env::default());
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 900.0), Env::default());
         rt.frame(0.0);
         for _ in 0..45 {
             rt.frame(0.02);
@@ -1344,7 +2343,9 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(rt.state.now.is_none());
-
+        let hero_width = rt.presented("artist-hero-art").unwrap().0[2];
+        let top = rt.presented(&card_key).unwrap().0[1];
+        scroll_artist_wheel(&mut rt, (820.0, 400.0), (540.0 - top) / 20.0, 20);
         rt.click(&card_key);
         assert_eq!(rt.state.page, Page::Artist(target_id.clone()));
         let target_name = rt
@@ -1367,8 +2368,9 @@ mod tests {
         while elapsed < 0.70 {
             rt.frame(0.02);
             elapsed += 0.02;
-            let art_rect = rt.presented("artist-hero-art").expect("hero art").0;
-            let mid_flight = art_rect[2] > 140.0 && art_rect[2] < 950.0;
+            let (art_rect, opacity) = rt.presented("artist-hero-art").expect("hero art");
+            assert!(opacity > 0.99, "card dimmed at {elapsed}s to {opacity}");
+            let mid_flight = art_rect[2] > 140.0 && art_rect[2] < hero_width - 2.0;
             if mid_flight {
                 saw_mid_flight = true;
             }
@@ -1401,7 +2403,7 @@ mod tests {
                 }
             }
             // Click Play mid-flight using raw pointer events (NOT Runtime::click, which settles!).
-            if !clicked_play_mid_flight && elapsed >= 0.16 && art_rect[2] < 980.0 {
+            if !clicked_play_mid_flight && elapsed >= 0.16 && mid_flight {
                 let play_rect = rt.presented("artist-play").expect("artist-play").0;
                 let (cx, cy) = (
                     play_rect[0] + play_rect[2] * 0.5,
@@ -1813,6 +2815,8 @@ mod tests {
         rt.frame(0.0);
         rt.frame(0.03);
         assert_eq!(rt.state.page, Page::Artist("artist-scroll".into()));
+        assert_eq!(rt.state.artist_scroll.pill.get(), 1.0);
+        assert_eq!(rt.state.artist_scroll.caption.get(), 0.0);
         let restored_back_y = rt
             .scroll_offset_f64("scroll")
             .expect("restored artist scroll on Back")
@@ -1970,7 +2974,7 @@ mod tests {
         let card_key = "card-artist-artist-a-similar-artist-b";
         let card_before = artist_card_art_rect(&rt, card_key);
         assert!(
-            card_before[1] > 400.0,
+            card_before[1] > rt.presented("artist-hero").unwrap().0[3],
             "similar-artist card should sit below hero: {card_before:?}"
         );
 
@@ -1979,12 +2983,12 @@ mod tests {
         settle_artist_nav(&mut rt);
         assert_eq!(rt.state.page, Page::Artist("artist-b".into()));
 
-        // Scroll Artist B past its 380pt hero banner so artist-hero-art is off screen.
+        let hero_height = rt.presented("artist-hero").unwrap().0[3];
         scroll_artist_wheel(&mut rt, (760.0, 400.0), -110.0, 6);
         let artist_b_y = rt.scroll_offset_f64("scroll").expect("artist-b scroll").1;
         assert!(
-            artist_b_y > 420.0,
-            "expected scroll past 380pt artist hero, got {artist_b_y}"
+            artist_b_y > f64::from(hero_height),
+            "expected scroll past {hero_height}pt artist hero, got {artist_b_y}"
         );
 
         // Back must NOT fly artist-hero-art in from off-screen top into Alpha's similar card.

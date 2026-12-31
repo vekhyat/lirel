@@ -2413,18 +2413,27 @@ pub fn inspector(s: &Lyra, w: f32, trail: f32, full_height: bool, t: Theme) -> E
     } else {
         bar_clear_bottom(s.playbar_style)
     };
-    let (slide_dx, exit_motion) = if full_height {
-        (w + INSET, theme::GLIDE)
+    let panel = el().key("inspector");
+    let artist = matches!(s.page, Page::Artist(_));
+    // A portrait returns immediately under Reduce Motion. Don't leave fading
+    // lyrics over it. Otherwise the panel and portrait travel together.
+    let panel = if artist && t.reduced_motion {
+        panel.transition(Transition::none())
     } else {
-        (28.0, theme::GLIDE_EXIT)
+        let (dx, exit) = if full_height || artist {
+            (w + INSET, theme::GLIDE)
+        } else {
+            (28.0, theme::GLIDE_EXIT)
+        };
+        panel
+            .transition(drawer_container_transition(dx, 0.0, t.reduced_motion))
+            .transition_motion(theme::GLIDE, exit)
     };
     glass(
-        el().key("inspector")
+        panel
             .pin(None, Some(INSET), Some(INSET), Some(bottom))
             .w(w)
             .clip_rounded(PANEL_R)
-            .transition(drawer_container_transition(slide_dx, 0.0, t.reduced_motion))
-            .transition_motion(theme::GLIDE, exit_motion)
             .motion(theme::GLIDE)
             .child(
                 col()

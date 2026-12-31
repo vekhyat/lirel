@@ -45,6 +45,22 @@ pub static SCENES: &[Scene] = &[
     ("album-unavailable", |s| on_page(s, album0())),
     ("playlist", |s| on_page(s, Page::Playlist("pl-1".into()))),
     ("artist", |s| on_page(s, Page::Artist("artist-2".into()))),
+    ("artist-wide", |s| artist_scene(s, ArtistScene::Wide)),
+    ("artist-light", |s| {
+        light(s, |s| artist_scene(s, ArtistScene::Wide))
+    }),
+    ("artist-macos", |s| {
+        artist_scene(s, ArtistScene::Wide);
+        s.set_playbar_style(crate::app::PlaybarStyle::MacOs);
+    }),
+    ("artist-lyrics", |s| {
+        artist_scene(s, ArtistScene::Wide);
+        s.set_playbar_style(crate::app::PlaybarStyle::MacOs);
+        s.panel = Panel::Lyrics;
+    }),
+    ("artist-square", |s| artist_scene(s, ArtistScene::Square)),
+    ("artist-missing", |s| artist_scene(s, ArtistScene::Missing)),
+    ("artist-card", |s| artist_scene(s, ArtistScene::Card)),
     ("song-info", |s| {
         on_page(s, album0());
         if let Some(tr) = s
@@ -502,6 +518,84 @@ fn q_drawer(s: &mut Lyra) {
 
 fn ly_drawer(s: &mut Lyra) {
     drawer(s, 13_000.0, Some(album0()), Panel::Lyrics);
+}
+
+#[derive(Clone, Copy)]
+enum ArtistScene {
+    Wide,
+    Square,
+    Missing,
+    Card,
+}
+
+/// An optional local photo lets a headless review use the same crop as its reference
+/// without shipping photographs or accessing the network in mock mode.
+fn artist_scene(s: &mut Lyra, scene: ArtistScene) {
+    use crate::art;
+    use lyra_core::Artist;
+    play72(s, None);
+    if !s.be.mock {
+        return;
+    }
+    let id = "artist-2";
+    s.load_artist(id);
+    let Some(Load::Ready(artist)) = s.artists.get_mut(id) else {
+        return;
+    };
+    match scene {
+        ArtistScene::Square => artist.banner = None,
+        ArtistScene::Missing => {
+            artist.banner = None;
+            artist.artwork = None;
+        }
+        _ => {}
+    }
+    if let Some(avatar) = &mut artist.artwork
+        && let Some(path) = std::env::var_os("LIREL_MOCK_ARTIST_IMAGE")
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        avatar.url_template = "mock://artist/avatar".into();
+        let decoded = art::fetch_with(
+            |_| Some(bytes.clone()),
+            |_| None,
+            &avatar.url_template,
+            "",
+            art::FULLSCREEN,
+            true,
+        );
+        s.art
+            .finish(avatar.url_template.clone(), art::FULLSCREEN, decoded);
+        if let Some(banner) = &mut artist.banner {
+            banner.url_template = "mock://artist/editorial".into();
+            s.art.finish(
+                art::artist_key(banner),
+                art::ARTIST_MAX,
+                art::decode_artist(&bytes, art::ARTIST_MAX),
+            );
+        }
+    }
+    if matches!(scene, ArtistScene::Card) {
+        let mut similar = artist.similar_artists.clone();
+        similar.insert(
+            1,
+            Artist {
+                id: id.into(),
+                name: artist.name.clone(),
+                artwork: artist.artwork.clone(),
+                ..Artist::default()
+            },
+        );
+        let source = Artist {
+            id: "peers".into(),
+            name: tr!("label.artists").into(),
+            similar_artists: similar,
+            ..Artist::default()
+        };
+        s.artists.insert(source.id.clone(), Load::Ready(source));
+        s.go(Page::Artist("peers".into()));
+    } else {
+        s.go(Page::Artist(id.into()));
+    }
 }
 
 fn on_page(s: &mut Lyra, page: Page) {

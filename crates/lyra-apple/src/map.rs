@@ -897,17 +897,18 @@ fn clean_color_ref(raw: Option<&str>) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// Wide editorial crop for the artist hero.
+/// Prefer a taller editorial composition with room above the face.
 pub(crate) fn banner_artwork(entries: &[(String, RawArtwork)]) -> Option<Artwork> {
     const KEYS: &[&str] = &[
-        "bannerUber",
         "subscriptionHero",
-        "storeFlowcase",
         "centeredFullscreenBackground",
+        "storeFlowcase",
+        "bannerUber",
     ];
     for key in KEYS {
         if let Some((_, raw)) = entries.iter().find(|(k, _)| k == key)
             && let Some(art) = into_artwork_ref(raw)
+            && !art.url_template.trim().is_empty()
         {
             return Some(art);
         }
