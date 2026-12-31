@@ -45,7 +45,7 @@ cd packaging/aur/lyra-git
 makepkg -si
 ```
 
-> Note: Building `lyra-git` requires a Rust toolchain matching [`rust-toolchain.toml`](../../../rust-toolchain.toml).
+> Note: Building `lyra-git` requires a Rust toolchain matching [`rust-toolchain.toml`](../../rust-toolchain.toml).
 > If your system `rust` package is older, install `rustup` so `cargo` automatically uses
 > the pinned toolchain.
 
