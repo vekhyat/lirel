@@ -16,6 +16,7 @@ use crate::theme::{self, Theme};
 
 use super::kit::{self, ChildOpt, accent_btn, ic, icon_btn, secondary_btn};
 use super::pages;
+use super::settings::detail_reveal;
 
 // ── Smart Playlist Page ──────────────────────────────────────────────────────
 
@@ -526,26 +527,15 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, win_h: f32, 
                 }),
         );
 
+    let match_seg = match_mode_segmented(ed.match_mode, t);
+
     let match_row = row()
         .key("sp-match-row")
         .w_full()
         .gap(8.0)
         .center_y()
         .child(kit::label(tr!("smart.match"), theme::SMALL_STRONG, t.text2))
-        .child(segmented_choice(
-            "sp-match-all",
-            MatchMode::All.label(),
-            ed.match_mode == MatchMode::All,
-            t,
-            |s: &mut Lyra| s.smart_editor_set_match_mode(MatchMode::All),
-        ))
-        .child(segmented_choice(
-            "sp-match-any",
-            MatchMode::Any.label(),
-            ed.match_mode == MatchMode::Any,
-            t,
-            |s: &mut Lyra| s.smart_editor_set_match_mode(MatchMode::Any),
-        ))
+        .child(match_seg)
         .child(el().grow(1.0))
         .child(
             row()
@@ -572,7 +562,11 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, win_h: f32, 
                 )),
         );
 
-    let mut rules_list = col().key("sp-rules-list").w_full().gap(8.0);
+    let mut rules_list = col()
+        .key("sp-rules-list")
+        .w_full()
+        .gap(8.0)
+        .motion(theme::SNAP);
     if ed.rules.is_empty() {
         rules_list = rules_list.child(
             el().key("sp-no-rules")
@@ -678,6 +672,7 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, win_h: f32, 
         .w_full()
         .max_h(body_max_h)
         .gap(12.0)
+        .motion(theme::SNAP)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -810,7 +805,7 @@ fn rule_row(
                 move |s: &mut Lyra| s.smart_editor_set_field(idx, f),
             ));
         }
-        tray
+        detail_reveal(tray)
     });
 
     let op_tray = op_open.then(|| {
@@ -834,13 +829,14 @@ fn rule_row(
                 move |s: &mut Lyra| s.smart_editor_set_op(idx, op),
             ));
         }
-        tray
+        detail_reveal(tray)
     });
 
     col()
         .key(format!("sp-rule-wrap-{idx}"))
         .w_full()
         .gap(6.0)
+        .motion(theme::SNAP)
         .child(main_line)
         .child_opt(field_tray)
         .child_opt(op_tray)
@@ -968,45 +964,75 @@ fn limit_section(ed: &SmartPlaylistEditor, field_fill: Color, t: Theme) -> El {
                 move |s: &mut Lyra| s.smart_editor_set_sort(sort, desc_now),
             ));
         }
-        tray
+        detail_reveal(tray)
     });
 
     col()
         .key("sp-limit-section")
         .w_full()
         .gap(6.0)
+        .motion(theme::SNAP)
         .child(top)
         .child_opt(sort_tray)
 }
 
-fn segmented_choice(
-    key: &str,
-    label: &str,
-    active: bool,
-    t: Theme,
-    on_press: impl Fn(&mut Lyra) + 'static,
-) -> El {
-    row()
-        .key(key)
-        .h(28.0)
-        .px(10.0)
-        .center_y()
-        .radius(7.0)
-        .fill(if active { t.accent } else { t.control })
-        .border(t.hair, if active { t.accent } else { t.sep })
-        .hover(if active { t.accent } else { t.hover })
-        .press(t.press)
-        .role("radio")
-        .label(label)
-        .checked(active)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .on_press(on_press)
-        .child(kit::label(
-            label,
-            theme::SMALL_STRONG,
-            if active { Color::WHITE } else { t.text },
-        ))
+/// Segmented Match All / Match Any control whose indicator paints behind both labels so the
+/// sliding accent pill never occludes either segment's text mid-flight.
+fn match_mode_segmented(mode: MatchMode, t: Theme) -> El {
+    let options = [
+        (MatchMode::All, "sp-match-all", MatchMode::All.label()),
+        (MatchMode::Any, "sp-match-any", MatchMode::Any.label()),
+    ];
+    let idx = usize::from(mode == MatchMode::Any);
+    let (width, seg_h, pad) = (160.0, 28.0, 2.0);
+    let each = (width - pad * 2.0) / 2.0;
+    let mut segs = row().key("sp-match-segs");
+    for (i, (val, key, lbl)) in options.into_iter().enumerate() {
+        let on = i == idx;
+        segs = segs.child(
+            el().key(key)
+                .size(each, seg_h - pad * 2.0)
+                .center()
+                .radius(6.0)
+                .hover(if on { Color::TRANSPARENT } else { t.hover })
+                .press(t.press)
+                .motion(theme::SNAP)
+                .role("radio")
+                .label(lbl)
+                .checked(on)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut Lyra| s.smart_editor_set_match_mode(val))
+                .child(
+                    kit::label(
+                        lbl,
+                        theme::SMALL_STRONG,
+                        if on { Color::WHITE } else { t.text2 },
+                    )
+                    .key("label"),
+                ),
+        );
+    }
+    el().key("sp-match-group")
+        .role("radiogroup")
+        .label(tr!("smart.match"))
+        .size(width, seg_h)
+        .padding(pad)
+        .radius(8.0)
+        .fill(t.surface_alt)
+        .border(t.hair, t.sep)
+        .motion(theme::SNAP)
+        .child(
+            el().key("sp-match-indicator")
+                .size(each, seg_h - pad * 2.0)
+                .absolute(pad + idx as f32 * each, pad)
+                .radius(6.0)
+                .continuous_corners()
+                .fill(t.accent)
+                .motion(theme::TAB_SLIDE)
+                .a11y_hidden(),
+        )
+        .child(segs)
 }
 
 fn picker_pill(
@@ -1379,5 +1405,97 @@ mod tests {
         });
         rt.frame(0.1);
         assert!(rt.state.smart_playlist_editor.is_none());
+    }
+
+    #[test]
+    fn smart_playlist_match_pill_glides_and_inline_trays_reveal_smoothly() {
+        let mut rt = mock_runtime();
+        rt.click("new-smart-playlist");
+        for _ in 0..50 {
+            rt.frame(0.02);
+        }
+        assert!(!rt.frame(0.02), "editor modal must settle idle");
+
+        let all_r = rt.presented("sp-match-all").expect("sp-match-all").0;
+        let any_r = rt.presented("sp-match-any").expect("sp-match-any").0;
+        let any_lbl_x = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting && e.key.as_deref() == Some("label") && e.path.contains("sp-match-any")
+            })
+            .expect("any label")
+            .rect[0];
+
+        // Clicking Match Any glides the accent indicator behind both labels without shifting them.
+        rt.click("sp-match-any");
+        rt.frame(0.06);
+        let mid_pill = rt
+            .presented("sp-match-indicator")
+            .expect("sp-match-indicator")
+            .0;
+        assert!(
+            all_r[0] < mid_pill[0] && mid_pill[0] < any_r[0],
+            "Match indicator should glide mid-flight: all={all_r:?}, mid={mid_pill:?}, any={any_r:?}"
+        );
+        let mid_lbl_x = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting && e.key.as_deref() == Some("label") && e.path.contains("sp-match-any")
+            })
+            .expect("any label mid")
+            .rect[0];
+        assert!(
+            (mid_lbl_x - any_lbl_x).abs() < 0.5,
+            "Match Any label shifted mid-flight: rest={any_lbl_x}, mid={mid_lbl_x}"
+        );
+        for _ in 0..50 {
+            rt.frame(0.02);
+        }
+        assert!(!rt.frame(0.02));
+
+        // Opening inline Field tray reveals smoothly and pushes Limit section smoothly downward.
+        let limit_before = rt
+            .presented("sp-limit-section")
+            .expect("sp-limit-section")
+            .0;
+        rt.click("sp-rule-0-field");
+        rt.frame(0.10);
+        let (_, tray_mid_op) = rt.presented("sp-rule-0-field-tray").expect("field tray");
+        let limit_mid = rt
+            .presented("sp-limit-section")
+            .expect("sp-limit-section mid")
+            .0;
+        for _ in 0..50 {
+            rt.frame(0.02);
+        }
+        let limit_after = rt
+            .presented("sp-limit-section")
+            .expect("sp-limit-section after")
+            .0;
+        assert!(
+            tray_mid_op > 0.05 && tray_mid_op < 0.95,
+            "inline field tray should fade in smoothly: mid_op={tray_mid_op}"
+        );
+        assert!(
+            limit_before[1] < limit_mid[1] && limit_mid[1] < limit_after[1],
+            "limit section below tray should glide down: before={limit_before:?}, mid={limit_mid:?}, after={limit_after:?}"
+        );
+        assert!(!rt.frame(0.02));
+
+        // Reduce Motion lands Match indicator immediately.
+        rt.update(|s, _| s.reduce_motion = true);
+        rt.frame(0.02);
+        rt.click("sp-match-all");
+        rt.frame(0.016);
+        let rm_pill = rt
+            .presented("sp-match-indicator")
+            .expect("rm sp-match-indicator")
+            .0;
+        assert!(
+            (rm_pill[0] - all_r[0]).abs() < 1.0,
+            "Reduce Motion must skip Match indicator glide: rm={rm_pill:?}, all={all_r:?}"
+        );
     }
 }

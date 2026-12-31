@@ -227,7 +227,22 @@ pub static SCENES: &[Scene] = &[
     ("quality-popover", quality_scene),
     ("quality-popover-light", |s| light(s, quality_scene)),
     ("home-playing-macos", home_macos_scene),
+    ("home-favourite-macos", |s| {
+        home_macos_scene(s);
+        if let Some(track) = &s.now {
+            s.favorites.insert(track.id.clone());
+        }
+        s.panel = Panel::Lyrics;
+    }),
     ("home-light-macos", |s| light(s, home_macos_scene)),
+    ("lyrics-drawer-macos", |s| {
+        home_macos_scene(s);
+        s.panel = Panel::Lyrics;
+    }),
+    ("queue-drawer-macos", |s| {
+        home_macos_scene(s);
+        s.panel = Panel::Queue;
+    }),
     ("equalizer", eq_scene),
     ("equalizer-light", |s| light(s, eq_scene)),
     ("get-info", get_info_scene),

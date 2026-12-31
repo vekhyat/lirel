@@ -241,6 +241,51 @@ stroke!(FORWARD, "forward", "M9 5L16 12L9 19");
 stroke!(DOWNLOAD, "download", "M12 3v12M7 10l5 5 5-5M4 16v4h16v-4");
 stroke!(CHEVRON_DOWN, "chevron-down", "M5 9L12 16L19 9");
 stroke!(CHEVRON_RIGHT, "chevron-right", "M9.5 6L15.5 12L9.5 18");
+/// The Apple-style bar uses quotes for Lyrics and a list without an add action.
+pub static BAR_LYRICS: Icon = Icon {
+    name: "bar-lyrics",
+    view: 24.0,
+    body: concat!(
+        r#"<path d="M6 3.6H18Q21.4 3.6 21.4 7V14.2Q21.4 17.6 18 17.6H11.6L6.8 21.4V17.6H6Q2.6 17.6 2.6 14.2V7Q2.6 3.6 6 3.6Z" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round"/>"#,
+        r#"<path d="M9.4 7.8A1.8 1.8 0 0 0 9.2 11.4Q9.2 12.2 8.4 13Q8.1 13.4 8.7 13.5C11.6 12.4 12.1 7.8 9.4 7.8ZM14.8 7.8A1.8 1.8 0 0 0 14.6 11.4Q14.6 12.2 13.8 13Q13.5 13.4 14.1 13.5C17 12.4 17.5 7.8 14.8 7.8Z" fill="currentColor"/>"#
+    ),
+};
+
+pub static BAR_QUEUE: Icon = Icon {
+    name: "bar-queue",
+    view: 24.0,
+    body: concat!(
+        r#"<path d="M8 5.5H21M8 12H21M8 18.5H21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
+        r#"<g fill="currentColor"><circle cx="3.5" cy="5.5" r="1.45"/><circle cx="3.5" cy="12" r="1.45"/><circle cx="3.5" cy="18.5" r="1.45"/></g>"#
+    ),
+};
+
+macro_rules! bar_speaker {
+    ($name:ident, $id:literal, $waves:literal) => {
+        pub static $name: Icon = Icon {
+            name: $id,
+            view: 24.0,
+            body: concat!(
+                r#"<path d="M2 9.7Q2 8.5 3.2 8.5H6.3L11 4.5Q12.6 3.2 12.6 5.2V18.8Q12.6 20.8 11 19.5L6.3 15.5H3.2Q2 15.5 2 14.3Z" fill="currentColor"/>"#,
+                r#"<path d=""#, $waves,
+                r#"" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#
+            ),
+        };
+    };
+}
+
+bar_speaker!(
+    BAR_VOLUME,
+    "bar-volume",
+    "M16 9Q18.6 12 16 15M19 6.3Q23.8 12 19 17.7"
+);
+bar_speaker!(BAR_VOLUME_LOW, "bar-volume-low", "M16 9Q18.6 12 16 15");
+bar_speaker!(
+    BAR_VOLUME_MUTED,
+    "bar-volume-muted",
+    "M16 9.5L21 14.5M16 14.5L21 9.5"
+);
+
 stroke!(
     LYRICS,
     "lyrics",
@@ -321,6 +366,26 @@ fill!(
     "wave",
     "M2.4 9.6H4.8V14.4H2.4ZM8 6.4H10.4V17.6H8ZM13.6 4.2H16V19.8H13.6ZM19.2 7.6H21.6V16.4H19.2Z"
 );
+// Three overlapping waves for lossless audio in the macOS play bar. Drawn as nine filled
+// subpaths (with clean crossing knockouts and seamless thin-to-crown tapers) so the ends stay
+// crisp at 1x, 2x and 3x without a stroked seam.
+pub static LOSSLESS: Icon = Icon {
+    name: "lossless",
+    view: 24.0,
+    body: concat!(
+        r#"<path fill="currentColor" d=""#,
+        "M1.93 12.89C2.08 11.69 2.3 10.47 2.63 9.3C2.81 8.65 3.03 8 3.34 7.39C4.36 5.43 6.44 5.09 7.83 6.89C9.61 9.19 10.1 12.36 11.11 15.02C11.18 15.2 11.25 15.38 11.33 15.56C11.68 16.43 12.33 17.92 13.5 17.58L14 18.05C13.77 18.17 13.54 18.27 13.28 18.32C11.91 18.57 10.93 17.54 10.29 16.47C8.74 13.89 8.33 10.82 7.08 8.11C6.92 7.76 6.74 7.42 6.52 7.1C5.94 6.25 5.06 6.15 4.34 6.91C3.6 7.71 3.22 8.84 2.93 9.87C2.66 10.86 2.49 11.88 2.34 12.91C2.31 13.18 1.89 13.17 1.93 12.89Z",
+        "M14.73 16.38C14.84 16.17 14.95 15.95 15.05 15.73L15.35 16.31C15.26 16.51 15.16 16.7 15.06 16.88Z",
+        "M15.98 12.51C16.07 12.04 16.14 11.57 16.21 11.09C16.24 10.82 16.66 10.83 16.62 11.11C16.53 11.85 16.4 12.58 16.25 13.31Z",
+        "M4.65 12.89C4.9 10.95 5.25 8.85 6.22 7.12L6.55 7.62C5.65 9.23 5.32 11.1 5.07 12.91C5.03 13.18 4.62 13.17 4.65 12.89Z",
+        "M7.28 5.95C7.51 5.83 7.74 5.73 8 5.68C9.26 5.45 10.21 6.32 10.85 7.31C11.51 8.34 11.95 9.49 12.35 10.63C12.83 12.02 13.25 13.44 13.76 14.82C13.84 15.02 13.91 15.22 14 15.42C14.06 15.58 14.12 15.74 14.2 15.89C14.57 16.69 15.16 17.89 16.23 17.58L16.72 18.05C16.49 18.17 16.26 18.27 16 18.32C14.74 18.55 13.79 17.68 13.15 16.69C12.49 15.66 12.05 14.51 11.65 13.37C11.17 11.98 10.75 10.56 10.24 9.18C10.16 8.98 10.09 8.78 10 8.58C9.94 8.42 9.88 8.26 9.8 8.11C9.43 7.31 8.84 6.11 7.77 6.42Z",
+        "M17.45 16.38C18.35 14.77 18.68 12.9 18.93 11.09C18.97 10.82 19.38 10.83 19.35 11.11C19.1 13.05 18.75 15.15 17.78 16.88Z",
+        "M7.38 12.89C7.47 12.15 7.6 11.42 7.75 10.69L8.02 11.49C7.93 11.96 7.86 12.43 7.79 12.91C7.76 13.18 7.34 13.17 7.38 12.89Z",
+        "M8.65 7.69C8.74 7.49 8.84 7.3 8.94 7.12L9.27 7.62C9.16 7.83 9.05 8.05 8.95 8.27Z",
+        "M10 5.95C10.23 5.83 10.46 5.73 10.72 5.68C12.09 5.43 13.07 6.46 13.71 7.53C15.26 10.11 15.67 13.18 16.92 15.89C17.08 16.24 17.26 16.58 17.48 16.9C18.06 17.75 18.94 17.85 19.66 17.09C20.4 16.29 20.78 15.16 21.07 14.13C21.34 13.14 21.51 12.12 21.66 11.09C21.69 10.82 22.11 10.83 22.07 11.11C21.92 12.31 21.7 13.53 21.37 14.7C21.19 15.35 20.97 16 20.66 16.61C19.64 18.57 17.56 18.91 16.17 17.11C14.39 14.81 13.9 11.64 12.89 8.98C12.82 8.8 12.75 8.62 12.67 8.44C12.32 7.57 11.67 6.08 10.5 6.42Z",
+        r#""/>"#,
+    ),
+};
 fill!(
     DOLBY,
     "dolby",

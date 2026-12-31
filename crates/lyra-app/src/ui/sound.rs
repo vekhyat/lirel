@@ -7,14 +7,17 @@ use lyra_core::{
     AudioOutputDevice, EQ_BAND_LABELS, EqualizerPreset, MAX_CROSSFADE_SECS, MIN_CROSSFADE_SECS,
     OutputKind, QualityPref, StreamQuality, TransitionMode,
 };
-use rune::{Align, Color, Cursor, Drag, El, Phase, ScrollSpec, Side, Tx, col, el, row};
+use rune::{
+    Align, Anim, Color, Cursor, Drag, El, Phase, ScrollSpec, Side, Spring, Transition, Tx, col, el,
+    row,
+};
 
-use crate::app::{BIT_PERFECT_OUTPUT, Load, Lyra};
+use crate::app::{BIT_PERFECT_OUTPUT, Load, Lyra, PlaybarStyle, gestures::Surface};
 use crate::icons;
 use crate::theme::{self, Theme};
 use crate::ui::kit::{self, ChildOpt, flex_col, ic, icon_btn, secondary_btn, toggle_btn};
 use crate::ui::lyrics_options::{vocals_percent, vocals_track};
-use crate::ui::settings::{card_head, settings_card, switch};
+use crate::ui::settings::{card_head, detail_reveal, settings_card, switch};
 
 pub fn output_button(s: &Lyra, t: Theme) -> El {
     toggle_btn(
@@ -102,12 +105,30 @@ fn device_row(key: String, dev: &AudioOutputDevice, on_glass: bool, t: Theme) ->
 }
 
 pub fn output_popover(s: &Lyra, t: Theme) -> El {
+    let apple_bar = !s.fullscreen && s.playbar_style == PlaybarStyle::MacOs;
+    // At the minimum window width the open inspector leaves 288pt between insets.
+    let width = if apple_bar { 284.0 } else { 300.0 };
     let mut body = col()
         .key("output-popover-body")
-        .w(300.0)
+        .w(width)
         .px(6.0)
         .py(8.0)
         .gap(2.0)
+        .child_opt(apple_bar.then(|| {
+            el().w_full()
+                .px(10.0)
+                .py(4.0)
+                .child(super::player::volume_slider_keyed(
+                    s,
+                    "out-",
+                    Surface::VolumePopover,
+                    width - 2.0 * (6.0 + 10.0) - 24.0,
+                    t.text2,
+                    t.track,
+                    t.text,
+                    t.dark,
+                ))
+        }))
         .child(el().w_full().px(10.0).pb(4.0).child(kit::label(
             tr!("sound.output_title"),
             theme::SMALL_STRONG,
@@ -200,7 +221,12 @@ pub fn output_popover(s: &Lyra, t: Theme) -> El {
         "output-popover",
         None,
         14.0,
-        "output-toggle".to_string(),
+        if apple_bar {
+            "bar-output-anchor"
+        } else {
+            "output-toggle"
+        }
+        .to_string(),
         Side::Top,
         Align::End,
         10.0,
@@ -434,6 +460,13 @@ pub fn quality_popover(s: &Lyra, t: Theme) -> El {
 
     let (anchor, side, align, gap) = if s.fullscreen {
         ("fs-quality".to_string(), Side::Top, Align::Center, 8.0)
+    } else if s.playbar_style == PlaybarStyle::MacOs {
+        (
+            "bar-quality-anchor".to_string(),
+            Side::Top,
+            Align::End,
+            10.0,
+        )
     } else {
         ("bar-quality".to_string(), Side::Top, Align::Center, 10.0)
     };
@@ -659,84 +692,98 @@ fn transitions_section(s: &Lyra, t: Theme) -> El {
     } else {
         kit::label(tr!("sound.transitions"), theme::BODY, t.text)
     };
-    let mut section = col().key("settings-transitions").w_full().gap(10.0).child(
-        row()
-            .w_full()
-            .flex_wrap()
-            .center_y()
-            .gap(12.0)
-            .child(flex_col().gap(2.0).child(title_el).child(kit::label_wrap(
-                subtitle,
-                theme::SMALL,
-                t.text3,
-            )))
-            .child(transition_segmented(s, t)),
-    );
-    match s.transition_mode {
-        TransitionMode::Gapless => {}
+    let mut section = col()
+        .key("settings-transitions")
+        .w_full()
+        .gap(10.0)
+        .motion(theme::SNAP)
+        .child(
+            row()
+                .key("transitions-head")
+                .w_full()
+                .flex_wrap()
+                .center_y()
+                .gap(12.0)
+                .child(flex_col().gap(2.0).child(title_el).child(kit::label_wrap(
+                    subtitle,
+                    theme::SMALL,
+                    t.text3,
+                )))
+                .child(transition_segmented(s, t)),
+        );
+    let (fade_in, _) = theme::quick_fade();
+    let mode_body = match s.transition_mode {
+        TransitionMode::Gapless => None,
         TransitionMode::Crossfade {
             secs,
             preserve_albums,
-        } => {
-            section = section.child(
-                col()
-                    .key("settings-crossfade-details")
-                    .w_full()
-                    .px(14.0)
-                    .py(12.0)
-                    .gap(10.0)
-                    .radius(10.0)
-                    .fill(t.surface_alt)
-                    .border(1.0, t.sep_subtle)
-                    .child(crossfade_slider(secs, t))
-                    .child(kit::divider_subtle(t))
-                    .child(
-                        row()
-                            .w_full()
-                            .center_y()
-                            .gap(12.0)
-                            .child(
-                                flex_col()
-                                    .gap(1.0)
-                                    .child(kit::label(
-                                        tr!("sound.albums_gapless"),
-                                        theme::BODY,
-                                        t.text,
-                                    ))
-                                    .child(kit::label_wrap(
-                                        tr!("sound.albums_gapless_note"),
-                                        theme::SMALL,
-                                        t.text3,
-                                    )),
+        } => Some(
+            col()
+                .key("settings-crossfade-details")
+                .w_full()
+                .gap(10.0)
+                .transition(Transition::asymmetric(
+                    Transition::opacity(),
+                    Transition::none(),
+                ))
+                .transition_motion(theme::POPOVER_IN, Anim::INSTANT)
+                .transition_opacity_motion(fade_in, Anim::INSTANT)
+                .child(crossfade_slider(secs, t))
+                .child(kit::divider_subtle(t))
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(12.0)
+                        .child(
+                            flex_col()
+                                .gap(1.0)
+                                .child(kit::label(tr!("sound.albums_gapless"), theme::BODY, t.text))
+                                .child(kit::label_wrap(
+                                    tr!("sound.albums_gapless_note"),
+                                    theme::SMALL,
+                                    t.text3,
+                                )),
+                        )
+                        .child(
+                            switch(
+                                "transition-preserve-albums",
+                                tr!("sound.albums_gapless"),
+                                preserve_albums,
+                                t,
                             )
-                            .child(
-                                switch(
-                                    "transition-preserve-albums",
-                                    tr!("sound.albums_gapless"),
-                                    preserve_albums,
-                                    t,
-                                )
-                                .on_press(|s: &mut Lyra| s.toggle_crossfade_preserve_albums()),
-                            ),
-                    ),
-            );
-        }
-        TransitionMode::AutoMix => {
-            section = section.child(
-                el().key("settings-automix-note")
-                    .w_full()
-                    .px(14.0)
-                    .py(11.0)
-                    .radius(10.0)
-                    .fill(t.surface_alt)
-                    .border(1.0, t.sep_subtle)
-                    .child(kit::label_wrap(
-                        tr!("sound.automix_note"),
-                        theme::SMALL,
-                        t.text3,
-                    )),
-            );
-        }
+                            .on_press(|s: &mut Lyra| s.toggle_crossfade_preserve_albums()),
+                        ),
+                ),
+        ),
+        TransitionMode::AutoMix => Some(
+            el().key("settings-automix-note")
+                .w_full()
+                .transition(Transition::asymmetric(
+                    Transition::opacity(),
+                    Transition::none(),
+                ))
+                .transition_motion(theme::POPOVER_IN, Anim::INSTANT)
+                .transition_opacity_motion(fade_in, Anim::INSTANT)
+                .child(kit::label_wrap(
+                    tr!("sound.automix_note"),
+                    theme::SMALL,
+                    t.text3,
+                )),
+        ),
+    };
+    if let Some(body) = mode_body {
+        section = section.child(detail_reveal(
+            el().key("settings-transition-details")
+                .w_full()
+                .px(14.0)
+                .py(12.0)
+                .radius(10.0)
+                .fill(t.surface_alt)
+                .border(1.0, t.sep_subtle)
+                .motion(theme::SNAP)
+                .child(body),
+        ));
     }
     section
 }
@@ -831,31 +878,37 @@ fn loudness_section(s: &Lyra, t: Theme) -> El {
     } else {
         Cow::Borrowed(tr!("sound.check_note"))
     };
-    let mut section = col().key("settings-loudness").w_full().gap(10.0).child(
-        row()
-            .w_full()
-            .center_y()
-            .gap(12.0)
-            .child(
-                flex_col()
-                    .gap(2.0)
-                    .child(kit::label(tr!("sound.check"), theme::BODY, t.text))
-                    .child(kit::label_wrap(
-                        sub.as_ref(),
-                        theme::SMALL,
-                        if ln.enabled { t.accent_text } else { t.text3 },
-                    )),
-            )
-            .child(
-                switch(
-                    "settings-loudness-switch",
-                    tr!("sound.check"),
-                    ln.enabled,
-                    t,
+    let mut section = col()
+        .key("settings-loudness")
+        .w_full()
+        .gap(10.0)
+        .motion(theme::SNAP)
+        .child(
+            row()
+                .key("loudness-head")
+                .w_full()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    flex_col()
+                        .gap(2.0)
+                        .child(kit::label(tr!("sound.check"), theme::BODY, t.text))
+                        .child(kit::label_wrap(
+                            sub.as_ref(),
+                            theme::SMALL,
+                            if ln.enabled { t.accent_text } else { t.text3 },
+                        )),
                 )
-                .on_press(Lyra::toggle_loudness_norm),
-            ),
-    );
+                .child(
+                    switch(
+                        "settings-loudness-switch",
+                        tr!("sound.check"),
+                        ln.enabled,
+                        t,
+                    )
+                    .on_press(Lyra::toggle_loudness_norm),
+                ),
+        );
     if ln.enabled {
         let preset_note = if (ln.target_lufs - (-14.0)).abs() < 0.5 {
             tr!("sound.loudness_streaming")
@@ -864,7 +917,7 @@ fn loudness_section(s: &Lyra, t: Theme) -> El {
         } else {
             tr!("sound.loudness_apple")
         };
-        section = section.child(
+        section = section.child(detail_reveal(
             col()
                 .key("settings-loudness-details")
                 .w_full()
@@ -893,7 +946,7 @@ fn loudness_section(s: &Lyra, t: Theme) -> El {
                         .child(loudness_target_segmented(ln.target_lufs, t)),
                 )
                 .child(kit::label_wrap(preset_note, theme::SMALL, t.text3)),
-        );
+        ));
     }
     section
 }
@@ -943,36 +996,42 @@ fn sing_along_section(s: &Lyra, t: Theme) -> El {
     } else {
         t.text3
     };
-    let mut section = col().key("settings-sing-along").w_full().gap(10.0).child(
-        row()
-            .w_full()
-            .center_y()
-            .gap(12.0)
-            .child(
-                flex_col()
-                    .gap(2.0)
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .center_y()
-                            .flex_wrap()
-                            .child(kit::label(tr!("sound.sing_along"), theme::BODY, t.text))
-                            .child(kit::beta_badge("sing-along-beta", t)),
-                    )
-                    .child(kit::label_wrap(sub, theme::SMALL, sub_color)),
-            )
-            .child(
-                switch(
-                    "settings-sing-along-switch",
-                    tr!("sound.sing_along"),
-                    sa.enabled,
-                    t,
+    let mut section = col()
+        .key("settings-sing-along")
+        .w_full()
+        .gap(10.0)
+        .motion(theme::SNAP)
+        .child(
+            row()
+                .key("sing-along-head")
+                .w_full()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    flex_col()
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .flex_wrap()
+                                .child(kit::label(tr!("sound.sing_along"), theme::BODY, t.text))
+                                .child(kit::beta_badge("sing-along-beta", t)),
+                        )
+                        .child(kit::label_wrap(sub, theme::SMALL, sub_color)),
                 )
-                .on_press(Lyra::toggle_sing_along),
-            ),
-    );
+                .child(
+                    switch(
+                        "settings-sing-along-switch",
+                        tr!("sound.sing_along"),
+                        sa.enabled,
+                        t,
+                    )
+                    .on_press(Lyra::toggle_sing_along),
+                ),
+        );
     if sa.enabled {
-        section = section.child(
+        section = section.child(detail_reveal(
             col()
                 .key("settings-sing-along-details")
                 .w_full()
@@ -992,7 +1051,7 @@ fn sing_along_section(s: &Lyra, t: Theme) -> El {
                     theme::SMALL,
                     t.text3,
                 )),
-        );
+        ));
     }
     section
 }
@@ -1051,6 +1110,7 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
         Cow::Borrowed(tr!("sound.eq_off"))
     };
     let card = settings_card("playback", t)
+        .motion(theme::SNAP)
         .child(card_head(
             tr!("sound.playback"),
             tr!("sound.playback_note"),
@@ -1226,6 +1286,7 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
         .child(kit::label("0 dB", theme::NUM_TINY, t.text2))
         .child(el().grow(1.0))
         .child(kit::label(tr!("sound.eq_min"), theme::NUM_TINY, t.text3));
+    let eq_dragging = s.eq_drag.is_some();
     let mut faders = row()
         .key("eq-fader-row")
         .w_full()
@@ -1237,6 +1298,7 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
             EqTarget::Preamp,
             s.equalizer_preamp_db(),
             eq.enabled,
+            eq_dragging,
             track_h,
             fader_w,
             t,
@@ -1254,6 +1316,7 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
             EqTarget::Band(i),
             eq.bands[i],
             eq.enabled,
+            eq_dragging,
             track_h,
             fader_w,
             t,
@@ -1469,6 +1532,7 @@ fn eq_fader(
     target: EqTarget,
     db: f32,
     enabled: bool,
+    dragging: bool,
     track_h: f32,
     col_w: f32,
     t: Theme,
@@ -1480,6 +1544,9 @@ fn eq_fader(
     let mid_y = track_h / 2.0;
     let knob_c = thumb_y + thumb / 2.0;
     let track_x = (col_w - 4.0) / 2.0;
+    // Glide faders on preset/reset/keyboard changes, while keeping pointer drags 1:1.
+    let fader_motion = if dragging { Spring::NONE } else { theme::SNAP };
+    let fill_color = if enabled { t.accent } else { t.text3 };
     let a11y_label = match target {
         EqTarget::Preamp => Cow::Borrowed(tr!("sound.preamp")),
         EqTarget::Band(_) => Cow::Owned(tr!("sound.band", frequency = lbl)),
@@ -1498,7 +1565,7 @@ fn eq_fader(
         .on_step_limit(move |s: &mut Lyra, max: bool, _tx: &mut Tx| {
             target.apply(s, if max { 12.0 } else { min_db }, true);
         })
-        .on_drag(move |s: &mut Lyra, d: &mut Drag, _tx: &mut Tx| {
+        .on_drag(move |s: &mut Lyra, d: &mut Drag, tx: &mut Tx| {
             let travel = (d.h - thumb).max(1.0);
             let current_cy = target.position(target.get(s)) * travel + thumb / 2.0;
             let (offset, start_y, mut moved) = if d.phase == Phase::Down {
@@ -1516,25 +1583,50 @@ fn eq_fader(
             if !moved {
                 return;
             }
+            tx.instant();
             let fraction = ((d.y - offset - thumb / 2.0) / travel).clamp(0.0, 1.0);
             target.apply(s, target.db_at(fraction), d.phase == Phase::Up);
         })
         .child(
-            el().absolute(track_x, 0.0)
+            el().key("track")
+                .absolute(track_x, 0.0)
                 .size(4.0, track_h)
                 .radius(2.0)
                 .fill(t.track)
                 .a11y_hidden(),
         )
+        // Two zero-anchored clipped halves keep the fill glued to the thumb even when crossing 0 dB.
         .child(
-            el().absolute(track_x, knob_c.min(mid_y))
-                .size(4.0, (knob_c - mid_y).abs())
-                .radius(2.0)
-                .fill(if enabled { t.accent } else { t.text3 })
-                .a11y_hidden(),
+            el().key("fill-pos-clip")
+                .absolute(track_x, 0.0)
+                .size(4.0, mid_y)
+                .clip_rounded(2.0)
+                .a11y_hidden()
+                .child(
+                    el().key("fill-pos")
+                        .absolute(0.0, knob_c)
+                        .size(4.0, mid_y)
+                        .fill(fill_color)
+                        .motion(fader_motion),
+                ),
         )
         .child(
-            el().absolute((col_w - thumb) / 2.0, thumb_y)
+            el().key("fill-neg-clip")
+                .absolute(track_x, mid_y)
+                .size(4.0, mid_y)
+                .clip_rounded(2.0)
+                .a11y_hidden()
+                .child(
+                    el().key("fill-neg")
+                        .absolute(0.0, knob_c - track_h)
+                        .size(4.0, mid_y)
+                        .fill(fill_color)
+                        .motion(fader_motion),
+                ),
+        )
+        .child(
+            el().key("thumb")
+                .absolute((col_w - thumb) / 2.0, thumb_y)
                 .size(thumb, thumb)
                 .radius(thumb / 2.0)
                 .fill(if t.dark {
@@ -1548,6 +1640,7 @@ fn eq_fader(
                     4.0,
                     Color::BLACK.alpha(if t.dark { 0.38 } else { 0.22 }),
                 )
+                .motion(fader_motion)
                 .a11y_hidden(),
         );
     // Show the exact applied gain, including tenths inherited from automatic mode.
@@ -1953,5 +2046,236 @@ mod tests {
         assert!(rt.find("settings-sing-along-bypassed").is_some());
         assert!(rt.find("offline-beta").is_some());
         assert!(rt.find("lastfm-beta").is_some());
+    }
+
+    #[test]
+    fn equalizer_faders_glide_on_preset_and_reset_while_drag_tracks_pointer_live() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.open_equalizer();
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 900.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..50 {
+            rt.frame(0.02);
+        }
+        assert!(!rt.frame(0.02), "EQ sheet must settle idle");
+
+        let rect_of = |rt: &Runtime<Lyra>, key: &str| {
+            rt.presented(key)
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .0
+        };
+        let flat_thumb = rect_of(&rt, "eq-band-0/thumb");
+
+        // Preset pick updates sound state immediately while faders glide smoothly mid-motion.
+        rt.click("eq-preset-btn");
+        for _ in 0..20 {
+            rt.frame(0.02);
+        }
+        rt.click("eq-p-BassBooster");
+        assert!(
+            rt.state.equalizer.bands[0] > 4.0,
+            "equalizer bands must update immediately without waiting for fader animation"
+        );
+        rt.frame(0.04);
+        let mid_thumb = rect_of(&rt, "eq-band-0/thumb");
+        let mid_pos_fill = rect_of(&rt, "eq-band-0/fill-pos-clip/fill-pos");
+        for _ in 0..50 {
+            rt.frame(0.02);
+        }
+        let boosted_thumb = rect_of(&rt, "eq-band-0/thumb");
+        assert!(
+            boosted_thumb[1] < mid_thumb[1] && mid_thumb[1] < flat_thumb[1],
+            "EQ thumb must glide upward on BassBooster: flat={flat_thumb:?}, mid={mid_thumb:?}, boosted={boosted_thumb:?}"
+        );
+        let mid_thumb_cy = mid_thumb[1] + mid_thumb[3] * 0.5;
+        assert!(
+            (mid_pos_fill[1] - mid_thumb_cy).abs() < 1.0,
+            "fill edge must stay glued to thumb center mid-flight: fill_y={}, thumb_cy={mid_thumb_cy}",
+            mid_pos_fill[1]
+        );
+        assert!(!rt.frame(0.02), "EQ faders must settle idle");
+
+        // Reset updates equalizer state immediately and glides faders back to 0 dB.
+        rt.click("eq-reset");
+        assert_eq!(rt.state.equalizer.bands[0], 0.0);
+        rt.frame(0.04);
+        let mid_reset = rect_of(&rt, "eq-band-0/thumb");
+        assert!(
+            boosted_thumb[1] < mid_reset[1] && mid_reset[1] < flat_thumb[1],
+            "EQ thumb must glide back to 0 dB on Reset: boosted={boosted_thumb:?}, mid={mid_reset:?}, flat={flat_thumb:?}"
+        );
+        for _ in 0..50 {
+            rt.frame(0.02);
+        }
+        assert!(!rt.frame(0.02));
+
+        // Live pointer drag stays 1:1 with the pointer and updates audio at once.
+        let slider = rect_of(&rt, "eq-band-0");
+        let start_thumb = rect_of(&rt, "eq-band-0/thumb");
+        let cx = start_thumb[0] + start_thumb[2] * 0.5;
+        let cy = start_thumb[1] + start_thumb[3] * 0.5;
+        let drag_to = cy + 32.0;
+        rt.pointer_down(cx, cy);
+        rt.pointer_move(cx, drag_to);
+        rt.frame(0.016);
+        assert!(
+            rt.state.equalizer.bands[0] < -3.0,
+            "dragging EQ fader must update equalizer immediately"
+        );
+        let dragged_thumb = rect_of(&rt, "eq-band-0/thumb");
+        let dragged_cy = dragged_thumb[1] + dragged_thumb[3] * 0.5;
+        assert!(
+            (dragged_cy - drag_to).abs() < 1.0,
+            "live EQ drag must track pointer 1:1 without spring lag: target={drag_to}, actual={dragged_cy}, slider={slider:?}"
+        );
+        rt.pointer_up(cx, drag_to);
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+        assert!(!rt.frame(0.02));
+
+        // Reduce Motion lands preset faders immediately.
+        rt.update(|s, _| s.reduce_motion = true);
+        rt.frame(0.02);
+        rt.click("eq-preset-btn");
+        rt.frame(0.05);
+        rt.click("eq-p-BassBooster");
+        rt.frame(0.016);
+        let rm_thumb = rect_of(&rt, "eq-band-0/thumb");
+        assert!(
+            (rm_thumb[1] - boosted_thumb[1]).abs() < 0.75,
+            "Reduce Motion must skip fader glide: rm={rm_thumb:?}, dest={boosted_thumb:?}"
+        );
+    }
+
+    #[test]
+    fn conditional_settings_detail_panels_reveal_smoothly_and_respect_reduce_motion() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.dolby_atmos = false;
+        app.go(Page::Settings);
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1120.0, 2800.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..60 {
+            rt.frame(0.02);
+        }
+        assert!(!rt.frame(0.02));
+
+        // 1. Transitions: Gapless -> Crossfade reveals settings-transition-details smoothly,
+        // and Crossfade -> AutoMix resizes the same card in place without dropping AutoMix below.
+        let loudness_before = rt.presented("settings-loudness").expect("loudness").0;
+        rt.click("transition-mode-Crossfade");
+        rt.frame(0.10);
+        let (cf_box_mid, cf_mid_op) = rt
+            .presented("settings-transition-details")
+            .expect("transition details");
+        let loudness_mid = rt.presented("settings-loudness").expect("loudness mid").0;
+        for _ in 0..60 {
+            rt.frame(0.02);
+        }
+        let (cf_box_end, cf_end_op) = rt
+            .presented("settings-transition-details")
+            .expect("transition details end");
+        let loudness_after = rt.presented("settings-loudness").expect("loudness after").0;
+        assert!(
+            cf_mid_op > 0.05 && cf_mid_op < 0.95 && cf_end_op > 0.99,
+            "transition details must fade in mid-motion: mid={cf_mid_op}, end={cf_end_op}"
+        );
+        assert!(
+            loudness_before[1] < loudness_mid[1] && loudness_mid[1] < loudness_after[1],
+            "sibling below crossfade must glide smoothly: before={loudness_before:?}, mid={loudness_mid:?}, after={loudness_after:?}"
+        );
+        assert!(!rt.frame(0.02));
+
+        rt.click("transition-mode-AutoMix");
+        rt.frame(0.03);
+        let (am_box_mid, _) = rt
+            .presented("settings-transition-details")
+            .expect("automix box mid");
+        let am_note_mid = rt
+            .presented("settings-automix-note")
+            .expect("automix note mid")
+            .0;
+        for _ in 0..60 {
+            rt.frame(0.02);
+        }
+        let (am_box_end, _) = rt
+            .presented("settings-transition-details")
+            .expect("automix box end");
+        assert!(
+            (am_note_mid[1] - cf_box_end[1]).abs() < 16.0,
+            "AutoMix note must appear inside the same card top, not below Crossfade: cf_top={}, note_y={}",
+            cf_box_end[1],
+            am_note_mid[1]
+        );
+        assert!(
+            am_box_end[3] < am_box_mid[3] && am_box_mid[3] < cf_box_end[3],
+            "transition card height must glide between Crossfade and AutoMix: cf={cf_box_end:?}, mid={am_box_mid:?}, am={am_box_end:?}, cf_mid={cf_box_mid:?}"
+        );
+        assert!(!rt.frame(0.02));
+
+        // 2. Sound Check toggle reveals settings-loudness-details smoothly.
+        let sing_before = rt.presented("settings-sing-along").expect("sing-along").0;
+        rt.click("settings-loudness-switch");
+        rt.frame(0.10);
+        let (_, ln_mid_op) = rt
+            .presented("settings-loudness-details")
+            .expect("loudness details");
+        let sing_mid = rt.presented("settings-sing-along").expect("sing mid").0;
+        for _ in 0..60 {
+            rt.frame(0.02);
+        }
+        let sing_after = rt.presented("settings-sing-along").expect("sing after").0;
+        assert!(
+            ln_mid_op > 0.05 && ln_mid_op < 0.95,
+            "loudness details mid opacity={ln_mid_op}"
+        );
+        assert!(
+            sing_before[1] < sing_mid[1] && sing_mid[1] < sing_after[1],
+            "sing-along below loudness must glide: before={sing_before:?}, mid={sing_mid:?}, after={sing_after:?}"
+        );
+        assert!(!rt.frame(0.02));
+
+        // 3. Dolby Atmos toggle reveals atmos-spatial-details smoothly.
+        let playback_before = rt.presented("playback").expect("playback").0;
+        rt.click("dolby-atmos-switch");
+        rt.frame(0.10);
+        let (_, atmos_mid_op) = rt
+            .presented("atmos-spatial-details")
+            .expect("atmos details");
+        let playback_mid = rt.presented("playback").expect("playback mid").0;
+        for _ in 0..60 {
+            rt.frame(0.02);
+        }
+        let playback_after = rt.presented("playback").expect("playback after").0;
+        assert!(
+            atmos_mid_op > 0.05 && atmos_mid_op < 0.95,
+            "atmos details mid opacity={atmos_mid_op}"
+        );
+        assert!(
+            playback_before[1] < playback_mid[1] && playback_mid[1] < playback_after[1],
+            "playback card below atmos must glide: before={playback_before:?}, mid={playback_mid:?}, after={playback_after:?}"
+        );
+        assert!(!rt.frame(0.02));
+
+        // 4. Reduce Motion skips spatial travel when toggling conditional panels.
+        rt.update(|s, _| s.reduce_motion = true);
+        rt.frame(0.02);
+        rt.click("settings-loudness-switch");
+        rt.frame(0.016);
+        let sing_rm_now = rt.presented("settings-sing-along").expect("sing rm").0;
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+        let sing_rm_settled = rt.presented("settings-sing-along").expect("sing rm end").0;
+        assert!(
+            (sing_rm_now[1] - sing_rm_settled[1]).abs() < 0.5,
+            "Reduce Motion must land sibling position immediately: now={sing_rm_now:?}, end={sing_rm_settled:?}"
+        );
     }
 }

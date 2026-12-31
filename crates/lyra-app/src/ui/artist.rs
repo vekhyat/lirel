@@ -62,9 +62,20 @@ pub(crate) fn page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, 
     let body = match s.artists.get(id) {
         Some(Load::Ready(artist)) => ready(s, artist, pad, trail, w, t),
         Some(Load::Failed(err)) => failed("artist-failed", err, t).pt(TOP),
-        _ => loading(pad, trail, w, t).pt(TOP),
+        _ => loading(s, id, pad, trail, w, t).pt(TOP),
     };
-    col()
+    let inner = pages::attach_scroll_restore_body(
+        s,
+        col()
+            .key("scroll-body")
+            .w_full()
+            .pl(lead)
+            .pb(BOTTOM_CLEAR)
+            .motion(rune::Spring::NONE)
+            .child(body),
+        false,
+    );
+    let viewport = col()
         .key("scroll")
         .w_full()
         .h_full()
@@ -72,16 +83,8 @@ pub(crate) fn page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, 
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .chain_scroll_offset(super::caption::follow_scroll(s))
-        .child(
-            col()
-                .key("scroll-body")
-                .w_full()
-                .pl(lead)
-                .pb(BOTTOM_CLEAR)
-                .motion(rune::Spring::NONE)
-                .child(body),
-        )
+        .child(inner);
+    pages::attach_scroll_restore_viewport(s, viewport, false)
 }
 
 fn ready(s: &Lyra, artist: &Artist, pad: f32, trail: f32, w: f32, t: Theme) -> El {
@@ -109,13 +112,15 @@ fn ready(s: &Lyra, artist: &Artist, pad: f32, trail: f32, w: f32, t: Theme) -> E
         );
     }
 
+    let shelf_prefix = format!("artist-{}", artist.id);
     let albums = studio_albums(artist);
     if !albums.is_empty() {
+        let key = format!("{shelf_prefix}-albums");
         push(
             &mut sections,
             pages::shelf_row(
                 s,
-                "artist-albums",
+                &key,
                 tr!("label.albums"),
                 albums.into_iter().map(ItemRef::Album),
                 168.0,
@@ -125,25 +130,22 @@ fn ready(s: &Lyra, artist: &Artist, pad: f32, trail: f32, w: f32, t: Theme) -> E
             ),
         );
     }
-    for (key, title, list) in [
-        ("artist-singles", tr!("artist.singles"), &artist.singles),
+    for (suffix, title, list) in [
+        ("singles", tr!("artist.singles"), &artist.singles),
         (
-            "artist-compilations",
+            "compilations",
             tr!("artist.compilations"),
             &artist.compilations,
         ),
-        (
-            "artist-appears",
-            tr!("artist.appears_on"),
-            &artist.appears_on,
-        ),
+        ("appears", tr!("artist.appears_on"), &artist.appears_on),
     ] {
         if !list.is_empty() {
+            let key = format!("{shelf_prefix}-{suffix}");
             push(
                 &mut sections,
                 pages::shelf_row(
                     s,
-                    key,
+                    &key,
                     title,
                     list.iter().map(ItemRef::Album),
                     168.0,
@@ -155,11 +157,12 @@ fn ready(s: &Lyra, artist: &Artist, pad: f32, trail: f32, w: f32, t: Theme) -> E
         }
     }
     if !artist.playlists.is_empty() {
+        let key = format!("{shelf_prefix}-playlists");
         push(
             &mut sections,
             pages::shelf_row(
                 s,
-                "artist-playlists",
+                &key,
                 tr!("artist.artist_playlists"),
                 artist.playlists.iter().map(ItemRef::Playlist),
                 168.0,
@@ -173,11 +176,12 @@ fn ready(s: &Lyra, artist: &Artist, pad: f32, trail: f32, w: f32, t: Theme) -> E
         push(&mut sections, videos(s, artist, w, t));
     }
     if !artist.similar_artists.is_empty() {
+        let key = format!("{shelf_prefix}-similar");
         push(
             &mut sections,
             pages::shelf_row(
                 s,
-                "artist-similar",
+                &key,
                 tr!("artist.similar"),
                 artist.similar_artists.iter().map(ItemRef::Artist),
                 132.0,
@@ -201,15 +205,20 @@ fn ready(s: &Lyra, artist: &Artist, pad: f32, trail: f32, w: f32, t: Theme) -> E
 fn hero(s: &Lyra, artist: &Artist, column_w: f32, pad: f32, trail: f32, w: f32, t: Theme) -> El {
     let narrow = w < 700.0;
     let banner_h = if narrow { 300.0 } else { 380.0 };
+    s.note_hero_bottom(banner_h);
     let art = artist.banner.as_ref().or(artist.artwork.as_ref());
-    let mid = s
-        .hero_match
-        .clone()
-        .unwrap_or_else(|| kit::matched_id("hero", &artist.id));
-    let image = artwork(s, art, column_w, banner_h, 0.0, t)
-        .key("artist-hero-art")
-        .matched(mid)
-        .matched_motion(theme::FLIGHT);
+    let mut image = artwork(s, art, column_w, banner_h, 0.0, t).key("artist-hero-art");
+    if !artist.id.is_empty() {
+        let mid = s
+            .hero_match
+            .clone()
+            .unwrap_or_else(|| kit::matched_id("hero", &artist.id));
+        let suppressed = s.is_match_suppressed(&mid);
+        image = kit::apply_flight_match(image, s, mid);
+        if !suppressed {
+            image = image.matched_in_place();
+        }
+    }
     let scrim = kit::pin_fill(el().key("artist-hero-scrim"))
         .a11y_hidden()
         .linear_gradient(
@@ -313,7 +322,6 @@ fn hero(s: &Lyra, artist: &Artist, column_w: f32, pad: f32, trail: f32, w: f32, 
     el().key("artist-hero")
         .w_full()
         .h(banner_h)
-        .clip_rounded(0.0)
         .child(image)
         .child(scrim)
         .child(feather)
@@ -366,7 +374,7 @@ fn top_block(
         .latest_release
         .as_deref()
         .filter(|_| show_latest)
-        .map(|album| latest_card(s, album, beside, t));
+        .map(|album| latest_card(s, &artist.id, album, beside, t));
     match (songs, latest, beside) {
         (Some(songs), Some(latest), true) => row()
             .key("artist-top")
@@ -502,27 +510,32 @@ fn song_list(s: &Lyra, artist: &Artist, width: f32, two_col: bool, expanded: boo
         .w(width)
         .min_w(0.0)
         .gap(10.0)
+        .motion(theme::GLIDE)
         .child(hdr)
         .child(list)
 }
 
-fn latest_card(s: &Lyra, album: &Album, vertical: bool, t: Theme) -> El {
+fn latest_card(s: &Lyra, artist_id: &str, album: &Album, vertical: bool, t: Theme) -> El {
     let id = album.id.clone();
-    let mid = kit::matched_id("latest", &album.id);
+    let mid = (!album.id.is_empty())
+        .then(|| kit::matched_id(&format!("artist-{artist_id}-latest"), &album.id));
     let mid_press = mid.clone();
-    let open = move |s: &mut Lyra| s.go_from(Page::Album(id.clone()), mid_press.clone());
+    let open = move |s: &mut Lyra| match &mid_press {
+        Some(mid) => s.go_from(Page::Album(id.clone()), mid.clone()),
+        None => s.go(Page::Album(id.clone())),
+    };
     let meta = release_line(album);
     let side = if vertical { LATEST_W } else { 96.0 };
+    let mut cover = artwork(s, album.artwork.as_ref(), side, side, 8.0, t).key("art");
+    if let Some(mid) = mid {
+        cover = kit::apply_flight_match(cover, s, mid);
+    }
     let art = el()
         .key("latest-art")
         .size(side, side)
         .radius(8.0)
         .shadow(3.0, 12.0, t.shadow_soft)
-        .child(
-            artwork(s, album.artwork.as_ref(), side, side, 8.0, t)
-                .matched(mid)
-                .matched_motion(theme::FLIGHT),
-        );
+        .child(cover);
     let heading = section_title(tr!("artist.latest_release"), t)
         .w_full()
         .truncate();
@@ -534,6 +547,7 @@ fn latest_card(s: &Lyra, album: &Album, vertical: bool, t: Theme) -> El {
             .child(heading)
             .child(
                 col()
+                    .key("latest-vertical")
                     .w(side)
                     .gap(8.0)
                     .role("button")
@@ -559,6 +573,7 @@ fn latest_card(s: &Lyra, album: &Album, vertical: bool, t: Theme) -> El {
             .child(heading)
             .child(
                 row()
+                    .key("latest-horizontal")
                     .w_full()
                     .gap(14.0)
                     .center_y()
@@ -609,6 +624,7 @@ fn studio_albums(artist: &Artist) -> Vec<&Album> {
         .iter()
         .chain(&artist.compilations)
         .map(|album| album.id.as_str())
+        .filter(|id| !id.is_empty())
         .collect();
     artist
         .albums
@@ -621,10 +637,16 @@ fn videos(s: &Lyra, artist: &Artist, w: f32, t: Theme) -> El {
     let tile: f32 = if w < 560.0 { 210.0 } else { 248.0 };
     let h = (tile * 9.0 / 16.0).round();
     let mut strip = row().key("strip").gap(16.0).pt(4.0).pb(8.0).pr(8.0);
-    for track in &artist.music_videos {
+    let mut seen = HashSet::with_capacity(artist.music_videos.len());
+    for (index, track) in artist.music_videos.iter().enumerate() {
+        let key = if !track.id.is_empty() && seen.insert(track.id.as_str()) {
+            format!("video-{}", track.id)
+        } else {
+            format!("video-{}-{index}", track.id)
+        };
         strip = strip.child(
             col()
-                .key(format!("video-{}", track.id))
+                .key(key)
                 .w(tile)
                 .gap(7.0)
                 .hover_group()
@@ -749,8 +771,9 @@ fn genre_line(artist: &Artist) -> Option<String> {
     (!names.is_empty()).then(|| names.join(", "))
 }
 
-fn loading(pad: f32, trail: f32, w: f32, t: Theme) -> El {
+fn loading(s: &Lyra, id: &str, pad: f32, trail: f32, w: f32, t: Theme) -> El {
     let h = if w < 700.0 { 240.0 } else { 320.0 };
+    s.note_hero_bottom(TOP + h);
     let column_w = w + pad + trail;
 
     let mut song_rows = col().key("sk-songs").w_full().gap(8.0);
@@ -842,11 +865,20 @@ fn loading(pad: f32, trail: f32, w: f32, t: Theme) -> El {
         );
     }
 
+    let mut hero_sk = kit::skeleton("sk-hero", column_w, h, 0.0, t);
+    if !id.is_empty() {
+        let mid = s
+            .hero_match
+            .clone()
+            .unwrap_or_else(|| kit::matched_id("hero", id));
+        hero_sk = kit::apply_flight_match(hero_sk, s, mid);
+    }
+
     col()
         .key("artist-loading")
         .w_full()
         .gap(26.0)
-        .child(kit::skeleton("sk-hero", column_w, h, 0.0, t))
+        .child(hero_sk)
         .child(
             col()
                 .w_full()
@@ -1135,18 +1167,20 @@ mod tests {
             row()
                 .gap(20.0)
                 .items_start()
-                .child(
-                    col()
-                        .key("clean")
-                        .w(400.0)
-                        .child(latest_card(s, &clean, vertical, t)),
-                )
-                .child(
-                    col()
-                        .key("explicit")
-                        .w(400.0)
-                        .child(latest_card(s, &explicit, vertical, t)),
-                )
+                .child(col().key("clean").w(400.0).child(latest_card(
+                    s,
+                    "artist-test",
+                    &clean,
+                    vertical,
+                    t,
+                )))
+                .child(col().key("explicit").w(400.0).child(latest_card(
+                    s,
+                    "artist-test",
+                    &explicit,
+                    vertical,
+                    t,
+                )))
         }
         fn beside(s: &Lyra, _: &mut Cx<Lyra>) -> El {
             cards(s, true)
@@ -1178,5 +1212,842 @@ mod tests {
             let card = rt.presented("explicit").unwrap().0;
             assert!(badges[0][0] >= card[0] && badges[0][0] + badges[0][2] <= card[0] + card[2]);
         }
+    }
+
+    #[test]
+    fn latest_release_artwork_flies_on_top_songs_expand_collapse_and_respects_reduced_motion() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Artist("artist-2".into()));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 1600.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..45 {
+            rt.frame(0.02);
+        }
+
+        let latest_art_path = |rt: &Runtime<Lyra>, mode_key: &str| -> String {
+            rt.elements()
+                .into_iter()
+                .find(|e| {
+                    e.key.as_deref() == Some("art") && e.path.contains(mode_key) && !e.exiting
+                })
+                .unwrap_or_else(|| panic!("missing latest release artwork in {mode_key}"))
+                .path
+        };
+
+        let vertical_rest = rt
+            .presented(&latest_art_path(&rt, "latest-vertical"))
+            .unwrap()
+            .0;
+        assert!((vertical_rest[2] - LATEST_W).abs() < 1.0);
+
+        // Expand Top Songs: Latest Release cover flies from 208pt spotlight to 96pt card.
+        rt.click("artist-top-songs-toggle");
+        for _ in 0..5 {
+            rt.frame(0.02);
+        }
+        let horiz_mid = rt
+            .presented(&latest_art_path(&rt, "latest-horizontal"))
+            .unwrap()
+            .0;
+        assert!(
+            horiz_mid[2] > 98.0 && horiz_mid[2] < LATEST_W - 2.0,
+            "expected mid-flight latest release resize 208->96, got {horiz_mid:?}"
+        );
+        for _ in 0..50 {
+            rt.frame(0.02);
+        }
+        let horiz_rest = rt
+            .presented(&latest_art_path(&rt, "latest-horizontal"))
+            .unwrap()
+            .0;
+        assert!((horiz_rest[2] - 96.0).abs() < 1.0);
+
+        // Collapse Top Songs: cover flies back from 96pt to 208pt.
+        rt.click("artist-top-songs-toggle");
+        for _ in 0..5 {
+            rt.frame(0.02);
+        }
+        let vert_mid = rt
+            .presented(&latest_art_path(&rt, "latest-vertical"))
+            .unwrap()
+            .0;
+        assert!(
+            vert_mid[2] > 98.0 && vert_mid[2] < LATEST_W - 2.0,
+            "expected mid-flight latest release return 96->208, got {vert_mid:?}"
+        );
+
+        // Reduced motion skips the Latest Release flight.
+        rt.update(|s, _| s.reduce_motion = true);
+        for _ in 0..50 {
+            rt.frame(0.02);
+        }
+        rt.click("artist-top-songs-toggle");
+        rt.frame(0.02);
+        let rm_horiz = rt
+            .presented(&latest_art_path(&rt, "latest-horizontal"))
+            .unwrap()
+            .0;
+        assert!(
+            (rm_horiz[2] - 96.0).abs() < 1.0,
+            "reduced motion must skip latest release flight: {rm_horiz:?}"
+        );
+
+        // Loading hero skeleton mounts cleanly with matched identity when artist is still loading.
+        rt.update(|s, _| {
+            s.reduce_motion = false;
+            s.artists.insert("artist-pending".into(), Load::Loading);
+            s.go_from(
+                Page::Artist("artist-pending".into()),
+                kit::matched_id("shelf-test", "artist-pending"),
+            );
+        });
+        rt.frame(0.02);
+        assert!(rt.find("sk-hero").is_some());
+    }
+
+    #[test]
+    fn artist_hero_flight_keeps_scrim_text_and_buttons_above_art_and_play_works_mid_flight() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use lyra_core::{Item, SearchSuggestions};
+        use rune::{Env, Runtime, TextEdit};
+
+        // 1. Open Artist page from a Similar Artists card (artist-2 -> artist-5 / Sable).
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Artist("artist-2".into()));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 2600.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..45 {
+            rt.frame(0.02);
+        }
+
+        let card_key = rt
+            .elements()
+            .into_iter()
+            .find_map(|e| {
+                let k = e.key?;
+                (k.starts_with("card-artist-artist-2-similar-") && !e.exiting).then_some(k)
+            })
+            .expect("similar artist card on artist-2");
+        let target_id = card_key
+            .strip_prefix("card-artist-artist-2-similar-")
+            .unwrap()
+            .to_string();
+        assert!(rt.state.now.is_none());
+
+        rt.click(&card_key);
+        assert_eq!(rt.state.page, Page::Artist(target_id.clone()));
+        let target_name = rt
+            .state
+            .artists
+            .get(&target_id)
+            .and_then(Load::ready)
+            .expect("target artist loaded")
+            .name
+            .clone();
+
+        let rects_overlap = |a: [f32; 4], b: [f32; 4]| {
+            a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
+        };
+
+        let mut saw_mid_flight = false;
+        let mut saw_mid_flight_overlap = false;
+        let mut clicked_play_mid_flight = false;
+        let mut elapsed = 0.0f64;
+        while elapsed < 0.70 {
+            rt.frame(0.02);
+            elapsed += 0.02;
+            let art_rect = rt.presented("artist-hero-art").expect("hero art").0;
+            let mid_flight = art_rect[2] > 140.0 && art_rect[2] < 950.0;
+            if mid_flight {
+                saw_mid_flight = true;
+            }
+            if elapsed >= 0.08 {
+                let name_path = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| {
+                        e.path.contains("artist-caption")
+                            && !e.exiting
+                            && e.text.as_deref() == Some(target_name.as_str())
+                    })
+                    .expect("artist hero name")
+                    .path;
+                for target in [name_path.as_str(), "artist-play", "artist-shuffle"] {
+                    let above = rt.drawn_above(target);
+                    assert!(
+                        above.is_empty(),
+                        "t={elapsed:.2}s forward (card): artist-hero-art ({art_rect:?}) must not paint above {target}, drawn_above={above:?}",
+                    );
+                }
+                let play_rect = rt.presented("artist-play").expect("artist-play").0;
+                if mid_flight && rects_overlap(art_rect, play_rect) {
+                    saw_mid_flight_overlap = true;
+                    let above_art = rt.drawn_above("artist-hero-art");
+                    assert!(
+                        !above_art.is_empty(),
+                        "t={elapsed:.2}s forward (card): scrim/buttons must paint above overlapping artist-hero-art ({art_rect:?})",
+                    );
+                }
+            }
+            // Click Play mid-flight using raw pointer events (NOT Runtime::click, which settles!).
+            if !clicked_play_mid_flight && elapsed >= 0.16 && art_rect[2] < 980.0 {
+                let play_rect = rt.presented("artist-play").expect("artist-play").0;
+                let (cx, cy) = (
+                    play_rect[0] + play_rect[2] * 0.5,
+                    play_rect[1] + play_rect[3] * 0.5,
+                );
+                rt.pointer_move(cx, cy);
+                rt.pointer_down(cx, cy);
+                rt.pointer_up(cx, cy);
+                rt.frame(1.0 / 60.0);
+                clicked_play_mid_flight = true;
+                assert!(
+                    rt.state.now.is_some(),
+                    "clicking Play mid-flight at t={elapsed:.2}s (art={art_rect:?}) must start playback",
+                );
+            }
+        }
+        assert!(
+            saw_mid_flight,
+            "expected artist-hero-art to fly from similar-artist card"
+        );
+        assert!(
+            saw_mid_flight_overlap,
+            "expected mid-flight artist-hero-art to overlap artist-play while staying underneath it"
+        );
+        assert!(
+            clicked_play_mid_flight,
+            "expected to click Play while artist-hero-art was mid-flight"
+        );
+
+        // 2. Open Artist page from a Search suggestion hit (36pt avatar -> full hero banner).
+        let mut sug_app = Lyra::new(Backend::mock(), Saved::default());
+        sug_app.sync = true;
+        sug_app.boot();
+        sug_app.sidebar_open = false;
+        sug_app.search_suggestions_popup = true;
+        sug_app.go(Page::Search);
+        sug_app.query = TextEdit::new("sa");
+        sug_app.search_focused = true;
+        sug_app.suggestions_dismissed = false;
+        sug_app.suggestions = SearchSuggestions {
+            terms: vec![],
+            top: vec![Item::Artist(Artist {
+                id: "artist-5".into(),
+                name: "Sable".into(),
+                ..Artist::default()
+            })],
+        };
+        let mut srt = Runtime::new(sug_app, crate::ui::view, (1280.0, 800.0), Env::default());
+        srt.frame(0.0);
+        for _ in 0..45 {
+            srt.frame(0.02);
+        }
+        srt.click("sug-hit-0");
+        assert_eq!(srt.state.page, Page::Artist("artist-5".into()));
+        let mut saw_sug_flight = false;
+        let mut sug_elapsed = 0.0f64;
+        while sug_elapsed < 0.60 {
+            srt.frame(0.02);
+            sug_elapsed += 0.02;
+            let art_rect = srt.presented("artist-hero-art").expect("sug hero art").0;
+            if art_rect[2] > 50.0 && art_rect[2] < 950.0 {
+                saw_sug_flight = true;
+            }
+            if sug_elapsed >= 0.08 {
+                for target in ["artist-play", "artist-shuffle"] {
+                    let above = srt.drawn_above(target);
+                    assert!(
+                        above.is_empty(),
+                        "t={sug_elapsed:.2}s forward (suggest): artist-hero-art must not paint above {target}, drawn_above={above:?}",
+                    );
+                }
+            }
+        }
+        assert!(
+            saw_sug_flight,
+            "expected suggestion->artist hero flight from 36pt avatar"
+        );
+    }
+
+    #[test]
+    fn artist_to_artist_with_shared_similar_artists_flies_only_clicked_card() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let shared_artist = Artist {
+            id: "artist-shared".into(),
+            name: "Shared Peer".into(),
+            ..Artist::default()
+        };
+        let shared_album = named("shared-album");
+        let shared_latest = named("shared-latest");
+
+        let artist_b = Artist {
+            id: "artist-b".into(),
+            name: "Beta Wave".into(),
+            latest_release: Some(Box::new(shared_latest.clone())),
+            albums: vec![shared_album.clone()],
+            similar_artists: vec![
+                shared_artist.clone(),
+                Artist {
+                    id: "artist-a".into(),
+                    name: "Alpha Echo".into(),
+                    ..Artist::default()
+                },
+            ],
+            ..Artist::default()
+        };
+        let artist_a = Artist {
+            id: "artist-a".into(),
+            name: "Alpha Echo".into(),
+            latest_release: Some(Box::new(shared_latest)),
+            albums: vec![shared_album],
+            similar_artists: vec![
+                shared_artist,
+                Artist {
+                    id: "artist-b".into(),
+                    name: "Beta Wave".into(),
+                    ..Artist::default()
+                },
+            ],
+            ..Artist::default()
+        };
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.artists.insert("artist-a".into(), Load::Ready(artist_a));
+        app.artists.insert("artist-b".into(), Load::Ready(artist_b));
+        app.go(Page::Artist("artist-a".into()));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 1400.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..45 {
+            rt.frame(0.02);
+        }
+
+        let card_key = "card-artist-artist-a-similar-artist-b";
+        assert!(rt.find(card_key).is_some(), "expected {card_key}");
+        rt.click(card_key);
+        assert_eq!(rt.state.page, Page::Artist("artist-b".into()));
+
+        let handovers = rt.matched_handovers();
+        assert_eq!(
+            handovers.len(),
+            1,
+            "Artist -> Artist must fly ONLY the clicked similar-artist card into hero, got {handovers:?}"
+        );
+        assert!(
+            handovers[0].to.ends_with("/artist-hero-art"),
+            "unexpected handover target: {:?}",
+            handovers[0]
+        );
+        assert!(
+            handovers[0].from.contains(card_key),
+            "expected handover from {card_key}, got {:?}",
+            handovers[0]
+        );
+
+        // Also confirm opening from a card keeps hero caption above artist-hero-art mid-flight.
+        for _ in 0..5 {
+            rt.frame(0.02);
+        }
+        let name_path = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.path.contains("artist-caption")
+                    && !e.exiting
+                    && e.text.as_deref() == Some("Beta Wave")
+            })
+            .expect("Beta Wave hero name")
+            .path;
+        assert!(
+            rt.drawn_above(&name_path).is_empty(),
+            "card-opened artist hero must keep artist name above artist-hero-art"
+        );
+
+        for _ in 0..50 {
+            rt.frame(0.02);
+        }
+
+        // Back: Artist B -> Artist A flies ONLY artist-hero-art back to the clicked card.
+        rt.click("back");
+        assert_eq!(rt.state.page, Page::Artist("artist-a".into()));
+        let back_handovers = rt.matched_handovers();
+        assert_eq!(
+            back_handovers.len(),
+            1,
+            "Back from Artist B -> Artist A must fly ONLY the clicked card, got {back_handovers:?}"
+        );
+        assert!(
+            back_handovers[0].to.contains(card_key),
+            "expected Back handover into {card_key}, got {:?}",
+            back_handovers[0]
+        );
+    }
+
+    #[test]
+    fn artist_shelves_keep_blank_and_repeated_items() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use lyra_core::Playlist;
+        use rune::{Env, Runtime};
+
+        let artist = Artist {
+            id: "artist-dup".into(),
+            name: "Dup Test".into(),
+            albums: vec![
+                Album {
+                    id: String::new(),
+                    title: "Blank Studio A".into(),
+                    ..Album::default()
+                },
+                Album {
+                    id: String::new(),
+                    title: "Blank Studio B".into(),
+                    ..Album::default()
+                },
+            ],
+            singles: vec![
+                Album {
+                    id: String::new(),
+                    title: "Blank Single A".into(),
+                    ..Album::default()
+                },
+                Album {
+                    id: String::new(),
+                    title: "Blank Single B".into(),
+                    ..Album::default()
+                },
+            ],
+            playlists: vec![
+                Playlist {
+                    id: "p1".into(),
+                    title: "Mix First".into(),
+                    ..Playlist::default()
+                },
+                Playlist {
+                    id: "p1".into(),
+                    title: "Mix Second".into(),
+                    ..Playlist::default()
+                },
+            ],
+            similar_artists: vec![
+                Artist {
+                    id: String::new(),
+                    name: "Peer Blank 1".into(),
+                    ..Artist::default()
+                },
+                Artist {
+                    id: String::new(),
+                    name: "Peer Blank 2".into(),
+                    ..Artist::default()
+                },
+            ],
+            music_videos: vec![
+                Track {
+                    id: String::new(),
+                    title: "Video Blank 1".into(),
+                    ..Track::default()
+                },
+                Track {
+                    id: String::new(),
+                    title: "Video Blank 2".into(),
+                    ..Track::default()
+                },
+            ],
+            ..Artist::default()
+        };
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.artists.insert("artist-dup".into(), Load::Ready(artist));
+        app.go(Page::Artist("artist-dup".into()));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 2600.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        for expected in [
+            "Blank Studio A",
+            "Blank Studio B",
+            "Blank Single A",
+            "Blank Single B",
+            "Mix First",
+            "Mix Second",
+            "Peer Blank 1",
+            "Peer Blank 2",
+            "Video Blank 1",
+            "Video Blank 2",
+        ] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "artist page dropped {expected:?}; rendered texts={texts:?}"
+            );
+        }
+    }
+
+    fn settle_artist_nav(rt: &mut rune::Runtime<Lyra>) {
+        rt.frame(0.0);
+        for _ in 0..140 {
+            if !rt.frame(0.02) {
+                break;
+            }
+        }
+    }
+
+    fn scroll_artist_wheel(rt: &mut rune::Runtime<Lyra>, at: (f32, f32), dy: f32, steps: usize) {
+        for _ in 0..steps {
+            rt.wheel_event(rune::WheelEvent::new(0.0, dy).at(at.0, at.1).precise(true));
+            rt.frame(0.02);
+        }
+        for _ in 0..40 {
+            if !rt.frame(0.02) {
+                break;
+            }
+        }
+    }
+
+    fn tall_test_artist(id: &str, name: &str, similar: Vec<Artist>) -> Artist {
+        let top_songs: Vec<Track> = (0..8)
+            .map(|i| {
+                let mut tr = lyra_core::mock::album(i % 4).tracks.remove(0);
+                tr.id = format!("{id}-song-{i}");
+                tr.title = format!("{name} Track {i}");
+                tr
+            })
+            .collect();
+        let mk_album = |prefix: &str, n: usize| -> Vec<Album> {
+            (0..n)
+                .map(|i| Album {
+                    id: format!("{id}-{prefix}-{i}"),
+                    title: format!("{name} {prefix} {i}"),
+                    artist: name.into(),
+                    ..Album::default()
+                })
+                .collect()
+        };
+        Artist {
+            id: id.into(),
+            name: name.into(),
+            bio: Some(format!("{name} long biography for scroll height testing.")),
+            top_songs,
+            latest_release: Some(Box::new(Album {
+                id: format!("{id}-latest"),
+                title: format!("{name} Latest"),
+                artist: name.into(),
+                ..Album::default()
+            })),
+            albums: mk_album("alb", 6),
+            singles: mk_album("sng", 6),
+            compilations: mk_album("cmp", 4),
+            appears_on: mk_album("app", 4),
+            similar_artists: similar,
+            ..Artist::default()
+        }
+    }
+
+    fn artist_card_art_rect(rt: &rune::Runtime<Lyra>, card_key: &str) -> [f32; 4] {
+        let prefix = format!("/{card_key}/");
+        let path = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("art") && e.path.contains(&prefix))
+            .unwrap_or_else(|| panic!("art inside {card_key}"))
+            .path;
+        rt.presented(&path).expect("presented card art").0
+    }
+
+    #[test]
+    fn artist_back_and_forward_restore_scroll_including_async_load_and_respect_user_scroll() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let tall = tall_test_artist("artist-scroll", "Tall Artist", vec![]);
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.artists
+            .insert("artist-scroll".into(), Load::Ready(tall.clone()));
+        app.go(Page::Artist("artist-scroll".into()));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 640.0), Env::default());
+        settle_artist_nav(&mut rt);
+
+        // Scroll deeply down the Artist page past the hero banner and beyond skeleton overflow.
+        scroll_artist_wheel(&mut rt, (760.0, 320.0), -110.0, 10);
+        let saved_y = rt.scroll_offset_f64("scroll").expect("artist scroll").1;
+        assert!(
+            saved_y > 700.0,
+            "expected deep scroll on tall Artist page, got {saved_y}"
+        );
+
+        // Navigate away to Home: fresh navigation starts at top.
+        rt.update(|s, _| s.go(Page::Home));
+        settle_artist_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Home);
+        assert!(
+            rt.scroll_offset_f64("scroll")
+                .is_some_and(|p| p.1.abs() < 1.0),
+            "fresh Home navigation must start at top"
+        );
+
+        // Back restores the Artist page's scroll offset immediately.
+        rt.click("back");
+        rt.frame(0.0);
+        rt.frame(0.03);
+        assert_eq!(rt.state.page, Page::Artist("artist-scroll".into()));
+        let restored_back_y = rt
+            .scroll_offset_f64("scroll")
+            .expect("restored artist scroll on Back")
+            .1;
+        assert!(
+            (restored_back_y - saved_y).abs() < 2.0,
+            "Back to Artist must restore scroll {saved_y}, got {restored_back_y}"
+        );
+        settle_artist_nav(&mut rt);
+
+        // Back to initial Home, then Forward to Artist also restores scroll.
+        rt.click("back");
+        settle_artist_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Home);
+        rt.click("forward");
+        settle_artist_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Artist("artist-scroll".into()));
+        let restored_fwd_y = rt
+            .scroll_offset_f64("scroll")
+            .expect("restored artist scroll on Forward")
+            .1;
+        assert!(
+            (restored_fwd_y - saved_y).abs() < 2.0,
+            "Forward to Artist must restore scroll {saved_y}, got {restored_fwd_y}"
+        );
+
+        // Async reload: navigating Back while Artist is Load::Loading restores once Load::Ready arrives.
+        rt.update(|s, _| s.go(Page::Home));
+        settle_artist_nav(&mut rt);
+        rt.update(|s, _| {
+            s.sync = false;
+            s.artists.insert("artist-scroll".into(), Load::Loading);
+        });
+        rt.click("back");
+        settle_artist_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Artist("artist-scroll".into()));
+        assert!(
+            rt.state.active_pending_scroll().is_some(),
+            "pending scroll restore must stay armed while Artist is still loading"
+        );
+
+        rt.update(|s, _| {
+            s.artists
+                .insert("artist-scroll".into(), Load::Ready(tall.clone()));
+        });
+        settle_artist_nav(&mut rt);
+        let async_y = rt
+            .scroll_offset_f64("scroll")
+            .expect("async restored artist scroll")
+            .1;
+        assert!(
+            (async_y - saved_y).abs() < 2.0,
+            "Artist async Load::Ready must restore scroll {saved_y}, got {async_y}"
+        );
+        assert!(rt.state.active_pending_scroll().is_none());
+
+        // User scrolling while Artist is still loading cancels pending restore (never fights user).
+        rt.update(|s, _| s.go(Page::Home));
+        settle_artist_nav(&mut rt);
+        rt.update(|s, _| {
+            s.artists.insert("artist-scroll".into(), Load::Loading);
+        });
+        rt.click("back");
+        settle_artist_nav(&mut rt);
+        assert!(rt.state.active_pending_scroll().is_some());
+
+        rt.wheel_event(
+            rune::WheelEvent::new(0.0, -40.0)
+                .at(760.0, 320.0)
+                .precise(true),
+        );
+        rt.frame(0.02);
+
+        rt.update(|s, _| {
+            s.artists.insert("artist-scroll".into(), Load::Ready(tall));
+        });
+        settle_artist_nav(&mut rt);
+        let user_y = rt
+            .scroll_offset_f64("scroll")
+            .expect("user scrolled artist")
+            .1;
+        assert!(
+            user_y < 140.0,
+            "pending async restore must not yank Artist scroll back to {saved_y} after user scrolled, got {user_y}"
+        );
+        assert!(rt.state.active_pending_scroll().is_none());
+
+        // 120 Hz scrolling on Page::Artist must not trigger view rebuilds.
+        rt.check_live_only(false);
+        let mut clean_burst = false;
+        let mut last_rebuilds = 0;
+        for _attempt in 0..3 {
+            let y0 = rt
+                .scroll_offset_f64("scroll")
+                .expect("scroll before 120hz")
+                .1;
+            let rebuilds0 = rt.stats.rebuilds;
+            let dy = if y0 > 200.0 { 18.0 } else { -18.0 };
+            for _ in 0..30 {
+                rt.wheel_event(
+                    rune::WheelEvent::new(0.0, dy)
+                        .at(760.0, 320.0)
+                        .precise(true),
+                );
+                rt.frame(1.0 / 120.0);
+            }
+            let y1 = rt
+                .scroll_offset_f64("scroll")
+                .expect("scroll after 120hz")
+                .1;
+            assert!(
+                (y1 - y0).abs() > 150.0,
+                "expected real 120 Hz Artist scroll movement, got {y0} -> {y1}"
+            );
+            last_rebuilds = rt.stats.rebuilds - rebuilds0;
+            if last_rebuilds == 0 {
+                clean_burst = true;
+                break;
+            }
+        }
+        assert!(
+            clean_burst,
+            "120 Hz scrolling on Artist page must trigger zero view rebuilds (got {last_rebuilds})"
+        );
+    }
+
+    #[test]
+    fn artist_scrolled_past_hero_suppresses_offscreen_flight_on_back_and_forward() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let artist_b = tall_test_artist("artist-b", "Beta Echo", vec![]);
+        let artist_a = Artist {
+            id: "artist-a".into(),
+            name: "Alpha Echo".into(),
+            similar_artists: vec![Artist {
+                id: "artist-b".into(),
+                name: "Beta Echo".into(),
+                ..Artist::default()
+            }],
+            ..Artist::default()
+        };
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.artists.insert("artist-a".into(), Load::Ready(artist_a));
+        app.artists.insert("artist-b".into(), Load::Ready(artist_b));
+        app.go(Page::Artist("artist-a".into()));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 900.0), Env::default());
+        settle_artist_nav(&mut rt);
+
+        let card_key = "card-artist-artist-a-similar-artist-b";
+        let card_before = artist_card_art_rect(&rt, card_key);
+        assert!(
+            card_before[1] > 400.0,
+            "similar-artist card should sit below hero: {card_before:?}"
+        );
+
+        // Open Artist B from the Similar Artists card.
+        rt.click(card_key);
+        settle_artist_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Artist("artist-b".into()));
+
+        // Scroll Artist B past its 380pt hero banner so artist-hero-art is off screen.
+        scroll_artist_wheel(&mut rt, (760.0, 400.0), -110.0, 6);
+        let artist_b_y = rt.scroll_offset_f64("scroll").expect("artist-b scroll").1;
+        assert!(
+            artist_b_y > 420.0,
+            "expected scroll past 380pt artist hero, got {artist_b_y}"
+        );
+
+        // Back must NOT fly artist-hero-art in from off-screen top into Alpha's similar card.
+        rt.click("back");
+        assert!(
+            rt.matched_handovers().is_empty(),
+            "Back from scrolled-past artist hero must suppress off-screen flight, got {:?}",
+            rt.matched_handovers()
+        );
+        rt.frame(0.0);
+        rt.frame(0.03);
+        assert_eq!(rt.state.page, Page::Artist("artist-a".into()));
+        let returning = artist_card_art_rect(&rt, card_key);
+        assert!(
+            returning[1] >= card_before[1] - 1.0
+                && returning[1] <= card_before[1] + 14.0
+                && (returning[2] - card_before[2]).abs() < 1.0,
+            "scrolled-past artist hero must not fling similar card from off screen: expected ~{card_before:?}, got {returning:?}"
+        );
+        settle_artist_nav(&mut rt);
+
+        // Forward into scrolled-past Artist B must restore scroll without flying artist-hero-art.
+        rt.click("forward");
+        assert!(
+            rt.matched_handovers().is_empty(),
+            "Forward into scrolled-past artist hero must suppress off-screen flight, got {:?}",
+            rt.matched_handovers()
+        );
+        rt.frame(0.0);
+        rt.frame(0.03);
+        assert_eq!(rt.state.page, Page::Artist("artist-b".into()));
+        let restored_b_y = rt
+            .scroll_offset_f64("scroll")
+            .expect("forward artist-b scroll")
+            .1;
+        assert!(
+            (restored_b_y - artist_b_y).abs() < 2.0,
+            "Forward must restore Artist B scroll {artist_b_y}, got {restored_b_y}"
+        );
+        let fwd_hero = rt
+            .presented("artist-hero-art")
+            .expect("forward artist-hero-art")
+            .0;
+        assert!(
+            fwd_hero[1] + fwd_hero[3] <= 0.5,
+            "Forward into scrolled-past Artist B must keep artist-hero-art off screen: {fwd_hero:?}"
+        );
+        settle_artist_nav(&mut rt);
+
+        // Fresh click on the card again starts at top and flies artist-hero-art in place.
+        rt.click("back");
+        settle_artist_nav(&mut rt);
+        rt.click(card_key);
+        assert_eq!(rt.state.page, Page::Artist("artist-b".into()));
+        assert_eq!(
+            rt.matched_handovers().len(),
+            1,
+            "fresh navigation after suppressed Back must still fly artist-hero-art"
+        );
+        rt.frame(0.16);
+        assert!(
+            rt.drawn_above("artist-play").is_empty(),
+            "fresh artist-hero-art flight must remain in-place underneath hero buttons"
+        );
     }
 }

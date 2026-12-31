@@ -506,6 +506,8 @@
   "player.finding_similar": "正在查找相似歌曲…",
   "player.full_screen": "全屏“正在播放”",
   "player.hidden.other": "还有 {{count}} 首歌曲",
+  "player.hi_res_line1": "高解析度",
+  "player.hi_res_line2": "无损",
   "player.keep_on_top": "保持在最前",
   "player.mini_square": "切换到方形封面",
   "player.mini_strip": "切换到精简长条",
@@ -532,6 +534,7 @@
   "player.switch_mini": "切换到迷你播放器",
   "player.turn_on_autoplay_hint": "打开自动播放以聆听相似歌曲。",
   "player.volume": "音量",
+  "player.volume_and_output": "音量与音频输出",
 
   "playlist.add_failed": "无法添加到歌单",
   "playlist.added_rest": "已将其余歌曲添加到“{{title}}”",

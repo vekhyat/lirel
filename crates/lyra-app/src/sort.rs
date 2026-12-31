@@ -155,6 +155,8 @@ pub struct LibrarySort {
     pub playlists: PlaylistsSort,
     pub playlists_desc: bool,
     pub playlists_view: PlaylistsViewMode,
+    /// Pinch zoom, in steps from the normal responsive cover size.
+    pub grid_zoom: i8,
 }
 
 #[cfg(test)]
@@ -988,6 +990,7 @@ mod tests {
         let stored = LibrarySort {
             songs: SongSort::Artist,
             songs_desc: true,
+            grid_zoom: -1,
             ..LibrarySort::default()
         };
         let json = serde_json::to_string(&stored).unwrap();

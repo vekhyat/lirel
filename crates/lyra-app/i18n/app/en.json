@@ -525,6 +525,8 @@
   "player.full_screen": "Full-Screen Now Playing",
   "player.hidden.one": "and {{count}} more song",
   "player.hidden.other": "and {{count}} more songs",
+  "player.hi_res_line1": "Hi-Res",
+  "player.hi_res_line2": "Lossless",
   "player.keep_on_top": "Keep on top",
   "player.mini_square": "Switch to square artwork",
   "player.mini_strip": "Switch to compact strip",
@@ -551,6 +553,7 @@
   "player.switch_mini": "Switch to MiniPlayer",
   "player.turn_on_autoplay_hint": "Turn on Autoplay to hear similar songs.",
   "player.volume": "Volume",
+  "player.volume_and_output": "Volume and audio output",
 
   "playlist.add_failed": "Could not add to playlist",
   "playlist.added_rest": "Added the rest to “{{title}}”",

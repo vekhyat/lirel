@@ -1,10 +1,14 @@
 //! Library destinations: Artists (two panes), Albums, Songs, Made for You.
 //! Sort and filter run on the loaded lists. Apple's library calls have no sort parameter.
 
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::sync::{Arc, Weak};
 
 use lyra_core::Track;
-use rune::{Align, Color, Cursor, El, GrowthSpec, Side, TextEdit, VirtualFill, col, el, row, text};
+use rune::{
+    Align, Color, Cursor, El, GrowthSpec, Side, TextEdit, Transition, VirtualFill, col, el, row,
+    text,
+};
 
 use crate::app::{LibTab, Load, Lyra, Page};
 use crate::icons;
@@ -133,12 +137,20 @@ fn albums(s: &Lyra, w: f32, t: Theme) -> El {
                 shown.as_ptr() as usize,
                 count,
             );
-            pages::virtual_card_grid("lib-albums", count, w, ver, t, move |s, i| {
-                s.lib_albums
-                    .ready()?
-                    .get(*shown.get(i)?)
-                    .map(ItemRef::Album)
-            })
+            pages::virtual_card_grid(
+                "lib-albums",
+                count,
+                w,
+                s.library_sort.grid_zoom,
+                ver,
+                t,
+                move |s, i| {
+                    s.lib_albums
+                        .ready()?
+                        .get(*shown.get(i)?)
+                        .map(ItemRef::Album)
+                },
+            )
         },
         t,
     )
@@ -406,14 +418,19 @@ enum ArtistEntry {
     Artist(usize),
 }
 
-/// The artists under their first letters. Only the rows on screen are built.
-fn artist_rows(
-    s: &Lyra,
-    all: &[lyra_core::Artist],
-    shown: &[usize],
-    selected: Option<&str>,
-    t: Theme,
-) -> El {
+struct CachedArtistEntries {
+    indices: Weak<[usize]>,
+    all_ptr: usize,
+    all_len: usize,
+    generation: u64,
+    entries: Arc<[ArtistEntry]>,
+}
+
+thread_local! {
+    static ARTIST_ENTRIES_CACHE: RefCell<Option<CachedArtistEntries>> = const { RefCell::new(None) };
+}
+
+fn build_artist_entries(all: &[lyra_core::Artist], shown: &[usize]) -> Arc<[ArtistEntry]> {
     let mut entries = Vec::with_capacity(shown.len() + 27);
     let mut letter = "";
     for &idx in shown {
@@ -424,8 +441,59 @@ fn artist_rows(
         }
         entries.push(ArtistEntry::Artist(idx));
     }
-    let entries: Arc<[ArtistEntry]> = entries.into();
+    entries.into()
+}
+
+/// Computes the artist section list once per cached `lib_view_cache` view, reusing it in O(1)
+/// across subsequent frames.
+fn cached_artist_entries(
+    all: &[lyra_core::Artist],
+    shown: &Arc<[usize]>,
+    generation: u64,
+) -> Arc<[ArtistEntry]> {
+    let (all_ptr, all_len) = (all.as_ptr() as usize, all.len());
+    ARTIST_ENTRIES_CACHE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(cached) = slot.as_ref()
+            && cached
+                .indices
+                .upgrade()
+                .is_some_and(|live| Arc::ptr_eq(&live, shown))
+            && cached.all_ptr == all_ptr
+            && cached.all_len == all_len
+            && cached.generation == generation
+        {
+            return Arc::clone(&cached.entries);
+        }
+        let entries = build_artist_entries(all, shown);
+        *slot = Some(CachedArtistEntries {
+            indices: Arc::downgrade(shown),
+            all_ptr,
+            all_len,
+            generation,
+            entries: Arc::clone(&entries),
+        });
+        entries
+    })
+}
+
+/// The artists under their first letters. Only the rows on screen are built.
+fn artist_rows(
+    s: &Lyra,
+    all: &[lyra_core::Artist],
+    shown: &Arc<[usize]>,
+    selected: Option<&str>,
+    t: Theme,
+) -> El {
+    let generation = s.lib_view_cache.borrow().generation();
+    let entries = cached_artist_entries(all, shown, generation);
+    let selected_entry = selected.and_then(|sel| {
+        entries.iter().position(
+            |e| matches!(*e, ArtistEntry::Artist(idx) if all.get(idx).is_some_and(|a| a.id == sel)),
+        )
+    });
     let ver = (
+        generation,
         s.lib_artists.ready().map(|list| list.as_ptr() as usize),
         shown.as_ptr() as usize,
         shown.len(),
@@ -435,7 +503,6 @@ fn artist_rows(
         s.library_sort.artists_desc,
     );
     let (keys, heights) = (Arc::clone(&entries), Arc::clone(&entries));
-    let selected = selected.map(str::to_owned);
     col()
         .key("artist-list-rows")
         .w_full()
@@ -464,7 +531,7 @@ fn artist_rows(
                     .items_end()
                     .child(kit::label(*letter, theme::SIDEBAR_SECTION, t.text3)),
                 Some(&ArtistEntry::Artist(idx)) => match library_artist(s, idx) {
-                    Some(a) => artist_row(s, a, i, selected.as_deref() == Some(&*a.id), t),
+                    Some(a) => artist_row(s, a, i, selected_entry == Some(i), t),
                     None => el(),
                 },
                 None => el(),
@@ -486,7 +553,7 @@ fn library_artist(s: &Lyra, idx: usize) -> Option<&lyra_core::Artist> {
 
 fn artist_row(s: &Lyra, a: &lyra_core::Artist, i: usize, on: bool, t: Theme) -> El {
     let id = a.id.clone();
-    let row = row()
+    row()
         .key(format!("lib-artist-{}-{i}", a.id))
         .w_full()
         .h(ARTIST_ROW_H)
@@ -497,8 +564,10 @@ fn artist_row(s: &Lyra, a: &lyra_core::Artist, i: usize, on: bool, t: Theme) -> 
         .role("button")
         .label(a.name.as_str())
         .focusable(true)
+        .cursor(Cursor::Pointer)
         .hover(if on { Color::TRANSPARENT } else { t.hover })
         .on_press(move |s: &mut Lyra| s.open_library_artist(&id))
+        .child_opt(on.then(|| kit::sliding_pill("lib-artist-sel", 8.0).fill(t.glass.sel)))
         .child(kit::artwork(s, a.artwork.as_ref(), 28.0, 28.0, 14.0, t))
         .child(
             text(a.name.as_str())
@@ -507,11 +576,10 @@ fn artist_row(s: &Lyra, a: &lyra_core::Artist, i: usize, on: bool, t: Theme) -> 
                 .grow(1.0)
                 .shrink()
                 .truncate(),
-        );
-    if on { row.fill(t.glass.sel) } else { row }
+        )
 }
 
-fn artist_panes(s: &Lyra, all: &[lyra_core::Artist], shown: &[usize], w: f32, t: Theme) -> El {
+fn artist_panes(s: &Lyra, all: &[lyra_core::Artist], shown: &Arc<[usize]>, w: f32, t: Theme) -> El {
     let stacked = w < 720.0;
     let list_w = if stacked { w } else { 248.0_f32.min(w * 0.36) };
     let detail_w = if stacked {
@@ -523,18 +591,24 @@ fn artist_panes(s: &Lyra, all: &[lyra_core::Artist], shown: &[usize], w: f32, t:
         .library_artist_id
         .as_deref()
         .filter(|id| shown.iter().any(|&i| all[i].id == *id));
-    let mut list = col()
-        .key("artist-list")
-        .child(artist_rows(s, all, shown, selected, t));
-    list = if stacked {
-        list.w_full()
-    } else {
-        list.w(list_w).shrink().pr(12.0)
-    };
     if stacked {
-        if s.lib_artist_detail_open
-            && let Some(id) = selected
-        {
+        let (fade_in, fade_out) = theme::page_fade();
+        let reduced = t.reduced_motion || s.reduce_motion;
+        let show_detail = s.lib_artist_detail_open && selected.is_some();
+        let (enter, exit) = if reduced {
+            (Transition::opacity(), Transition::opacity())
+        } else if show_detail {
+            (
+                Transition::offset(16.0, 0.0).combined(Transition::opacity()),
+                Transition::offset(-12.0, 0.0).combined(Transition::opacity()),
+            )
+        } else {
+            (
+                Transition::offset(-16.0, 0.0).combined(Transition::opacity()),
+                Transition::offset(12.0, 0.0).combined(Transition::opacity()),
+            )
+        };
+        let pane = if let Some(id) = selected.filter(|_| s.lib_artist_detail_open) {
             let back = row()
                 .key("lib-artist-back")
                 .h(30.0)
@@ -557,16 +631,36 @@ fn artist_panes(s: &Lyra, all: &[lyra_core::Artist], shown: &[usize], w: f32, t:
                     t.accent_text,
                 ));
             col()
-                .key("artist-panes")
+                .key("artist-narrow-detail")
                 .w_full()
                 .gap(12.0)
                 .items_start()
                 .child(back)
                 .child(artist_detail(s, id, detail_w, t))
         } else {
-            col().key("artist-panes").w_full().child(list)
-        }
+            col()
+                .key("artist-list")
+                .w_full()
+                .child(artist_rows(s, all, shown, selected, t))
+        };
+        el().key("artist-panes")
+            .w_full()
+            .child_exit(exit)
+            .child_exit_motion(theme::GLIDE_EXIT)
+            .child_exit_opacity_motion(fade_out)
+            .child(
+                pane.motion(theme::GLIDE)
+                    .transition(enter)
+                    .transition_motion(theme::GLIDE, theme::GLIDE_EXIT)
+                    .transition_opacity_motion(fade_in, fade_out),
+            )
     } else {
+        let list = col()
+            .key("artist-list")
+            .w(list_w)
+            .shrink()
+            .pr(12.0)
+            .child(artist_rows(s, all, shown, selected, t));
         // A filter that hides the open artist leaves it open: no other one is loaded.
         let detail = match s.library_artist_id.as_deref() {
             _ if shown.is_empty() => empty_filter(t),
@@ -677,11 +771,12 @@ fn artist_detail(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
         .child(header)
         .child_opt(actions);
     if !artist.albums.is_empty() {
+        let albums_key = format!("artist-detail-albums-{id}");
         column = column
             .child(kit::section_title(tr!("label.albums"), t))
             .child(pages::grid_iter(
                 s,
-                "lib-artist-albums",
+                &albums_key,
                 artist.albums.iter().map(ItemRef::Album),
                 w,
                 t,
@@ -764,6 +859,10 @@ fn made_for_you(s: &Lyra, w: f32, t: Theme) -> El {
     )
 }
 
+const PLAYLIST_ROW_H: f32 = 60.0;
+const PLAYLIST_THUMB: f32 = 44.0;
+const PLAYLISTS_ART_SCOPE: &str = "lib-playlists";
+
 fn playlists(s: &Lyra, w: f32, t: Theme) -> El {
     let c = s.library_sort.playlists;
     let desc = s.library_sort.playlists_desc;
@@ -791,7 +890,7 @@ fn playlists(s: &Lyra, w: f32, t: Theme) -> El {
         .items_start()
         .child(filter)
         .child(sort_menu(LibTab::Playlists, c.label(), desc, t))
-        .child(playlists_view_toggle(view_mode, t));
+        .child(playlists_view_toggle(view_mode, indices.clone(), w, t));
 
     let body = match (&s.lib_playlists, indices) {
         (Load::Failed(err), _) => pages::failed("lib-failed", err, t),
@@ -812,12 +911,20 @@ fn playlists(s: &Lyra, w: f32, t: Theme) -> El {
                     shown.as_ptr() as usize,
                     count,
                 );
-                pages::virtual_card_grid("lib-playlists", count, w, ver, t, move |s, i| {
-                    s.lib_playlists
-                        .ready()?
-                        .get(*shown.get(i)?)
-                        .map(ItemRef::Playlist)
-                })
+                pages::virtual_card_grid(
+                    PLAYLISTS_ART_SCOPE,
+                    count,
+                    w,
+                    s.library_sort.grid_zoom,
+                    ver,
+                    t,
+                    move |s, i| {
+                        s.lib_playlists
+                            .ready()?
+                            .get(*shown.get(i)?)
+                            .map(ItemRef::Playlist)
+                    },
+                )
             }
             PlaylistsViewMode::List => playlists_list(s, all, shown, t),
         },
@@ -827,12 +934,20 @@ fn playlists(s: &Lyra, w: f32, t: Theme) -> El {
         tr!("label.playlists"),
         subtitle.as_deref(),
         Some(tools),
-        body,
+        body.on_mount(|s: &mut Lyra, tx: &mut rune::Tx| {
+            s.artwork_flights = None;
+            tx.live_only();
+        }),
         t,
     )
 }
 
-fn playlists_view_toggle(mode: PlaylistsViewMode, t: Theme) -> El {
+fn playlists_view_toggle(
+    mode: PlaylistsViewMode,
+    indices: Option<Arc<[usize]>>,
+    w: f32,
+    t: Theme,
+) -> El {
     let seg_h = kit::TOOLBAR_H - kit::TOOLBAR_SEG_INSET * 2.0;
     let active_fill = if t.dark {
         Color::WHITE.alpha(0.12)
@@ -844,8 +959,10 @@ fn playlists_view_toggle(mode: PlaylistsViewMode, t: Theme) -> El {
                label: &'static str,
                target: PlaylistsViewMode| {
         let active = mode == target;
+        let indices = indices.clone();
         row()
             .key(key)
+            .paint_order(-i16::from(active))
             .w(32.0)
             .h(seg_h)
             .center()
@@ -859,7 +976,22 @@ fn playlists_view_toggle(mode: PlaylistsViewMode, t: Theme) -> El {
             .hover(if active { Color::TRANSPARENT } else { t.hover })
             .press(t.press)
             .motion(theme::SNAP)
-            .on_press(move |s: &mut Lyra| s.set_playlists_view(target))
+            .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| {
+                if active {
+                    return;
+                }
+                let indices = indices.clone();
+                let body = match mode {
+                    PlaylistsViewMode::Grid => PLAYLISTS_ART_SCOPE,
+                    PlaylistsViewMode::List => "lib-playlists-list",
+                };
+                tx.read_layout(body, move |s: &mut Lyra, rect, _| {
+                    if let Some([_, top, _, _]) = rect {
+                        playlist_view_flights(s, indices.as_deref().unwrap_or_default(), w, top);
+                    }
+                });
+                s.set_playlists_view(target);
+            })
             .child_opt(active.then(|| {
                 kit::sliding_pill("playlists-view-pill", kit::TOOLBAR_SEG_R)
                     .fill(active_fill)
@@ -891,13 +1023,34 @@ fn playlists_view_toggle(mode: PlaylistsViewMode, t: Theme) -> El {
         ))
 }
 
+// Both layouts start at the same toolbar. Virtual overscan mounts extra rows
+// below it, so check each end of the flight against the unobstructed page.
+fn playlist_view_flights(s: &mut Lyra, shown: &[usize], w: f32, top: f32) {
+    let Some(all) = s.lib_playlists.ready() else {
+        return;
+    };
+    let (cols, card, _) = pages::library_grid(w, s.library_sort.grid_zoom);
+    let row_h = card + pages::GRID_CAPTION_H + pages::GRID_ROW_GAP;
+    let bottom = s.live_scroll.get().viewport_h - super::player::bar_clear_bottom(s.playbar_style);
+    let visible = shown.iter().enumerate().take_while(|(i, _)| {
+        let grid = top + (i / cols) as f32 * row_h;
+        let list = top + *i as f32 * PLAYLIST_ROW_H + (PLAYLIST_ROW_H - PLAYLIST_THUMB) / 2.0;
+        grid >= super::TOP && grid + card <= bottom && list + PLAYLIST_THUMB <= bottom
+    });
+    let ids = visible
+        .filter_map(|(_, &i)| all.get(i))
+        .map(|p| kit::matched_id(PLAYLISTS_ART_SCOPE, &p.id));
+    s.artwork_flights = Some(ids.collect());
+}
+
 fn playlists_list(s: &Lyra, all: &[lyra_core::Playlist], indices: Arc<[usize]>, t: Theme) -> El {
     let count = indices.len();
+    let generation = s.lib_view_cache.borrow().generation();
     let ver = (
         s.library_sort.playlists as u8,
         s.library_sort.playlists_desc,
         s.playlists_filter.text.as_str(),
-        s.lib_view_cache.borrow().generation(),
+        generation,
         all.as_ptr() as usize,
         all.len(),
         all.first().map(|p| p.id.as_str()),
@@ -913,7 +1066,7 @@ fn playlists_list(s: &Lyra, all: &[lyra_core::Playlist], indices: Arc<[usize]>, 
         .growth(GrowthSpec::default())
         .virtual_rows_key_with(
             count,
-            60.0,
+            PLAYLIST_ROW_H,
             move |s: &Lyra, i, emit| {
                 let pl = s
                     .lib_playlists
@@ -925,14 +1078,30 @@ fn playlists_list(s: &Lyra, all: &[lyra_core::Playlist], indices: Arc<[usize]>, 
                 }
             },
             move |s: &Lyra, i| {
-                let Some(pl) = s
-                    .lib_playlists
-                    .ready()
-                    .and_then(|all| all.get(*indices.get(i)?))
-                else {
+                let Some(all) = s.lib_playlists.ready() else {
                     return el();
                 };
-                playlist_list_row(s, pl, i, t)
+                let Some(pl) = indices.get(i).and_then(|&idx| all.get(idx)) else {
+                    return el();
+                };
+                let allow_match = !pl.id.is_empty()
+                    && !indices[..i]
+                        .iter()
+                        .filter_map(|&idx| all.get(idx))
+                        .any(|earlier| earlier.id == pl.id);
+                let mut row_el = playlist_list_row(s, pl, i, allow_match, t);
+                if s.flight_stage_fallback_mount() {
+                    let seq = s.page_seq();
+                    row_el = row_el.on_mount(move |s: &mut Lyra, tx: &mut rune::Tx| {
+                        if let Some(target_y) = s.finish_flight_stage(seq) {
+                            tx.animated();
+                            tx.scroll_to_instant_f64(Lyra::scroll_anchor_key(seq), 0.0, target_y);
+                        } else {
+                            tx.live_only();
+                        }
+                    });
+                }
+                row_el
             },
         )
         .virtual_rows_version((crate::i18n::revision(), ver))
@@ -940,8 +1109,14 @@ fn playlists_list(s: &Lyra, all: &[lyra_core::Playlist], indices: Arc<[usize]>, 
         .virtual_fill(VirtualFill::Lazy)
 }
 
-fn playlist_list_row(s: &Lyra, p: &lyra_core::Playlist, i: usize, t: Theme) -> El {
-    let mid = kit::matched_id("lib-playlists-list", &p.id);
+fn playlist_list_row(
+    s: &Lyra,
+    p: &lyra_core::Playlist,
+    i: usize,
+    allow_match: bool,
+    t: Theme,
+) -> El {
+    let mid = allow_match.then(|| kit::matched_id(PLAYLISTS_ART_SCOPE, &p.id));
     let subtitle = if !p.curator.trim().is_empty() {
         p.curator.as_str()
     } else if p.is_library {
@@ -965,21 +1140,51 @@ fn playlist_list_row(s: &Lyra, p: &lyra_core::Playlist, i: usize, t: Theme) -> E
     let nav_id = p.id.clone();
     let nav_mid = mid.clone();
 
+    let art = if let Some(mid) = mid {
+        if s.is_return_match_staged(&mid) {
+            let seq = s.page_seq();
+            el().key("art-staged")
+                .size(PLAYLIST_THUMB, PLAYLIST_THUMB)
+                .radius(6.0)
+                .on_mount(move |s: &mut Lyra, tx: &mut rune::Tx| {
+                    if let Some(target_y) = s.finish_flight_stage(seq) {
+                        tx.animated();
+                        tx.scroll_to_instant_f64(Lyra::scroll_anchor_key(seq), 0.0, target_y);
+                    } else {
+                        tx.live_only();
+                    }
+                })
+        } else {
+            kit::apply_flight_match(
+                kit::playlist_artwork(s, p, PLAYLIST_THUMB, PLAYLIST_THUMB, 6.0, t).key("art"),
+                s,
+                mid,
+            )
+        }
+    } else {
+        kit::playlist_artwork(s, p, PLAYLIST_THUMB, PLAYLIST_THUMB, 6.0, t).key("art")
+    };
+
     let mut r = row()
         .key(format!("playlists-list-row-{}-{i}", p.id))
         .w_full()
-        .h(60.0)
+        .h(PLAYLIST_ROW_H)
         .px(10.0)
         .gap(12.0)
         .center_y()
         .radius(8.0)
+        .continuous_corners()
         .hover_group()
         .hover(t.hover)
         .press(t.press)
+        .cursor(Cursor::Pointer)
         .role("button")
         .label(p.title.as_str())
         .focusable(true)
-        .on_press(move |s: &mut Lyra| s.go_from(Page::Playlist(nav_id.clone()), nav_mid.clone()))
+        .on_press(move |s: &mut Lyra| match &nav_mid {
+            Some(mid) => s.go_from(Page::Playlist(nav_id.clone()), mid.clone()),
+            None => s.go(Page::Playlist(nav_id.clone())),
+        })
         .on_secondary_press(move |s: &mut Lyra, _, tx: &mut rune::Tx| {
             menu::open(
                 s,
@@ -994,11 +1199,7 @@ fn playlist_list_row(s: &Lyra, p: &lyra_core::Playlist, i: usize, t: Theme) -> E
                 .fill(t.sep_subtle)
                 .a11y_hidden(),
         )
-        .child(
-            kit::playlist_artwork(s, p, 44.0, 44.0, 6.0, t)
-                .matched(mid)
-                .matched_motion(theme::FLIGHT),
-        )
+        .child(art)
         .child(
             col()
                 .grow(1.0)
@@ -1054,7 +1255,7 @@ fn collection<T>(
                 item_at(s, 0).map(ItemRef::id),
                 item_at(s, count.saturating_sub(1)).map(ItemRef::id),
             );
-            pages::virtual_card_grid(key, count, w, ver, t, item_at)
+            pages::virtual_card_grid(key, count, w, s.library_sort.grid_zoom, ver, t, item_at)
         }
         Load::Failed(err) => pages::failed("lib-failed", err, t),
         _ => pages::loading("lib-loading", t),
@@ -2025,5 +2226,843 @@ mod tests {
         rt.frame(0.1);
         assert!(rt.find("artist-list").is_some());
         assert!(rt.find("artist-detail").is_none());
+    }
+
+    #[test]
+    fn playlist_covers_outside_either_view_land_with_their_rows() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Library(LibTab::Playlists));
+        let mut rt = Runtime::new(app, crate::ui::view, (960.0, 470.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..45 {
+            rt.frame(0.02);
+        }
+        let grid_key = "card-lib-playlists-pl-4-4";
+        let list_key = "playlists-list-row-pl-4-4";
+        let grid = row_art_rect(&rt, grid_key);
+        assert!(grid[1] + grid[3] > 470.0 - super::super::BAR_H);
+        rt.click("playlists-view-list");
+        rt.frame(0.10);
+        let list = row_art_rect(&rt, list_key);
+        assert!(
+            (list[2] - 44.0).abs() < 1.0,
+            "flew from below bar: {list:?}"
+        );
+        assert!(row_art_rect(&rt, "playlists-list-row-pl-0-0")[2] > 45.0);
+        rt.click("playlists-view-grid");
+        rt.frame(0.10);
+        let back = row_art_rect(&rt, grid_key);
+        assert!(
+            (back[2] - grid[2]).abs() < 1.0,
+            "flew to below bar: {back:?}"
+        );
+    }
+
+    #[test]
+    fn playlists_grid_list_toggle_and_detail_navigation_fly_matched_artwork_and_respect_reduced_motion()
+     {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Library(LibTab::Playlists));
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 800.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..45 {
+            rt.frame(0.02);
+        }
+
+        let pid = rt
+            .state
+            .lib_playlists
+            .ready()
+            .and_then(|list| list.first())
+            .expect("mock library playlists")
+            .id
+            .clone();
+        let card_needle = format!("card-lib-playlists-{pid}");
+        let row_needle = format!("playlists-list-row-{pid}-");
+        let art_path = |rt: &Runtime<Lyra>, needle: &str| -> String {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("art") && e.path.contains(needle) && !e.exiting)
+                .unwrap_or_else(|| panic!("missing artwork inside {needle}"))
+                .path
+        };
+
+        let grid_rest = rt.presented(&art_path(&rt, &card_needle)).unwrap().0;
+        assert!(
+            grid_rest[2] > 100.0,
+            "expected large grid cover, got {grid_rest:?}"
+        );
+
+        // Grid -> List: artwork flies smoothly from grid tile down toward 44pt list thumb.
+        rt.click("playlists-view-list");
+        for _ in 0..5 {
+            rt.frame(0.02);
+        }
+        let list_art = art_path(&rt, &row_needle);
+        let mid_to_list = rt.presented(&list_art).expect("flying list art").0;
+        assert!(
+            mid_to_list[2] > 46.0 && mid_to_list[2] < grid_rest[2] - 2.0,
+            "expected mid-flight grid->list artwork width in (46, {}), got {mid_to_list:?}",
+            grid_rest[2] - 2.0
+        );
+
+        // Rapid toggle back to Grid mid-flight retargets cleanly without jumping straight to rest.
+        rt.click("playlists-view-grid");
+        for _ in 0..2 {
+            rt.frame(0.02);
+        }
+        let grid_art_back = art_path(&rt, &card_needle);
+        let mid_to_grid = rt.presented(&grid_art_back).expect("retargeted grid art").0;
+        assert!(
+            mid_to_grid[2] > 44.0 && mid_to_grid[2] < grid_rest[2] - 2.0,
+            "expected smooth mid-flight retarget back to grid, got {mid_to_grid:?}"
+        );
+        for _ in 0..50 {
+            rt.frame(0.02);
+        }
+        let grid_landed = rt.presented(&grid_art_back).unwrap().0;
+        assert!(
+            (grid_landed[2] - grid_rest[2]).abs() < 1.5,
+            "expected grid cover to settle at {}, got {grid_landed:?}",
+            grid_rest[2]
+        );
+
+        // Switch to List, settle, then open playlist detail: 44pt thumbnail flies into hero-art.
+        rt.click("playlists-view-list");
+        for _ in 0..50 {
+            rt.frame(0.02);
+        }
+        let row_key = rt
+            .elements()
+            .into_iter()
+            .find_map(|e| e.key.filter(|k| k.starts_with(&row_needle) && !e.exiting))
+            .expect("list row key");
+        let list_rest = rt.presented(&art_path(&rt, &row_key)).unwrap().0;
+        assert!(
+            (list_rest[2] - 44.0).abs() < 1.0,
+            "expected 44pt settled list thumb, got {list_rest:?}"
+        );
+
+        rt.click(&row_key);
+        assert_eq!(rt.state.page, Page::Playlist(pid.clone()));
+        assert_eq!(
+            rt.state.hero_match.as_deref(),
+            Some(kit::matched_id(PLAYLISTS_ART_SCOPE, &pid).as_str())
+        );
+        for _ in 0..5 {
+            rt.frame(0.02);
+        }
+        let hero_mid = rt.presented("hero-art").expect("flying hero art").0;
+        assert!(
+            hero_mid[2] > 46.0 && hero_mid[2] < 258.0,
+            "expected mid-flight list->detail hero width, got {hero_mid:?}"
+        );
+        for _ in 0..50 {
+            rt.frame(0.02);
+        }
+        let hero_rest = rt.presented("hero-art").expect("settled hero art").0;
+        assert!(
+            hero_rest[2] >= 160.0,
+            "expected full hero cover, got {hero_rest:?}"
+        );
+
+        // Back from playlist detail flies hero-art smoothly back into the list row thumbnail.
+        rt.click("back");
+        assert_eq!(rt.state.page, Page::Library(LibTab::Playlists));
+        for _ in 0..5 {
+            rt.frame(0.02);
+        }
+        let return_mid = rt
+            .presented(&art_path(&rt, &row_needle))
+            .expect("returning list thumb")
+            .0;
+        assert!(
+            return_mid[2] > 46.0 && return_mid[2] < hero_rest[2] - 2.0,
+            "expected mid-flight return from hero ({}) to list thumb, got {return_mid:?}",
+            hero_rest[2]
+        );
+
+        // Under Reduced Motion, Grid <-> List switches land immediately without spatial flight.
+        rt.update(|s, _| s.reduce_motion = true);
+        for _ in 0..50 {
+            rt.frame(0.02);
+        }
+        rt.click("playlists-view-grid");
+        rt.frame(0.02);
+        let rm_grid = rt.presented(&art_path(&rt, &card_needle)).unwrap().0;
+        assert!(
+            (rm_grid[2] - grid_rest[2]).abs() < 1.5,
+            "reduced motion must skip list->grid flight: {rm_grid:?} vs {grid_rest:?}"
+        );
+        rt.click("playlists-view-list");
+        rt.frame(0.02);
+        let rm_list = rt.presented(&art_path(&rt, &row_needle)).unwrap().0;
+        assert!(
+            (rm_list[2] - 44.0).abs() < 1.0,
+            "reduced motion must skip grid->list flight: {rm_list:?}"
+        );
+    }
+
+    #[test]
+    fn playlists_list_guards_duplicate_and_blank_ids_without_breaking_navigation() {
+        let dup = vec![
+            lyra_core::Playlist {
+                id: "pl-0".into(),
+                title: "First".into(),
+                is_library: true,
+                ..Default::default()
+            },
+            lyra_core::Playlist {
+                id: "pl-0".into(),
+                title: "Duplicate".into(),
+                is_library: true,
+                ..Default::default()
+            },
+            lyra_core::Playlist {
+                id: String::new(),
+                title: "Blank".into(),
+                is_library: true,
+                ..Default::default()
+            },
+        ];
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.library_sort.playlists_view = PlaylistsViewMode::List;
+        app.lib_playlists = Load::Ready(dup);
+        app.go(Page::Library(LibTab::Playlists));
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 800.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.05);
+        assert!(rt.find("playlists-list-row-pl-0-0").is_some());
+        assert!(rt.find("playlists-list-row-pl-0-1").is_some());
+        assert!(rt.find("playlists-list-row--2").is_some());
+        rt.click("playlists-list-row-pl-0-0");
+        assert_eq!(rt.state.page, Page::Playlist("pl-0".into()));
+        assert_eq!(
+            rt.state.hero_match,
+            Some(kit::matched_id(PLAYLISTS_ART_SCOPE, "pl-0"))
+        );
+        rt.update(|s, _| s.go_back());
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+        rt.click("playlists-list-row-pl-0-1");
+        assert_eq!(rt.state.page, Page::Playlist("pl-0".into()));
+        assert!(rt.state.hero_match.is_none());
+    }
+
+    #[test]
+    fn library_artists_selection_pill_glides_and_narrow_panes_slide_directionally() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Library(LibTab::Artists));
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..45 {
+            rt.frame(0.02);
+        }
+
+        let mut artist_keys: Vec<(f32, String)> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| {
+                let k = e.key?;
+                (k.starts_with("lib-artist-")
+                    && !matches!(
+                        k.as_str(),
+                        "lib-artist-back"
+                            | "lib-artist-actions"
+                            | "lib-artist-play"
+                            | "lib-artist-shuffle"
+                            | "lib-artist-view-page"
+                            | "lib-artist-songs"
+                    )
+                    && !e.exiting)
+                    .then_some((e.rect[1], k))
+            })
+            .collect();
+        artist_keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(
+            artist_keys.len() >= 2,
+            "expected at least 2 library artists"
+        );
+        let k0 = artist_keys[0].1.clone();
+        let k1 = artist_keys[1].1.clone();
+
+        // Wide layout keeps the released text header (no 56pt detail portrait).
+        assert!(rt.find("artist-detail-art").is_none());
+
+        // Start settled on the first visible artist row regardless of boot's initial pick.
+        rt.click(&k0);
+        for _ in 0..45 {
+            rt.frame(0.02);
+        }
+        let r0 = rt.presented(&k0).expect("first row").0;
+        let r1 = rt.presented(&k1).expect("second row").0;
+        assert!(r1[1] > r0[1] + 20.0);
+
+        // Selecting another artist glides the in-place selection pill smoothly.
+        rt.click(&k1);
+        rt.frame(0.06);
+        let pill_path = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("pill") && e.path.contains(&k1) && !e.exiting)
+            .expect("selection pill on second artist")
+            .path;
+        let pill_mid = rt.presented(&pill_path).expect("gliding pill").0;
+        assert!(
+            pill_mid[1] > r0[1] + 1.0 && pill_mid[1] < r1[1] - 1.0,
+            "expected selection pill to glide between {} and {}, got {pill_mid:?}",
+            r0[1],
+            r1[1]
+        );
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+        let pill_landed = rt.presented(&pill_path).unwrap().0;
+        assert!((pill_landed[1] - r1[1]).abs() < 1.0);
+
+        // Clicking View Artist Page uses normal forward motion (no portrait matched flight).
+        rt.click("lib-artist-view-page");
+        assert!(matches!(rt.state.page, Page::Artist(_)));
+        assert_eq!(rt.state.hero_match, None);
+        assert!(
+            rt.matched_handovers().is_empty(),
+            "View Artist Page must use normal forward motion, not a portrait flight"
+        );
+
+        // Reduced motion skips the selection pill slide.
+        rt.update(|s, _| {
+            s.reduce_motion = true;
+            s.go(Page::Library(LibTab::Artists));
+        });
+        for _ in 0..45 {
+            rt.frame(0.02);
+        }
+        rt.click(&k0);
+        rt.frame(0.02);
+        let rm_pill = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("pill") && e.path.contains(&k0) && !e.exiting)
+            .expect("snapped pill")
+            .path;
+        let rm_rect = rt.presented(&rm_pill).unwrap().0;
+        assert!(
+            (rm_rect[1] - r0[1]).abs() < 1.0,
+            "reduced motion must land selection pill immediately: {rm_rect:?} vs {r0:?}"
+        );
+
+        // Narrow stacked layout: list <-> detail uses directional horizontal slide (page motion).
+        let mut narrow = Lyra::new(Backend::mock(), Saved::default());
+        narrow.sync = true;
+        narrow.boot();
+        narrow.go(Page::Library(LibTab::Artists));
+        let mut nrt = Runtime::new(narrow, crate::ui::view, (640.0, 700.0), Env::default());
+        nrt.frame(0.0);
+        for _ in 0..45 {
+            nrt.frame(0.02);
+        }
+        let list_rest_x = nrt.presented("artist-list").expect("narrow list").0[0];
+        let first_key = nrt
+            .elements()
+            .into_iter()
+            .find_map(|e| {
+                e.key.filter(|k| {
+                    k.starts_with("lib-artist-") && k != "lib-artist-back" && !e.exiting
+                })
+            })
+            .expect("first narrow artist row");
+
+        // Forward into detail: enters from +16pt to the right, no matched flight.
+        nrt.click(&first_key);
+        assert!(nrt.matched_handovers().is_empty());
+        assert!(nrt.find("artist-detail-art").is_none());
+        let detail_enter_x = nrt
+            .presented("artist-narrow-detail")
+            .expect("entering narrow detail")
+            .0[0];
+        assert!(
+            detail_enter_x > list_rest_x + 1.0,
+            "narrow detail should slide in from the right: enter={detail_enter_x}, rest={list_rest_x}"
+        );
+        for _ in 0..45 {
+            nrt.frame(0.02);
+        }
+        let detail_rest_x = nrt.presented("artist-narrow-detail").unwrap().0[0];
+        assert!((detail_rest_x - list_rest_x).abs() < 1.0);
+
+        // Back to list: list enters from -16pt to the left.
+        nrt.click("lib-artist-back");
+        let list_back_x = nrt.presented("artist-list").expect("returning list").0[0];
+        assert!(
+            list_back_x < list_rest_x - 1.0,
+            "narrow list should slide in from the left on Back: enter={list_back_x}, rest={list_rest_x}"
+        );
+        for _ in 0..45 {
+            nrt.frame(0.02);
+        }
+
+        // Reduced motion skips the horizontal slide.
+        nrt.update(|s, _| s.reduce_motion = true);
+        nrt.frame(0.02);
+        nrt.click(&first_key);
+        let rm_detail_x = nrt.presented("artist-narrow-detail").unwrap().0[0];
+        assert!(
+            (rm_detail_x - list_rest_x).abs() < 1.0,
+            "reduced motion must not slide narrow detail: {rm_detail_x} vs {list_rest_x}"
+        );
+    }
+
+    #[test]
+    fn artist_entries_are_cached_per_lib_view_cache_view_and_invalidate_on_clear() {
+        let mut cache = sort::LibraryViewCache::default();
+        let artists = vec![
+            lyra_core::Artist {
+                id: "ar-0".into(),
+                name: "Alpha".into(),
+                ..Default::default()
+            },
+            lyra_core::Artist {
+                id: "ar-1".into(),
+                name: "Beta".into(),
+                ..Default::default()
+            },
+        ];
+        let aidx1 = cache.artists(&artists, ArtistSort::Name, false, "");
+        let agen1 = cache.generation();
+        let e1 = cached_artist_entries(&artists, &aidx1, agen1);
+        let aidx2 = cache.artists(&artists, ArtistSort::Name, false, "");
+        let e2 = cached_artist_entries(&artists, &aidx2, agen1);
+        assert!(
+            Arc::ptr_eq(&e1, &e2),
+            "artist entries must reuse cached Arc across frames"
+        );
+
+        cache.clear();
+        let aidx3 = cache.artists(&artists, ArtistSort::Name, false, "");
+        let e3 = cached_artist_entries(&artists, &aidx3, cache.generation());
+        assert!(
+            !Arc::ptr_eq(&e1, &e3),
+            "clearing lib_view_cache must invalidate cached artist entries"
+        );
+    }
+
+    #[test]
+    fn made_for_you_keeps_blank_and_duplicate_ids_and_count_equals_cards_shown() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.made_for_you = Load::Ready(vec![
+            lyra_core::Playlist {
+                id: "mix-1".into(),
+                title: "Chill Mix A".into(),
+                ..Default::default()
+            },
+            lyra_core::Playlist {
+                id: "mix-1".into(),
+                title: "Chill Mix B".into(),
+                ..Default::default()
+            },
+            lyra_core::Playlist {
+                id: String::new(),
+                title: "Blank Mix 1".into(),
+                ..Default::default()
+            },
+            lyra_core::Playlist {
+                id: String::new(),
+                title: "Blank Mix 2".into(),
+                ..Default::default()
+            },
+        ]);
+        app.heavy_rotation.clear();
+        app.go(Page::Library(LibTab::MadeForYou));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        let elements = rt.elements();
+        let texts: Vec<&str> = elements.iter().filter_map(|e| e.text.as_deref()).collect();
+        let expected_count = tr_count!("count.mixes", 4);
+        assert!(
+            texts.contains(&expected_count.as_str()),
+            "expected subtitle {expected_count:?} in {texts:?}"
+        );
+        for title in ["Chill Mix A", "Chill Mix B", "Blank Mix 1", "Blank Mix 2"] {
+            assert!(
+                texts.contains(&title),
+                "Made for You dropped {title:?}; texts={texts:?}"
+            );
+        }
+        let cards_shown = elements
+            .iter()
+            .filter(|e| e.key.as_deref() == Some("art-box") && e.path.contains("/lib-made/"))
+            .count();
+        assert_eq!(cards_shown, 4, "Made for You count must equal cards shown");
+    }
+
+    #[test]
+    fn artist_detail_keeps_blank_and_duplicate_albums() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        let detail_artist = lyra_core::Artist {
+            id: "r.dup-1".into(),
+            name: "Dup Detail".into(),
+            albums: vec![
+                lyra_core::Album {
+                    id: String::new(),
+                    title: "Blank Detail Album 1".into(),
+                    ..Default::default()
+                },
+                lyra_core::Album {
+                    id: String::new(),
+                    title: "Blank Detail Album 2".into(),
+                    ..Default::default()
+                },
+                lyra_core::Album {
+                    id: "alb-dup".into(),
+                    title: "Dup Album A".into(),
+                    ..Default::default()
+                },
+                lyra_core::Album {
+                    id: "alb-dup".into(),
+                    title: "Dup Album B".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        app.lib_artists = Load::Ready(vec![lyra_core::Artist {
+            id: "r.dup-1".into(),
+            name: "Dup Detail".into(),
+            ..Default::default()
+        }]);
+        app.lib_artist_detail
+            .insert("r.dup-1".into(), Load::Ready(detail_artist));
+        app.library_artist_id = Some("r.dup-1".into());
+        app.go(Page::Library(LibTab::Artists));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 1200.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+        assert!(rt.find("artist-detail-art").is_none());
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        for expected in [
+            "Blank Detail Album 1",
+            "Blank Detail Album 2",
+            "Dup Album A",
+            "Dup Album B",
+        ] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "artist_detail dropped {expected:?}; texts={texts:?}"
+            );
+        }
+    }
+
+    fn settle_lib_nav(rt: &mut Runtime<Lyra>) {
+        rt.frame(0.0);
+        for _ in 0..140 {
+            if !rt.frame(0.02) {
+                break;
+            }
+        }
+    }
+
+    fn scroll_lib_wheel(rt: &mut Runtime<Lyra>, at: (f32, f32), dy: f32, steps: usize) {
+        for _ in 0..steps {
+            rt.wheel_event(rune::WheelEvent::new(0.0, dy).at(at.0, at.1).precise(true));
+            rt.frame(0.02);
+        }
+        for _ in 0..40 {
+            if !rt.frame(0.02) {
+                break;
+            }
+        }
+    }
+
+    fn row_art_rect(rt: &Runtime<Lyra>, row_key: &str) -> [f32; 4] {
+        let prefix = format!("/{row_key}/");
+        let path = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("art") && e.path.contains(&prefix))
+            .unwrap_or_else(|| panic!("art inside {row_key}"))
+            .path;
+        rt.presented(&path).expect("presented playlist row art").0
+    }
+
+    fn tall_mock_playlist(id: &str, title: &str, tracks: usize) -> lyra_core::Playlist {
+        let base = lyra_core::mock::playlist(0);
+        lyra_core::Playlist {
+            id: id.into(),
+            title: title.into(),
+            curator: "Tester".into(),
+            tracks: (0..tracks)
+                .map(|i| {
+                    let mut tr = base.tracks[i % base.tracks.len()].clone();
+                    tr.id = format!("{id}-tr-{i}");
+                    tr.title = format!("{title} Track {i}");
+                    tr
+                })
+                .collect(),
+            ..base
+        }
+    }
+
+    #[test]
+    fn playlists_list_suppresses_offscreen_return_flight_when_playlist_hero_scrolled_out() {
+        let pl = tall_mock_playlist("pl-tall-0", "Tall List Playlist", 60);
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.library_sort.playlists_view = PlaylistsViewMode::List;
+        app.lib_playlists = Load::Ready(vec![pl.clone()]);
+        app.playlists.insert(pl.id.clone(), Load::Ready(pl));
+        app.go(Page::Library(LibTab::Playlists));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 800.0), Env::default());
+        settle_lib_nav(&mut rt);
+
+        let row_key = "playlists-list-row-pl-tall-0-0";
+        let row_before = row_art_rect(&rt, row_key);
+        assert!(
+            (row_before[2] - 44.0).abs() < 1.0,
+            "expected 44pt list artwork, got {row_before:?}"
+        );
+
+        // Open the playlist and scroll well past its hero artwork.
+        rt.click(row_key);
+        settle_lib_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Playlist("pl-tall-0".into()));
+        scroll_lib_wheel(&mut rt, (760.0, 400.0), -120.0, 8);
+        let pl_y = rt.scroll_offset_f64("scroll").expect("playlist scroll").1;
+        assert!(pl_y > 420.0, "expected scroll past hero, got {pl_y}");
+
+        // Back must suppress off-screen flight into the list row's 44pt artwork.
+        rt.click("back");
+        let art_handovers: Vec<_> = rt
+            .matched_handovers()
+            .into_iter()
+            .filter(|h| !h.to.ends_with("/pill"))
+            .collect();
+        assert!(
+            art_handovers.is_empty(),
+            "Back from scrolled-past playlist hero must suppress list-row flight, got {art_handovers:?}"
+        );
+        rt.frame(0.0);
+        rt.frame(0.03);
+        assert_eq!(rt.state.page, Page::Library(LibTab::Playlists));
+        let returning = row_art_rect(&rt, row_key);
+        assert!(
+            (returning[2] - 44.0).abs() < 1.0 && (returning[1] - row_before[1]).abs() < 14.0,
+            "suppressed list-row art must not morph from 260pt hero: expected ~{row_before:?}, got {returning:?}"
+        );
+        settle_lib_nav(&mut rt);
+
+        // Re-opening without scrolling the playlist hero still flies back to the row on Back.
+        rt.click(row_key);
+        settle_lib_nav(&mut rt);
+        rt.click("back");
+        assert_eq!(rt.state.page, Page::Library(LibTab::Playlists));
+        let back_art_handovers: Vec<_> = rt
+            .matched_handovers()
+            .into_iter()
+            .filter(|h| h.from.ends_with("/hero-art") && h.to.contains(row_key))
+            .collect();
+        assert_eq!(
+            back_art_handovers.len(),
+            1,
+            "unscrolled playlist Back must still fly cover into list row, got {:?}",
+            rt.matched_handovers()
+        );
+    }
+
+    #[test]
+    fn playlists_list_staged_virtual_return_flight_restores_scroll_and_flies_cover_home() {
+        let many: Vec<lyra_core::Playlist> = (0..220)
+            .map(|i| {
+                let mut p = lyra_core::mock::playlist(i % 4);
+                p.id = format!("lib-pl-{i:03}");
+                p.title = format!("Library Playlist {i:03}");
+                p
+            })
+            .collect();
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.library_sort.playlists_view = PlaylistsViewMode::List;
+        for p in &many {
+            app.playlists.insert(p.id.clone(), Load::Ready(p.clone()));
+        }
+        app.lib_playlists = Load::Ready(many);
+        app.go(Page::Library(LibTab::Playlists));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 720.0), Env::default());
+        settle_lib_nav(&mut rt);
+
+        // Scroll deeply into the virtualized Playlists List view (well past initial rows).
+        scroll_lib_wheel(&mut rt, (760.0, 360.0), -180.0, 22);
+        let saved_y = rt
+            .scroll_offset_f64("scroll")
+            .expect("lib-playlists list scroll")
+            .1;
+        assert!(
+            saved_y > 2500.0,
+            "expected deep virtualized Playlists List scroll, got {saved_y}"
+        );
+
+        // Pick a live row in the lower half of the viewport so takeoff/landing Y are distinct.
+        let picked = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("playlists-list-row-lib-pl-"))
+                    && e.rect[1] >= 360.0
+                    && e.rect[1] <= 580.0
+            })
+            .expect("visible deep playlist list row");
+        let row_key = picked.key.clone().expect("row key");
+        let row_before = row_art_rect(&rt, &row_key);
+        let pl_id = row_key
+            .strip_prefix("playlists-list-row-")
+            .and_then(|s| s.rsplit_once('-'))
+            .expect("lib-pl id")
+            .0
+            .to_string();
+
+        rt.click(&row_key);
+        settle_lib_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Playlist(pl_id.clone()));
+        let hero_rest = rt.presented("hero-art").expect("playlist hero").0;
+        assert!(
+            hero_rest[1] + 150.0 < row_before[1],
+            "hero {hero_rest:?} should sit well above deep list row {row_before:?}"
+        );
+
+        rt.click("back");
+        rt.frame(0.0);
+        rt.frame(0.03);
+        assert_eq!(rt.state.page, Page::Library(LibTab::Playlists));
+        let restored_y = rt
+            .scroll_offset_f64("scroll")
+            .expect("restored list scroll")
+            .1;
+        assert!(
+            (restored_y - saved_y).abs() < 2.0,
+            "Back must restore virtualized Playlists List scroll {saved_y}, got {restored_y}"
+        );
+        let returning = row_art_rect(&rt, &row_key);
+        assert!(
+            returning[1] < row_before[1] - 35.0,
+            "Back must fly cover from hero {hero_rest:?} down into deep list row {row_before:?}, got {returning:?}"
+        );
+        assert!(rt.duplicate_keys().is_empty());
+
+        settle_lib_nav(&mut rt);
+        let live_pages: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("page-") && k != "page-stage")
+            })
+            .collect();
+        assert_eq!(
+            live_pages.len(),
+            1,
+            "departing playlist must unmount cleanly after staged return flight"
+        );
+        let landed = row_art_rect(&rt, &row_key);
+        assert!(
+            (landed[1] - row_before[1]).abs() < 2.0,
+            "list row artwork must land at {row_before:?}, got {landed:?}"
+        );
+        assert!(
+            !rt.frame(0.02),
+            "virtualized Playlists List Back must settle idle"
+        );
+    }
+
+    #[test]
+    fn playlists_list_staged_return_unmounts_departing_page_when_target_outside_viewport() {
+        let many: Vec<lyra_core::Playlist> = (0..180)
+            .map(|i| {
+                let mut p = lyra_core::mock::playlist(i % 4);
+                p.id = format!("fb-pl-{i:03}");
+                p.title = format!("Fallback Playlist {i:03}");
+                p
+            })
+            .collect();
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.library_sort.playlists_view = PlaylistsViewMode::List;
+        for p in &many {
+            app.playlists.insert(p.id.clone(), Load::Ready(p.clone()));
+        }
+        app.lib_playlists = Load::Ready(many);
+        app.go(Page::Library(LibTab::Playlists));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 720.0), Env::default());
+        settle_lib_nav(&mut rt);
+
+        scroll_lib_wheel(&mut rt, (760.0, 360.0), -180.0, 18);
+        let saved_y = rt.scroll_offset_f64("scroll").expect("list scroll").1;
+        assert!(saved_y > 2000.0);
+
+        let row_key = rt
+            .elements()
+            .into_iter()
+            .find_map(|e| {
+                (!e.exiting
+                    && e.rect[1] >= 240.0
+                    && e.rect[1] <= 560.0
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("playlists-list-row-fb-pl-")))
+                .then_some(e.key)
+                .flatten()
+            })
+            .expect("visible fallback playlist row");
+        rt.click(&row_key);
+        settle_lib_nav(&mut rt);
+
+        // Reordering the library while the detail is open moves the target
+        // out of the restored viewport without removing it from the collection.
+        rt.update(|s, _| s.library_sort.playlists_desc = !s.library_sort.playlists_desc);
+        rt.click("back");
+        settle_lib_nav(&mut rt);
+        assert!(
+            rt.state.active_flight_stage().is_none(),
+            "fallback mount on virtualized list rows must finish flight_stage"
+        );
+        let live_pages: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("page-") && k != "page-stage")
+            })
+            .collect();
+        assert_eq!(live_pages.len(), 1, "departing playlist must unmount");
+        let restored_y = rt.scroll_offset_f64("scroll").expect("restored").1;
+        assert!((restored_y - saved_y).abs() < 2.0);
     }
 }

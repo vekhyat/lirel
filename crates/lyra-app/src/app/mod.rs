@@ -1,7 +1,8 @@
 //! Lyra's state and everything that changes it. Views (in `ui/`) only read it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::time::Duration;
 
 use lyra_core::files::StateFile;
@@ -33,6 +34,7 @@ mod catalog;
 mod desktop;
 pub mod downloads;
 mod duplicates;
+pub(crate) mod gestures;
 mod lyrics;
 pub use lyrics::{Light, dot_times};
 mod playback;
@@ -110,6 +112,31 @@ impl Page {
             Page::Settings => "settings".into(),
         }
     }
+
+    /// True for detail destinations opened from a parent collection or link, rather than
+    /// top-level peer tabs in the sidebar.
+    pub fn is_detail(&self) -> bool {
+        matches!(
+            self,
+            Page::Genre(_)
+                | Page::Album(_)
+                | Page::Playlist(_)
+                | Page::SmartPlaylist(_)
+                | Page::Artist(_)
+        )
+    }
+}
+
+/// Direction of the most recent page change for restrained spatial page transitions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PageTransition {
+    /// Initial mount or top-level peer switch (subtle vertical settle + crossfade).
+    #[default]
+    Neutral,
+    /// Drilling into a detail page or stepping forward in history (right-to-left glide).
+    Forward,
+    /// Stepping back in history (left-to-right glide).
+    Backward,
 }
 
 /// What a side drawer in the main window shows.
@@ -190,6 +217,51 @@ pub enum ToastAction {
     AddRest,
 }
 
+/// Per-entry navigation metadata aligned with [`Lyra::back`] and [`Lyra::fwd`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct HistoryMeta {
+    pub(crate) hero_match: Option<String>,
+    pub(crate) scroll_y: f64,
+    pub(crate) expanded_shelf: Option<String>,
+    pub(crate) lib_artist_detail_open: bool,
+    pub(crate) library_artist_id: Option<String>,
+}
+
+/// Live scroll metrics for the active page, updated from `El::chain_scroll_offset`
+/// without triggering view rebuilds during 120 Hz scrolling.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LivePageScroll {
+    pub(crate) seq: u64,
+    pub(crate) offset_y: f64,
+    pub(crate) max_y: f64,
+    pub(crate) viewport_h: f32,
+    /// Bottom of the current detail page's hero artwork in scroll-body coordinates
+    /// (`0.0` when unknown, falling back to a per-page default).
+    pub(crate) hero_bottom: f32,
+    /// True once the user has directly scrolled the current `seq` (cancels pending async restore).
+    pub(crate) user_scrolled: bool,
+    /// True once a staged virtualised scroll jump has been queued for `seq`.
+    pub(crate) stage_scroll_requested: bool,
+}
+
+/// Keeps a departing detail page mounted across one pre-paint virtualised scroll jump so
+/// its `hero-art` remains in Rune's matched table until the returning card mounts at `target_y`.
+#[derive(Clone, Debug)]
+pub(crate) struct ReturnFlightStage {
+    pub(crate) page_seq: u64,
+    pub(crate) departing_page: Page,
+    pub(crate) departing_hero_match: Option<String>,
+    pub(crate) return_match: String,
+}
+
+/// Deferred Back/Forward scroll restoration for the active `page_seq`.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingScrollRestore {
+    pub(crate) page_seq: u64,
+    pub(crate) target_y: f64,
+    pub(crate) flight_stage: Option<ReturnFlightStage>,
+}
+
 /// What [`Lyra::shown`] saw before a change.
 #[derive(Debug)]
 pub struct Shown {
@@ -198,6 +270,8 @@ pub struct Shown {
     toast: Option<f64>,
     /// The donation request, and how far its envelope is.
     letter: (bool, support::Stage),
+    /// Incremented whenever the active page changes so async navigations animate cleanly.
+    page_seq: u64,
 }
 
 /// A short notice, shown until `until` (a [`Lyra::clock`] time).
@@ -253,6 +327,7 @@ pub struct Lyra {
     pub animated_artwork_px: u32,
     pub films: crate::motion::Films,
     pub offline_mode: bool,
+    pub gestures: gestures::Gestures,
     pub clock: f64,
     /// When `clock` was last set.
     clock_at: std::time::Instant,
@@ -261,15 +336,31 @@ pub struct Lyra {
     pub expanded_shelf: Option<String>,
     pub back: Vec<Page>,
     pub fwd: Vec<Page>,
+    /// Per-entry origin artwork, scroll offset and Library Artists detail state aligned with
+    /// `back` and `fwd` so Back/Forward stay reversible through nested history and async loads.
+    pub(crate) back_meta: Vec<HistoryMeta>,
+    pub(crate) fwd_meta: Vec<HistoryMeta>,
     pub sidebar_open: bool,
     /// Transient overlay state when the window is narrow and the sidebar auto-collapses.
     pub sidebar_overlay: bool,
     /// `matched` id of the artwork flying into the page hero (the card that was clicked).
     pub hero_match: Option<String>,
+    /// Direction of the most recent page transition.
+    pub page_transition: PageTransition,
+    /// Bumped only when `page` changes to a different destination.
+    page_seq: u64,
+    /// Live scroll metrics for the active page (zero view rebuilds while scrolling).
+    pub(crate) live_scroll: Rc<Cell<LivePageScroll>>,
+    /// Deferred Back/Forward scroll restoration for the active `page_seq`.
+    pub(crate) pending_scroll_restore: Option<PendingScrollRestore>,
+    /// One-commit suppression of a matched artwork ID when its detail hero is scrolled out of view.
+    pub(crate) suppressed_return_match: Option<(u64, String)>,
     /// The in-app "…" menu (where the system has no pop-up menu).
     pub menu: Option<OpenMenu>,
     /// Active playlist track row drag state, when reordering a user playlist.
     pub row_drag: Option<RowDrag>,
+    /// Recently released playlist track row (`playlist_id`, landed index, cancelled) so it settles smoothly.
+    pub row_drag_settle: Option<(String, usize, bool)>,
     pub queue_drag: Option<crate::ui::menu::QueueDrag>,
     pub track_order: BTreeMap<String, Vec<String>>,
 
@@ -383,6 +474,10 @@ pub struct Lyra {
     pub search_scope: crate::search::SearchScope,
     /// Active category filter on the Search results page.
     pub search_filter: crate::search::SearchFilter,
+    pub(crate) visible_search_artwork: HashSet<String>,
+    pub(crate) top_result_artwork: HashSet<String>,
+    /// Covers with visible endpoints during this layout change. Navigation keeps its own matches.
+    pub(crate) artwork_flights: Option<HashSet<String>>,
     pub(super) search_cache: VecDeque<(String, SearchResults)>,
     pub(super) suggest_cache: VecDeque<(String, SearchSuggestions)>,
     search_eval_cache: RefCell<search::SearchEvalCache>,
@@ -557,6 +652,8 @@ pub struct Lyra {
     pub accent_hex_error: Option<String>,
     pub sidebar_logo: SidebarLogo,
     pub playbar_style: PlaybarStyle,
+    /// The style whose controls the play bar last mounted.
+    pub(crate) mounted_playbar_style: Option<PlaybarStyle>,
     pub fullscreen_layout: FullscreenLayout,
     pub lyrics_font: crate::theme::LyricsFont,
     pub lyrics_size: crate::theme::LyricsSize,
@@ -717,17 +814,26 @@ impl Lyra {
             animated_artwork_px: saved.animated_artwork_px,
             films: Default::default(),
             offline_mode: saved.offline_mode,
+            gestures: gestures::Gestures::default(),
             clock: 0.0,
             clock_at: std::time::Instant::now(),
             page: saved.page.clone(),
             expanded_shelf: None,
             back: Vec::new(),
             fwd: Vec::new(),
+            back_meta: Vec::new(),
+            fwd_meta: Vec::new(),
             sidebar_open: saved.sidebar_open,
             sidebar_overlay: false,
             hero_match: None,
+            page_transition: PageTransition::Neutral,
+            page_seq: 0,
+            live_scroll: Rc::new(Cell::new(LivePageScroll::default())),
+            pending_scroll_restore: None,
+            suppressed_return_match: None,
             menu: None,
             row_drag: None,
+            row_drag_settle: None,
             queue_drag: None,
             track_order: saved.track_order.clone(),
             browse: Load::Idle,
@@ -792,6 +898,9 @@ impl Lyra {
             suggestion_cursor: None,
             search_scope: crate::search::SearchScope::AppleMusic,
             search_filter: crate::search::SearchFilter::All,
+            visible_search_artwork: HashSet::new(),
+            top_result_artwork: HashSet::new(),
+            artwork_flights: None,
             search_cache: VecDeque::new(),
             suggest_cache: VecDeque::new(),
             search_eval_cache: RefCell::new(search::SearchEvalCache::default()),
@@ -902,6 +1011,7 @@ impl Lyra {
             accent_hex_error: None,
             sidebar_logo: saved.sidebar_logo,
             playbar_style: saved.playbar_style,
+            mounted_playbar_style: None,
             fullscreen_layout: saved.fullscreen_layout,
             lyrics_font: saved.lyrics_font,
             lyrics_size: saved.lyrics_size,
@@ -1491,16 +1601,21 @@ impl Lyra {
             song: self.now.as_ref().map(|tr| tr.id.clone()),
             toast: self.toast.as_ref().map(|toast| toast.until),
             letter: (self.asks_for_support(), self.support_stage()),
+            page_seq: self.page_seq,
         }
     }
 
     /// Animates a change that no click or key press caused, which Rune applies at once: the next
-    /// song starting on its own, a message coming or going, or the donation request. During an
-    /// overlap the covers are already moving (`ui::automix`).
+    /// song starting on its own, a message coming or going, an async navigation, or the donation
+    /// request. During an overlap the covers are already moving (`ui::automix`).
     pub fn animate_since(&self, before: Shown, tx: &mut rune::Tx) {
         let now = self.shown();
         let next_song = before.song.is_some() && now.song != before.song && self.mix.is_none();
-        if next_song || now.toast != before.toast || now.letter != before.letter {
+        if next_song
+            || now.toast != before.toast
+            || now.letter != before.letter
+            || now.page_seq != before.page_seq
+        {
             tx.animated();
         }
     }
@@ -1589,6 +1704,21 @@ impl Lyra {
     /// Opens `page`. Pages show only outside Now Playing, so this always leaves full screen,
     /// even when `page` is already the current one.
     pub fn go(&mut self, page: Page) {
+        let dir = if page.is_detail() {
+            PageTransition::Forward
+        } else {
+            PageTransition::Neutral
+        };
+        self.navigate(page, None, dir);
+    }
+
+    /// Navigate with the clicked artwork flying into the destination's hero.
+    pub fn go_from(&mut self, page: Page, matched: String) {
+        let matched = (!matched.is_empty()).then_some(matched);
+        self.navigate(page, matched, PageTransition::Forward);
+    }
+
+    fn navigate(&mut self, page: Page, matched: Option<String>, dir: PageTransition) {
         self.nav_seq = self.nav_seq.wrapping_add(1);
         self.lib_artist_nav_seq = self.lib_artist_nav_seq.wrapping_add(1);
         self.fullscreen = false;
@@ -1600,11 +1730,22 @@ impl Lyra {
         }
         self.note_search_in_use();
         self.reveal_current = false;
+        let leaving_meta = self.capture_history_meta();
         self.expanded_shelf = None;
         let prev = std::mem::replace(&mut self.page, page.clone());
+        self.hero_match = matched;
+        self.page_transition = dir;
+        self.page_seq = self.page_seq.wrapping_add(1);
+        self.pending_scroll_restore = None;
+        self.suppressed_return_match = None;
+        self.reset_live_scroll_for_page();
         self.reset_page_transient(&prev, &page);
-        push_history(&mut self.back, prev);
+        if page == Page::Library(LibTab::Artists) {
+            self.lib_artist_detail_open = false;
+        }
+        push_history(&mut self.back, &mut self.back_meta, prev, leaving_meta);
         self.fwd.clear();
+        self.fwd_meta.clear();
         self.ensure_page(&page);
         self.save_soon();
     }
@@ -1617,7 +1758,12 @@ impl Lyra {
         self.lyrics_options_open = false;
         self.upi_open = false;
         self.font_menu = None;
+        self.row_drag = None;
+        self.row_drag_settle = None;
+        self.artwork_flights = None;
         if *entering != Page::Search {
+            self.visible_search_artwork.clear();
+            self.top_result_artwork.clear();
             self.search_focused = false;
             self.suggestion_cursor = None;
         }
@@ -1632,33 +1778,401 @@ impl Lyra {
         }
     }
 
-    /// Navigate with the clicked artwork flying into the destination's hero.
-    pub fn go_from(&mut self, page: Page, matched: String) {
-        self.hero_match = Some(matched);
-        self.go(page);
+    pub(crate) fn page_seq(&self) -> u64 {
+        self.page_seq
+    }
+
+    fn reset_live_scroll_for_page(&self) {
+        self.live_scroll.set(LivePageScroll {
+            seq: self.page_seq,
+            ..LivePageScroll::default()
+        });
+    }
+
+    pub(crate) fn current_scroll_y(&self) -> f64 {
+        let st = self.live_scroll.get();
+        if st.seq == self.page_seq {
+            if st.offset_y > 0.0 {
+                return st.offset_y;
+            }
+            if !st.user_scrolled
+                && let Some(pending) = &self.pending_scroll_restore
+                && pending.page_seq == self.page_seq
+            {
+                return pending.target_y.max(0.0);
+            }
+        }
+        0.0
+    }
+
+    pub(crate) fn note_hero_bottom(&self, bottom: f32) {
+        let mut st = self.live_scroll.get();
+        if st.seq == self.page_seq && bottom.is_finite() && bottom > 0.0 {
+            st.hero_bottom = bottom;
+            self.live_scroll.set(st);
+        }
+    }
+
+    pub(crate) fn note_user_scroll_intent(&self, seq: u64) {
+        let mut st = self.live_scroll.get();
+        if st.seq == seq {
+            st.user_scrolled = true;
+            self.live_scroll.set(st);
+        }
+    }
+
+    pub(crate) fn note_stage_scroll_requested(&self, seq: u64) {
+        let mut st = self.live_scroll.get();
+        if st.seq == seq {
+            st.stage_scroll_requested = true;
+            self.live_scroll.set(st);
+        }
+    }
+
+    pub(crate) fn active_pending_scroll(&self) -> Option<&PendingScrollRestore> {
+        self.pending_scroll_restore
+            .as_ref()
+            .filter(|p| p.page_seq == self.page_seq)
+    }
+
+    pub(crate) fn active_flight_stage(&self) -> Option<&ReturnFlightStage> {
+        self.active_pending_scroll()
+            .and_then(|p| p.flight_stage.as_ref())
+            .filter(|st| st.page_seq == self.page_seq)
+    }
+
+    pub(crate) fn is_return_match_staged(&self, mid: &str) -> bool {
+        self.active_flight_stage()
+            .is_some_and(|st| st.return_match == mid)
+    }
+
+    pub(crate) fn flight_stage_fallback_mount(&self) -> bool {
+        self.active_flight_stage().is_some() && {
+            let st = self.live_scroll.get();
+            st.seq == self.page_seq && st.stage_scroll_requested
+        }
+    }
+
+    pub(crate) fn scroll_anchor_key(seq: u64) -> String {
+        format!("scroll-anchor-{seq}")
+    }
+
+    pub(crate) fn finish_flight_stage(&mut self, seq: u64) -> Option<f64> {
+        if seq != self.page_seq {
+            return None;
+        }
+        let pending = self.pending_scroll_restore.as_mut()?;
+        if pending.page_seq != seq {
+            return None;
+        }
+        pending.flight_stage.take().map(|_| pending.target_y)
+    }
+
+    pub(crate) fn is_match_suppressed(&self, mid: &str) -> bool {
+        self.suppressed_return_match
+            .as_ref()
+            .is_some_and(|(seq, suppressed)| *seq == self.page_seq && suppressed == mid)
+    }
+
+    pub(crate) fn clear_suppressed_return_match(&mut self, seq: u64) -> bool {
+        if self
+            .suppressed_return_match
+            .as_ref()
+            .is_some_and(|(s, _)| *s == seq)
+        {
+            self.suppressed_return_match = None;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn clear_pending_scroll_restore(&mut self, seq: u64) -> bool {
+        if self
+            .pending_scroll_restore
+            .as_ref()
+            .is_some_and(|p| p.page_seq == seq)
+        {
+            self.pending_scroll_restore = None;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn is_current_page_loading(&self) -> bool {
+        match &self.page {
+            Page::Home => matches!(self.home, Load::Idle | Load::Loading),
+            Page::Browse => {
+                matches!(self.browse, Load::Idle | Load::Loading)
+                    || matches!(self.genres, Load::Idle | Load::Loading)
+            }
+            Page::Radio => matches!(self.radio, Load::Idle | Load::Loading),
+            Page::Search => {
+                if self.query.text.trim().is_empty() {
+                    matches!(self.genres, Load::Idle | Load::Loading)
+                } else {
+                    matches!(self.results, Load::Loading)
+                }
+            }
+            Page::Genre(id) => matches!(
+                self.genre_pages.get(id),
+                None | Some(Load::Idle | Load::Loading)
+            ),
+            Page::Library(LibTab::Albums) => matches!(self.lib_albums, Load::Idle | Load::Loading),
+            Page::Library(LibTab::Songs) => matches!(self.lib_songs, Load::Idle | Load::Loading),
+            Page::Library(LibTab::Playlists) => {
+                matches!(self.lib_playlists, Load::Idle | Load::Loading)
+            }
+            Page::Library(LibTab::Artists) => {
+                matches!(self.lib_artists, Load::Idle | Load::Loading)
+                    || (self.lib_artist_detail_open
+                        && self.library_artist_id.as_deref().is_some_and(|id| {
+                            matches!(
+                                self.lib_artist_detail.get(id),
+                                None | Some(Load::Idle | Load::Loading)
+                            )
+                        }))
+            }
+            Page::Library(LibTab::Recent) => matches!(self.recent, Load::Idle | Load::Loading),
+            Page::Library(LibTab::MadeForYou) => {
+                matches!(self.made_for_you, Load::Idle | Load::Loading)
+            }
+            Page::Library(LibTab::Downloaded) | Page::SmartPlaylist(_) | Page::Settings => false,
+            Page::Album(id) => {
+                matches!(self.albums.get(id), None | Some(Load::Idle | Load::Loading))
+            }
+            Page::Playlist(id) => matches!(
+                self.playlists.get(id),
+                None | Some(Load::Idle | Load::Loading)
+            ),
+            Page::Artist(id) => matches!(
+                self.artists.get(id),
+                None | Some(Load::Idle | Load::Loading)
+            ),
+        }
+    }
+
+    fn capture_history_meta(&self) -> HistoryMeta {
+        let scroll_y = self.current_scroll_y();
+        let (lib_artist_detail_open, library_artist_id) =
+            if self.page == Page::Library(LibTab::Artists) {
+                (self.lib_artist_detail_open, self.library_artist_id.clone())
+            } else {
+                (false, None)
+            };
+        HistoryMeta {
+            hero_match: self.hero_match.clone(),
+            scroll_y,
+            expanded_shelf: self.expanded_shelf.clone(),
+            lib_artist_detail_open,
+            library_artist_id,
+        }
+    }
+
+    fn detail_hero_bottom_for(&self, page: &Page, use_live: bool) -> Option<f32> {
+        let fallback = match page {
+            Page::Album(_) | Page::Playlist(_) => crate::ui::TOP + 8.0 + 260.0,
+            Page::Artist(_) => crate::ui::TOP + 8.0 + 180.0,
+            _ => return None,
+        };
+        if use_live {
+            let st = self.live_scroll.get();
+            if st.seq == self.page_seq && st.hero_bottom > 0.0 {
+                return Some(st.hero_bottom);
+            }
+        }
+        Some(fallback)
+    }
+
+    fn is_detail_hero_scrolled_out(&self, page: &Page, scroll_y: f64, use_live: bool) -> bool {
+        self.detail_hero_bottom_for(page, use_live)
+            .is_some_and(|bottom| scroll_y >= f64::from(bottom))
+    }
+
+    fn can_stage_virtual_return_flight(&self, entering: &Page, return_match: &str) -> bool {
+        match entering {
+            Page::Library(LibTab::Albums) => {
+                let Some(id) = return_match.strip_prefix("art:lib-albums:") else {
+                    return false;
+                };
+                let Some(all) = self.lib_albums.ready() else {
+                    return false;
+                };
+                let shown = self.lib_view_cache.borrow_mut().albums(
+                    all,
+                    self.library_sort.albums,
+                    self.library_sort.albums_desc,
+                    &self.album_filter.text,
+                );
+                shown
+                    .iter()
+                    .any(|&i| all.get(i).is_some_and(|a| a.id == id))
+            }
+            Page::Library(LibTab::Playlists) => {
+                let Some(id) = return_match.strip_prefix("art:lib-playlists:") else {
+                    return false;
+                };
+                let Some(all) = self.lib_playlists.ready() else {
+                    return false;
+                };
+                let shown = self.lib_view_cache.borrow_mut().playlists(
+                    all,
+                    self.library_sort.playlists,
+                    self.library_sort.playlists_desc,
+                    &self.playlists_filter.text,
+                );
+                shown
+                    .iter()
+                    .any(|&i| all.get(i).is_some_and(|p| p.id == id))
+            }
+            Page::Library(LibTab::Recent) => {
+                let Some(id) = return_match.strip_prefix("art:lib-recent:") else {
+                    return false;
+                };
+                self.recent
+                    .ready()
+                    .is_some_and(|all| all.iter().any(|it| it.id() == id))
+            }
+            _ => false,
+        }
+    }
+
+    fn restore_artist_pane_from_meta(&mut self, entering: &Page, meta: &HistoryMeta) {
+        if *entering != Page::Library(LibTab::Artists) {
+            return;
+        }
+        self.lib_artist_detail_open = meta.lib_artist_detail_open;
+        if let Some(artist_id) = meta.library_artist_id.as_deref() {
+            self.library_artist_id = Some(artist_id.to_string());
+            if self.lib_artist_detail_open {
+                self.load_library_artist(artist_id);
+            }
+        }
+    }
+
+    fn configure_history_restore(
+        &mut self,
+        leaving: &Page,
+        leaving_meta: &HistoryMeta,
+        leaving_hero_out: bool,
+        entering: &Page,
+        entering_meta: &HistoryMeta,
+    ) {
+        self.expanded_shelf
+            .clone_from(&entering_meta.expanded_shelf);
+        let entering_hero_out =
+            self.is_detail_hero_scrolled_out(entering, entering_meta.scroll_y, false);
+        self.suppressed_return_match =
+            if leaving_hero_out && let Some(mid) = leaving_meta.hero_match.as_ref() {
+                Some((self.page_seq, mid.clone()))
+            } else if entering_hero_out && let Some(mid) = self.hero_match.as_ref() {
+                Some((self.page_seq, mid.clone()))
+            } else {
+                None
+            };
+
+        if entering_meta.scroll_y > 0.5 {
+            let flight_stage = if self.suppressed_return_match.is_none()
+                && matches!(leaving, Page::Album(_) | Page::Playlist(_))
+                && let Some(return_match) = leaving_meta.hero_match.as_deref()
+                && self.can_stage_virtual_return_flight(entering, return_match)
+            {
+                Some(ReturnFlightStage {
+                    page_seq: self.page_seq,
+                    departing_page: leaving.clone(),
+                    departing_hero_match: leaving_meta.hero_match.clone(),
+                    return_match: return_match.to_owned(),
+                })
+            } else {
+                None
+            };
+            self.pending_scroll_restore = Some(PendingScrollRestore {
+                page_seq: self.page_seq,
+                target_y: entering_meta.scroll_y,
+                flight_stage,
+            });
+        } else {
+            self.pending_scroll_restore = None;
+        }
     }
 
     pub fn go_back(&mut self) {
-        if let Some(p) = self.back.pop() {
+        if let Some((p, entering_meta)) = pop_history(&mut self.back, &mut self.back_meta) {
             self.nav_seq = self.nav_seq.wrapping_add(1);
             self.lib_artist_nav_seq = self.lib_artist_nav_seq.wrapping_add(1);
+            let leaving_meta = self.capture_history_meta();
+            let leaving_hero_out =
+                self.is_detail_hero_scrolled_out(&self.page, leaving_meta.scroll_y, true);
             let cur = std::mem::replace(&mut self.page, p.clone());
+            self.hero_match = entering_meta.hero_match.clone();
+            self.page_transition = PageTransition::Backward;
+            self.page_seq = self.page_seq.wrapping_add(1);
+            self.reset_live_scroll_for_page();
             self.reset_page_transient(&cur, &p);
-            self.fwd.push(cur);
-            self.hero_match = None;
+            self.restore_artist_pane_from_meta(&p, &entering_meta);
+            self.configure_history_restore(
+                &cur,
+                &leaving_meta,
+                leaving_hero_out,
+                &p,
+                &entering_meta,
+            );
+            push_history(&mut self.fwd, &mut self.fwd_meta, cur, leaving_meta);
             self.ensure_page(&p);
         }
     }
 
     pub fn go_forward(&mut self) {
-        if let Some(p) = self.fwd.pop() {
+        if let Some((p, entering_meta)) = pop_history(&mut self.fwd, &mut self.fwd_meta) {
             self.nav_seq = self.nav_seq.wrapping_add(1);
             self.lib_artist_nav_seq = self.lib_artist_nav_seq.wrapping_add(1);
+            let leaving_meta = self.capture_history_meta();
+            let leaving_hero_out =
+                self.is_detail_hero_scrolled_out(&self.page, leaving_meta.scroll_y, true);
             let cur = std::mem::replace(&mut self.page, p.clone());
+            self.hero_match = entering_meta.hero_match.clone();
+            self.page_transition = PageTransition::Forward;
+            self.page_seq = self.page_seq.wrapping_add(1);
+            self.reset_live_scroll_for_page();
             self.reset_page_transient(&cur, &p);
-            push_history(&mut self.back, cur);
-            self.hero_match = None;
+            self.restore_artist_pane_from_meta(&p, &entering_meta);
+            self.configure_history_restore(
+                &cur,
+                &leaving_meta,
+                leaving_hero_out,
+                &p,
+                &entering_meta,
+            );
+            push_history(&mut self.back, &mut self.back_meta, cur, leaving_meta);
             self.ensure_page(&p);
+        }
+    }
+
+    /// Removes matching pages from history while keeping metadata aligned.
+    /// If the active page matches, steps back to the nearest surviving history page or Home.
+    pub(super) fn remove_history_pages(&mut self, mut drop_page: impl FnMut(&Page) -> bool) {
+        retain_history(&mut self.back, &mut self.back_meta, |p| !drop_page(p));
+        retain_history(&mut self.fwd, &mut self.fwd_meta, |p| !drop_page(p));
+        if drop_page(&self.page) {
+            let leaving_meta = self.capture_history_meta();
+            let leaving_hero_out =
+                self.is_detail_hero_scrolled_out(&self.page, leaving_meta.scroll_y, true);
+            let (next, entering_meta) = pop_history(&mut self.back, &mut self.back_meta)
+                .unwrap_or((Page::Home, HistoryMeta::default()));
+            let cur = std::mem::replace(&mut self.page, next.clone());
+            self.hero_match = entering_meta.hero_match.clone();
+            self.page_transition = PageTransition::Backward;
+            self.page_seq = self.page_seq.wrapping_add(1);
+            self.reset_live_scroll_for_page();
+            self.reset_page_transient(&cur, &next);
+            self.restore_artist_pane_from_meta(&next, &entering_meta);
+            self.configure_history_restore(
+                &cur,
+                &leaving_meta,
+                leaving_hero_out,
+                &next,
+                &entering_meta,
+            );
+            self.ensure_page(&next);
         }
     }
 
@@ -2083,11 +2597,55 @@ pub(crate) fn is_catalog_song_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn push_history(stack: &mut Vec<Page>, page: Page) {
-    stack.push(page);
-    if stack.len() > HISTORY_CAP {
-        stack.drain(..stack.len() - HISTORY_CAP);
+fn align_history(pages: &[Page], meta: &mut Vec<HistoryMeta>) {
+    if meta.len() < pages.len() {
+        meta.resize_with(pages.len(), HistoryMeta::default);
+    } else if meta.len() > pages.len() {
+        meta.truncate(pages.len());
     }
+}
+
+fn push_history(
+    pages: &mut Vec<Page>,
+    meta: &mut Vec<HistoryMeta>,
+    page: Page,
+    entry: HistoryMeta,
+) {
+    align_history(pages, meta);
+    pages.push(page);
+    meta.push(entry);
+    if pages.len() > HISTORY_CAP {
+        let excess = pages.len() - HISTORY_CAP;
+        pages.drain(..excess);
+        meta.drain(..excess);
+    }
+}
+
+fn pop_history(pages: &mut Vec<Page>, meta: &mut Vec<HistoryMeta>) -> Option<(Page, HistoryMeta)> {
+    align_history(pages, meta);
+    let page = pages.pop()?;
+    let entry = meta.pop().unwrap_or_default();
+    Some((page, entry))
+}
+
+fn retain_history(
+    pages: &mut Vec<Page>,
+    meta: &mut Vec<HistoryMeta>,
+    mut keep: impl FnMut(&Page) -> bool,
+) {
+    align_history(pages, meta);
+    let mut write = 0;
+    for read in 0..pages.len() {
+        if keep(&pages[read]) {
+            if write != read {
+                pages.swap(write, read);
+                meta.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    pages.truncate(write);
+    meta.truncate(write);
 }
 
 thread_local! {
@@ -2887,5 +3445,429 @@ mod tests {
         assert!(problems[0].starts_with("my-theme.json: "), "{problems:?}");
         assert_eq!(app.custom_theme.as_deref(), Some("user:my-theme"));
         assert!(app.available_themes.iter().any(|t| t.id == "user:my-theme"));
+    }
+
+    #[test]
+    fn ordinary_navigation_clears_hero_match_and_avoids_stale_detail_ids() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        assert_eq!(app.page, Page::Home);
+        assert_eq!(app.hero_match, None);
+        assert_eq!(app.page_transition, PageTransition::Neutral);
+
+        app.go_from(
+            Page::Album("album-0".into()),
+            "art:shelf-recent:album-0".into(),
+        );
+        assert_eq!(app.hero_match.as_deref(), Some("art:shelf-recent:album-0"));
+        assert_eq!(app.page_transition, PageTransition::Forward);
+
+        // Re-navigating to the active page keeps its origin identity and direction intact.
+        let back_len = app.back.len();
+        app.go(Page::Album("album-0".into()));
+        assert_eq!(app.back.len(), back_len);
+        assert_eq!(app.hero_match.as_deref(), Some("art:shelf-recent:album-0"));
+        assert_eq!(app.page_transition, PageTransition::Forward);
+
+        app.go_from(Page::Album("album-0".into()), "art:other:album-0".into());
+        assert_eq!(app.back.len(), back_len);
+        assert_eq!(app.hero_match.as_deref(), Some("art:shelf-recent:album-0"));
+
+        // Ordinary detail-to-detail navigation clears hero_match so Album 0's match never leaks.
+        app.go(Page::Artist("artist-0".into()));
+        assert_eq!(app.hero_match, None);
+        assert_eq!(app.page_transition, PageTransition::Forward);
+
+        app.go(Page::Album("album-1".into()));
+        assert_eq!(app.hero_match, None);
+        assert_eq!(app.page_transition, PageTransition::Forward);
+
+        // Empty matched id normalizes to None instead of an empty shared-element key.
+        app.go_from(Page::Playlist("pl-0".into()), String::new());
+        assert_eq!(app.hero_match, None);
+        assert_eq!(app.page_transition, PageTransition::Forward);
+
+        // Peer top-level switches use Neutral direction and no hero_match.
+        app.go(Page::Browse);
+        assert_eq!(app.hero_match, None);
+        assert_eq!(app.page_transition, PageTransition::Neutral);
+
+        app.go(Page::Settings);
+        assert_eq!(app.hero_match, None);
+        assert_eq!(app.page_transition, PageTransition::Neutral);
+
+        // Stepping back restores only Album 0's true origin when returning to Album 0.
+        for expected in [
+            (Page::Browse, None),
+            (Page::Playlist("pl-0".into()), None),
+            (Page::Album("album-1".into()), None),
+            (Page::Artist("artist-0".into()), None),
+            (
+                Page::Album("album-0".into()),
+                Some("art:shelf-recent:album-0"),
+            ),
+            (Page::Home, None),
+        ] {
+            app.go_back();
+            assert_eq!(app.page, expected.0);
+            assert_eq!(app.hero_match.as_deref(), expected.1);
+            assert_eq!(app.page_transition, PageTransition::Backward);
+        }
+    }
+
+    #[test]
+    fn nested_history_back_and_forward_preserve_source_aware_origins_and_branching() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+
+        // Visit Album 0 twice from two different source scopes inside nested history.
+        let steps: [(Page, &str); 4] = [
+            (Page::Album("album-0".into()), "art:shelf-recent:album-0"),
+            (
+                Page::Album("album-1".into()),
+                "art:related-albums-album-0:album-1",
+            ),
+            (
+                Page::Artist("artist-1".into()),
+                "art:artist-similar:artist-1",
+            ),
+            (Page::Album("album-0".into()), "art:latest:album-0"),
+        ];
+        for (page, matched) in &steps {
+            app.go_from(page.clone(), (*matched).into());
+            assert_eq!(app.page, *page);
+            assert_eq!(app.hero_match.as_deref(), Some(*matched));
+            assert_eq!(app.page_transition, PageTransition::Forward);
+        }
+
+        // Walk all the way back to Home.
+        let back_expect = [
+            (
+                Page::Artist("artist-1".into()),
+                Some("art:artist-similar:artist-1"),
+            ),
+            (
+                Page::Album("album-1".into()),
+                Some("art:related-albums-album-0:album-1"),
+            ),
+            (
+                Page::Album("album-0".into()),
+                Some("art:shelf-recent:album-0"),
+            ),
+            (Page::Home, None),
+        ];
+        for (page, matched) in back_expect {
+            app.go_back();
+            assert_eq!(app.page, page);
+            assert_eq!(app.hero_match.as_deref(), matched);
+            assert_eq!(app.page_transition, PageTransition::Backward);
+        }
+
+        // Empty go_back is a no-op.
+        app.go_back();
+        assert_eq!(app.page, Page::Home);
+        assert_eq!(app.hero_match, None);
+        assert_eq!(app.page_transition, PageTransition::Backward);
+
+        // Walk all the way forward again, restoring each distinct visit's exact source scope.
+        for (page, matched) in &steps {
+            app.go_forward();
+            assert_eq!(app.page, *page);
+            assert_eq!(app.hero_match.as_deref(), Some(*matched));
+            assert_eq!(app.page_transition, PageTransition::Forward);
+        }
+
+        // Stepping back and branching to a new destination clears forward history and metadata.
+        app.go_back();
+        assert_eq!(app.page, Page::Artist("artist-1".into()));
+        assert_eq!(app.fwd.len(), 1);
+        assert_eq!(app.fwd_meta.len(), 1);
+
+        app.go(Page::Radio);
+        assert_eq!(app.page, Page::Radio);
+        assert_eq!(app.hero_match, None);
+        assert_eq!(app.page_transition, PageTransition::Neutral);
+        assert!(app.fwd.is_empty());
+        assert!(app.fwd_meta.is_empty());
+
+        // Empty go_forward is a no-op and preserves state.
+        app.go_forward();
+        assert_eq!(app.page, Page::Radio);
+        assert_eq!(app.hero_match, None);
+        assert_eq!(app.page_transition, PageTransition::Neutral);
+    }
+
+    #[test]
+    fn origin_identity_survives_async_loads_and_async_track_navigation() {
+        let (cat, _) = NavRaceCatalog::new();
+        let mut be = Backend::mock();
+        be.catalog = std::sync::Arc::new(cat);
+        let mut app = Lyra::new(be, Saved::default());
+        app.defer_spawns = true;
+
+        // Case A: go_from while detail page is loading -> load completes -> Back -> Forward.
+        app.go_from(
+            Page::Album("album-9".into()),
+            "art:shelf-new:album-9".into(),
+        );
+        assert!(matches!(app.albums.get("album-9"), Some(Load::Loading)));
+        assert_eq!(app.hero_match.as_deref(), Some("art:shelf-new:album-9"));
+        while !app.deferred_spawns.is_empty() {
+            let job = app.deferred_spawns.remove(0);
+            job(&mut app);
+        }
+        assert!(matches!(app.albums.get("album-9"), Some(Load::Ready(_))));
+        assert_eq!(app.hero_match.as_deref(), Some("art:shelf-new:album-9"));
+
+        app.go_back();
+        assert_eq!(app.page, Page::Home);
+        assert_eq!(app.hero_match, None);
+        app.go_forward();
+        assert_eq!(app.page, Page::Album("album-9".into()));
+        assert_eq!(app.hero_match.as_deref(), Some("art:shelf-new:album-9"));
+
+        // Case B: go_from while loading -> go_back BEFORE load finishes -> load completes on Home -> Forward.
+        app.go_back();
+        assert_eq!(app.page, Page::Home);
+        app.go_from(
+            Page::Album("album-8".into()),
+            "art:shelf-new:album-8".into(),
+        );
+        assert!(matches!(app.albums.get("album-8"), Some(Load::Loading)));
+        assert_eq!(app.hero_match.as_deref(), Some("art:shelf-new:album-8"));
+
+        app.go_back();
+        assert_eq!(app.page, Page::Home);
+        assert_eq!(app.hero_match, None);
+        while !app.deferred_spawns.is_empty() {
+            let job = app.deferred_spawns.remove(0);
+            job(&mut app);
+        }
+        assert!(matches!(app.albums.get("album-8"), Some(Load::Ready(_))));
+        assert_eq!(app.hero_match, None);
+
+        app.go_forward();
+        assert_eq!(app.page, Page::Album("album-8".into()));
+        assert_eq!(app.hero_match.as_deref(), Some("art:shelf-new:album-8"));
+        assert_eq!(app.page_transition, PageTransition::Forward);
+
+        // Case C: Async track navigation from a card-opened Album clears hero_match for the
+        // new Artist page while keeping the Album's origin preserved on the Back stack.
+        let catalog_song = Track {
+            id: "1700000100".into(),
+            title: "Signal".into(),
+            artist: "Other Band".into(),
+            ..Default::default()
+        };
+        let shown = app.shown();
+        app.open_track_artist(&catalog_song);
+        assert_eq!(app.deferred_spawns.len(), 1);
+        let track_job = app.deferred_spawns.remove(0);
+        track_job(&mut app);
+        assert_eq!(app.page, Page::Artist("artist-track".into()));
+        assert_eq!(app.hero_match, None);
+        assert_eq!(app.page_transition, PageTransition::Forward);
+        assert_ne!(app.shown().page_seq, shown.page_seq);
+
+        app.go_back();
+        assert_eq!(app.page, Page::Album("album-8".into()));
+        assert_eq!(app.hero_match.as_deref(), Some("art:shelf-new:album-8"));
+        assert_eq!(app.page_transition, PageTransition::Backward);
+    }
+
+    #[test]
+    fn history_cap_and_deleted_page_pruning_keep_origin_matches_aligned() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+
+        for i in 0..(HISTORY_CAP + 5) {
+            app.go_from(
+                Page::Album(format!("album-cap-{i}")),
+                format!("art:cap:album-cap-{i}"),
+            );
+        }
+        assert_eq!(app.back.len(), HISTORY_CAP);
+        assert_eq!(app.back_meta.len(), HISTORY_CAP);
+
+        let last = HISTORY_CAP + 4;
+        assert_eq!(app.page, Page::Album(format!("album-cap-{last}")));
+        assert_eq!(
+            app.hero_match.as_deref(),
+            Some(format!("art:cap:album-cap-{last}").as_str())
+        );
+
+        for expected_idx in (last - HISTORY_CAP..last).rev() {
+            app.go_back();
+            assert_eq!(app.page, Page::Album(format!("album-cap-{expected_idx}")));
+            assert_eq!(
+                app.hero_match.as_deref(),
+                Some(format!("art:cap:album-cap-{expected_idx}").as_str())
+            );
+        }
+        assert!(app.back.is_empty());
+        assert!(app.back_meta.is_empty());
+
+        // Pruning a deleted smart playlist in the middle or active slot keeps metadata aligned.
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        let sp_id = app.smart_playlists[0].id.clone();
+        app.go_from(
+            Page::Album("album-0".into()),
+            "art:shelf-recent:album-0".into(),
+        );
+        app.go(Page::SmartPlaylist(sp_id.clone()));
+        app.go_from(
+            Page::Album("album-1".into()),
+            "art:shelf-recent:album-1".into(),
+        );
+        // Go back onto the smart playlist (so Album 1 is in fwd, Album 0 is in back).
+        app.go_back();
+        assert_eq!(app.page, Page::SmartPlaylist(sp_id.clone()));
+
+        app.delete_smart_playlist(&sp_id);
+        assert_eq!(app.page, Page::Album("album-0".into()));
+        assert_eq!(app.hero_match.as_deref(), Some("art:shelf-recent:album-0"));
+        assert_eq!(app.page_transition, PageTransition::Backward);
+        assert_eq!(app.back, vec![Page::Home]);
+        assert_eq!(
+            app.back_meta
+                .iter()
+                .map(|m| m.hero_match.as_deref())
+                .collect::<Vec<_>>(),
+            vec![None]
+        );
+        assert_eq!(app.fwd, vec![Page::Album("album-1".into())]);
+        assert_eq!(
+            app.fwd_meta
+                .iter()
+                .map(|m| m.hero_match.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("art:shelf-recent:album-1")]
+        );
+
+        app.go_forward();
+        assert_eq!(app.page, Page::Album("album-1".into()));
+        assert_eq!(app.hero_match.as_deref(), Some("art:shelf-recent:album-1"));
+    }
+
+    #[test]
+    fn history_scroll_and_narrow_artist_pane_stay_aligned_across_cap_and_pruning() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        let set_scroll = |app: &Lyra, y: f64| {
+            app.live_scroll.set(LivePageScroll {
+                seq: app.page_seq,
+                offset_y: y,
+                max_y: y + 500.0,
+                viewport_h: 700.0,
+                hero_bottom: 0.0,
+                user_scrolled: false,
+                stage_scroll_requested: false,
+            });
+        };
+
+        // 1. Scroll offsets stay aligned across the 64-entry history cap.
+        set_scroll(&app, 42.0);
+        for i in 0..(HISTORY_CAP + 5) {
+            app.go_from(
+                Page::Album(format!("album-scroll-{i}")),
+                format!("art:cap:album-scroll-{i}"),
+            );
+            set_scroll(&app, ((i + 1) * 100) as f64);
+        }
+        assert_eq!(app.back.len(), HISTORY_CAP);
+        assert_eq!(app.back_meta.len(), HISTORY_CAP);
+
+        let last = HISTORY_CAP + 4;
+        for expected_idx in (last - HISTORY_CAP..last).rev() {
+            app.go_back();
+            assert_eq!(
+                app.page,
+                Page::Album(format!("album-scroll-{expected_idx}"))
+            );
+            let expected_y = ((expected_idx + 1) * 100) as f64;
+            assert_eq!(
+                app.active_pending_scroll().map(|p| p.target_y),
+                Some(expected_y),
+                "expected restored scroll {expected_y} for album-scroll-{expected_idx}"
+            );
+        }
+        // Fresh navigation clears pending restore so new pages start at top (0.0).
+        app.go(Page::Browse);
+        assert!(app.active_pending_scroll().is_none());
+        assert_eq!(app.current_scroll_y(), 0.0);
+
+        // 2. Deleted smart playlist pruning keeps back/fwd scroll positions aligned.
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        let sp_id = app.smart_playlists[0].id.clone();
+        set_scroll(&app, 210.0);
+        app.go_from(
+            Page::Album("album-0".into()),
+            "art:shelf-recent:album-0".into(),
+        );
+        set_scroll(&app, 340.0);
+        app.go(Page::SmartPlaylist(sp_id.clone()));
+        set_scroll(&app, 180.0);
+        app.go_from(
+            Page::Album("album-1".into()),
+            "art:shelf-recent:album-1".into(),
+        );
+        set_scroll(&app, 520.0);
+        app.go_back();
+        assert_eq!(app.page, Page::SmartPlaylist(sp_id.clone()));
+
+        app.delete_smart_playlist(&sp_id);
+        assert_eq!(app.page, Page::Album("album-0".into()));
+        assert_eq!(app.active_pending_scroll().map(|p| p.target_y), Some(340.0));
+        assert_eq!(app.back_meta.len(), 1);
+        assert_eq!(app.back_meta[0].scroll_y, 210.0);
+        assert_eq!(app.fwd_meta.len(), 1);
+        assert_eq!(app.fwd_meta[0].scroll_y, 520.0);
+        app.go_forward();
+        assert_eq!(app.page, Page::Album("album-1".into()));
+        assert_eq!(app.active_pending_scroll().map(|p| p.target_y), Some(520.0));
+
+        // 3. Narrow Library > Artists saves and restores detail pane on the same history entry.
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.go(Page::Library(LibTab::Artists));
+        app.library_artist_id = Some("artist-0".into());
+        app.lib_artist_detail_open = true;
+        set_scroll(&app, 145.0);
+        let back_before = app.back.len();
+
+        app.go(Page::Artist("artist-0".into()));
+        assert_eq!(app.back.len(), back_before + 1);
+        assert!(!app.lib_artist_detail_open);
+
+        app.go_back();
+        assert_eq!(app.page, Page::Library(LibTab::Artists));
+        assert_eq!(app.back.len(), back_before);
+        assert!(app.lib_artist_detail_open);
+        assert_eq!(app.library_artist_id.as_deref(), Some("artist-0"));
+        assert_eq!(app.active_pending_scroll().map(|p| p.target_y), Some(145.0));
+    }
+
+    #[test]
+    fn genre_page_has_no_detail_hero_bottom_after_banner_removal() {
+        let app = Lyra::new(Backend::mock(), Saved::default());
+        assert_eq!(
+            app.detail_hero_bottom_for(&Page::Genre("21".into()), false),
+            None
+        );
+        assert!(!app.is_detail_hero_scrolled_out(&Page::Genre("21".into()), 200.0, false));
+        assert!(
+            app.detail_hero_bottom_for(&Page::Album("album-0".into()), false)
+                .is_some()
+        );
+        assert!(
+            app.detail_hero_bottom_for(&Page::Playlist("pl-0".into()), false)
+                .is_some()
+        );
+        assert!(
+            app.detail_hero_bottom_for(&Page::Artist("artist-0".into()), false)
+                .is_some()
+        );
     }
 }

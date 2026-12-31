@@ -636,7 +636,7 @@ impl Lyra {
     }
 
     /// Sets the clock to now. It stands still while nothing is drawn, such as when paused.
-    fn catch_up_clock(&mut self) {
+    pub(super) fn catch_up_clock(&mut self) {
         if !self.sync {
             self.clock += self.clock_at.elapsed().as_secs_f64();
             self.clock_at = std::time::Instant::now();
@@ -746,6 +746,11 @@ impl Lyra {
             self.seek_ms(0.0);
             return;
         }
+        self.previous_track();
+    }
+
+    /// A swipe requests the previous song even after the restart threshold.
+    pub(super) fn previous_track(&mut self) {
         if self.queue.prev().is_some() {
             self.start_chosen(EndReason::SkipBackward);
         } else if self.progress.position_ms(self.clock) > 0.0 {

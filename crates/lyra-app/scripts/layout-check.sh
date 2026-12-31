@@ -52,6 +52,8 @@ ALL_SCENES = [
     "now-playing-queue",
     "queue-drawer",
     "lyrics-drawer",
+    "queue-drawer-macos",
+    "lyrics-drawer-macos",
     "sidebar-collapsed",
     "sidebar-overlay",
     "caption-kde",
@@ -83,6 +85,7 @@ SIZES = (
 
 SCALE_SCENES = [
     "home-playing",
+    "home-playing-macos",
     "album",
     "playlist-long",
     "artist",
@@ -92,6 +95,8 @@ SCALE_SCENES = [
     "now-playing-classic-duet",
     "now-playing-scripts",
     "queue-drawer",
+    "queue-drawer-macos",
+    "lyrics-drawer-macos",
     "sidebar-collapsed",
     "sidebar-overlay",
 ]
@@ -400,6 +405,11 @@ def check_one(job):
                     f"and inspector ({inspector['rect'][2]:.0f}) at w={w}"
                 )
 
+    if player and inspector and intersects(player["rect"], inspector["rect"]):
+        issues.append(
+            f"player-inspector-overlap: player {player['rect']} vs inspector {inspector['rect']}"
+        )
+
     # 8. Lyra's own window buttons (KDE) clear of the top bar's and the inspector's controls
     caption = by_path.get("root/breeze-caption")
     if caption and not is_hidden(caption):
@@ -423,6 +433,8 @@ def check_one(job):
 avail = available_scenes()
 scenes = [s for s in ALL_SCENES if s in avail]
 jobs = [(sc, w, h, "1") for sc in scenes for (w, h) in SIZES]
+if "home-favourite-macos" in avail:
+    jobs.extend(("home-favourite-macos", w, h, "1") for w, h in SIZES if w <= 900)
 if not QUICK:
     for sc in SCALE_SCENES:
         if sc in avail:

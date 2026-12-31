@@ -9,6 +9,7 @@ use rune::{Color, El, col, el, row, text};
 use super::{
     kit::{self, ChildOpt, ic, secondary_btn},
     pages,
+    settings::detail_reveal,
 };
 use crate::{
     app::{
@@ -25,7 +26,8 @@ pub fn page(s: &Lyra, _width: f32, t: Theme) -> El {
         .key("downloaded-page")
         .w_full()
         .gap(16.0)
-        .child(pages::page_header(tr!("downloads.title"), None, t))
+        .motion(theme::SNAP)
+        .child(pages::page_header(tr!("downloads.title"), None, t).key("downloads-head"))
         .child(offline_mode_bar(s, t))
         .child_opt(s.downloads.active.as_ref().map(|job| {
             let p = job.progress;
@@ -45,43 +47,46 @@ pub fn page(s: &Lyra, _width: f32, t: Theme) -> El {
                     percent = (overall * 100.0).floor() as u32
                 )
             };
-            kit::surface_card("download-job", t)
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(14.0)
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(3.0)
-                                .child(kit::label_wrap(
-                                    tr!("downloads.downloading", title = job.title),
-                                    theme::BODY_STRONG,
-                                    t.text,
-                                ))
-                                .child(kit::label(status, theme::SMALL, t.text2)),
-                        )
-                        .child_opt((!job.stopping()).then(|| {
-                            secondary_btn("download-stop", None, tr!("action.stop"), t)
-                                .on_press(|s: &mut Lyra| s.stop_download())
-                        })),
-                )
-                .child(
-                    el().key("download-job-bar")
-                        .w_full()
-                        .h(4.0)
-                        .radius(2.0)
-                        .fill(t.surface_alt)
-                        .child(
-                            el().key("download-job-fill")
-                                .w_frac(overall)
-                                .h(4.0)
-                                .radius(2.0)
-                                .fill(t.accent),
-                        ),
-                )
+            detail_reveal(
+                kit::surface_card("download-job", t)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(14.0)
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(3.0)
+                                    .child(kit::label_wrap(
+                                        tr!("downloads.downloading", title = job.title),
+                                        theme::BODY_STRONG,
+                                        t.text,
+                                    ))
+                                    .child(kit::label(status, theme::SMALL, t.text2)),
+                            )
+                            .child_opt((!job.stopping()).then(|| {
+                                secondary_btn("download-stop", None, tr!("action.stop"), t)
+                                    .on_press(|s: &mut Lyra| s.stop_download())
+                            })),
+                    )
+                    .child(
+                        el().key("download-job-bar")
+                            .w_full()
+                            .h(4.0)
+                            .radius(2.0)
+                            .fill(t.surface_alt)
+                            .child(
+                                el().key("download-job-fill")
+                                    .w_frac(overall)
+                                    .h(4.0)
+                                    .radius(2.0)
+                                    .fill(t.accent)
+                                    .motion(theme::SNAP),
+                            ),
+                    ),
+            )
         }))
         .child_opt(s.downloads.problem.as_ref().map(|message| {
             kit::label_wrap(message.as_str(), theme::SMALL, t.red)
@@ -105,7 +110,15 @@ pub fn page(s: &Lyra, _width: f32, t: Theme) -> El {
         ));
     }
     for (i, collection) in items.iter().enumerate() {
-        body = body.child(collection_row(s, collection, i, t));
+        let mut group = col()
+            .key(format!(
+                "download-item-{:?}-{}",
+                collection.pin.kind, collection.pin.id
+            ))
+            .w_full()
+            .gap(8.0)
+            .motion(theme::SNAP)
+            .child(collection_row(s, collection, i, t));
         if s.downloads.selected.as_ref() == Some(&collection.pin) {
             let pin = Rc::new(collection.pin.clone());
             let mut songs = col().key("downloaded-songs").w_full().gap(0.0);
@@ -115,8 +128,9 @@ pub fn page(s: &Lyra, _width: f32, t: Theme) -> El {
                     s.play_download(&pin, Start::Track(track_idx))
                 }));
             }
-            body = body.child(songs);
+            group = group.child(detail_reveal(songs));
         }
+        body = body.child(group);
     }
     body
 }
@@ -159,12 +173,15 @@ fn offline_mode_bar(s: &Lyra, t: Theme) -> El {
         .press_scale(0.97)
         .motion(theme::SNAP)
         .on_press(|s: &mut Lyra| s.toggle_offline_mode())
-        .child_opt(on.then(|| ic(&icons::CHECK, 12.0, Color::WHITE)))
-        .child(kit::label(
-            toggle_label,
-            theme::SMALL_STRONG,
-            if on { Color::WHITE } else { t.text },
-        ));
+        .child_opt(on.then(|| ic(&icons::CHECK, 12.0, Color::WHITE).key("check")))
+        .child(
+            kit::label(
+                toggle_label,
+                theme::SMALL_STRONG,
+                if on { Color::WHITE } else { t.text },
+            )
+            .key("label"),
+        );
     kit::surface_card("offline-mode-bar", t).child(
         row()
             .w_full()
@@ -630,5 +647,117 @@ mod tests {
         rt.frame(0.1);
         assert!(rt.state.downloads.active.as_ref().unwrap().stopping());
         assert!(rt.find("download-stop").is_none());
+    }
+
+    #[test]
+    fn downloads_progress_bar_glides_and_collection_tracks_reveal_smoothly() {
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.page = Page::Library(LibTab::Downloaded);
+        let pin0 = Pin {
+            kind: Kind::Album,
+            id: "alb-0".into(),
+        };
+        let pin1 = Pin {
+            kind: Kind::Album,
+            id: "alb-1".into(),
+        };
+        let mk_track = |id: &str, title: &str| Track {
+            id: id.into(),
+            title: title.into(),
+            artist: "Neon Tides".into(),
+            duration_ms: 190_000,
+            ..Default::default()
+        };
+        app.downloads.collections = Load::Ready(vec![
+            Collection {
+                pin: pin0.clone(),
+                title: "Midnight Arcade".into(),
+                artwork: None,
+                tracks: vec![
+                    mk_track("t-0", "Opening Signal"),
+                    mk_track("t-1", "Glass Horizon"),
+                    mk_track("t-2", "Afterglow"),
+                ],
+                expected: 3,
+            },
+            Collection {
+                pin: pin1,
+                title: "Harbour Lights".into(),
+                artwork: None,
+                tracks: vec![mk_track("t-3", "Drift")],
+                expected: 1,
+            },
+        ]);
+        app.downloads.active = Some(crate::app::downloads::Job::preview(
+            pin0,
+            "Midnight Arcade",
+            lyra_core::downloads::Progress {
+                done: 2,
+                songs: 10,
+                bytes: 0,
+                total: 100,
+            },
+        ));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1200.0, 900.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+        assert!(!rt.frame(0.02), "downloads page must settle idle");
+
+        // 1. Progress bar width glides smoothly between steps.
+        let fill_start = rt.presented("download-job-fill").expect("fill start").0[2];
+        rt.update(|s, tx| {
+            tx.animated();
+            s.downloads.active.as_mut().unwrap().progress.done = 8;
+        });
+        rt.frame(0.05);
+        let fill_mid = rt.presented("download-job-fill").expect("fill mid").0[2];
+        for _ in 0..50 {
+            rt.frame(0.02);
+        }
+        let fill_end = rt.presented("download-job-fill").expect("fill end").0[2];
+        assert!(
+            fill_start < fill_mid && fill_mid < fill_end,
+            "download progress fill must glide: start={fill_start}, mid={fill_mid}, end={fill_end}"
+        );
+        assert!(!rt.frame(0.02));
+
+        // 2. Expanding a collection reveals downloaded-songs smoothly and glides the next row down.
+        let row1_before = rt.presented("download-group-1").expect("group 1").0;
+        rt.click("download-group-0");
+        rt.frame(0.10);
+        let (_, songs_mid_op) = rt.presented("downloaded-songs").expect("downloaded-songs");
+        let row1_mid = rt.presented("download-group-1").expect("group 1 mid").0;
+        for _ in 0..50 {
+            rt.frame(0.02);
+        }
+        let row1_after = rt.presented("download-group-1").expect("group 1 after").0;
+        assert!(
+            songs_mid_op > 0.05 && songs_mid_op < 0.95,
+            "downloaded-songs should fade in smoothly: mid_op={songs_mid_op}"
+        );
+        assert!(
+            row1_before[1] < row1_mid[1] && row1_mid[1] < row1_after[1],
+            "collection below expanded tracks must glide down: before={row1_before:?}, mid={row1_mid:?}, after={row1_after:?}"
+        );
+        assert!(!rt.frame(0.02));
+
+        // 3. Reduce Motion lands progress and expansion immediately.
+        rt.update(|s, _| s.reduce_motion = true);
+        rt.frame(0.02);
+        rt.update(|s, tx| {
+            tx.animated();
+            s.downloads.active.as_mut().unwrap().progress.done = 10;
+        });
+        rt.frame(0.016);
+        let rm_fill = rt.presented("download-job-fill").expect("rm fill").0[2];
+        let track_w = rt.presented("download-job-bar").expect("bar").0[2];
+        assert!(
+            (rm_fill - track_w).abs() < 1.0,
+            "Reduce Motion must land progress bar immediately: fill={rm_fill}, track={track_w}"
+        );
     }
 }

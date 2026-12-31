@@ -4,6 +4,7 @@
 use rune::{Color, El, Transition, col, el, row};
 use serde::{Deserialize, Serialize};
 
+use crate::app::gestures::Surface;
 use crate::app::{Lyra, Panel};
 use crate::icons;
 use crate::queue::Repeat;
@@ -11,10 +12,17 @@ use crate::theme::{self, Theme};
 use crate::ui::kit::{self, ChildOpt, Tint, button_box, flex_col, glass, ic, icon_btn, pin_fill};
 use crate::ui::menu::{self, MenuTarget};
 use crate::ui::player::{
-    backdrop_over, bar_favorite_btn_sized, clock_label, clock_sample, drawer_body, play_pause_btn,
-    playing_next_list, repeat_meta, scrub_drag, scrubber_track, transport_toggle, volume_slider,
+    PANEL_SWITCH_SLIDE, PANEL_TITLE_SLIDE, backdrop_over, bar_favorite_btn_sized, clock_label,
+    clock_sample, drawer_body, drawer_container_transition, panel_action_transition,
+    panel_switch_transition, play_pause_btn, playing_next_list, repeat_meta, scrub_drag,
+    scrubber_track, seek_slider, transport_toggle, volume_slider,
 };
 use crate::ui::{automix, lyrics, lyrics_options};
+
+/// Scoped per-style matched IDs so selection glides between Lyrics and Queue within a MiniPlayer
+/// layout without launching a flight across native window resizes between Square and Strip modes.
+const SQUARE_PANEL_PILL: &str = "mini-square-panel-selection";
+const STRIP_PANEL_PILL: &str = "mini-strip-panel-selection";
 
 pub const SQUARE_SIZE: (f32, f32) = (360.0, 375.0);
 pub const SQUARE_DRAWER_SIZE: (f32, f32) = (360.0, 690.0);
@@ -64,6 +72,7 @@ pub fn view(s: &Lyra, w: f32, h: f32, t: Theme) -> El {
         MiniStyle::Square => square_view(s, w, h, open, t),
         MiniStyle::Strip => strip_view(s, w, h, open, t),
     }
+    .on_wheel(Surface::Player.wheel())
 }
 
 /// The strip, with the lyrics or the queue in a drawer under it.
@@ -72,14 +81,19 @@ fn with_docked_drawer(key: &str, stage: El, s: &Lyra, w: f32, docked: bool, t: T
         .key(key)
         .w_full()
         .h_full()
+        .clip_soft(0.0)
         .child(stage)
         .child_opt(docked.then(|| {
             el().key("mini-drawer")
+                .on_wheel(Surface::Inspector.wheel())
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
+                .clip_soft(0.0)
                 .fill(t.bg)
                 .border_sides([t.hair, 0.0, 0.0, 0.0], t.sep)
+                .transition(drawer_container_transition(0.0, 10.0, t.reduced_motion))
+                .transition_motion(theme::GLIDE, theme::GLIDE_EXIT)
                 .child(mini_drawer_inner(s, w, t))
         }))
 }
@@ -106,6 +120,29 @@ fn mini_glyph_btn(
     if on { b.fill(t.glass.sel) } else { b }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn mini_panel_btn(
+    key: &str,
+    pill_id: &str,
+    w: f32,
+    h: f32,
+    r: f32,
+    i: &'static rune::Icon,
+    sz: f32,
+    on: bool,
+    idle_ink: Color,
+    title: &str,
+    t: Theme,
+) -> El {
+    button_box(key, w, h, r, title)
+        .checked(on)
+        .hover(t.glass.hover)
+        .press_scale(0.92)
+        .motion(theme::SNAP)
+        .child_opt(on.then(|| kit::sliding_pill(pill_id, r).fill(t.glass.sel)))
+        .child(ic(i, sz, if on { t.accent_text } else { idle_ink }))
+}
+
 // ── Square artwork mode (360×375, or 360×690 with lyrics or the queue) ───────
 
 /// The margin around the controls, and their height with it.
@@ -125,7 +162,15 @@ fn square_view(s: &Lyra, w: f32, h: f32, open: bool, t: Theme) -> El {
         (h - CONTROLS_H - COVER_FADE).max(0.0)
     };
     let fade = if open { 0.0 } else { COVER_FADE + 30.0 };
-    let backdrop = backdrop_over(s, (w, h), [0.0, from], [0.0, fade], t.reduced_motion);
+    // Keep a stable keyed host for the backdrop so toggling the full-bleed cover above it does
+    // not shift its child index and remount the blurred wash / drift animation.
+    let backdrop = pin_fill(el().key("mini-square-backdrop")).child(backdrop_over(
+        s,
+        (w, h),
+        [0.0, from],
+        [0.0, fade],
+        t.reduced_motion,
+    ));
     let bar_rest = if open || s.mini.controls_pinned {
         1.0
     } else {
@@ -136,7 +181,11 @@ fn square_view(s: &Lyra, w: f32, h: f32, open: bool, t: Theme) -> El {
         .h_full()
         .clip_rounded(0.0)
         .hover_group()
-        .child_opt((!open).then(|| full_bleed_artwork(s, w, h, t)))
+        .child_opt((!open).then(|| {
+            full_bleed_artwork(s, w, h, t)
+                .transition(Transition::opacity())
+                .transition_motion(theme::GLIDE, theme::GLIDE_EXIT)
+        }))
         .child(backdrop)
         .child(pin_fill(el().key("mini-drag")).window_drag_only())
         .child_opt(open.then(|| square_panel(s, w, h - TOP_BAR_H - CONTROLS_H, d)))
@@ -151,33 +200,71 @@ fn square_view(s: &Lyra, w: f32, h: f32, open: bool, t: Theme) -> El {
 /// The lyrics or the queue, between the top bar and the controls.
 fn square_panel(s: &Lyra, w: f32, h: f32, t: Theme) -> El {
     let h = h.max(0.0);
+    let (fade_in, fade_out) = theme::page_fade();
     let (x, body) = if s.mini.panel == Panel::Lyrics {
-        (18.0, lyrics::big(s, w - 36.0, h, t.reduced_motion))
+        (
+            18.0,
+            lyrics::big(s, (w - 36.0).max(0.0), h, t.reduced_motion),
+        )
     } else {
         let list = playing_next_list(s, (w - 24.0).max(160.0), t, true);
         let scroll = kit::scroll_col("drawer-scroll", 24.0).h_full();
         (0.0, scroll.child(list))
     };
-    el().key(format!("mini-panel-{:?}", s.mini.panel))
-        .absolute(x, TOP_BAR_H)
-        .size(w - 2.0 * x, h)
-        .transition(Transition::opacity())
-        .motion(theme::GLIDE)
-        .child(body)
+    let panel = el()
+        .key(format!("mini-panel-{:?}", s.mini.panel))
+        .absolute(x, 0.0)
+        .size((w - 2.0 * x).max(0.0), h)
+        .transition(panel_switch_transition(
+            s.mini.panel,
+            PANEL_SWITCH_SLIDE,
+            t.reduced_motion,
+        ))
+        .transition_motion(theme::TAB_SLIDE, theme::GLIDE_EXIT)
+        .transition_opacity_motion(fade_in, fade_out)
+        .child(kit::pulled(body, s, Surface::Inspector, 24.0, t));
+    el().key("mini-panel-host")
+        .on_wheel(Surface::Inspector.wheel())
+        .absolute(0.0, TOP_BAR_H)
+        .size(w, h)
+        .clip_soft(0.0)
+        .transition(drawer_container_transition(0.0, 12.0, t.reduced_motion))
+        .transition_motion(theme::GLIDE, theme::GLIDE_EXIT)
+        .child(
+            pin_fill(el().key("mini-panel-stage"))
+                .clip_soft(0.0)
+                .mount_whole()
+                .child(panel),
+        )
 }
 
 /// What the player shows on the left, and how its window behaves on the right.
 fn square_top_bar(s: &Lyra, t: Theme) -> El {
+    let (fade_in, fade_out) = theme::page_fade();
     let btn = |key: &str, i: &'static rune::Icon, sz: f32, on: bool, title: &str| {
         mini_glyph_btn(key, 28.0, 28.0, 14.0, i, sz, on, t.text, title, t)
     };
     let panel_btn = |key: &str, i: &'static rune::Icon, target: Panel, title: &str| {
-        btn(key, i, 14.5, s.mini.panel == target, title)
-            .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| s.toggle_mini_panel(target, tx))
+        mini_panel_btn(
+            key,
+            SQUARE_PANEL_PILL,
+            28.0,
+            28.0,
+            14.0,
+            i,
+            14.5,
+            s.mini.panel == target,
+            t.text,
+            title,
+            t,
+        )
+        .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| s.toggle_mini_panel(target, tx))
     };
     let pill = |key: &str| row().key(key).h(30.0).px(1.0).center_y();
     let left = pill("mini-utility")
         .pl(6.0)
+        .motion(theme::TAB_SLIDE)
+        .mount_whole()
         .child(volume_slider(s, 44.0, t.text, t.track, t.text, true))
         .child(el().w(4.0))
         .child(panel_btn(
@@ -195,6 +282,9 @@ fn square_top_bar(s: &Lyra, t: Theme) -> El {
         .child_opt((s.mini.panel == Panel::Lyrics).then(|| {
             lyrics_options::button("mini-lyrics-options", s, t.text, t.accent_text, t)
                 .size(28.0, 28.0)
+                .transition(panel_action_transition(t.reduced_motion))
+                .transition_motion(theme::TAB_SLIDE, theme::GLIDE_EXIT)
+                .transition_opacity_motion(fade_in, fade_out)
         }));
     let right = pill("mini-top-actions")
         .child(
@@ -267,7 +357,7 @@ fn square_controls(s: &Lyra, w: f32, t: Theme) -> El {
         .key("mini-controls")
         .pin(Some(x), None, Some(x), Some(PAD))
         .gap(10.0)
-        .child(song)
+        .child(kit::pulled(song, s, Surface::Player, 10.0, t))
         .child(mini_scrubber(s, t))
         .child(square_transport(s, t))
 }
@@ -400,10 +490,11 @@ fn strip_view(s: &Lyra, w: f32, h: f32, drawer_open: bool, t: Theme) -> El {
         .fill(t.glass.rim_top)
         .a11y_hidden();
     let thumb = match &s.now {
-        Some(_) => {
-            automix::cover(s, art_side, art_side, 8.0, true, t).shadow(1.0, 4.0, t.shadow_soft)
-        }
+        Some(_) => automix::cover(s, art_side, art_side, 8.0, true, t)
+            .key("mini-strip-art")
+            .shadow(1.0, 4.0, t.shadow_soft),
         None => el()
+            .key("mini-strip-art-empty")
             .size(art_side, art_side)
             .radius(8.0)
             .continuous_corners()
@@ -456,7 +547,7 @@ fn strip_view(s: &Lyra, w: f32, h: f32, drawer_open: bool, t: Theme) -> El {
         .px(pad_x)
         .gap(if wide { 10.0 } else { 8.0 })
         .center_y()
-        .child(identity)
+        .child(kit::pulled(identity, s, Surface::Player, 8.0, t))
         .child(controls);
 
     if tiled {
@@ -516,28 +607,38 @@ fn strip_utility_cluster(s: &Lyra, ultra_compact: bool, t: Theme) -> El {
     let btn = |key: &str, i: &'static rune::Icon, on: bool, lbl: &str| {
         mini_glyph_btn(key, side, side, 6.0, i, icon_sz, on, t.text2, lbl, t)
     };
+    let panel_btn = |key: &str, i: &'static rune::Icon, target: Panel, lbl: &str| {
+        mini_panel_btn(
+            key,
+            STRIP_PANEL_PILL,
+            side,
+            side,
+            6.0,
+            i,
+            icon_sz,
+            s.mini.panel == target,
+            t.text2,
+            lbl,
+            t,
+        )
+        .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| s.toggle_mini_panel(target, tx))
+    };
     row()
         .key("mini-strip-utility")
         .gap(gap)
         .center_y()
-        .child(
-            btn(
-                "mini-lyrics",
-                &icons::LYRICS,
-                s.mini.panel == Panel::Lyrics,
-                tr!("label.lyrics"),
-            )
-            .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.toggle_mini_panel(Panel::Lyrics, tx)),
-        )
-        .child(
-            btn(
-                "mini-queue",
-                &icons::QUEUE,
-                s.mini.panel == Panel::Queue,
-                tr!("label.playing_next"),
-            )
-            .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.toggle_mini_panel(Panel::Queue, tx)),
-        )
+        .child(panel_btn(
+            "mini-lyrics",
+            &icons::LYRICS,
+            Panel::Lyrics,
+            tr!("label.lyrics"),
+        ))
+        .child(panel_btn(
+            "mini-queue",
+            &icons::QUEUE,
+            Panel::Queue,
+            tr!("label.playing_next"),
+        ))
         .child(
             btn(
                 "mini-mode-square",
@@ -620,34 +721,26 @@ fn strip_edge_scrubber(s: &Lyra, t: Theme) -> El {
         .fill(t.accent)
         .live_w_frac(s.progress.bar());
     let dur = s.progress.duration_ms();
-    el().key("mini-progress")
-        .pin(Some(0.0), None, Some(0.0), Some(0.0))
-        .h(10.0)
-        .hover_group()
-        .role("slider")
-        .label(tr!("label.song_position"))
-        .range_value(0.0, 0.0, 1.0)
-        .live_range_value(s.progress.bar())
-        .focusable(true)
-        .on_step(|s: &mut Lyra, delta: i32, _tx: &mut rune::Tx| {
-            s.seek_by(f64::from(delta) * 5_000.0);
-        })
-        .on_step_limit(|s: &mut Lyra, max: bool, _tx: &mut rune::Tx| {
-            let target = if max { s.progress.duration_ms() } else { 0.0 };
-            s.seek_ms(target);
-        })
-        .on_drag(move |s: &mut Lyra, d: &mut rune::Drag, tx: &mut rune::Tx| {
-            scrub_drag(s, d, tx, dur);
-        })
-        .child(
-            el().key("mini-strip-progress")
-                .pin(Some(0.0), None, Some(0.0), Some(0.0))
-                .h(3.0)
-                .fill(t.track)
-                .group_fill(t.badge_border)
-                .motion(theme::SNAP)
-                .child(fill),
-        )
+    seek_slider(
+        s,
+        el().key("mini-progress")
+            .on_wheel(Surface::Seek.wheel())
+            .pin(Some(0.0), None, Some(0.0), Some(0.0))
+            .h(10.0)
+            .hover_group(),
+    )
+    .on_drag(move |s: &mut Lyra, d: &mut rune::Drag, tx: &mut rune::Tx| {
+        scrub_drag(s, d, tx, dur);
+    })
+    .child(
+        el().key("mini-strip-progress")
+            .pin(Some(0.0), None, Some(0.0), Some(0.0))
+            .h(3.0)
+            .fill(t.track)
+            .group_fill(t.badge_border)
+            .motion(theme::SNAP)
+            .child(fill),
+    )
 }
 
 // ── Shared MiniPlayer building blocks ────────────────────────────────────────
@@ -725,6 +818,7 @@ fn mini_scrubber(s: &Lyra, t: Theme) -> El {
     .grow(1.0);
     row()
         .key("mini-scrubber")
+        .on_wheel(Surface::Seek.wheel())
         .w_full()
         .h(14.0)
         .gap(6.0)
@@ -745,33 +839,80 @@ fn mini_scrubber(s: &Lyra, t: Theme) -> El {
 }
 
 fn mini_drawer_inner(s: &Lyra, w: f32, t: Theme) -> El {
+    let (fade_in, fade_out) = theme::page_fade();
     let (title, body) = drawer_body(s, s.mini.panel, w, 16.0, t);
-    let head =
-        row()
-            .key("mini-drawer-head")
-            .h(38.0)
-            .w_full()
-            .pl(14.0)
-            .pr(8.0)
-            .center_y()
-            .border_sides([0.0, 0.0, t.hair, 0.0], t.sep_subtle)
-            .child(kit::label(title, theme::BODY_STRONG, t.text).grow(1.0))
-            .child_opt((s.mini.panel == Panel::Lyrics).then(|| {
-                lyrics_options::button("mini-lyrics-options", s, t.text2, t.accent_text, t)
-            }))
-            .child(
-                icon_btn(
-                    "mini-close-drawer",
-                    &icons::CLOSE,
-                    12.5,
-                    t.text2,
-                    tr!("action.close"),
-                    t,
-                )
-                .size(24.0, 24.0)
-                .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.toggle_mini_panel(Panel::None, tx)),
-            );
-    col().w_full().h_full().min_h(0.0).child(head).child(body)
+    let head = row()
+        .key("mini-drawer-head")
+        .h(38.0)
+        .w_full()
+        .pl(14.0)
+        .pr(8.0)
+        .center_y()
+        .border_sides([0.0, 0.0, t.hair, 0.0], t.sep_subtle)
+        .mount_whole()
+        .child(
+            el().key("mini-drawer-title-slot")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .h_full()
+                .clip_soft(0.0)
+                .child(
+                    pin_fill(row().key(format!("mini-drawer-title-{:?}", s.mini.panel)))
+                        .center_y()
+                        .transition(panel_switch_transition(
+                            s.mini.panel,
+                            PANEL_TITLE_SLIDE,
+                            t.reduced_motion,
+                        ))
+                        .transition_motion(theme::TAB_SLIDE, theme::GLIDE_EXIT)
+                        .transition_opacity_motion(fade_in, fade_out)
+                        .child(kit::label_trunc(title, theme::BODY_STRONG, t.text)),
+                ),
+        )
+        .child_opt((s.mini.panel == Panel::Lyrics).then(|| {
+            lyrics_options::button("mini-lyrics-options", s, t.text2, t.accent_text, t)
+                .transition(panel_action_transition(t.reduced_motion))
+                .transition_motion(theme::TAB_SLIDE, theme::GLIDE_EXIT)
+                .transition_opacity_motion(fade_in, fade_out)
+        }))
+        .child(
+            icon_btn(
+                "mini-close-drawer",
+                &icons::CLOSE,
+                12.5,
+                t.text2,
+                tr!("action.close"),
+                t,
+            )
+            .size(24.0, 24.0)
+            .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.toggle_mini_panel(Panel::None, tx)),
+        );
+    let content = el()
+        .key("mini-drawer-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .clip_soft(0.0)
+        .mount_whole()
+        .child(
+            pin_fill(col().key(format!("mini-drawer-{:?}", s.mini.panel)))
+                .min_h(0.0)
+                .transition(panel_switch_transition(
+                    s.mini.panel,
+                    PANEL_SWITCH_SLIDE,
+                    t.reduced_motion,
+                ))
+                .transition_motion(theme::TAB_SLIDE, theme::GLIDE_EXIT)
+                .transition_opacity_motion(fade_in, fade_out)
+                .child(body),
+        );
+    col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(head)
+        .child(content)
 }
 
 #[cfg(test)]
@@ -912,5 +1053,206 @@ mod tests {
         assert!((float_stage[0]).abs() < 0.5 && (float_stage[2] - 540.0).abs() < 0.5);
         assert!((float_stage[3] - 76.0).abs() < 0.5);
         assert!(((float_scrub[1] + float_scrub[3]) - 76.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn square_panel_switching_slides_pill_and_panels_and_honors_reduce_motion() {
+        use crate::app::{Lyra, Saved};
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let make = |panel: Panel, reduced: bool| {
+            let mut s = Lyra::new(Backend::mock(), Saved::default());
+            s.sync = true;
+            s.boot();
+            s.reduce_motion = reduced;
+            s.play_album("album-0", crate::queue::Start::Play);
+            s.mini.active = true;
+            s.mini.style = MiniStyle::Square;
+            s.mini.panel = panel;
+            let mut rt = Runtime::new(s, crate::ui::view, SQUARE_DRAWER_SIZE, Env::default());
+            rt.frame(0.0);
+            rt
+        };
+        let settle = |rt: &mut Runtime<Lyra>| {
+            for _ in 0..45 {
+                rt.frame(0.02);
+            }
+        };
+        let active = |rt: &Runtime<Lyra>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .unwrap_or_else(|| panic!("missing active {key}"))
+        };
+        let leaving = |rt: &Runtime<Lyra>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && e.exiting)
+                .unwrap_or_else(|| panic!("missing exiting {key}"))
+        };
+
+        // Entry from None: panel host glides up cleanly while initial panel mounts whole inside it.
+        let mut rt = make(Panel::None, false);
+        rt.update(|s, tx| {
+            tx.animated();
+            s.toggle_mini_panel(Panel::Lyrics, tx);
+        });
+        rt.frame(0.0);
+        rt.frame(0.04);
+        let entering_host = active(&rt, "mini-panel-host");
+        let initial_panel = active(&rt, "mini-panel-Lyrics");
+        assert!(
+            (initial_panel.rect[0] - 18.0).abs() < 0.5,
+            "initial square panel mounts whole without sideways drift: {:?}",
+            initial_panel.rect
+        );
+        settle(&mut rt);
+
+        let settled_host = active(&rt, "mini-panel-host").rect;
+        let lyrics_btn = active(&rt, "mini-lyrics").rect;
+        let queue_btn = active(&rt, "mini-queue").rect;
+        assert!(entering_host.rect[1] > settled_host[1] + 1.0);
+
+        // Lyrics -> Queue: selection pill slides right while Lyrics leaves left and Queue enters from right.
+        rt.click("mini-queue");
+        rt.frame(0.0);
+        rt.frame(0.04);
+        let pill = rt.presented("mini-queue/pill").expect("sliding pill").0;
+        assert!(
+            lyrics_btn[0] < pill[0] && pill[0] < queue_btn[0],
+            "pill glides between buttons: {pill:?}"
+        );
+        assert!((active(&rt, "mini-lyrics").rect[0] - lyrics_btn[0]).abs() < 0.5);
+        assert!((active(&rt, "mini-queue").rect[0] - queue_btn[0]).abs() < 0.5);
+        assert!((active(&rt, "mini-panel-host").rect[1] - settled_host[1]).abs() < 0.5);
+        let leaving_lyrics = leaving(&rt, "mini-panel-Lyrics");
+        let entering_queue = active(&rt, "mini-panel-Queue");
+        assert!(leaving_lyrics.rect[0] < 18.0 - 1.0);
+        assert!(entering_queue.rect[0] > settled_host[0] + 1.0);
+        settle(&mut rt);
+
+        // Queue -> Lyrics: Queue leaves right and Lyrics enters from left.
+        rt.click("mini-lyrics");
+        rt.frame(0.0);
+        rt.frame(0.04);
+        let leaving_queue = leaving(&rt, "mini-panel-Queue");
+        let entering_lyrics = active(&rt, "mini-panel-Lyrics");
+        assert!(leaving_queue.rect[0] > settled_host[0] + 1.0);
+        assert!(entering_lyrics.rect[0] < 18.0 - 1.0);
+        settle(&mut rt);
+
+        // Closing exits the host smoothly downward and restores full-bleed cover.
+        rt.click("mini-lyrics");
+        rt.frame(0.0);
+        rt.frame(0.04);
+        let exiting_host = leaving(&rt, "mini-panel-host");
+        assert!(exiting_host.rect[1] > settled_host[1] + 1.0);
+        settle(&mut rt);
+        assert!(rt.find("mini-art").is_some());
+
+        // Reduce Motion: pill lands directly and panel content dissolves in place.
+        let mut rm = make(Panel::Lyrics, true);
+        settle(&mut rm);
+        let rm_queue = active(&rm, "mini-queue").rect;
+        rm.click("mini-queue");
+        rm.frame(0.0);
+        rm.frame(0.04);
+        let rm_pill = rm.presented("mini-queue/pill").expect("reduced pill").0;
+        assert!((rm_pill[0] - rm_queue[0]).abs() < 0.5);
+        assert!((leaving(&rm, "mini-panel-Lyrics").rect[0] - 18.0).abs() < 0.5);
+        assert!((active(&rm, "mini-panel-Queue").rect[0] - 0.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn strip_drawer_opens_switches_directionally_and_exits_cleanly() {
+        use crate::app::{Lyra, Saved};
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        s.boot();
+        s.play_album("album-0", crate::queue::Start::Play);
+        s.mini.active = true;
+        s.mini.style = MiniStyle::Strip;
+        s.mini.panel = Panel::None;
+        let mut rt = Runtime::new(s, crate::ui::view, STRIP_DRAWER_SIZE, Env::default());
+        rt.frame(0.0);
+
+        let settle = |rt: &mut Runtime<Lyra>| {
+            for _ in 0..45 {
+                rt.frame(0.02);
+            }
+        };
+        let active = |rt: &Runtime<Lyra>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .unwrap_or_else(|| panic!("missing active {key}"))
+        };
+        let leaving = |rt: &Runtime<Lyra>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && e.exiting)
+                .unwrap_or_else(|| panic!("missing exiting {key}"))
+        };
+
+        // Open Lyrics drawer: glides up from below without overlapping the strip stage, and its
+        // initial body mounts whole.
+        rt.click("mini-lyrics");
+        rt.frame(0.0);
+        rt.frame(0.04);
+        let stage = active(&rt, "mini-strip-stage").rect;
+        let entering_drawer = active(&rt, "mini-drawer").rect;
+        let initial_body = active(&rt, "mini-drawer-Lyrics").rect;
+        assert!(
+            entering_drawer[1] >= stage[1] + stage[3] - 0.5,
+            "drawer must stay below strip stage while entering: {entering_drawer:?} vs {stage:?}"
+        );
+        assert!((initial_body[0] - entering_drawer[0]).abs() < 0.5);
+        settle(&mut rt);
+
+        let settled_drawer = active(&rt, "mini-drawer").rect;
+        let settled_body = active(&rt, "mini-drawer-body").rect;
+        let lyrics_btn = active(&rt, "mini-lyrics").rect;
+        let queue_btn = active(&rt, "mini-queue").rect;
+        assert!(entering_drawer[1] > settled_drawer[1] + 1.0);
+
+        // Switch Lyrics -> Queue: pill glides right, Lyrics exits left, Queue enters from right,
+        // and the close button keeps focus across the switch.
+        rt.update(|_, tx| tx.focus("mini-close-drawer", true));
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            tx.animated();
+            s.toggle_mini_panel(Panel::Queue, tx);
+        });
+        rt.frame(0.0);
+        rt.frame(0.04);
+        let pill = rt.presented("mini-queue/pill").expect("strip pill").0;
+        assert!(
+            lyrics_btn[0] < pill[0] && pill[0] < queue_btn[0],
+            "strip pill glides between buttons: {pill:?}"
+        );
+        assert!((active(&rt, "mini-drawer").rect[1] - settled_drawer[1]).abs() < 0.5);
+        let leaving_lyrics = leaving(&rt, "mini-drawer-Lyrics");
+        let entering_queue = active(&rt, "mini-drawer-Queue");
+        assert!(leaving_lyrics.rect[0] < settled_body[0] - 1.0);
+        assert!(entering_queue.rect[0] > settled_body[0] + 1.0);
+        assert!(active(&rt, "mini-close-drawer").focused);
+        settle(&mut rt);
+
+        // Close drawer: glides smoothly downward without crossing the strip and unmounts cleanly.
+        rt.click("mini-close-drawer");
+        rt.frame(0.0);
+        rt.frame(0.04);
+        let exiting_drawer = leaving(&rt, "mini-drawer");
+        assert!(exiting_drawer.rect[1] > settled_drawer[1] + 1.0);
+        settle(&mut rt);
+        assert!(
+            rt.elements()
+                .iter()
+                .all(|e| e.key.as_deref() != Some("mini-drawer"))
+        );
     }
 }

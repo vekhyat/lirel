@@ -16,6 +16,7 @@ use rune::{
     row, text, text_input,
 };
 
+use crate::app::gestures::Surface;
 use crate::app::{Lyra, Page};
 use crate::i18n;
 use crate::icons;
@@ -39,6 +40,23 @@ impl ChildOpt for El {
 
 pub fn pin_fill(e: El) -> El {
     e.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+}
+
+/// The contact moves the current surface. On release Rune springs it back or
+/// replaces it with the destination. Keep the control still under Reduce Motion.
+pub fn pulled(e: El, s: &Lyra, surface: Surface, travel: f32, t: Theme) -> El {
+    if t.reduced_motion {
+        return e;
+    }
+    let dx = s.gestures.pull(surface);
+    let dx = if surface == Surface::Sidebar && dx > 0.0 {
+        0.0
+    } else if s.swipe_leads_nowhere(surface, dx > 0.0) {
+        dx * 0.16
+    } else {
+        dx
+    };
+    e.offset(dx * travel, 0.0).offset_motion(theme::SNAP)
 }
 
 pub fn flex_col() -> El {
@@ -207,9 +225,16 @@ pub fn menu_popover(
     } else {
         Align::End
     };
+    // “Add to Playlist” replaces the action menu at the same anchor. Keep the
+    // glass surface while it changes size, without stretching the new labels.
+    let surface = format!("menu:{anchor}");
     anchored_popover(
         inner, key, title, 10.0, anchor, side, align, 4.0, None, t, on_dismiss,
     )
+    .matched(surface)
+    .matched_in_place()
+    .matched_crop()
+    .matched_motion(theme::TAB_SLIDE)
 }
 
 pub fn menu_row(
@@ -1041,7 +1066,8 @@ pub fn motion_cover(
 }
 
 /// The selection behind the active segment of a segmented control, to add before its label. It
-/// slides over from the segment that had it. `id` must be unique in the window.
+/// slides over from the segment that had it. Paint the active segment before its siblings
+/// so the pill also stays behind their labels. `id` must be unique in the window.
 pub fn sliding_pill(id: &str, radius: f32) -> El {
     pin_fill(el().key("pill"))
         .radius(radius)
@@ -1336,6 +1362,48 @@ pub fn card_meta_with_explicit(
         })
 }
 
+/// Attaches a shared-element flight identity unless suppressed for this navigation commit
+/// (for example when the departing or entering detail page's hero is scrolled out of view).
+pub fn apply_flight_match(e: El, s: &Lyra, mid: String) -> El {
+    if mid.is_empty() || s.is_match_suppressed(&mid) {
+        e
+    } else {
+        let motion = match &s.artwork_flights {
+            Some(ids) if !ids.contains(&mid) => rune::Anim::INSTANT,
+            _ => theme::FLIGHT.into(),
+        };
+        e.matched(mid).matched_motion(motion)
+    }
+}
+
+// Search shelves and their first grid row share artwork IDs. Use the
+// artwork's clipped, drawn visibility when picking the source of a filter flight.
+fn search_filter_artwork(s: &Lyra, art: El, mid: String) -> El {
+    let seq = s.page_seq();
+    let filter = s.search_filter;
+    let on_screen = rune::IntersectionSpec::new()
+        .root("scroll")
+        .root_margin([-super::TOP, 0.0, -(super::BAR_H + 2.0 * super::INSET), 0.0])
+        .threshold(0.99);
+    let unmount_id = mid.clone();
+    art.on_intersection(on_screen, move |s: &mut Lyra, entry, tx| {
+        if s.page_seq() == seq && s.search_filter == filter {
+            if entry.intersection_ratio >= 0.99 {
+                s.visible_search_artwork.insert(mid.clone());
+            } else {
+                s.visible_search_artwork.remove(&mid);
+            }
+        }
+        tx.live_only();
+    })
+    .on_unmount(move |s: &mut Lyra, tx| {
+        if s.page_seq() == seq && s.search_filter == filter {
+            s.visible_search_artwork.remove(&unmount_id);
+        }
+        tx.live_only();
+    })
+}
+
 pub fn item_card_ref(
     s: &Lyra,
     item: ItemRef<'_>,
@@ -1344,17 +1412,59 @@ pub fn item_card_ref(
     key_override: Option<&str>,
     t: Theme,
 ) -> El {
+    item_card_ref_guarded(s, item, scope, w, key_override, true, t)
+}
+
+/// Like [`item_card_ref`], but omits shared-element flight matching when `allow_match` is false
+/// (for repeated or empty item IDs within a shelf or grid).
+pub fn item_card_ref_guarded(
+    s: &Lyra,
+    item: ItemRef<'_>,
+    scope: &str,
+    w: f32,
+    key_override: Option<&str>,
+    allow_match: bool,
+    t: Theme,
+) -> El {
     let id = item.id();
-    let mid = matched_id(scope, id);
+    let mid = if allow_match && !id.trim().is_empty() {
+        matched_id(scope, id)
+    } else {
+        String::new()
+    };
     let round = matches!(item, ItemRef::Artist(_));
     let radius = if round { w / 2.0 } else { 8.0 };
-    let art = match item {
-        ItemRef::Playlist(p) => playlist_artwork(s, p, w, w, radius, t),
-        _ => artwork(s, item.artwork(), w, w, radius, t),
-    }
-    .key("art")
-    .matched(mid.clone())
-    .matched_motion(theme::FLIGHT);
+    let art = if s.is_return_match_staged(&mid) {
+        let seq = s.page_seq();
+        el().key("art-staged").size(w, w).radius(radius).on_mount(
+            move |s: &mut Lyra, tx: &mut rune::Tx| {
+                if let Some(target_y) = s.finish_flight_stage(seq) {
+                    tx.animated();
+                    tx.scroll_to_instant_f64(Lyra::scroll_anchor_key(seq), 0.0, target_y);
+                } else {
+                    tx.live_only();
+                }
+            },
+        )
+    } else {
+        let base = match item {
+            ItemRef::Playlist(p) => playlist_artwork(s, p, w, w, radius, t),
+            _ => artwork(s, item.artwork(), w, w, radius, t),
+        }
+        .key("art");
+        let art = apply_flight_match(base, s, mid.clone());
+        if !mid.is_empty()
+            && s.page == crate::app::Page::Search
+            && matches!(
+                scope,
+                "res-albums" | "res-artists" | "res-playlists" | "res-stations"
+            )
+        {
+            search_filter_artwork(s, art, mid.clone())
+        } else {
+            art
+        }
+    };
     let action = Rc::new(CardAction::from_ref(item));
     let play = (!round && !item.disabled()).then(|| {
         let play_action = Rc::clone(&action);
@@ -1463,9 +1573,22 @@ pub fn scroll_col(key: &str, fade: f32) -> El {
 }
 
 pub fn horizontal_strip(key: &str, strip: El, fade: f32) -> El {
+    let viewport = key.to_owned();
     el().key(key)
         .w_full()
         .scroll_x()
+        .on_wheel_any(move |e, tx| {
+            // Hand this contact to the shelf before the page sees a history
+            // swipe (including X11 touchpads, which arrive without `e.precise`).
+            // Leave notched wheels, touch, and momentum untouched so leftover
+            // momentum from a panel-closing swipe is swallowed by the page's
+            // gesture handler while the shelf's own momentum still scrolls it.
+            // Rune still chains vertical scrolling to the enclosing page.
+            if !e.touch && !e.notch && !e.momentum {
+                tx.forward_wheel_to(&viewport);
+            }
+            false
+        })
         .scroll_edge_fade(fade)
         .child(strip)
 }
@@ -1918,5 +2041,309 @@ mod tests {
             assert_eq!(format_stream_quality(&quality), title);
             assert_eq!(channels_label(&quality), Some(layout));
         }
+    }
+
+    #[test]
+    fn horizontal_strip_ignores_panel_close_momentum_keeps_own_momentum_x11_touchpad_and_mouse_wheels()
+     {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use rune::{Env, GesturePhase, Runtime, WheelEvent};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Browse);
+        app.go(Page::Home);
+        app.sidebar_overlay = true;
+        // Narrow overlay window: the sidebar floats directly over `shelf-recent`'s strip
+        // without reflowing `content` when it closes.
+        let mut rt = Runtime::new(app, crate::ui::view, (640.0, 800.0), Env::default());
+        for _ in 0..45 {
+            rt.frame(0.02);
+        }
+
+        let strip_path = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting
+                    && e.key.as_deref() == Some("strip-scroll")
+                    && e.path.contains("shelf-recent")
+            })
+            .expect("shelf-recent strip-scroll")
+            .path;
+        let strip_rect = rt.presented(&strip_path).expect("strip rect").0;
+        let sb_rect = rt.presented("sidebar").expect("sidebar overlay").0;
+        // Pick a point inside both the overlay sidebar and the horizontal shelf underneath it.
+        let at = (
+            (sb_rect[0] + sb_rect[2] * 0.6)
+                .clamp(strip_rect[0] + 20.0, strip_rect[0] + strip_rect[2] - 20.0),
+            strip_rect[1] + 60.0,
+        );
+        let initial_x = rt.scroll_offset_f64(&strip_path).expect("strip offset").0;
+        assert!(
+            initial_x.abs() < 1.0,
+            "shelf should start at 0, got {initial_x}"
+        );
+
+        // 1. Swipe left on the sidebar overlay to close it, then deliver trailing leftward (-dx)
+        //    momentum at the same point (now directly over the shelf): shelf must NOT scroll.
+        let close_dx = -crate::app::gestures::mm(22.0);
+        rt.wheel_event(
+            WheelEvent::new(0.0, 0.0)
+                .at(at.0, at.1)
+                .precise(true)
+                .phase(GesturePhase::Began),
+        );
+        rt.frame(0.016);
+        rt.wheel_event(
+            WheelEvent::new(close_dx, 0.0)
+                .at(at.0, at.1)
+                .precise(true)
+                .phase(GesturePhase::Moved),
+        );
+        rt.frame(0.016);
+        rt.wheel_event(
+            WheelEvent::new(0.0, 0.0)
+                .at(at.0, at.1)
+                .precise(true)
+                .phase(GesturePhase::Ended),
+        );
+        rt.frame(0.016);
+        assert!(
+            !rt.state.sidebar_overlay,
+            "leftward swipe must close the sidebar overlay"
+        );
+
+        for (dx, phase) in [
+            (-90.0, GesturePhase::Began),
+            (-60.0, GesturePhase::Moved),
+            (-30.0, GesturePhase::Moved),
+            (0.0, GesturePhase::Ended),
+        ] {
+            rt.wheel_event(
+                WheelEvent::new(dx, 0.0)
+                    .at(at.0, at.1)
+                    .precise(true)
+                    .momentum(true)
+                    .phase(phase),
+            );
+            rt.frame(0.016);
+        }
+        let after_panel_momentum = rt.scroll_offset_f64(&strip_path).expect("strip offset").0;
+        assert!(
+            (after_panel_momentum - initial_x).abs() < 1.0,
+            "leftover momentum after closing panel must not scroll shelf: before={initial_x}, after={after_panel_momentum}"
+        );
+
+        // Let the panel-close momentum window expire before starting a fresh shelf gesture.
+        for _ in 0..20 {
+            rt.frame(0.02);
+        }
+
+        // 2. The shelf's OWN momentum must still scroll it.
+        rt.wheel_event(
+            WheelEvent::new(0.0, 0.0)
+                .at(at.0, at.1)
+                .precise(true)
+                .phase(GesturePhase::Began),
+        );
+        rt.wheel_event(
+            WheelEvent::new(-30.0, 0.0)
+                .at(at.0, at.1)
+                .precise(true)
+                .phase(GesturePhase::Moved),
+        );
+        rt.wheel_event(
+            WheelEvent::new(0.0, 0.0)
+                .at(at.0, at.1)
+                .precise(true)
+                .phase(GesturePhase::Ended),
+        );
+        rt.frame(0.016);
+        let at_lift = rt.scroll_offset_f64(&strip_path).expect("at lift").0;
+        for (dx, phase) in [
+            (-80.0, GesturePhase::Began),
+            (-50.0, GesturePhase::Moved),
+            (0.0, GesturePhase::Ended),
+        ] {
+            rt.wheel_event(
+                WheelEvent::new(dx, 0.0)
+                    .at(at.0, at.1)
+                    .precise(true)
+                    .momentum(true)
+                    .phase(phase),
+            );
+            rt.frame(0.016);
+        }
+        let after_own_momentum = rt
+            .scroll_offset_f64(&strip_path)
+            .expect("after own momentum")
+            .0;
+        assert!(
+            after_own_momentum > at_lift + 50.0,
+            "shelf's own momentum must still scroll it: lift={at_lift}, after={after_own_momentum}"
+        );
+
+        // 3. X11 touchpad (precise=false, notch=false, fractional off-grid ticks_x) swiping right
+        //    over the shelf must scroll the shelf back toward 0, NOT trigger History Back.
+        let before_x11 = after_own_momentum;
+        let x11_dx = crate::app::gestures::mm(20.0);
+        let mut x11_ev = WheelEvent::new(x11_dx, 0.0)
+            .at(at.0, at.1)
+            .precise(false)
+            .notch(false);
+        x11_ev.ticks_x = Some(0.173);
+        rt.wheel_event(x11_ev);
+        for _ in 0..20 {
+            rt.frame(0.02);
+        }
+        let after_x11 = rt.scroll_offset_f64(&strip_path).expect("after x11").0;
+        assert_eq!(
+            rt.state.page,
+            Page::Home,
+            "X11 touchpad swipe over shelf must not trigger History Back"
+        );
+        assert!(
+            after_x11 < before_x11 - 20.0,
+            "X11 touchpad swipe over shelf must scroll the shelf: before={before_x11}, after={after_x11}"
+        );
+
+        // 4. Tilt (notched horizontal) mouse wheel over the shelf scrolls the shelf horizontally
+        //    just as at HEAD without changing the page.
+        let before_tilt = rt.scroll_offset_f64(&strip_path).expect("before tilt").0;
+        rt.wheel_event(
+            WheelEvent::new(-120.0, 0.0)
+                .at(at.0, at.1)
+                .precise(false)
+                .notch(true),
+        );
+        for _ in 0..20 {
+            rt.frame(0.02);
+        }
+        let after_tilt = rt.scroll_offset_f64(&strip_path).expect("after tilt").0;
+        assert_eq!(rt.state.page, Page::Home);
+        assert!(
+            after_tilt > before_tilt + 30.0,
+            "tilt horizontal mouse wheel over shelf must scroll shelf: before={before_tilt}, after={after_tilt}"
+        );
+
+        // 5. Ordinary notched vertical mouse wheel over the shelf must scroll the page vertically.
+        let page_y0 = rt.scroll_offset_f64("scroll").expect("page scroll").1;
+        rt.wheel_event(
+            WheelEvent::new(0.0, -120.0)
+                .at(at.0, at.1)
+                .precise(false)
+                .notch(true),
+        );
+        for _ in 0..20 {
+            rt.frame(0.02);
+        }
+        let page_y1 = rt.scroll_offset_f64("scroll").expect("page scroll").1;
+        assert!(
+            page_y1 > page_y0 + 30.0,
+            "notched vertical mouse wheel over shelf must scroll page vertically: {page_y0} -> {page_y1}"
+        );
+        // Unnotched vertical wheel also chains to the page vertically.
+        rt.wheel_event(
+            WheelEvent::new(0.0, -120.0)
+                .at(at.0, at.1)
+                .precise(false)
+                .notch(false),
+        );
+        for _ in 0..20 {
+            rt.frame(0.02);
+        }
+        let page_y2 = rt.scroll_offset_f64("scroll").expect("page scroll").1;
+        assert!(
+            page_y2 > page_y1 + 30.0,
+            "vertical wheel over shelf must chain to page scroll: {page_y1} -> {page_y2}"
+        );
+    }
+
+    #[test]
+    fn pulled_resists_player_and_inspector_when_swipe_leads_nowhere_and_holds_sidebar_right_at_zero()
+     {
+        use crate::app::{Panel, Saved};
+        use crate::backend::Backend;
+        use rune::{Env, GesturePhase, Runtime, WheelEvent};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.panel = Panel::Queue;
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 800.0), Env::default());
+        for _ in 0..45 {
+            rt.frame(0.02);
+        }
+
+        // Queue is the rightmost inspector panel: pulling left leads nowhere, so travel resists at 0.16x.
+        let insp = rt.presented("inspector").expect("inspector").0;
+        let drawer_rest_x = rt.presented("drawer-scroll").expect("drawer-scroll").0[0];
+        let at = (insp[0] + insp[2] * 0.5, insp[1] + 200.0);
+        rt.wheel_event(
+            WheelEvent::new(0.0, 0.0)
+                .at(at.0, at.1)
+                .precise(true)
+                .phase(GesturePhase::Began),
+        );
+        rt.frame(0.016);
+        rt.wheel_event(
+            WheelEvent::new(-crate::app::gestures::mm(10.0), 0.0)
+                .at(at.0, at.1)
+                .precise(true)
+                .phase(GesturePhase::Moved),
+        );
+        for _ in 0..20 {
+            rt.frame(0.02);
+        }
+        let resisted_x = rt
+            .presented("drawer-scroll")
+            .expect("resisted drawer-scroll")
+            .0[0];
+        let pull = rt.state.gestures.pull(Surface::Inspector);
+        assert!(pull < -0.3, "expected leftward inspector pull, got {pull}");
+        let expected_travel = pull * 0.16 * 32.0;
+        assert!(
+            ((resisted_x - drawer_rest_x) - expected_travel).abs() < 1.5,
+            "inspector pull leading nowhere must resist at 0.16x: rest={drawer_rest_x}, got={resisted_x}, expected_dx={expected_travel}, pull={pull}"
+        );
+        rt.wheel_event(
+            WheelEvent::new(0.0, 0.0)
+                .at(at.0, at.1)
+                .precise(true)
+                .phase(GesturePhase::Ended)
+                .cancelled(true),
+        );
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+
+        // Sidebar pulled right stays strictly at 0.0 offset.
+        let sb = rt.presented("sidebar").expect("sidebar").0;
+        let sb_rest_x = sb[0];
+        let sb_at = (sb[0] + sb[2] * 0.5, sb[1] + 220.0);
+        rt.wheel_event(
+            WheelEvent::new(0.0, 0.0)
+                .at(sb_at.0, sb_at.1)
+                .precise(true)
+                .phase(GesturePhase::Began),
+        );
+        rt.frame(0.016);
+        rt.wheel_event(
+            WheelEvent::new(crate::app::gestures::mm(10.0), 0.0)
+                .at(sb_at.0, sb_at.1)
+                .precise(true)
+                .phase(GesturePhase::Moved),
+        );
+        for _ in 0..10 {
+            rt.frame(0.02);
+        }
+        let sb_right_x = rt.presented("sidebar").expect("sidebar right pull").0[0];
+        assert!(
+            (sb_right_x - sb_rest_x).abs() < 0.5,
+            "sidebar pulled right must stay at 0 offset: rest={sb_rest_x}, got={sb_right_x}"
+        );
     }
 }
