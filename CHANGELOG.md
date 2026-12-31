@@ -7,6 +7,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-31
+
 ### Added
 - Swipe sideways with two fingers on a trackpad to go back or forward on a page, or to change songs over the player.
 - The Apple-style playback bar shows Hi-Res Lossless when a lossless song plays above 48 kHz.
@@ -16,6 +18,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Full-screen Now Playing has a sharper cover in large windows and opens the lyrics at the current line. In Immersive, the cover and controls glide into place when you open or close the lyrics or the queue. Classic has a larger cover and controls, and its lyrics grow with the window.
 - Artist pages open with a large photo that runs the full width of the page, or the artist's portrait if there is no wide photo. As you scroll, the photo fades, and the name and Play move to the top bar.
 - The window title, notifications, tray and terminal player now separate names with a middle dot, as in "Song · Artist". Messages use ordinary punctuation instead of long dashes.
+
+### Fixed
+- On Windows, Lirel now reserves the resources it needs for Apple Music sign-in at startup, before graphics drivers can claim them.
+- On Windows 10 versions 1809 to 1909, Lirel can detect a refused connection without waiting for the polling timeout.
+- Dragging a song in a playlist that changes before you let go no longer moves a different song.
+- Holding down F or L switches full screen or the lyrics once.
 
 ## [0.8.0] - 2026-12-29
 
