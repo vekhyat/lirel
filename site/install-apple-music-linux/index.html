@@ -88,6 +88,7 @@
     <section id="arch">
       <h2>Build an Arch Linux package</h2>
       <p>On Arch Linux, CachyOS or EndeavourOS, you can use <code>pacman</code> to manage Lirel. Install <code>git</code> and <code>base-devel</code> first.</p>
+      <p>If you already have <code>lyra-bin</code> installed, check <a href="https://github.com/vekhyat/lirel/blob/main/packaging/aur/README.md#switching-from-lyra-bin">which app it is</a> before you let pacman remove it.</p>
       <pre><code>git clone https://github.com/vekhyat/lirel.git
 cd lirel/packaging/aur/lirel-bin
 makepkg -si</code></pre>
