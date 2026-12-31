@@ -383,21 +383,12 @@ fn moment(ly: &Lyrics, pos: f64, ty: LyricsType, reduce_motion: bool) -> (f64, O
         let shown_line = shown(line, ty);
         // The words of a line only show while it is lit.
         if light(ly, i, pos, ty, reduce_motion).text > 0.0 {
-            let parts = if reduce_motion {
-                Vec::new()
-            } else {
-                pieces(shown_line.words, |_| true)
-            };
-            if parts.is_empty() {
-                for word in shown_line.words {
-                    period(word.start_ms as f64, word.end_ms as f64);
-                }
+            for word in shown_line.words {
+                let end = word.end_ms.max(word.start_ms.saturating_add(1));
+                period(word.start_ms as f64, end as f64);
             }
-            for letters in parts.chunk_by(|a, b| a.word.range == b.word.range) {
-                for slice in &letters[0].word.slices {
-                    period(slice.sweep.0, slice.sweep.1);
-                }
-                for piece in letters {
+            if !reduce_motion {
+                for piece in pieces(shown_line.words, |_| true) {
                     period(piece.start, piece.start + RISE_MS);
                     if let Some(end) = piece.envelope_end() {
                         period(piece.start, end);
@@ -896,6 +887,22 @@ mod tests {
             moment(&unlit, 1_500.0, ty, false),
             (f64::NEG_INFINITY, Some(8_270.0)),
             "the words of an unlit line ask for nothing"
+        );
+        let overlap = vec![
+            word("supercalifra", 1_000, 2_500),
+            word("gilistic", 1_700, 1_900),
+        ];
+        let overlap = single(1_000, 4_000, "supercalifragilistic", overlap);
+        assert_eq!(
+            moment(&overlap, 2_200.0, ty, false),
+            (2_200.0, Some(0.0)),
+            "the first syllable is still lighting up"
+        );
+        let instant = single(1_000, 5_000, "לא", vec![word("לא", 3_000, 3_000)]);
+        assert_eq!(
+            moment(&instant, 3_500.0, ty, false),
+            (3_001.0, Some(1_500.0)),
+            "a word with no length is lit"
         );
         let hebrew = single(1_000, 2_000, "לא", vec![word("לא", 1_000, 2_000)]);
         assert_eq!(moment(&hebrew, 1_500.0, ty, false), (1_500.0, Some(0.0)));
