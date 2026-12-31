@@ -1,9 +1,10 @@
 //! Catalog, library, favorites, lyrics, and artwork loading.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
-use lyra_core::{Album, Item, LibraryAdd, Lyrics, Playlist, RadioHome, Shelf, Track};
+use lyra_core::{Album, Artist, Item, LibraryAdd, Lyrics, Playlist, RadioHome, Shelf, Track};
 
 use super::{LibTab, Load, Lyra, Page, PendingPlay, apply_track_order, startup};
 use crate::sort::{AlbumSort, ArtistSort, SongSort};
@@ -20,6 +21,31 @@ const ARTIST_TOP_SONGS_ENOUGH: usize = 25;
 
 fn artist_top_songs_marker(artist_id: &str) -> String {
     format!("top-songs:{artist_id}")
+}
+
+pub(super) struct ArtistLoad {
+    token: Arc<()>,
+    summary_pending: bool,
+    full_error: Option<String>,
+}
+
+/// Keep the rows already on screen in their order and refresh their details from the
+/// complete response, appending any songs that were not in the summary.
+fn merge_artist_songs(mut shown: Vec<Track>, full: Vec<Track>) -> Vec<Track> {
+    let positions: HashMap<_, _> = shown
+        .iter()
+        .enumerate()
+        .map(|(index, track)| (track.id.clone(), index))
+        .collect();
+    let mut seen: HashSet<_> = positions.keys().cloned().collect();
+    for track in full {
+        if let Some(&index) = positions.get(&track.id) {
+            shown[index] = track;
+        } else if seen.insert(track.id.clone()) {
+            shown.push(track);
+        }
+    }
+    shown
 }
 
 pub(crate) fn has_audio_traits(traits: lyra_core::AudioTraits) -> bool {
@@ -240,6 +266,7 @@ impl Lyra {
             Page::SmartPlaylist(_) => self.lib_songs = Load::Idle,
             Page::Artist(id) => {
                 self.artists.insert(id.clone(), Load::Idle);
+                self.artist_load = None;
             }
             Page::Settings => {
                 self.settings.lossless = Load::Idle;
@@ -613,7 +640,10 @@ impl Lyra {
         match self.page.clone() {
             Page::Album(id) => drop(self.albums.remove(&id)),
             Page::Playlist(id) => drop(self.playlists.remove(&id)),
-            Page::Artist(id) => drop(self.artists.remove(&id)),
+            Page::Artist(id) => {
+                self.artists.remove(&id);
+                self.artist_load = None;
+            }
             Page::Genre(id) => drop(self.genre_pages.remove(&id)),
             Page::Browse => self.browse = Load::Idle,
             Page::Radio => self.radio = Load::Idle,
@@ -925,12 +955,12 @@ impl Lyra {
                 self.popular_artists_fetched.insert(aid.clone());
                 self.spawn(
                     "album popular tracks",
-                    move |be| be.catalog.artist(&aid),
+                    move |be| be.catalog.artist_summary(&aid),
                     move |s, res| {
                         if epoch != s.catalog_gen {
                             return false;
                         }
-                        if let Ok(artist) = res {
+                        if let Ok(Some(artist)) = res {
                             let added = s.record_popular_tracks(&artist.top_songs);
                             let updated = s.propagate_popular_to_loaded_albums();
                             return added || updated;
@@ -1148,43 +1178,227 @@ impl Lyra {
     }
 
     pub fn load_artist(&mut self, id: &str) {
-        self.spawn_cached_load(
-            "artist",
+        if !matches!(&self.page, Page::Artist(open) if open == id) {
+            self.spawn_cached_load(
+                "artist",
+                id,
+                page_slot!(artists, artists),
+                |be, key| be.catalog.artist(key),
+                |s, key, artist| s.prepare_artist_page(key, artist, true),
+                |_| {},
+            );
+            return;
+        }
+        self.load_artist_page(id);
+    }
+
+    fn prepare_artist_page(&mut self, key: &str, a: &Artist, reset_top_songs: bool) {
+        if reset_top_songs {
+            self.popular_artists_fetched.insert(a.id.clone());
+            self.popular_artists_fetched
+                .remove(&artist_top_songs_marker(key));
+        }
+        if self.record_popular_tracks(&a.top_songs) {
+            self.propagate_popular_to_loaded_albums();
+        }
+        if let Some(banner) = a.banner.as_ref().filter(|b| !b.url_template.is_empty()) {
+            self.want_artist_picture(banner, crate::art::LARGE);
+            self.want_art(a.artwork.as_ref(), crate::art::LARGE);
+        }
+        let arts = a
+            .top_songs
+            .iter()
+            .map(|t| t.artwork.as_ref())
+            .chain(
+                a.latest_release
+                    .as_deref()
+                    .into_iter()
+                    .chain(&a.albums)
+                    .chain(&a.singles)
+                    .chain(&a.compilations)
+                    .chain(&a.appears_on)
+                    .map(|al| al.artwork.as_ref()),
+            )
+            .chain(a.playlists.iter().map(|pl| pl.artwork.as_ref()))
+            .chain(a.music_videos.iter().map(|v| v.artwork.as_ref()))
+            .chain(a.similar_artists.iter().map(|x| x.artwork.as_ref()));
+        self.want_arts(arts, crate::art::SMALL, ART_PREFETCH_CAP);
+    }
+
+    pub(super) fn leave_artist(&mut self, id: &str) {
+        self.popular_artists_fetched
+            .remove(&artist_top_songs_marker(id));
+        if self.artist_load.take().is_some() && matches!(self.artists.get(id), Some(Load::Loading))
+        {
+            self.artists.remove(id);
+        }
+    }
+
+    pub(crate) fn artist_details_pending(&self) -> bool {
+        self.artist_load
+            .as_ref()
+            .is_some_and(|load| load.full_error.is_none())
+    }
+
+    pub(crate) fn artist_details_failed(&self, id: &str) -> bool {
+        matches!(&self.page, Page::Artist(open) if open == id)
+            && self
+                .artist_load
+                .as_ref()
+                .is_some_and(|load| load.full_error.is_some())
+    }
+
+    /// Retries only the full artist request, leaving the songs already on screen in place.
+    pub fn retry_artist_details(&mut self, id: &str) {
+        if !matches!(&self.page, Page::Artist(open) if open == id) {
+            return;
+        }
+        if self
+            .artist_load
+            .as_ref()
+            .is_some_and(|load| load.full_error.is_some())
+        {
+            self.artist_load = None;
+        }
+        self.load_artist_page(id);
+    }
+
+    fn load_artist_page(&mut self, id: &str) {
+        touch_page(
+            &mut self.artists,
+            &mut self.lrus.artists,
             id,
-            page_slot!(artists, artists),
-            |be, k| be.catalog.artist(k),
-            |s, key, a| {
-                s.popular_artists_fetched.insert(a.id.clone());
-                s.popular_artists_fetched
-                    .remove(&artist_top_songs_marker(key));
-                if s.record_popular_tracks(&a.top_songs) {
-                    s.propagate_popular_to_loaded_albums();
-                }
-                if let Some(banner) = a.banner.as_ref().filter(|b| !b.url_template.is_empty()) {
-                    s.want_artist_picture(banner, crate::art::LARGE);
-                    s.want_art(a.artwork.as_ref(), crate::art::LARGE);
-                }
-                let arts = a
-                    .top_songs
-                    .iter()
-                    .map(|t| t.artwork.as_ref())
-                    .chain(
-                        a.latest_release
-                            .as_deref()
-                            .into_iter()
-                            .chain(&a.albums)
-                            .chain(&a.singles)
-                            .chain(&a.compilations)
-                            .chain(&a.appears_on)
-                            .map(|al| al.artwork.as_ref()),
-                    )
-                    .chain(a.playlists.iter().map(|pl| pl.artwork.as_ref()))
-                    .chain(a.music_videos.iter().map(|v| v.artwork.as_ref()))
-                    .chain(a.similar_artists.iter().map(|x| x.artwork.as_ref()));
-                s.want_arts(arts, crate::art::SMALL, ART_PREFETCH_CAP);
-            },
-            |_| {},
+            &self.page,
+            &self.back,
+            None,
         );
+        if self.artist_load.is_some()
+            || matches!(self.artists.get(id), Some(Load::Loading))
+            || matches!(self.artists.get(id), Some(Load::Ready(a)) if !a.partial)
+        {
+            return;
+        }
+        let has_summary = matches!(self.artists.get(id), Some(Load::Ready(a)) if a.partial);
+        if self.offline_mode {
+            if !has_summary {
+                self.artists.insert(
+                    id.into(),
+                    Load::Failed(crate::i18n::text(OFFLINE_BROWSE_MSG).into()),
+                );
+            }
+            return;
+        }
+        if !self.can_spawn() {
+            return;
+        }
+        let token = Arc::new(());
+        let summary_pending =
+            !has_summary && !id.starts_with("r.") && self.be.catalog.splits_artist_summary();
+        self.artist_load = Some(ArtistLoad {
+            token: token.clone(),
+            summary_pending,
+            full_error: None,
+        });
+        if !has_summary {
+            self.artists.insert(id.into(), Load::Loading);
+        }
+        if summary_pending {
+            let key = id.to_owned();
+            let load = token.clone();
+            self.spawn(
+                "artist summary",
+                move |be| {
+                    let res = be.catalog.artist_summary(&key);
+                    (key, res)
+                },
+                move |s, (id, res)| s.finish_artist_summary(&load, id, res),
+            );
+        }
+        let key = id.to_owned();
+        self.spawn(
+            "artist",
+            move |be| {
+                let res = be.catalog.artist(&key);
+                (key, res)
+            },
+            move |s, (id, res)| s.finish_artist_full(&token, id, res),
+        );
+    }
+
+    fn finish_artist_summary(
+        &mut self,
+        token: &Arc<()>,
+        id: String,
+        res: lyra_core::Result<Option<Artist>>,
+    ) -> bool {
+        let Some(state) = self
+            .artist_load
+            .as_mut()
+            .filter(|s| Arc::ptr_eq(&s.token, token))
+        else {
+            return false;
+        };
+        state.summary_pending = false;
+        let error = state.full_error.clone();
+        if let Ok(Some(mut artist)) = res
+            && (!artist.top_songs.is_empty() || artist.latest_release.is_some())
+        {
+            artist.partial = true;
+            self.prepare_artist_page(&id, &artist, true);
+            self.artists.insert(id, Load::Ready(artist));
+            true
+        } else if let Some(error) = error {
+            self.artist_load = None;
+            self.artists.insert(id, Load::Failed(error));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish_artist_full(
+        &mut self,
+        token: &Arc<()>,
+        id: String,
+        res: lyra_core::Result<Artist>,
+    ) -> bool {
+        let Some(state) = self.artist_load.take() else {
+            return false;
+        };
+        if !Arc::ptr_eq(&state.token, token) {
+            self.artist_load = Some(state);
+            return false;
+        }
+        match res {
+            Ok(mut full) => {
+                let mut had_summary = false;
+                if let Some(Load::Ready(existing)) = self.artists.remove(&id) {
+                    had_summary = true;
+                    if !existing.top_songs.is_empty() {
+                        full.latest_release = existing.latest_release;
+                    }
+                    full.top_songs = merge_artist_songs(existing.top_songs, full.top_songs);
+                    full.banner = existing.banner;
+                    full.artwork = existing.artwork;
+                }
+                self.prepare_artist_page(&id, &full, !had_summary);
+                self.artists.insert(id, Load::Ready(full));
+            }
+            Err(err) => {
+                self.note_session_error(&err);
+                log::warn!("could not load every detail of an artist: {err}");
+                let message = err.to_string();
+                if state.summary_pending || matches!(self.artists.get(&id), Some(Load::Ready(_))) {
+                    self.artist_load = Some(ArtistLoad {
+                        full_error: Some(message),
+                        ..state
+                    });
+                } else {
+                    self.artists.insert(id, Load::Failed(message));
+                }
+            }
+        }
+        true
     }
 
     /// Toggles the Top Songs section on an artist page between its compact preview and full
@@ -1218,13 +1432,16 @@ impl Lyra {
         self.popular_artists_fetched.insert(marker.clone());
         let id = aid.to_string();
         let epoch = self.catalog_gen;
+        let page_seq = self.page_seq;
         self.spawn(
             "artist top songs",
             {
                 let id = id.clone();
                 move |be| be.catalog.artist_top_songs(&id)
             },
-            move |s, res| s.finish_artist_top_songs(epoch, &id, &marker, res),
+            move |s, res| {
+                s.page_seq == page_seq && s.finish_artist_top_songs(epoch, &id, &marker, res)
+            },
         );
     }
 

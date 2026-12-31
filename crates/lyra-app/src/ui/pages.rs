@@ -388,6 +388,14 @@ pub(super) fn attach_scroll_restore_viewport(
                     if (st.offset_y - y).abs() > 1.5 {
                         tx.scroll_to_instant_f64(ready_anchor.clone(), 0.0, y);
                     }
+                    // If details failed the summary did not resize, so there may be
+                    // no layout callback to finish the restore. A full page still
+                    // needs the anchor through the return transition.
+                    if let Page::Artist(id) = &s.page
+                        && matches!(s.artists.get(id), Some(Load::Ready(a)) if a.partial)
+                    {
+                        s.clear_pending_scroll_restore(seq);
+                    }
                     tx.live_only();
                 }),
         );

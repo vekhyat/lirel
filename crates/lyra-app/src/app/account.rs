@@ -967,6 +967,7 @@ impl Lyra {
         self.albums.clear();
         self.playlists.clear();
         self.artists.clear();
+        self.artist_load = None;
         self.track_ids.clear();
         self.lrus.clear();
         self.lyrics.clear();

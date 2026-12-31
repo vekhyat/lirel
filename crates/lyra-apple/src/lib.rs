@@ -22,7 +22,7 @@ mod token;
 mod wire;
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -30,8 +30,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lyra_core::net;
 use lyra_core::{
-    Album, Artist, BrowseHome, Catalog, Credentials, Genre, GenreDetail, Item, Lyrics, Playlist,
-    SearchResults, SearchSuggestions, Shelf, StationGenre, Track,
+    Album, Artist, BrowseHome, CancelToken, Catalog, Credentials, Genre, GenreDetail, Item, Lyrics,
+    Playlist, SearchResults, SearchSuggestions, Shelf, StationGenre, Track,
 };
 use serde::de::DeserializeOwned;
 
@@ -97,6 +97,7 @@ const LYRICS_CAP: usize = 64;
 
 thread_local! {
     static RETRIES_BLOCKED: Cell<bool> = const { Cell::new(false) };
+    static SEARCH_CANCEL: RefCell<Option<CancelToken>> = const { RefCell::new(None) };
 }
 
 /// Catalog retries sleep. The UI thread must not. Workers leave this unset.
@@ -106,6 +107,30 @@ pub fn forbid_retries_on_this_thread() {
 
 fn retries_blocked() -> bool {
     RETRIES_BLOCKED.with(Cell::get)
+}
+
+struct SearchCancelGuard(Option<CancelToken>);
+
+impl SearchCancelGuard {
+    fn set(cancel: CancelToken) -> Self {
+        let previous = SEARCH_CANCEL.with(|slot| slot.borrow_mut().replace(cancel));
+        Self(previous)
+    }
+}
+
+impl Drop for SearchCancelGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        SEARCH_CANCEL.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+fn search_cancelled() -> bool {
+    SEARCH_CANCEL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+    })
 }
 
 /// Spawns a scoped worker thread that inherits the caller's retry-blocking policy.
@@ -231,6 +256,7 @@ struct ArtistContext {
 
 #[derive(Default)]
 struct CatalogCache {
+    generation: u64,
     genres: Option<CachedGenres>,
     station_genres: Option<Timed<String, Arc<[StationGenre]>>>,
     recommendations_epoch: u64,
@@ -247,6 +273,7 @@ impl CatalogCache {
     }
 
     fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.genres = None;
         self.station_genres = None;
         self.invalidate_recommendations();
@@ -738,9 +765,19 @@ impl AppleMusic {
         )
     }
 
-    fn cache_artist_context(&self, sf: &str, artist_id: &str, ctx: Arc<ArtistContext>) {
+    fn cache_artist_context(
+        &self,
+        generation: u64,
+        sf: &str,
+        artist_id: &str,
+        ctx: Arc<ArtistContext>,
+    ) {
+        let mut cache = lock(&self.inner.cache);
+        if cache.generation != generation {
+            return;
+        }
         lru_put(
-            &mut lock(&self.inner.cache).artist_context,
+            &mut cache.artist_context,
             sf,
             artist_id,
             ctx,
@@ -1394,6 +1431,7 @@ impl AppleMusic {
                 .cloned()
                 .collect()
         };
+        let generation = lock(&self.inner.cache).generation;
         if let Some(cached) = self.cached_artist_context(sf, artist_id) {
             return (filter_slice(&cached.albums), Arc::clone(&cached.top_songs));
         }
@@ -1425,7 +1463,7 @@ impl AppleMusic {
                 albums: albums.into(),
                 top_songs: Arc::clone(&top_songs),
             });
-            self.cache_artist_context(sf, artist_id, ctx);
+            self.cache_artist_context(generation, sf, artist_id, ctx);
             return (more_by, top_songs);
         }
         let more_by = albums
@@ -1601,6 +1639,15 @@ impl Catalog for AppleMusic {
         Ok(map::into_search(env))
     }
 
+    fn search_cancellable(
+        &self,
+        query: &str,
+        cancel: &CancelToken,
+    ) -> lyra_core::Result<SearchResults> {
+        let _guard = SearchCancelGuard::set(cancel.clone());
+        Catalog::search(self, query)
+    }
+
     fn suggestions(&self, query: &str) -> lyra_core::Result<Vec<String>> {
         Ok(browse::search_suggestions(self, query)?.terms)
     }
@@ -1670,6 +1717,7 @@ impl Catalog for AppleMusic {
         if id.starts_with("r.") {
             return self.library_artist(id);
         }
+        let generation = lock(&self.inner.cache).generation;
         let sf = self.storefront()?;
         let id = path_id(id)?;
         let page: ApiPage<RawResource> = self.get_catalog_typed(
@@ -1710,9 +1758,37 @@ impl Catalog for AppleMusic {
                 albums: artist.albums.clone().into(),
                 top_songs: artist.top_songs.clone().into(),
             });
-            self.cache_artist_context(&sf, &artist.id, ctx);
+            self.cache_artist_context(generation, &sf, &artist.id, ctx);
         }
         Ok(artist)
+    }
+
+    fn splits_artist_summary(&self) -> bool {
+        true
+    }
+
+    fn artist_summary(&self, id: &str) -> lyra_core::Result<Option<Artist>> {
+        if id.starts_with("r.") {
+            return Ok(None);
+        }
+        let sf = self.storefront()?;
+        let id = path_id(id)?;
+        let page: ApiPage<RawResource> = self.get_catalog_typed(
+            &format!("/v1/catalog/{sf}/artists/{id}"),
+            &[
+                ("include[songs]", "library"),
+                ("views", artist_views::SUMMARY_VIEWS),
+                ("extend", artist_views::EXTEND),
+            ],
+        )?;
+        let resource = page
+            .data
+            .into_iter()
+            .next()
+            .ok_or(lyra_core::Error::NotFound)?;
+        let mut artist = map::into_artist(resource).ok_or(lyra_core::Error::NotFound)?;
+        artist.partial = true;
+        Ok(Some(artist))
     }
 
     fn artist_top_songs(&self, id: &str) -> lyra_core::Result<Vec<Track>> {
@@ -2340,6 +2416,9 @@ pub(crate) fn get_limited(
     if retries_blocked() {
         return get_once(agent, start_url, headers, query, limit, &allow);
     }
+    if search_cancelled() {
+        return Err(lyra_core::Error::Other("search replaced".into()));
+    }
     let mut attempt = 1u32;
     loop {
         match get_once(agent, start_url, headers, query, limit, &allow) {
@@ -2347,7 +2426,13 @@ pub(crate) fn get_limited(
                 if (fetched.status == 429 || (500..600).contains(&fetched.status))
                     && attempt < MAX_ATTEMPTS =>
             {
-                std::thread::sleep(retry_delay(attempt, fetched.status, fetched.retry_after));
+                if sleep_unless_search_cancelled(retry_delay(
+                    attempt,
+                    fetched.status,
+                    fetched.retry_after,
+                )) {
+                    return Ok(fetched);
+                }
                 attempt += 1;
             }
             Ok(fetched) => return Ok(fetched),
@@ -2355,11 +2440,32 @@ pub(crate) fn get_limited(
                 if matches!(&err, lyra_core::Error::Network(m) if !m.contains("HTTP "))
                     && attempt < MAX_ATTEMPTS =>
             {
-                std::thread::sleep(retry_delay(attempt, 0, None));
+                if sleep_unless_search_cancelled(retry_delay(attempt, 0, None)) {
+                    return Err(err);
+                }
                 attempt += 1;
             }
             Err(err) => return Err(err),
         }
+    }
+}
+
+/// Sleeps out a retry delay, returning true early when the live search was replaced.
+fn sleep_unless_search_cancelled(delay: Duration) -> bool {
+    if SEARCH_CANCEL.with(|slot| slot.borrow().is_none()) {
+        std::thread::sleep(delay);
+        return false;
+    }
+    let deadline = Instant::now() + delay;
+    loop {
+        if search_cancelled() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(25)));
     }
 }
 
@@ -3867,6 +3973,207 @@ mod network_and_cache_tests {
             Some("https://mvod.itunes.apple.com/cover.m3u8")
         );
         assert_eq!(client.motion_cover("456").unwrap(), None);
+    }
+
+    #[test]
+    fn artist_retries_only_the_failed_page_and_caches_final_shelves() {
+        let album = |id: &str, artist: &str| {
+            serde_json::json!({
+                "id": id, "type": "albums",
+                "attributes": {"name": id, "artistName": artist}
+            })
+        };
+        let other = album("shared", "Someone Else");
+        let artist = serde_json::json!({
+            "data": [{
+                "id": "5468295", "type": "artists", "attributes": {"name": "Daft Punk"},
+                "relationships": {"albums": {
+                    "data": [other],
+                    "next": "/v1/catalog/us/artists/5468295/albums?offset=100"
+                }},
+                "views": {
+                    "full-albums": {"data": [other]},
+                    "appears-on-albums": {"data": [other]}
+                }
+            }]
+        });
+        let earlier_page = serde_json::json!({
+            "data": [album("first", "Daft Punk")],
+            "next": "/v1/catalog/us/artists/5468295/albums?offset=101"
+        });
+        let later_page = serde_json::json!({"data": [album("last", "Daft Punk")]});
+        let attempts = AtomicUsize::new(0);
+        let server = FakeAmp::start(move |_, path, _| {
+            Some(if path.starts_with("/v1/storefronts/") {
+                (200, fixture("storefront.json"))
+            } else if path.contains("offset=100") {
+                (200, earlier_page.to_string())
+            } else if path.contains("offset=101") {
+                if attempts.fetch_add(1, Ordering::SeqCst) < 3 {
+                    (429, "{}".into())
+                } else {
+                    (200, later_page.to_string())
+                }
+            } else if path.contains("/artists/5468295") {
+                (200, artist.to_string())
+            } else if path.contains("/albums/697194953") {
+                (200, fixture("album_views.json"))
+            } else {
+                (404, "{}".into())
+            })
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+
+        let start = Instant::now();
+        assert!(
+            matches!(client.artist("5468295"), Err(lyra_core::Error::Network(msg)) if msg.contains("429"))
+        );
+        assert!(start.elapsed() >= Duration::from_millis(300));
+        assert_eq!(server.total_requests(), 5);
+        assert_eq!(server.count_matching("offset=100"), 1);
+        assert_eq!(server.count_matching("offset=101"), 3);
+        assert!(client.cached_artist_context("us", "5468295").is_none());
+
+        let full = client.artist("5468295").unwrap();
+        assert_eq!(
+            full.albums
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "last"]
+        );
+        assert_eq!(full.appears_on[0].id, "shared");
+        server.clear_requests();
+        let album = client.album("697194953").unwrap();
+        assert!(album.more_by.iter().any(|a| a.id == "last"));
+        assert_eq!(server.total_requests(), 1);
+    }
+
+    #[test]
+    fn artist_summary_requests_top_songs_latest_release_and_both_header_images() {
+        let mut artist: serde_json::Value =
+            serde_json::from_str(&fixture("artist_views.json")).unwrap();
+        let resource = artist["data"][0].as_object_mut().unwrap();
+        resource.remove("relationships");
+        resource["views"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|view, _| matches!(view.as_str(), "top-songs" | "latest-release"));
+        let server = FakeAmp::start(move |_, path, _| {
+            Some(if path.starts_with("/v1/storefronts/") {
+                (200, fixture("storefront.json"))
+            } else if path.contains("/artists/5468295") {
+                (200, artist.to_string())
+            } else {
+                (404, "{}".into())
+            })
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+
+        let summary = client.artist_summary("5468295").unwrap().expect("summary");
+        assert!(summary.partial);
+        assert_eq!(summary.name, "Daft Punk");
+        assert_eq!(summary.top_songs.len(), 2);
+        assert!(summary.artwork.is_some());
+        assert!(summary.banner.is_some());
+        assert!(summary.latest_release.is_some());
+        assert!(summary.albums.is_empty());
+        assert!(client.cached_artist_context("us", "5468295").is_none());
+        assert_eq!(server.total_requests(), 1);
+        let (_, path) = server.paths.lock().unwrap()[0].clone();
+        assert!(
+            !path.contains("include=albums"),
+            "summary asked for albums: {path}"
+        );
+        assert!(
+            path.contains("views=top-songs%2Clatest-release") && path.contains("editorialArtwork"),
+            "summary missed a view or the artwork extension: {path}"
+        );
+    }
+
+    #[test]
+    fn artist_summary_marks_songs_in_the_library_without_the_full_answer() {
+        let base: serde_json::Value = serde_json::from_str(&fixture("artist_views.json")).unwrap();
+        let response = |mark_library: bool| {
+            let mut artist = base.clone();
+            let resource = artist["data"][0].as_object_mut().unwrap();
+            resource.remove("relationships");
+            resource["views"]
+                .as_object_mut()
+                .unwrap()
+                .retain(|view, _| matches!(view.as_str(), "top-songs" | "latest-release"));
+            if mark_library {
+                let songs = resource["views"]["top-songs"]["data"]
+                    .as_array_mut()
+                    .unwrap();
+                songs[0]["relationships"] = serde_json::json!({
+                    "library": {"data": [{"id": "i.one", "type": "library-songs"}]}
+                });
+            }
+            artist.to_string()
+        };
+        let with_library = response(true);
+        let without_library = response(false);
+        let server = FakeAmp::start(move |_, path, _| {
+            Some(if path.starts_with("/v1/storefronts/") {
+                (200, fixture("storefront.json"))
+            } else if path.contains("/artists/5468295") {
+                if path.contains("include%5Bsongs%5D=library")
+                    || path.contains("include[songs]=library")
+                {
+                    (200, with_library.clone())
+                } else {
+                    (200, without_library.clone())
+                }
+            } else {
+                (404, "{}".into())
+            })
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+
+        let summary = client.artist_summary("5468295").unwrap().expect("summary");
+        let (_, path) = server.paths.lock().unwrap()[0].clone();
+        assert!(
+            path.contains("include%5Bsongs%5D=library") || path.contains("include[songs]=library"),
+            "summary did not ask for library membership: {path}"
+        );
+        assert!(
+            summary.top_songs.iter().any(|track| track.in_library),
+            "a song already in the library was not marked before the full answer: {path}"
+        );
+    }
+
+    #[test]
+    fn a_replaced_search_does_not_retry_after_429() {
+        let cancel = CancelToken::new();
+        let handler_cancel = cancel.clone();
+        let server = FakeAmp::start(move |_, path, _| {
+            Some(if path.starts_with("/v1/storefronts/") {
+                (200, fixture("storefront.json"))
+            } else if path.contains("/v1/catalog/us/search") {
+                handler_cancel.cancel();
+                (429, "{}".into())
+            } else {
+                (404, "{}".into())
+            })
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+
+        let err = client.search_cancellable("neon", &cancel).unwrap_err();
+        assert!(matches!(err, lyra_core::Error::Network(_)));
+        assert_eq!(
+            server.count_matching("/v1/catalog/us/search"),
+            1,
+            "the replaced search retried after a 429"
+        );
     }
 
     #[test]

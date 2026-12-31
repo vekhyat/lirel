@@ -116,6 +116,7 @@
   "artist.artist_playlists": "Artist Playlists",
   "artist.born": "Born",
   "artist.compilations": "Compilations",
+  "artist.details_partial": "Some albums couldn't be loaded.",
   "artist.formed": "Formed",
   "artist.from": "From",
   "artist.latest_release": "Latest Release",

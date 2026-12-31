@@ -1,8 +1,11 @@
 //! Search queries, instant local + async catalog suggestions, keyboard navigation,
 //! in-memory query caching, and instant local library search.
 
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
 use lyra_core::{Item, SearchResults, SearchSuggestions};
-use rune::{Key, KeyEvent, TextEdit, Tx};
+use rune::{Key, KeyEvent, TextEdit, Tx, Waker};
 
 use super::{Load, Lyra, Page};
 use crate::queue::Start;
@@ -17,6 +20,221 @@ const SEARCH_CACHE_CAP: usize = 32;
 const SUGGEST_CACHE_CAP: usize = 48;
 const MAX_VISIBLE_SUGGESTION_TERMS: usize = 5;
 const MAX_VISIBLE_SUGGESTION_HITS: usize = 6;
+
+/// How long typing rests before the search starts.
+const SEARCH_PAUSE: Duration = Duration::from_millis(180);
+/// At most two catalog searches run at once, so one stalled old search cannot hold up the newest.
+const MAX_SEARCHES_IN_FLIGHT: usize = 2;
+
+/// The catalog generation, the query and its answer.
+type SearchAnswer = (u64, String, Result<SearchResults, String>);
+
+type SearchWork =
+    Box<dyn FnOnce(&str, &lyra_core::CancelToken) -> Result<SearchResults, String> + Send>;
+
+struct WaitingSearch {
+    epoch: u64,
+    query: String,
+    ready: bool,
+    work: SearchWork,
+}
+
+struct RunningSearch {
+    id: u64,
+    cancel: lyra_core::CancelToken,
+}
+
+/// Live searches wait on their own debounce and concurrency limit, independent of suggestions.
+#[derive(Default)]
+pub struct LiveSearch {
+    state: Arc<Mutex<LiveState>>,
+}
+
+#[derive(Default)]
+struct LiveState {
+    newest: u64,
+    pending: Option<(u64, String)>,
+    running: Vec<RunningSearch>,
+    waiting: Option<WaitingSearch>,
+    landed: Option<SearchAnswer>,
+    waker: Option<Waker>,
+}
+
+impl LiveState {
+    fn cancel(&mut self) {
+        self.newest = self.newest.wrapping_add(1);
+        self.pending = None;
+        self.landed = None;
+        self.waiting = None;
+        for running in &self.running {
+            running.cancel.cancel();
+        }
+    }
+}
+
+impl Drop for LiveSearch {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+impl LiveSearch {
+    fn pending(&self, epoch: u64, query: &str) -> bool {
+        live(&self.state)
+            .pending
+            .as_ref()
+            .is_some_and(|(generation, text)| *generation == epoch && text == query)
+    }
+
+    pub fn set_waker(&mut self, waker: Waker) {
+        live(&self.state).waker = Some(waker);
+    }
+
+    fn queue(
+        &self,
+        epoch: u64,
+        query: String,
+        work: impl FnOnce(&str, &lyra_core::CancelToken) -> Result<SearchResults, String>
+        + Send
+        + 'static,
+    ) -> u64 {
+        let mut state = live(&self.state);
+        state.cancel();
+        state.pending = Some((epoch, query.clone()));
+        state.waiting = Some(WaitingSearch {
+            epoch,
+            query,
+            ready: false,
+            work: Box::new(work),
+        });
+        state.newest
+    }
+
+    fn schedule(
+        &self,
+        id: u64,
+        timer: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    ) {
+        let state = self.state.clone();
+        if let Err(err) = timer(Box::new(move || {
+            {
+                let mut now = live(&state);
+                if now.newest != id {
+                    return;
+                }
+                if let Some(waiting) = &mut now.waiting {
+                    waiting.ready = true;
+                }
+            }
+            pump_search(&state, |job| rune::task::spawn("search", job));
+        })) {
+            let waker = {
+                let mut state = live(&self.state);
+                if state.newest != id {
+                    return;
+                }
+                let Some(waiting) = state.waiting.take() else {
+                    return;
+                };
+                state.landed = Some((
+                    waiting.epoch,
+                    waiting.query,
+                    Err(format!("Could not schedule search: {err}")),
+                ));
+                state.waker.clone()
+            };
+            if let Some(wake) = waker {
+                wake();
+            }
+        }
+    }
+
+    pub(super) fn cancel(&self) {
+        live(&self.state).cancel();
+    }
+
+    fn take(&self) -> Option<SearchAnswer> {
+        let mut state = live(&self.state);
+        let answer = state.landed.take()?;
+        state.pending = None;
+        Some(answer)
+    }
+}
+
+fn live(state: &Mutex<LiveState>) -> MutexGuard<'_, LiveState> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn pump_search(
+    state: &Arc<Mutex<LiveState>>,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) {
+    let (waiting, id, cancel) = {
+        let mut now = live(state);
+        if now.running.len() >= MAX_SEARCHES_IN_FLIGHT
+            || now.waiting.as_ref().is_none_or(|waiting| !waiting.ready)
+        {
+            return;
+        }
+        let waiting = now.waiting.take().expect("checked waiting search");
+        let cancel = lyra_core::CancelToken::new();
+        let id = now.newest;
+        now.running.push(RunningSearch {
+            id,
+            cancel: cancel.clone(),
+        });
+        (waiting, id, cancel)
+    };
+    let worker = SearchWorker {
+        state: state.clone(),
+        id,
+        epoch: waiting.epoch,
+        query: waiting.query,
+        result: None,
+    };
+    if let Err(err) = spawn(Box::new(move || worker.run(waiting.work, cancel))) {
+        log::warn!("could not start search worker: {err}");
+    }
+}
+
+/// Owns a slot before the closure is submitted, through completion or unwinding.
+struct SearchWorker {
+    state: Arc<Mutex<LiveState>>,
+    id: u64,
+    epoch: u64,
+    query: String,
+    result: Option<Result<SearchResults, String>>,
+}
+
+impl SearchWorker {
+    fn run(mut self, work: SearchWork, cancel: lyra_core::CancelToken) {
+        if !cancel.is_cancelled() {
+            self.result = Some(work(&self.query, &cancel));
+        }
+    }
+}
+
+impl Drop for SearchWorker {
+    fn drop(&mut self) {
+        let waker = {
+            let mut state = live(&self.state);
+            state.running.retain(|running| running.id != self.id);
+            if state.newest == self.id {
+                let result = self.result.take().unwrap_or_else(|| {
+                    Err("Search worker stopped before returning an answer".into())
+                });
+                state.landed = Some((self.epoch, std::mem::take(&mut self.query), result));
+                state.waker.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(wake) = waker {
+            wake();
+        }
+        pump_search(&self.state, |job| rune::task::spawn("search", job));
+    }
+}
 
 /// Exact-symbol-preserving cache key so queries like `"÷"`, `"+"`, `"="`, `"C++"`, and `"C"`
 /// never collide inside `search_cache` or `suggest_cache`.
@@ -557,6 +775,7 @@ impl Lyra {
         if immediate {
             self.note_search(&q);
             self.suggest.cancel();
+            self.searcher.cancel();
             self.suggestions = SearchSuggestions::default();
             self.suggestions_dismissed = true;
             self.suggestion_cursor = None;
@@ -601,10 +820,16 @@ impl Lyra {
             return;
         }
         let epoch = self.catalog_gen;
+        if self.searcher.pending(epoch, &q) {
+            return;
+        }
         let cat = self.be.catalog.clone();
-        self.searcher.request(q, move |q| {
-            let r = cat.search(&q).map_err(|e| e.to_string());
-            (epoch, q, r)
+        let id = self.searcher.queue(epoch, q, move |query, cancel| {
+            cat.search_cancellable(query, cancel)
+                .map_err(|e| e.to_string())
+        });
+        self.searcher.schedule(id, |job| {
+            rune::task::spawn_after("search", SEARCH_PAUSE, job)
         });
     }
 
@@ -733,6 +958,18 @@ impl Lyra {
         tx.blur();
     }
 
+    fn finish_suggestion(&mut self, tx: &mut Tx) {
+        if matches!(self.results, Load::Ready(_) | Load::Failed(_)) {
+            self.searcher.cancel();
+        }
+        self.suggest.cancel();
+        self.suggestions = SearchSuggestions::default();
+        self.suggestions_dismissed = true;
+        self.suggestion_cursor = None;
+        self.search_focused = false;
+        tx.blur();
+    }
+
     /// Opens or plays a suggested top hit from the suggestions dialog and blurs the input.
     pub fn open_suggestion_tx(&mut self, item: &Item, tx: &mut Tx) {
         let q = self.query.text.trim().to_string();
@@ -741,12 +978,7 @@ impl Lyra {
         } else {
             self.note_search(item.title());
         }
-        self.suggest.cancel();
-        self.suggestions = SearchSuggestions::default();
-        self.suggestions_dismissed = true;
-        self.suggestion_cursor = None;
-        self.search_focused = false;
-        tx.blur();
+        self.finish_suggestion(tx);
         let matched = format!("art:suggest:{}", item.id());
         self.open_item(item, matched);
     }
@@ -757,12 +989,7 @@ impl Lyra {
         if !q.is_empty() {
             self.note_search(&q);
         }
-        self.suggest.cancel();
-        self.suggestions = SearchSuggestions::default();
-        self.suggestions_dismissed = true;
-        self.suggestion_cursor = None;
-        self.search_focused = false;
-        tx.blur();
+        self.finish_suggestion(tx);
         match item {
             Item::Track(tr) => self.play_tracks(vec![tr.clone()], Start::Track(0)),
             Item::Album(a) => self.play_album(&a.id, Start::Play),
@@ -891,7 +1118,7 @@ impl Lyra {
         }
     }
 
-    /// Drains `Latest` answers; true when the view changed.
+    /// Takes in the answers that landed; true when the view changed.
     pub fn drain_search(&mut self) -> bool {
         if self.offline_mode {
             let _ = self.suggest.take();
@@ -1451,5 +1678,277 @@ mod tests {
         rt.key(key_ev(Key::Tab));
         rt.frame(0.05);
         assert_eq!(rt.state.query.text, "xyz");
+    }
+    #[test]
+    fn enter_discards_a_debouncing_live_search() {
+        let mut app = player();
+        app.page = Page::Search;
+        app.query = TextEdit::new("neon");
+        let id = app.searcher.queue(0, "neon".into(), |_, _| {
+            panic!("Enter should discard the pending live search")
+        });
+
+        app.search_now(true);
+        ready(&app.searcher, id);
+
+        assert_eq!(app.results_for, "neon");
+        assert!(search_idle(&app.searcher));
+        assert!(app.searcher.take().is_none());
+    }
+
+    #[test]
+    fn trailing_space_keeps_the_same_live_search() {
+        let mut app = player();
+        app.sync = false;
+        app.query = TextEdit::new("neon ");
+        let id = app.searcher.queue(app.catalog_gen, "neon".into(), |_, _| {
+            Ok(SearchResults::default())
+        });
+        app.search_now(false);
+        assert_eq!(live(&app.searcher.state).newest, id);
+        ready(&app.searcher, id);
+        wait_for_test("the original answer", || search_idle(&app.searcher));
+        assert!(app.drain_search());
+        assert_eq!(app.results_for, "neon");
+    }
+
+    #[test]
+    fn opening_or_playing_a_suggestion_cancels_the_pending_answer() {
+        for play in [false, true] {
+            let mut app = player();
+            app.page = Page::Search;
+            app.query = TextEdit::new("neon");
+            app.results = Load::Ready(SearchResults::default());
+            let item = Item::Track(app.be.catalog.search("neon").unwrap().songs.remove(0));
+            let id = app.searcher.queue(app.catalog_gen, "neon".into(), |_, _| {
+                Err("late search failure".into())
+            });
+            let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 720.0), Env::default());
+            rt.update(|s, tx| {
+                if play {
+                    s.play_suggestion_tx(&item, tx);
+                } else {
+                    s.open_suggestion_tx(&item, tx);
+                }
+            });
+            ready(&rt.state.searcher, id);
+            assert!(search_idle(&rt.state.searcher));
+            assert!(rt.state.searcher.take().is_none());
+            assert!(matches!(rt.state.results, Load::Ready(_)));
+        }
+    }
+
+    #[test]
+    fn choosing_a_suggestion_lets_a_loading_search_finish() {
+        let mut app = player();
+        app.page = Page::Search;
+        app.query = TextEdit::new("neon");
+        app.results = Load::Loading;
+        let item = Item::Track(app.be.catalog.search("neon").unwrap().songs.remove(0));
+        let id = app.searcher.queue(app.catalog_gen, "neon".into(), |_, _| {
+            Ok(SearchResults::default())
+        });
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 720.0), Env::default());
+        rt.update(|s, tx| s.play_suggestion_tx(&item, tx));
+        ready(&rt.state.searcher, id);
+        wait_for_test("the kept search", || search_idle(&rt.state.searcher));
+        assert!(rt.state.drain_search());
+        assert_eq!(rt.state.results_for, "neon");
+        assert!(matches!(rt.state.results, Load::Ready(_)));
+    }
+
+    #[test]
+    fn dropping_live_search_disarms_the_timer() {
+        let search = LiveSearch::default();
+        let state = search.state.clone();
+        let id = search.queue(0, "neon".into(), |_, _| unreachable!());
+        let mut timer = None;
+        search.schedule(id, |job| {
+            timer = Some(job);
+            Ok(())
+        });
+        drop(search);
+        assert!(live(&state).waiting.is_none());
+        timer.unwrap()();
+        assert!(live(&state).running.is_empty());
+    }
+
+    fn ready(search: &LiveSearch, id: u64) {
+        search.schedule(id, |job| {
+            job();
+            Ok(())
+        });
+    }
+
+    fn running(search: &LiveSearch) -> usize {
+        live(&search.state).running.len()
+    }
+
+    fn search_idle(search: &LiveSearch) -> bool {
+        let state = live(&search.state);
+        state.running.is_empty() && state.waiting.is_none()
+    }
+
+    fn wait_for_test(what: &str, mut done: impl FnMut() -> bool) {
+        let began = std::time::Instant::now();
+        while !done() {
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(5),
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn live_search_runs_two_at_once_and_keeps_only_the_newest_waiting_text() {
+        use std::sync::mpsc;
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let mut search = LiveSearch::default();
+        search.set_waker(std::sync::Arc::new(move || {
+            let _ = wake_tx.send(());
+        }));
+
+        let (a_started_tx, a_started_rx) = mpsc::channel();
+        let (a_release_tx, a_release_rx) = mpsc::channel::<()>();
+        let (a_cancelled_tx, a_cancelled_rx) = mpsc::channel();
+        let id = search.queue(0, "a".into(), move |_, cancel| {
+            a_started_tx.send(()).unwrap();
+            a_release_rx.recv().unwrap();
+            a_cancelled_tx.send(cancel.is_cancelled()).unwrap();
+            Ok(SearchResults::default())
+        });
+        ready(&search, id);
+        a_started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+
+        let (b_started_tx, b_started_rx) = mpsc::channel();
+        let (b_release_tx, b_release_rx) = mpsc::channel::<()>();
+        let id = search.queue(0, "b".into(), move |_, _| {
+            b_started_tx.send(()).unwrap();
+            b_release_rx.recv().unwrap();
+            Ok(SearchResults::default())
+        });
+        ready(&search, id);
+        b_started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(running(&search), 2);
+
+        // A third search waits because the limit is two; a newer fourth text replaces it.
+        let (c_started_tx, c_started_rx) = mpsc::channel::<()>();
+        let id = search.queue(0, "c".into(), move |_, _| {
+            let _ = c_started_tx.send(());
+            Ok(SearchResults::default())
+        });
+        ready(&search, id);
+        let (d_started_tx, d_started_rx) = mpsc::channel();
+        let (d_release_tx, d_release_rx) = mpsc::channel::<()>();
+        let id = search.queue(0, "d".into(), move |_, cancel| {
+            assert!(!cancel.is_cancelled());
+            d_started_tx.send(()).unwrap();
+            d_release_rx.recv().unwrap();
+            Ok(SearchResults {
+                artists: vec![lyra_core::Artist {
+                    id: "new-artist".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        });
+        ready(&search, id);
+        assert_eq!(
+            running(&search),
+            2,
+            "a third search started while two were in flight"
+        );
+        assert!(
+            d_started_rx.try_recv().is_err(),
+            "the fourth text started early"
+        );
+        assert!(
+            matches!(
+                c_started_rx.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ),
+            "the replaced waiting text was kept"
+        );
+
+        // Freeing one slot starts the newest waiting text, not the replaced one.
+        b_release_tx.send(()).unwrap();
+        d_started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(running(&search), 2);
+        a_release_tx.send(()).unwrap();
+        assert!(a_cancelled_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        wait_for_test("the old answer to finish", || running(&search) == 1);
+        assert!(search.take().is_none(), "the older answer landed");
+        assert!(
+            wake_rx.try_recv().is_err(),
+            "the older answer woke the view"
+        );
+
+        d_release_tx.send(()).unwrap();
+        wake_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let (_, query, answer) = search.take().expect("the newest answer lands");
+        assert_eq!(query, "d");
+        assert_eq!(answer.unwrap().artists[0].id, "new-artist");
+        wait_for_test("the search to go idle", || search_idle(&search));
+        assert!(
+            matches!(
+                c_started_rx.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ),
+            "the replaced waiting text started"
+        );
+    }
+
+    #[test]
+    fn live_search_reports_start_errors_and_releases_the_worker_slot() {
+        let search = LiveSearch::default();
+        let stale = search.queue(3, "old timer".into(), |_, _| unreachable!());
+        let timer = search.queue(4, "new timer".into(), |_, _| unreachable!());
+        search.schedule(stale, |_| Err(std::io::Error::other("timer rejected")));
+        assert!(search.take().is_none());
+        search.schedule(timer, |_| Err(std::io::Error::other("timer rejected")));
+        let (epoch, query, error) = search.take().unwrap();
+        assert_eq!((epoch, query.as_str()), (4, "new timer"));
+        assert!(error.unwrap_err().contains("timer rejected"));
+
+        for _ in 0..2 {
+            search.queue(5, "worker".into(), |_, _| unreachable!());
+            live(&search.state).waiting.as_mut().unwrap().ready = true;
+            pump_search(&search.state, |_| {
+                Err(std::io::Error::other("worker rejected"))
+            });
+            let (epoch, query, answer) = search.take().unwrap();
+            assert_eq!((epoch, query.as_str()), (5, "worker"));
+            assert!(answer.is_err());
+            assert!(search_idle(&search));
+        }
+    }
+
+    #[test]
+    fn live_search_reports_panics_and_runs_the_next_query() {
+        let search = LiveSearch::default();
+        for _ in 0..2 {
+            let id = search.queue(7, "panic".into(), |_, _| panic!("catalog panicked"));
+            ready(&search, id);
+            wait_for_test("the panicked search", || search_idle(&search));
+            let (epoch, query, answer) = search.take().unwrap();
+            assert_eq!((epoch, query.as_str()), (7, "panic"));
+            assert!(answer.is_err());
+        }
+
+        let id = search.queue(8, "working".into(), |_, _| Ok(SearchResults::default()));
+        ready(&search, id);
+        wait_for_test("the next search", || search_idle(&search));
+        let (epoch, query, answer) = search.take().unwrap();
+        assert_eq!((epoch, query.as_str()), (8, "working"));
+        assert!(answer.is_ok());
     }
 }

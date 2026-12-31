@@ -35,6 +35,8 @@ mod desktop;
 pub mod downloads;
 mod duplicates;
 pub(crate) mod gestures;
+#[cfg(test)]
+mod latency_tests;
 mod lyrics;
 pub use lyrics::{Light, Piece, dot_times, pieces};
 mod playback;
@@ -465,8 +467,9 @@ pub struct Lyra {
     pub suggestions: SearchSuggestions,
     pub results: Load<SearchResults>,
     pub results_for: String,
+    artist_load: Option<catalog::ArtistLoad>,
     pub suggest: Latest<(u64, String, Result<SearchSuggestions, String>)>,
-    pub searcher: Latest<(u64, String, Result<SearchResults, String>)>,
+    pub searcher: search::LiveSearch,
     pub search_focused: bool,
     /// Optional floating suggestions dialog while typing (persisted in Settings; off by default).
     pub search_suggestions_popup: bool,
@@ -895,8 +898,9 @@ impl Lyra {
             suggestions: SearchSuggestions::default(),
             results: Load::Idle,
             results_for: String::new(),
+            artist_load: None,
             suggest: Latest::default().debounce(Duration::from_millis(75)),
-            searcher: Latest::default().debounce(Duration::from_millis(180)),
+            searcher: search::LiveSearch::default(),
             search_focused: false,
             search_suggestions_popup: saved.search_suggestions_popup,
             suggestions_dismissed: false,
@@ -1584,6 +1588,7 @@ impl Lyra {
         fail_map(&mut self.albums, msg);
         fail_map(&mut self.playlists, msg);
         fail_map(&mut self.artists, msg);
+        self.artist_load = None;
         fail_map(&mut self.genre_pages, msg);
         fail_map(&mut self.lib_artist_detail, msg);
         fail_map(&mut self.lyrics, msg);
@@ -1787,6 +1792,9 @@ impl Lyra {
             self.lib_artist_detail_open = false;
         }
         if leaving != entering {
+            if let Page::Artist(id) = leaving {
+                self.leave_artist(id);
+            }
             self.cancel_stale_art();
             if matches!(leaving, Page::Playlist(_)) || matches!(entering, Page::Playlist(_)) {
                 self.playlist_filter = TextEdit::new("");
@@ -1962,10 +1970,13 @@ impl Lyra {
                 self.playlists.get(id),
                 None | Some(Load::Idle | Load::Loading)
             ),
-            Page::Artist(id) => matches!(
-                self.artists.get(id),
-                None | Some(Load::Idle | Load::Loading)
-            ),
+            Page::Artist(id) => {
+                self.artist_details_pending()
+                    || matches!(
+                        self.artists.get(id),
+                        None | Some(Load::Idle | Load::Loading)
+                    )
+            }
         }
     }
 

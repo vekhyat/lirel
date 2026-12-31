@@ -196,7 +196,11 @@ impl Lyra {
         reset_loading(&mut self.results);
         reset_loading_map(&mut self.albums);
         reset_loading_map(&mut self.playlists);
-        reset_loading_map(&mut self.artists);
+        // Never merge a previous storefront's summary with the new catalog.
+        self.artists.retain(|_, load| {
+            !matches!(load, Load::Loading) && !matches!(load, Load::Ready(a) if a.partial)
+        });
+        self.artist_load = None;
         reset_loading_map(&mut self.genre_pages);
         reset_loading_map(&mut self.lib_artist_detail);
         reset_loading_map(&mut self.lyrics);

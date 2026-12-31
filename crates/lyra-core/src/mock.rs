@@ -405,6 +405,7 @@ fn mock_artist(i: usize) -> Artist {
     Artist {
         id: id.clone(),
         catalog_id: None,
+        partial: false,
         name: name.clone(),
         genre: genre.clone(),
         genres: genre.into_iter().collect(),
