@@ -7,6 +7,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- Sung words in lyrics rise slowly and stay raised until the line ends, as on Apple Music, instead of bouncing one by one.
+
 ## [0.8.1] - 2026-12-31
 
 ### Added

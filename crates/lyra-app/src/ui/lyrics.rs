@@ -14,7 +14,7 @@ use rune::text::Span;
 use rune::{Beat, Color, El, LoopSpec, Sequence, col, el, memo, row, text};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::app::{FullscreenLayout, Light, Lyra, dot_times};
+use crate::app::{FullscreenLayout, Light, Lyra, Piece, dot_times, pieces};
 use crate::icons;
 use crate::theme::{self, Theme};
 use crate::ui::kit::{self, ChildOpt};
@@ -29,6 +29,10 @@ const BIG_GAP: f32 = 20.0;
 const BIG_DOT: f32 = 11.0;
 const BIG_ANCHOR: f32 = 0.40;
 const FEATHER: f32 = 1.8;
+/// Fraction of the font size that a word rises, matching Apple Music's 2 px at 28 px.
+const WORD_RISE: f32 = 2.0 / 28.0;
+/// Rune rounds text to whole pixels unless it is scaled, and a rise of 2 to 4 px would step.
+const GLIDE_SCALE: f32 = 1.001;
 pub const HOLD_SECS: f64 = 5.0;
 pub const FS_SCROLL: &str = "fs-lyric-scroll";
 /// The size of a backing vocal, and of a pronunciation's original or a translation.
@@ -50,21 +54,23 @@ struct Column {
     wraps: Arc<[f32]>,
 }
 
-#[derive(Clone, Copy)]
-struct SweepGeometry {
-    key: u64,
-    a: usize,
-    b: usize,
+#[derive(Clone)]
+struct PieceGeometry {
     x: f32,
     width: f32,
-    block_min: f32,
-    left: f32,
-    right: f32,
+    top: f32,
+    slices: Vec<(f32, f32)>,
+}
+
+#[derive(Clone)]
+struct LineGeometry {
+    key: u64,
+    pieces: Option<Arc<[PieceGeometry]>>,
 }
 
 thread_local! {
     static COLUMN_MEMO: RefCell<[Option<ColumnMemo>; 2]> = const { RefCell::new([None, None]) };
-    static SWEEP_MEMO: RefCell<[Option<SweepGeometry>; 2]> = const { RefCell::new([None, None]) };
+    static SWEEP_MEMO: RefCell<[Option<LineGeometry>; 6]> = const { RefCell::new([None, None, None, None, None, None]) };
 }
 
 /// What is on screen for a line: the text that lights up, and the notes under it.
@@ -107,8 +113,8 @@ fn line_style(l: &LyricLine, style: rune::TextStyle) -> rune::TextStyle {
     }
 }
 
-fn lru2_get<T: Clone>(
-    slot: &'static std::thread::LocalKey<RefCell<[Option<T>; 2]>>,
+fn lru_get<const N: usize, T: Clone>(
+    slot: &'static std::thread::LocalKey<RefCell<[Option<T>; N]>>,
     pred: impl Fn(&T) -> bool,
 ) -> Option<T> {
     slot.with(|m| {
@@ -118,10 +124,15 @@ fn lru2_get<T: Clone>(
     })
 }
 
-fn lru2_put<T>(slot: &'static std::thread::LocalKey<RefCell<[Option<T>; 2]>>, val: T) {
+fn lru_put<const N: usize, T>(
+    slot: &'static std::thread::LocalKey<RefCell<[Option<T>; N]>>,
+    val: T,
+) {
     slot.with(|m| {
         let mut m = m.borrow_mut();
-        m.swap(0, 1);
+        for i in (1..N).rev() {
+            m[i] = m[i - 1].take();
+        }
         m[0] = Some(val);
     });
 }
@@ -163,7 +174,7 @@ fn column_layout(
     ]
     .into_iter()
     .fold(0u64, mix_u64);
-    if let Some(hit) = lru2_get(&COLUMN_MEMO, |c| c.key == key) {
+    if let Some(hit) = lru_get(&COLUMN_MEMO, |c| c.key == key) {
         return hit.column;
     }
     let height = |text: &str, style: rune::TextStyle| {
@@ -194,7 +205,7 @@ fn column_layout(
             .map(|l| balanced(shown(l, ty).text, line_style(l, style), w))
             .collect(),
     };
-    lru2_put(
+    lru_put(
         &COLUMN_MEMO,
         ColumnMemo {
             key,
@@ -286,7 +297,7 @@ fn gap_above(lines: &[LyricLine], i: usize, gap: f32) -> f32 {
     } else {
         above.background && above.start_ms == line.start_ms
     };
-    if joined { gap * 0.3 } else { gap }
+    if joined { (gap * 0.3).round() } else { gap }
 }
 
 pub fn column_tops(lines: &[LyricLine], heights: &[f32], gap: f32) -> Vec<f32> {
@@ -303,7 +314,9 @@ pub fn column_tops(lines: &[LyricLine], heights: &[f32], gap: f32) -> Vec<f32> {
 }
 
 pub fn lead_pad(heights: &[f32], anchor: f32) -> f32 {
-    (anchor - heights.first().copied().unwrap_or(0.0) * 0.5).max(0.0)
+    (anchor - heights.first().copied().unwrap_or(0.0) * 0.5)
+        .max(0.0)
+        .round()
 }
 
 fn fs_metrics(
@@ -323,7 +336,11 @@ fn fs_metrics(
     };
     let size = (w / ems).min(h / 16.0).clamp(24.0, 56.0);
     let k = ((size / 2.0).round() * 2.0) / 32.0;
-    (scaled(ty.fullscreen_style(false), k), gap * k, anchor)
+    (
+        scaled(ty.fullscreen_style(false), k),
+        (gap * k).round(),
+        anchor,
+    )
 }
 
 pub fn fs_scroll_y(
@@ -365,7 +382,10 @@ fn centered_scroll(tops: &[f32], heights: &[f32], i: usize, anchor: f32) -> f32 
     let (Some(top), Some(h)) = (tops.get(i), heights.get(i)) else {
         return 0.0;
     };
-    (lead_pad(heights, anchor) + top + h * 0.5 - anchor).max(0.0)
+    // On a whole point, or the words would rise from between two pixels.
+    (lead_pad(heights, anchor) + top + h * 0.5 - anchor)
+        .max(0.0)
+        .round()
 }
 
 /// Which lines belong to a duet's second singer. Empty when there is one singer.
@@ -465,10 +485,9 @@ fn word_spans(words: &[LyricWord], pos: f64, lit: Color, dim: Color, whole: bool
     spans
 }
 
-fn emphasis(progress: f32, duration_ms: f32) -> f32 {
-    let sustain = ((duration_ms - 160.0) / 750.0).clamp(0.0, 1.0);
-    let env = (std::f32::consts::PI * progress).sin().max(0.0);
-    env * env * (0.12 + 0.88 * sustain)
+/// A whole number of points, so that a raised word rests on the pixel grid.
+fn word_rise(size: f32) -> f32 {
+    (size * WORD_RISE).round()
 }
 
 struct Ink {
@@ -477,6 +496,8 @@ struct Ink {
     note: Color,
     /// Of the text that lights up.
     opacity: f32,
+    /// How lit the line is, multiplied into the rise so it settles as it fades.
+    line_light: f32,
     style: rune::TextStyle,
     width: f32,
     /// The part of `width` that the text which lights up may take.
@@ -496,92 +517,137 @@ impl Ink {
         }
     }
 
-    fn sweep_geometry(&self, line: &str, byte: usize, active: &LyricWord) -> Option<SweepGeometry> {
-        let syllable = active.text.trim();
-        if syllable.is_empty() {
-            return None;
-        }
-        let start = byte + active.text.len() - active.text.trim_start().len();
-        let stop = start + syllable.len();
+    fn line_geometry(&self, line: &str, parts: &[Piece]) -> Option<Arc<[PieceGeometry]>> {
         let mut h = DefaultHasher::new();
-        (line, start, stop, self.end).hash(&mut h);
+        line.hash(&mut h);
+        self.end.hash(&mut h);
         (self.width.to_bits(), self.wrap.to_bits()).hash(&mut h);
+        for piece in parts {
+            (piece.range.start, piece.range.end).hash(&mut h);
+            for slice in &piece.slices {
+                (slice.range.start, slice.range.end).hash(&mut h);
+            }
+        }
         let key = mix_u64(h.finish(), style_hash(self.style));
-        if let Some(hit) = lru2_get(&SWEEP_MEMO, |g| g.key == key) {
-            return Some(hit);
+        if let Some(hit) = lru_get(&SWEEP_MEMO, |g| g.key == key) {
+            return hit.pieces;
         }
-        let a = line[..start]
-            .trim_end_matches(|c: char| !c.is_whitespace())
-            .len();
-        let b = stop
-            + line[stop..]
-                .find(char::is_whitespace)
-                .unwrap_or(line.len() - stop);
-        let word = &line[a..b];
-        let rows = rune::text::measure_line_metrics(line, self.style, Some(self.wrap));
-        let row = rows
-            .iter()
-            .find(|r| r.range.start <= a && b <= r.range.end)?;
-        let row_text = line[row.range.clone()].trim_end();
-        let caret =
-            |s: &str, i| rune::text::measure_byte_x_with(s, i, self.style, Default::default());
-        let inset = if self.end {
-            (self.width - rune::text::advance(row_text, self.style)).max(0.0)
-        } else {
-            0.0
-        };
-        let x = inset + caret(row_text, a - row.range.start);
-        let width = rune::text::advance(word, self.style);
-        if width < 1.0 || x + width > self.width + 2.0 {
-            return None;
-        }
-        let left = caret(word, start - a);
-        let right = if stop == b {
-            width
-        } else {
-            caret(word, stop - a)
-        };
-        let geom = SweepGeometry {
-            key,
-            a,
-            b,
-            x,
-            width,
-            block_min: row.block_min,
-            left,
-            right,
-        };
-        lru2_put(&SWEEP_MEMO, geom);
-        Some(geom)
+        let geometry = self.measure_line_geometry(line, parts).map(Arc::from);
+        lru_put(
+            &SWEEP_MEMO,
+            LineGeometry {
+                key,
+                pieces: geometry.clone(),
+            },
+        );
+        geometry
     }
 
-    fn sweep(&self, line: &str, words: &[LyricWord], pos: f64) -> Option<El> {
+    fn measure_line_geometry(&self, line: &str, parts: &[Piece]) -> Option<Vec<PieceGeometry>> {
         if line
             .chars()
             .any(|c| matches!(c as u32, 0x590..=0x8ff | 0xfb1d..=0xfeff))
         {
             return None;
         }
-        let mut byte = 0;
-        let active = words.iter().find(|w| {
-            if w.start_ms as f64 <= pos && pos < w.end_ms as f64 {
-                return true;
+        let rows = rune::text::measure_line_metrics(line, self.style, Some(self.wrap));
+        let caret =
+            |s: &str, i| rune::text::measure_byte_x_with(s, i, self.style, Default::default());
+        let mut out = Vec::with_capacity(parts.len());
+        let mut last: Option<(usize, f32)> = None;
+        for piece in parts {
+            let (a, b) = (piece.range.start, piece.range.end);
+            if a >= b || b > line.len() {
+                return None;
             }
-            byte += w.text.len();
-            false
-        })?;
-        let g = self.sweep_geometry(line, byte, active)?;
-        let syllable = active.text.trim();
-        let start = byte + active.text.len() - active.text.trim_start().len();
-        let stop = start + syllable.len();
-        let duration = (active.end_ms - active.start_ms) as f32;
-        let progress = (pos - active.start_ms as f64) as f32 / duration;
+            let (row_i, row) = rows
+                .iter()
+                .enumerate()
+                .find(|(_, r)| r.range.start <= a && b <= r.range.end)?;
+            let row_text = line[row.range.clone()].trim_end();
+            let rel_a = a - row.range.start;
+            let rel_b = b - row.range.start;
+            if rel_a > row_text.len() || rel_b > row_text.len() {
+                return None;
+            }
+            let inset = if self.end {
+                (self.width - rune::text::advance(row_text, self.style)).max(0.0)
+            } else {
+                0.0
+            };
+            let x = inset + caret(row_text, rel_a);
+            if let Some((last_row, last_x)) = last
+                && last_row == row_i
+                && x <= last_x
+            {
+                return None;
+            }
+            last = Some((row_i, x));
+            let content = &line[a..b];
+            let width = rune::text::advance(content, self.style);
+            if width < 1.0 || x + width > self.width + 2.0 {
+                return None;
+            }
+            let mut slices = Vec::with_capacity(piece.slices.len());
+            for slice in &piece.slices {
+                let left = if slice.range.start == a {
+                    0.0
+                } else {
+                    caret(content, slice.range.start - a)
+                };
+                let right = if slice.range.end == b {
+                    width
+                } else {
+                    caret(content, slice.range.end - a)
+                };
+                slices.push((left, right));
+            }
+            let own = rune::text::measure_line_metrics(content, self.style, None)[0].baseline;
+            out.push(PieceGeometry {
+                x,
+                width,
+                top: row.baseline - own,
+                slices,
+            });
+        }
+        Some(out)
+    }
+
+    fn sweep_gradient(&self, piece: &Piece, g: &PieceGeometry, pos: f64) -> Option<rune::Gradient> {
         let feather = (self.style.size * 0.44).min(g.width * 0.45);
-        let from = if g.a == start { -feather } else { g.left };
-        let to = if g.b == stop {
+        let last = piece
+            .slices
+            .iter()
+            .map(|s| s.sweep.1)
+            .fold(f64::NEG_INFINITY, f64::max);
+        if pos >= last {
+            return None;
+        }
+        let mut active = None;
+        let mut done = None;
+        for (k, slice) in piece.slices.iter().enumerate() {
+            let (s, e) = slice.sweep;
+            if s <= pos && pos < e {
+                let f = ((pos - s) / (e - s).max(1.0)).clamp(0.0, 1.0) as f32;
+                active = Some((k, f));
+                break;
+            }
+            if e <= pos {
+                done = Some(k);
+            }
+        }
+        let (k, progress) = active.or_else(|| done.map(|k| (k, 1.0)))?;
+        let slice = &piece.slices[k];
+        let (left, right) = g.slices.get(k).copied().unwrap_or((0.0, g.width));
+        let from = if slice.range.start == piece.range.start {
+            -feather
+        } else {
+            left
+        };
+        let to = if slice.range.end == piece.range.end {
             g.width + feather
         } else {
-            g.right
+            right
         };
         let edge = from + (to - from) * progress;
         let ink_at = |x: f32| {
@@ -592,38 +658,60 @@ impl Ink {
         };
         let lo = (edge - feather).max(0.0);
         let hi = (edge + feather).min(g.width);
-        let gradient = rune::Gradient::linear(
+        Some(rune::Gradient::linear(
             std::f32::consts::FRAC_PI_2,
             [(lo / g.width, ink_at(lo)), (hi / g.width, ink_at(hi))],
-        );
-        let strength = emphasis(progress, duration);
-        let front = text(&line[g.a..g.b])
-            .key(format!("sung-{}", g.a))
+        ))
+    }
+
+    fn piece_overlay(&self, line: &str, piece: &Piece, g: &PieceGeometry, pos: f64) -> El {
+        let risen = piece.rise(pos) * self.line_light;
+        let rise = word_rise(self.style.size);
+        let scale = 1.0 + (piece.scale(pos) - 1.0) * self.line_light;
+        let mut overlay = text(&line[piece.range.start..piece.range.end])
+            .key(format!("sung-{}", piece.range.start))
             .font(self.style)
             .color(self.lit)
             .w(g.width)
-            .pin(Some(g.x), Some(g.block_min), None, None)
-            .text_gradient(gradient)
+            .pin(Some(g.x), Some(g.top), None, None)
             .origin(0.5, 0.75)
-            .scale(1.0 + (0.042_f32).min(4.0 / g.width) * strength)
+            .scale(scale.max(GLIDE_SCALE))
             .scale_motion(rune::Anim::INSTANT)
-            .offset(0.0, -(self.style.size * 0.085 * strength))
+            .offset(0.0, -(rise * risen))
             .offset_motion(rune::Anim::INSTANT)
             .a11y_hidden();
-        let mut spans = Vec::with_capacity(2);
-        if g.a > 0 {
-            spans.push(Span::new(0, g.a).color(self.lit));
+        if let Some(gradient) = self.sweep_gradient(piece, g, pos) {
+            overlay = overlay.text_gradient(gradient);
         }
-        spans.push(Span::new(g.a, g.b).color(self.lit.alpha(0.0)));
-        Some(
-            el().w(self.width)
-                .child(
-                    self.text(line, self.style, self.wrap)
-                        .color(self.dim)
-                        .spans(spans),
-                )
-                .child(front),
-        )
+        overlay
+    }
+
+    fn sweep(&self, line: &str, words: &[LyricWord], pos: f64) -> Option<El> {
+        let parts = pieces(words);
+        if parts.is_empty() {
+            return None;
+        }
+        let geometry = self.line_geometry(line, &parts)?;
+        let mut spans = Vec::new();
+        let mut overlays = Vec::new();
+        for (piece, g) in parts.iter().zip(geometry.iter()) {
+            if !piece.begun(pos) {
+                continue;
+            }
+            spans.push(Span::new(piece.range.start, piece.range.end).color(self.lit.alpha(0.0)));
+            overlays.push(self.piece_overlay(line, piece, g, pos));
+        }
+        let base = self.text(line, self.style, self.wrap).color(self.dim);
+        let base = if spans.is_empty() {
+            base
+        } else {
+            base.spans(spans)
+        };
+        let mut out = el().w(self.width).child(base);
+        for overlay in overlays {
+            out = out.child(overlay);
+        }
+        Some(out)
     }
 
     /// The line, with the words lit that are sung by `pos`. All of it is lit without a `pos`.
@@ -719,6 +807,7 @@ pub fn drawer(s: &Lyra, w: f32, t: Theme) -> El {
             dim: t.text3,
             note,
             opacity: 1.0,
+            line_light: light.text,
             style: line_style(l, style),
             width: w,
             wrap: wraps[i],
@@ -800,11 +889,12 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
     let fp = lyrics_fingerprint(ly);
     let Column { heights, wraps, .. } = column_layout(ly, fp, ty, style, w, big_gap, big_blank_h());
     let ends_right = ends_right(&ly.lines);
-    let ink = |i: usize, l: &LyricLine, lit, note, opacity| Ink {
+    let ink = |i: usize, l: &LyricLine, lit, note, opacity, line_light| Ink {
         lit,
         dim: Color::WHITE.alpha(0.58),
         note,
         opacity,
+        line_light,
         style: line_style(l, style),
         width: w,
         wrap: wraps[i],
@@ -818,7 +908,7 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
                 (fp, i, w.to_bits(), ty, style.size.to_bits(), layout),
                 || {
                     let white = Color::WHITE.alpha(0.82);
-                    ink(i, l, white, white, 1.0)
+                    ink(i, l, white, white, 1.0, 1.0)
                         .render(&shown(l, ty), None, false)
                         .selectable(true)
                 },
@@ -866,10 +956,17 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
             ),
             || {
                 let pos = s.lyric_fill_ms.filter(|_| light.text > 0.0);
-                let mut el = ink(i, l, Color::WHITE, Color::WHITE.alpha(note), opacity)
-                    .render(&line, pos, reduced)
-                    .label(line.text)
-                    .hover_brightness(1.12);
+                let mut el = ink(
+                    i,
+                    l,
+                    Color::WHITE,
+                    Color::WHITE.alpha(note),
+                    opacity,
+                    light.text,
+                )
+                .render(&line, pos, reduced)
+                .label(line.text)
+                .hover_brightness(1.12);
                 if blur > 0.0 || near_focus {
                     el = el.blur(blur).blur_motion(rune::Anim::INSTANT);
                 }
@@ -986,12 +1083,143 @@ mod tests {
         );
     }
 
+    fn timed(text: &str, start_ms: u64, end_ms: u64) -> LyricWord {
+        LyricWord {
+            text: text.into(),
+            start_ms,
+            end_ms,
+        }
+    }
+
     #[test]
-    fn emphasis_is_continuous_and_settles_at_word_boundaries() {
-        assert_eq!(emphasis(0.0, 1200.0), 0.0);
-        assert_eq!(emphasis(1.0, 1200.0), 0.0);
-        assert!(emphasis(0.5, 1200.0) > emphasis(0.5, 220.0));
-        assert_eq!(unlit(Some(3), 5, true).1, 0.0);
+    fn a_word_rises_monotonically_and_stays_raised() {
+        let words = [timed("One", 1_000, 1_400), timed("two", 2_000, 2_600)];
+        let parts = pieces(&words);
+        assert_eq!(parts.len(), 2);
+        let first = &parts[0];
+        let mut last = 0.0;
+        for ms in (900..=2_000).step_by(10) {
+            let at = first.rise(f64::from(ms));
+            assert!(at >= last, "went down at {ms}");
+            last = at;
+        }
+        assert_eq!(first.rise(1_700.0), 1.0, "raised in the gap");
+        assert_eq!(parts[1].rise(2_900.0), 1.0, "raised after the last word");
+        assert_eq!(parts[1].rise(5_000.0), 1.0);
+    }
+
+    #[test]
+    fn consecutive_syllables_rise_one_after_another() {
+        let words = [
+            timed("beau", 1_000, 1_300),
+            timed("ti", 1_300, 1_600),
+            timed("ful", 1_600, 1_900),
+        ];
+        let parts = pieces(&words);
+        assert_eq!(parts.len(), 3);
+        let half = |p: &Piece| {
+            (1_000..=3_000)
+                .map(|ms| (f64::from(ms), p.rise(f64::from(ms))))
+                .find(|(_, r)| *r >= 0.5)
+                .unwrap()
+                .0
+        };
+        assert!(half(&parts[0]) < half(&parts[1]));
+        assert!(half(&parts[1]) < half(&parts[2]));
+        for p in &parts {
+            let mut last = 0.0;
+            for ms in (900..=3_000).step_by(10) {
+                let at = p.rise(f64::from(ms));
+                assert!(at >= last, "went down at {ms}");
+                last = at;
+            }
+        }
+        assert_eq!(parts[0].rise(1_500.0), 1.0);
+        assert_eq!(parts[2].rise(2_100.0), 1.0);
+    }
+
+    #[test]
+    fn a_held_word_becomes_staggered_letters_that_settle_raised() {
+        let parts = pieces(&[timed("Home", 1_000, 2_000)]);
+        assert_eq!(parts.len(), 4);
+        for (letter, p) in parts.iter().enumerate() {
+            assert!(p.swell);
+            let start = 1_000.0 + 1_000.0 / 4.0 * letter as f64;
+            assert_eq!(p.slices.len(), 1);
+            assert_eq!(p.slices[0].sweep, (start, start + 500.0));
+            assert_eq!(p.lift, (start, start + 1_000.0));
+            let end = p.lift.1;
+            assert_eq!(p.rise(end), 1.0);
+            assert_eq!(p.scale(end), 1.0);
+            assert!((p.scale(start + 500.0) - 1.05).abs() < 1e-5);
+        }
+        assert!(parts[0].rise(1_200.0) > 0.0);
+        assert_eq!(parts[1].rise(1_200.0), 0.0);
+        let short = pieces(&[timed("Home", 1_000, 1_999)]);
+        assert_eq!(short.len(), 1);
+        assert!(!short[0].swell);
+        let long = pieces(&[timed("abcdefgh", 1_000, 2_500)]);
+        assert_eq!(long.len(), 1);
+        assert!(!long[0].swell);
+    }
+
+    #[test]
+    fn a_devanagari_word_in_two_slices_is_one_piece() {
+        let words = [timed("नम", 1_000, 1_500), timed("स्ते", 1_500, 2_000)];
+        let parts = pieces(&words);
+        assert_eq!(parts.len(), 1);
+        let p = &parts[0];
+        assert!(!p.swell);
+        assert_eq!(p.range, 0.."नमस्ते".len());
+        assert_eq!(p.slices.len(), 2);
+        assert_eq!(p.slices[0].sweep, (1_000.0, 1_500.0));
+        assert_eq!(p.slices[1].sweep, (1_500.0, 2_000.0));
+        assert_eq!(p.lift, (1_100.0, 2_100.0));
+    }
+
+    #[test]
+    fn a_cjk_line_of_single_character_slices_gets_overlays() {
+        let text = "窓ごとに灯りがともる";
+        let style = theme::LyricsType::default().fullscreen_style(false);
+        let width = 180.0;
+        let ink = Ink {
+            lit: Color::WHITE,
+            dim: Color::BLACK,
+            note: Color::WHITE,
+            opacity: 1.0,
+            line_light: 1.0,
+            style,
+            width,
+            wrap: balanced(text, style, width),
+            end: false,
+        };
+        let words: Vec<LyricWord> = text
+            .char_indices()
+            .enumerate()
+            .map(|(i, (b, c))| LyricWord {
+                start_ms: 1_000 + i as u64 * 100,
+                end_ms: 1_100 + i as u64 * 100,
+                text: text[b..b + c.len_utf8()].into(),
+            })
+            .collect();
+        let parts = pieces(&words);
+        assert_eq!(parts.len(), text.chars().count());
+        let geometry = ink.line_geometry(text, &parts).unwrap();
+        assert_eq!(geometry.len(), parts.len());
+        let rows = rune::text::measure_line_metrics(text, style, Some(ink.wrap));
+        assert!(rows.len() > 1);
+        let mut last_x: Vec<Option<f32>> = vec![None; rows.len()];
+        for (p, g) in parts.iter().zip(geometry.iter()) {
+            let row = rows
+                .iter()
+                .position(|r| r.range.start <= p.range.start && p.range.end <= r.range.end)
+                .unwrap();
+            if let Some(prev) = last_x[row] {
+                assert!(g.x > prev);
+            }
+            last_x[row] = Some(g.x);
+        }
+        assert!(ink.sweep(text, &words, 1_500.0).is_some());
     }
 
     #[test]
@@ -1003,6 +1231,7 @@ mod tests {
             .map(|s| s.color)
             .collect();
         assert_eq!(colors, [Some(lit), Some(lit), Some(dim)]);
+        assert_eq!(unlit(Some(3), 5, true).1, 0.0);
     }
 
     #[test]
@@ -1059,8 +1288,18 @@ mod tests {
             } else if size == LyricsSize::Large {
                 assert!((style.size - 48.0).abs() < 0.5);
             }
+            assert_eq!(word_rise(style.size).fract(), 0.0);
             let text = "Every window holds a light, every light a name";
             let wrap = balanced(text, style, width);
+            let words: Vec<LyricWord> = text
+                .split_inclusive(' ')
+                .map(|word| LyricWord {
+                    text: word.into(),
+                    start_ms: 0,
+                    end_ms: 400,
+                })
+                .collect();
+            let parts = pieces(&words);
             for end in [false, true] {
                 let ink = Ink {
                     style,
@@ -1068,18 +1307,15 @@ mod tests {
                     wrap,
                     end,
                     opacity: 1.0,
+                    line_light: 1.0,
                     lit: Color::WHITE,
                     dim: Color::BLACK,
                     note: Color::WHITE,
                 };
+                let geometry = ink.line_geometry(text, &parts).unwrap();
                 let mut start = 0;
-                for word in text.split_inclusive(' ') {
-                    let timed = LyricWord {
-                        text: word.into(),
-                        start_ms: 0,
-                        end_ms: 400,
-                    };
-                    let g = ink.sweep_geometry(text, start, &timed).unwrap();
+                for (i, word) in text.split_inclusive(' ').enumerate() {
+                    let g = &geometry[i];
                     assert!(g.x >= -1.0 && g.x + g.width <= width + 1.0);
                     start += word.len();
                     if !end && word == "Every " {
@@ -1100,6 +1336,7 @@ mod tests {
             dim: Color::BLACK,
             note: Color::WHITE,
             opacity: 1.0,
+            line_light: 1.0,
             style: theme::LyricsType::default().fullscreen_style(false),
             width: 600.0,
             wrap: 600.0,
@@ -1229,22 +1466,28 @@ mod tests {
             dim: Color::BLACK,
             note: Color::WHITE,
             opacity: 1.0,
+            line_light: 1.0,
             style,
             width: 420.0,
             wrap: balanced(text, style, 420.0),
             end,
         };
-        let word = LyricWord {
-            start_ms: 0,
-            end_ms: 1_000,
-            text: "name".into(),
-        };
-        let byte = text.len() - "name".len();
-        let at = |end| ink(end).sweep_geometry(text, byte, &word).unwrap();
+        let words: Vec<LyricWord> = text
+            .split_inclusive(' ')
+            .map(|word| LyricWord {
+                text: word.into(),
+                start_ms: 0,
+                end_ms: 900,
+            })
+            .collect();
+        let parts = pieces(&words);
+        let at = |end| ink(end).line_geometry(text, &parts).unwrap();
         // The line's last word ends at the edge of the column it is aligned to.
         let right = at(true);
-        assert!((right.x + right.width - 420.0).abs() < 1.0);
-        assert!(at(false).x + at(false).width < ink(false).wrap + 1.0);
+        let last = right.len() - 1;
+        assert!((right[last].x + right[last].width - 420.0).abs() < 1.0);
+        let left = at(false);
+        assert!(left[last].x + left[last].width < ink(false).wrap + 1.0);
     }
 
     #[test]

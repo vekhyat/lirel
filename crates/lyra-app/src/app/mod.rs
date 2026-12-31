@@ -36,7 +36,7 @@ pub mod downloads;
 mod duplicates;
 pub(crate) mod gestures;
 mod lyrics;
-pub use lyrics::{Light, dot_times};
+pub use lyrics::{Light, Piece, dot_times, pieces};
 mod playback;
 mod playlist_edit;
 mod playlist_save;
