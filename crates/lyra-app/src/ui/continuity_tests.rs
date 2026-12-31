@@ -630,6 +630,16 @@ fn wheel_unphased(rt: &mut Runtime<Lyra>, at: (f32, f32), dx: f32, dy: f32) {
     );
 }
 
+/// Whether a contact reports its phases, for each kind of touchpad this platform has. Only X11
+/// sends a touchpad's scrolling without them. Elsewhere such events come from a wheel.
+fn touchpads() -> &'static [bool] {
+    if cfg!(target_os = "linux") {
+        &[true, false]
+    } else {
+        &[true]
+    }
+}
+
 /// As the window sends it when it knows the device. For any other event Rune
 /// guesses from the ones before it whether a wheel sent it.
 fn from_known_device(rt: &mut Runtime<Lyra>, e: WheelEvent) {
@@ -785,13 +795,16 @@ fn history_swipe_momentum_does_not_scroll_destination_and_new_touch_works_at_onc
         "new touch after swipe without momentum must work at once: before={before}, after={}",
         scroll_y(&rt, "scroll")
     );
+}
 
-    // Unphased swipe committed by BURST timeout must also swallow trailing unphased momentum.
+/// An unphased swipe committed by the `BURST` timeout must also swallow trailing momentum.
+#[cfg(target_os = "linux")]
+#[test]
+fn x11_history_swipe_momentum_does_not_scroll_destination() {
+    let mut rt = player(PlaybarStyle::Floating, false);
     rt.click("nav-albums");
     settled(&mut rt);
     assert_eq!(rt.state.page, Page::Library(LibTab::Albums));
-    // No X11 session also sends phases. Let the contacts above time out.
-    rt.frame(2.0);
     wheel_unphased(&mut rt, (760.0, 360.0), mm(24.0), -4.0);
     for _ in 0..10 {
         rt.frame(0.02);
@@ -1421,13 +1434,14 @@ fn regression_vertical_scroll_preserves_opening_delta_over_playback_controls() {
         let at = center(&rt, key);
         let y = scroll_y(&rt, "scroll");
         wheel(&mut rt, at, 0.0, 0.0, Began);
-        wheel(&mut rt, at, 12.0, -6.0, Moved);
-        wheel(&mut rt, at, 0.0, -30.0, Moved);
+        // Mostly sideways, but still too short to grab the control.
+        wheel(&mut rt, at, mm(1.2), -mm(0.6), Moved);
+        wheel(&mut rt, at, 0.0, -mm(3.0), Moved);
         wheel(&mut rt, at, 0.0, 0.0, Ended);
         quiet(&mut rt);
         let travel = scroll_y(&rt, "scroll") - y;
         assert!(
-            (travel - 36.0).abs() < 0.25,
+            (travel - f64::from(mm(3.6))).abs() < 0.25,
             "{key} scrolled {travel} points"
         );
     }
@@ -1449,22 +1463,24 @@ fn a_tiny_sideways_movement_on_volume_and_seek_commits_nothing() {
     }
 }
 
+/// A mouse wheel turned sideways by `ticks_x` detents.
+fn wheel_line(rt: &mut Runtime<Lyra>, at: (f32, f32), ticks_x: f32, notch: bool, precise: bool) {
+    from_known_device(
+        rt,
+        WheelEvent::new(ticks_x * 120.0, 0.0)
+            .at(at.0, at.1)
+            .notch(notch)
+            .precise(precise)
+            .ticks((!precise).then_some(0.0))
+            .ticks_x((!precise).then_some(ticks_x)),
+    );
+}
+
 #[test]
-fn x11_touchpads_swipe_and_no_mouse_wheel_does() {
+fn no_mouse_wheel_swipes() {
     let mut rt = paused_on_songs(PlaybarStyle::Floating);
     let at = center(&rt, "bar-meta");
     let first = song(&rt);
-    let line = |rt: &mut Runtime<Lyra>, ticks_x: f32, notch: bool, precise: bool| {
-        from_known_device(
-            rt,
-            WheelEvent::new(ticks_x * 120.0, 0.0)
-                .at(at.0, at.1)
-                .notch(notch)
-                .precise(precise)
-                .ticks((!precise).then_some(0.0))
-                .ticks_x((!precise).then_some(ticks_x)),
-        );
-    };
     // Tilt, high-resolution and free-spinning wheels, then a wheel an older
     // compositor sends as precise deltas without a touchdown.
     for (ticks_x, notch, precise) in [
@@ -1476,16 +1492,24 @@ fn x11_touchpads_swipe_and_no_mouse_wheel_does() {
         (-3.01, false, true),
     ] {
         for _ in 0..40 {
-            line(&mut rt, ticks_x, notch, precise);
+            wheel_line(&mut rt, at, ticks_x, notch, precise);
         }
         quiet(&mut rt);
         assert_eq!(song(&rt), first, "wheel {ticks_x} {notch} {precise}");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn x11_touchpads_swipe_and_a_mouse_wheel_does_not_help_them() {
+    let mut rt = paused_on_songs(PlaybarStyle::Floating);
+    let at = center(&rt, "bar-meta");
+    let first = song(&rt);
     // A wheel used while fingers are still on an X11 touchpad must not
     // add to the pending swipe, even when Rune cannot mark it as a notch.
     wheel_unphased(&mut rt, at, -mm(16.0), 0.0);
     for _ in 0..8 {
-        line(&mut rt, -0.25, false, false);
+        wheel_line(&mut rt, at, -0.25, false, false);
     }
     quiet(&mut rt);
     assert_eq!(song(&rt), first, "a wheel completed a touchpad swipe");
@@ -1499,9 +1523,57 @@ fn x11_touchpads_swipe_and_no_mouse_wheel_does() {
     assert_eq!(song(&rt), next);
 }
 
+/// Windows sends precise, phased events only for a precision touchpad. A free-spinning wheel,
+/// and a touchpad whose driver imitates one, send `WM_MOUSEHWHEEL` in 120ths of a detent and
+/// Rune does not know which device it was.
+#[cfg(windows)]
+#[test]
+fn windows_wheel_messages_do_not_swipe_and_precision_touchpads_do() {
+    let mut rt = paused_on_songs(PlaybarStyle::Floating);
+    let bar = center(&rt, "bar-meta");
+    let page = (600.0, 420.0);
+    let first = song(&rt);
+    let next = rt.state.queue.upcoming(1)[0].id.clone();
+    let message = |rt: &mut Runtime<Lyra>, at: (f32, f32), raw: i16| {
+        let ticks_x = f32::from(raw) / 120.0;
+        rt.wheel_event(
+            WheelEvent::new(ticks_x * 120.0, 0.0)
+                .at(at.0, at.1)
+                .notch(ticks_x.fract() == 0.0)
+                .ticks(Some(0.0))
+                .ticks_x(Some(ticks_x)),
+        );
+        rt.frame(0.016);
+    };
+    for raw in [7, 30, 120, 369] {
+        // Left on the player would play the next song. Right on the page would go back.
+        for (at, raw) in [(bar, -raw), (page, raw)] {
+            for _ in 0..40 {
+                message(&mut rt, at, raw);
+            }
+            quiet(&mut rt);
+            assert_eq!(song(&rt), first, "wheel message {raw}");
+            assert_eq!(rt.state.page, Page::Library(LibTab::Songs));
+        }
+    }
+
+    // A wheel message during a touchpad contact cancels its swipe.
+    wheel(&mut rt, bar, -mm(8.0), 0.0, Began);
+    wheel(&mut rt, bar, -mm(8.0), 0.0, Moved);
+    assert_eq!(rt.state.gestures.pull(Surface::Player), -1.0);
+    message(&mut rt, bar, -30);
+    assert_eq!(rt.state.gestures.pull(Surface::Player), 0.0);
+    wheel(&mut rt, bar, 0.0, 0.0, Ended);
+    quiet(&mut rt);
+    assert_eq!(song(&rt), first);
+
+    swipe(&mut rt, bar, -mm(24.0));
+    assert_eq!(song(&rt), next);
+}
+
 #[test]
 fn a_contact_that_lost_its_song_does_not_skip_the_next_one() {
-    for phased in [true, false] {
+    for &phased in touchpads() {
         let mut rt = paused_on_songs(PlaybarStyle::Floating);
         let at = center(&rt, "bar-meta");
         let send = |rt: &mut Runtime<Lyra>, phase| {
@@ -1598,7 +1670,7 @@ fn a_swipe_on_a_disabled_seek_bar_does_not_reach_the_player() {
 
 #[test]
 fn a_modifier_or_a_mouse_wheel_cancels_the_swipe_for_good() {
-    for phased in [true, false] {
+    for &phased in touchpads() {
         for notch in [true, false] {
             let mut rt = paused_on_songs(PlaybarStyle::Floating);
             let at = center(&rt, "bar-meta");

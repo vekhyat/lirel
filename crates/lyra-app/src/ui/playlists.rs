@@ -830,6 +830,21 @@ mod tests {
         assert!(!rt.frame(0.02));
     }
 
+    /// Opens the playlist's "…" menu and picks `action`, in the system's menu on macOS and
+    /// Windows and in Lirel's own elsewhere. Ends one frame after the pick.
+    fn pick_from_menu(rt: &mut rune::Runtime<Lyra>, playlist: &str, action: &str) {
+        rt.click(&format!("nav-pl-{playlist}-more"));
+        rt.frame(0.05);
+        if rune::popup_menu_supported() {
+            assert!(rt.state.playlist_menu.is_none(), "two menus opened");
+            rt.resolve_popup(Some(action))
+                .unwrap_or_else(|e| panic!("cannot pick {action:?} for {playlist}: {e}"));
+            rt.frame(1.0 / 60.0);
+        } else {
+            rt.click(&format!("pl-menu-{action}"));
+        }
+    }
+
     #[test]
     fn sidebar_playlist_pin_unpin_move_glide_while_drag_tracks_pointer_and_long_list_stays_idle() {
         use crate::app::Saved;
@@ -853,9 +868,7 @@ mod tests {
 
         // 1. Pinning an INACTIVE playlist glides the row itself from Playlists up into Pins.
         let pl1_before = rect_of(&rt, "nav-pl-pl-1");
-        rt.click("nav-pl-pl-1-more");
-        rt.frame(0.05);
-        rt.click("pl-menu-pin");
+        pick_from_menu(&mut rt, "pl-1", "pin");
         rt.frame(0.06);
         let mid_pin = rect_of(&rt, "nav-pl-pl-1");
         for _ in 0..80 {
@@ -869,9 +882,7 @@ mod tests {
         assert!(!rt.frame(0.02), "sidebar must settle idle after pin");
 
         // 2. Unpinning glides the row smoothly back down into Playlists.
-        rt.click("nav-pl-pl-1-more");
-        rt.frame(0.05);
-        rt.click("pl-menu-pin");
+        pick_from_menu(&mut rt, "pl-1", "pin");
         rt.frame(0.06);
         let mid_unpin = rect_of(&rt, "nav-pl-pl-1");
         for _ in 0..80 {
@@ -885,9 +896,7 @@ mod tests {
 
         // 3. Menu Move Down glides swapped rows smoothly.
         let pl0_before = rect_of(&rt, "nav-pl-pl-0");
-        rt.click("nav-pl-pl-0-more");
-        rt.frame(0.05);
-        rt.click("pl-menu-down");
+        pick_from_menu(&mut rt, "pl-0", "down");
         rt.frame(0.06);
         let mid_down = rect_of(&rt, "nav-pl-pl-0");
         for _ in 0..80 {
