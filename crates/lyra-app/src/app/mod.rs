@@ -221,6 +221,7 @@ pub enum ToastAction {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct HistoryMeta {
     pub(crate) hero_match: Option<String>,
+    artist_preview: Option<lyra_core::Artwork>,
     pub(crate) scroll_y: f64,
     pub(crate) expanded_shelf: Option<String>,
     pub(crate) lib_artist_detail_open: bool,
@@ -345,6 +346,8 @@ pub struct Lyra {
     pub sidebar_overlay: bool,
     /// `matched` id of the artwork flying into the page hero (the card that was clicked).
     pub hero_match: Option<String>,
+    /// Artwork on the pressed card, available before the artist metadata arrives.
+    pub artist_preview: Option<lyra_core::Artwork>,
     /// Direction of the most recent page transition.
     pub page_transition: PageTransition,
     /// Bumped only when `page` changes to a different destination.
@@ -353,7 +356,7 @@ pub struct Lyra {
     pub(crate) live_scroll: Rc<Cell<LivePageScroll>>,
     /// Deferred Back/Forward scroll restoration for the active `page_seq`.
     pub(crate) pending_scroll_restore: Option<PendingScrollRestore>,
-    /// One-commit suppression of a matched artwork ID when its detail hero is scrolled out of view.
+    /// Skip a shared flight for one commit when its hero is offscreen or shows a different image.
     pub(crate) suppressed_return_match: Option<(u64, String)>,
     /// The in-app "…" menu (where the system has no pop-up menu).
     pub menu: Option<OpenMenu>,
@@ -714,6 +717,7 @@ pub struct Lyra {
     /// How far the page has scrolled content up under the top bar, 0 to 1 over its first
     /// points: the window buttons' backdrop follows it (`ui::caption`).
     pub scroll_shade: rune::Live<f32>,
+    pub artist_scroll: crate::ui::artist::ArtistScroll,
 }
 
 /// Writes what `file` has queued on a worker. Closing Lyra writes it too, if the worker didn't.
@@ -826,6 +830,7 @@ impl Lyra {
             sidebar_open: saved.sidebar_open,
             sidebar_overlay: false,
             hero_match: None,
+            artist_preview: None,
             page_transition: PageTransition::Neutral,
             page_seq: 0,
             live_scroll: Rc::new(Cell::new(LivePageScroll::default())),
@@ -1050,6 +1055,7 @@ impl Lyra {
             frame_preview: None,
             caption_hover: None,
             scroll_shade: rune::Live::new(0.0),
+            artist_scroll: Default::default(),
             saved,
             prefs_save_at: None,
             window_handle: None,
@@ -1718,6 +1724,16 @@ impl Lyra {
         self.navigate(page, matched, PageTransition::Forward);
     }
 
+    pub fn open_artist_card(
+        &mut self,
+        id: String,
+        matched: String,
+        art: Option<&lyra_core::Artwork>,
+    ) {
+        self.go_from(Page::Artist(id), matched);
+        self.artist_preview = art.cloned();
+    }
+
     fn navigate(&mut self, page: Page, matched: Option<String>, dir: PageTransition) {
         self.nav_seq = self.nav_seq.wrapping_add(1);
         self.lib_artist_nav_seq = self.lib_artist_nav_seq.wrapping_add(1);
@@ -1782,7 +1798,9 @@ impl Lyra {
         self.page_seq
     }
 
-    fn reset_live_scroll_for_page(&self) {
+    fn reset_live_scroll_for_page(&mut self) {
+        self.artist_scroll = Default::default();
+        self.artist_preview = None;
         self.live_scroll.set(LivePageScroll {
             seq: self.page_seq,
             ..LivePageScroll::default()
@@ -1961,6 +1979,7 @@ impl Lyra {
             };
         HistoryMeta {
             hero_match: self.hero_match.clone(),
+            artist_preview: self.artist_preview.clone(),
             scroll_y,
             expanded_shelf: self.expanded_shelf.clone(),
             lib_artist_detail_open,
@@ -2049,6 +2068,33 @@ impl Lyra {
         }
     }
 
+    // A shared return paints the destination card at the size of the departing hero.
+    fn artist_photo_differs_from_card(&self, leaving: &Page, meta: &HistoryMeta) -> bool {
+        let Page::Artist(id) = leaving else {
+            return false;
+        };
+        let Some(artist) = self.artists.get(id).and_then(Load::ready) else {
+            return false;
+        };
+        // A decoded banner takes priority. The full artist's portrait can also
+        // differ from the one that was on the shelf when the card was pressed.
+        let displayed = artist
+            .banner
+            .as_ref()
+            .filter(|banner| self.art.artist_picture(banner, 0.0).image.is_some())
+            .or_else(|| {
+                artist
+                    .artwork
+                    .as_ref()
+                    .filter(|art| self.art.get(Some(art)).is_some())
+            });
+        displayed.is_some_and(|photo| {
+            meta.artist_preview
+                .as_ref()
+                .is_none_or(|card| card.url_template != photo.url_template)
+        })
+    }
+
     fn configure_history_restore(
         &mut self,
         leaving: &Page,
@@ -2059,10 +2105,15 @@ impl Lyra {
     ) {
         self.expanded_shelf
             .clone_from(&entering_meta.expanded_shelf);
+        self.artist_preview
+            .clone_from(&entering_meta.artist_preview);
         let entering_hero_out =
             self.is_detail_hero_scrolled_out(entering, entering_meta.scroll_y, false);
+        let skip_return = leaving_hero_out
+            || (self.page_transition == PageTransition::Backward
+                && self.artist_photo_differs_from_card(leaving, leaving_meta));
         self.suppressed_return_match =
-            if leaving_hero_out && let Some(mid) = leaving_meta.hero_match.as_ref() {
+            if skip_return && let Some(mid) = leaving_meta.hero_match.as_ref() {
                 Some((self.page_seq, mid.clone()))
             } else if entering_hero_out && let Some(mid) = self.hero_match.as_ref() {
                 Some((self.page_seq, mid.clone()))
@@ -2570,7 +2621,7 @@ impl Lyra {
             Item::Album(a) => self.go_from(Page::Album(a.id.clone()), matched),
             Item::Playlist(p) => self.go_from(Page::Playlist(p.id.clone()), matched),
             Item::Artist(a) => match self.catalog_artist_id(a) {
-                Some(id) => self.go_from(Page::Artist(id), matched),
+                Some(id) => self.open_artist_card(id, matched, a.artwork.as_ref()),
                 // Only in the library, for example from the user's own uploads.
                 None => {
                     self.go(Page::Library(LibTab::Artists));

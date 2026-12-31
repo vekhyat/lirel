@@ -138,7 +138,7 @@ fn page_entry(
             );
         }
         Page::SmartPlaylist(id) => super::smart_playlist::page(s, id, w, t),
-        Page::Artist(id) => return artist::page(s, id, lead, pad, trail, w, t),
+        Page::Artist(id) => return artist::page(s, id, lead + pad, trail, w, t),
         Page::Settings => super::settings::page(s, w, own_frame, t),
     };
     scroller(s, body, lead, pad, trail, is_departing_stage)
@@ -169,8 +169,26 @@ fn page_transitions(dir: PageTransition, reduced_motion: bool) -> (Transition, T
 }
 
 fn keyed(s: &Lyra, e: El, staged_departing: Option<(String, El)>, t: Theme) -> El {
+    let reduced = t.reduced_motion || s.reduce_motion;
+    let (enter, exit) = page_transitions(s.page_transition, reduced);
     let (fade_in, fade_out) = theme::page_fade();
-    let (enter, exit) = page_transitions(s.page_transition, t.reduced_motion || s.reduce_motion);
+    // The artist photo flies in place under the caption. A parent fade or
+    // slide would hide it or pull it away from the card on the first frame.
+    let (enter, fade_in, exit_fade) = if !reduced
+        && s.page_transition == PageTransition::Forward
+        && matches!(s.page, Page::Artist(_))
+        && s.hero_match
+            .as_ref()
+            .is_some_and(|mid| !s.is_match_suppressed(mid))
+    {
+        (
+            Transition::opacity(),
+            rune::Anim::INSTANT,
+            rune::Anim::INSTANT,
+        )
+    } else {
+        (enter, fade_in, fade_out)
+    };
     let wrap = |key: String, child: El| {
         pin_fill(el().key(format!("page-{key}")))
             .motion(theme::GLIDE)
@@ -182,7 +200,7 @@ fn keyed(s: &Lyra, e: El, staged_departing: Option<(String, El)>, t: Theme) -> E
     let mut stage = pin_fill(el().key("page-stage"))
         .child_exit(exit)
         .child_exit_motion(theme::GLIDE_EXIT)
-        .child_exit_opacity_motion(fade_out)
+        .child_exit_opacity_motion(exit_fade)
         .child(wrap(s.page.key(), e));
     if let Some((dep_key, dep_el)) = staged_departing
         && dep_key != s.page.key()

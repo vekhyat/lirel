@@ -38,8 +38,14 @@ pub fn palette_hex(idx: usize) -> (String, String, String) {
 /// Largest cover side requested for fullscreen Now Playing.
 pub const MAX_SIDE: u32 = 1600;
 
-/// Renders a square record sleeve PNG (`side × side`, clamped to `64..=MAX_SIDE`) for slot `idx`.
-pub fn render_cover_png(idx: usize, title: &str, artist: &str, requested_side: u32) -> Vec<u8> {
+/// Renders a square sleeve or a wide editorial crop for slot `idx`.
+pub fn render_cover_png(
+    idx: usize,
+    title: &str,
+    artist: &str,
+    requested_side: u32,
+    height: u32,
+) -> Vec<u8> {
     let side = requested_side.clamp(64, MAX_SIDE) as usize;
     let mut canvas = Canvas::new(side);
     let [bg, accent, ink, sec] = SLEEVE_PALETTES[idx % SLEEVE_PALETTES.len()].map(rgb);
@@ -144,7 +150,13 @@ pub fn render_cover_png(idx: usize, title: &str, artist: &str, requested_side: u
     );
     canvas.add_grain(idx as u64);
 
-    encode_png_rgb(&canvas.rgb, side as u32, side as u32)
+    let height = (height as usize).clamp(1, side);
+    let start = (side - height) / 2 * side * 3;
+    encode_png_rgb(
+        &canvas.rgb[start..start + side * height * 3],
+        side as u32,
+        height as u32,
+    )
 }
 
 struct Canvas {

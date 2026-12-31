@@ -27,6 +27,38 @@ pub const SMALL: u32 = 360;
 pub const LARGE: u32 = 600;
 /// One optional upgrade for a large on-screen sleeve, just under 10 MiB decoded.
 pub const FULLSCREEN: u32 = 1600;
+// A 2x desktop header fits in at most 26 MiB. Keep its uncropped pixels
+// separate from any album or avatar sharing the same URL.
+pub const ARTIST_MAX: u32 = 2880;
+const BANNER_MAX: u32 = 4320;
+const ARTIST_PREFIX: &str = "artist:";
+
+fn artist_bounds(side: u32) -> (u32, u32) {
+    // Both boxes cap RGBA memory at the same 6,635,520 pixels, even
+    // when a server returns a different aspect ratio than advertised.
+    if side > ARTIST_MAX {
+        (side.min(BANNER_MAX), 1536)
+    } else {
+        (side, side.min(2304))
+    }
+}
+
+pub fn artist_key(art: &Artwork) -> String {
+    format!("{ARTIST_PREFIX}{}", art.url_template)
+}
+
+pub fn artist_size(art: &Artwork, side: u32) -> (u32, u32) {
+    let (w, h) = artist_bounds(side);
+    if art.width == 0 || art.height == 0 {
+        return (w, h);
+    }
+    let scale = (w as f64 / art.width as f64)
+        .min(h as f64 / art.height as f64)
+        .min(1.0);
+    let fit = |n: u32| (n as f64 * scale).round().max(1.0) as u32;
+    (fit(art.width), fit(art.height))
+}
+
 const CAP: usize = 512;
 /// A cover that failed to load is asked for again after this long. The network may be back.
 const MISSING_RETRY: Duration = Duration::from_secs(30);
@@ -81,14 +113,27 @@ enum SizeTier {
     Small = 1,
     Large = 2,
     Fullscreen = 3,
+    Artist = 4,
+    Banner = 5,
 }
 
 impl SizeTier {
-    const ALL: [Self; 4] = [Self::Thumb, Self::Small, Self::Large, Self::Fullscreen];
+    const ALL: [Self; 6] = [
+        Self::Thumb,
+        Self::Small,
+        Self::Large,
+        Self::Fullscreen,
+        Self::Artist,
+        Self::Banner,
+    ];
 }
 
 fn tier_for(px: u32) -> SizeTier {
-    if px > LARGE {
+    if px > ARTIST_MAX {
+        SizeTier::Banner
+    } else if px > FULLSCREEN {
+        SizeTier::Artist
+    } else if px > LARGE {
         SizeTier::Fullscreen
     } else if px == LARGE {
         SizeTier::Large
@@ -162,7 +207,17 @@ enum Slot {
 }
 
 #[derive(Default)]
+pub struct ArtistPicture<'a> {
+    pub image: Option<&'a Art>,
+    pub request: Option<u32>,
+    /// Reserve the wide frame until the first result, even before a request starts.
+    pub pending: bool,
+}
+
+#[derive(Default)]
 struct Entry {
+    // A retry replaces Missing with Loading. Keep the fallback until a decode succeeds.
+    failed_banner: bool,
     slots: [Slot; SizeTier::ALL.len()],
     /// Generation stamp for O(1) lazy LRU eviction.
     stamp: u64,
@@ -194,7 +249,7 @@ impl Entry {
     }
 
     fn is_all_empty(&self) -> bool {
-        self.slots.iter().all(|slot| matches!(slot, Slot::Empty))
+        !self.failed_banner && self.slots.iter().all(|slot| matches!(slot, Slot::Empty))
     }
 
     fn bytes(&self) -> usize {
@@ -308,6 +363,7 @@ impl ArtCache {
         });
         let is_ready = matches!(slot, Slot::Ready(_));
         let entry = self.map.entry(template.clone()).or_default();
+        entry.failed_banner = !is_ready && template.starts_with(ARTIST_PREFIX);
         let before = entry.bytes();
         // Once a larger image is ready, release smaller buffers immediately.
         if is_ready {
@@ -341,6 +397,35 @@ impl ArtCache {
         self.map.get(&art.url_template)?.best()
     }
 
+    /// Show the first decode until a display-sized replacement succeeds.
+    pub fn artist_picture(&self, art: &Artwork, display_px: f32) -> ArtistPicture<'_> {
+        let entry = self.map.get(&artist_key(art));
+        let picture = entry.and_then(Entry::best);
+        let target = if picture.is_none() || display_px <= LARGE as f32 {
+            LARGE
+        } else if display_px <= FULLSCREEN as f32 || art.width > 0 && art.width <= FULLSCREEN {
+            FULLSCREEN
+        } else if display_px > ARTIST_MAX as f32 && art.height > 0 && art.width / art.height >= 3 {
+            BANNER_MAX
+        } else {
+            ARTIST_MAX
+        };
+        let ready = entry.and_then(Entry::highest_ready_tier);
+        let failed = entry.is_some_and(|entry| {
+            matches!(
+                entry.slot(tier_for(target)), Slot::Missing(at) if at.elapsed() < MISSING_RETRY
+            )
+        });
+        let upgrade = !failed
+            && ready.is_none_or(|tier| tier < tier_for(target))
+            && picture.is_none_or(|p| p.px.size().0 < artist_size(art, target).0);
+        ArtistPicture {
+            image: picture,
+            request: upgrade.then_some(target),
+            pending: picture.is_none() && !entry.is_some_and(|e| e.failed_banner),
+        }
+    }
+
     /// The palette to tint with: the image's own extracted colours once `LARGE` decoded,
     /// Apple's colour hints before (or for `THUMB` / `SMALL` covers where extraction is skipped).
     pub fn palette(&self, art: Option<&Artwork>) -> Palette {
@@ -348,6 +433,14 @@ impl ArtCache {
             return a.palette;
         }
         Palette::from_artwork(art)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_missing(&mut self, key: &str, side: u32) {
+        let Slot::Missing(at) = self.map.get_mut(key).unwrap().slot_mut(tier_for(side)) else {
+            panic!("expected a failed image");
+        };
+        *at = Instant::now() - MISSING_RETRY;
     }
 
     /// Clears cached `Missing` slots so artwork skipped while in Offline Mode can load online.
@@ -1258,46 +1351,22 @@ pub fn fetch(
     check_downloads: bool,
     offline_mode: bool,
 ) -> Option<Decoded> {
-    fetch_inner(
-        be,
-        template,
-        url,
-        side,
-        check_downloads,
-        offline_mode,
-        side >= LARGE,
-    )
-}
-
-fn fetch_inner(
-    be: &Backend,
-    template: &str,
-    url: &str,
-    side: u32,
-    check_downloads: bool,
-    offline_mode: bool,
-    compute_palette: bool,
-) -> Option<Decoded> {
+    let decode = |bytes: &[u8]| decode_request(template, bytes, side);
     if be.mock {
-        return fetch_with_palette(
-            |_| None,
-            |remote| be.catalog.image(remote).ok(),
-            template,
-            url,
-            side,
-            offline_mode,
-            compute_palette,
-        );
+        if offline_mode {
+            return None;
+        }
+        return decode(&be.catalog.image(url).ok()?);
     }
     if let Some(bytes) = local_artwork_bytes(be, template, check_downloads)
-        && let Some(decoded) = decode_with_options(&bytes, side, compute_palette)
+        && let Some(decoded) = decode(&bytes)
     {
         return Some(decoded);
     }
     let disk = default_disk_cache();
     if let Some(cache) = disk
         && let Some(bytes) = cache.read(template, side)
-        && let Some(decoded) = decode_with_options(&bytes, side, compute_palette)
+        && let Some(decoded) = decode(&bytes)
     {
         return Some(decoded);
     }
@@ -1305,7 +1374,7 @@ fn fetch_inner(
         return None;
     }
     let bytes = fetch_http_bytes(artwork_agent(), url, MAX_IMAGE_BYTES, is_safe_https_url)?;
-    let decoded = decode_with_options(&bytes, side, compute_palette)?;
+    let decoded = decode(&bytes)?;
     if let Some(cache) = disk {
         cache.enqueue_write(template, side, bytes);
     }
@@ -1320,28 +1389,8 @@ pub(crate) fn fetch_with(
     side: u32,
     offline_only: bool,
 ) -> Option<Decoded> {
-    fetch_with_palette(
-        local_bytes,
-        remote_bytes,
-        template,
-        url,
-        side,
-        offline_only,
-        side >= LARGE,
-    )
-}
-
-fn fetch_with_palette(
-    local_bytes: impl FnOnce(&str) -> Option<Vec<u8>>,
-    remote_bytes: impl FnOnce(&str) -> Option<Vec<u8>>,
-    template: &str,
-    url: &str,
-    side: u32,
-    offline_only: bool,
-    compute_palette: bool,
-) -> Option<Decoded> {
     if let Some(bytes) = local_bytes(template)
-        && let Some(decoded) = decode_with_options(&bytes, side, compute_palette)
+        && let Some(decoded) = decode_request(template, &bytes, side)
     {
         return Some(decoded);
     }
@@ -1349,7 +1398,30 @@ fn fetch_with_palette(
         return None;
     }
     let bytes = remote_bytes(url)?;
-    decode_with_options(&bytes, side, compute_palette)
+    decode_request(template, &bytes, side)
+}
+
+fn decode_request(template: &str, bytes: &[u8], side: u32) -> Option<Decoded> {
+    if template.starts_with(ARTIST_PREFIX) {
+        decode_artist(bytes, side)
+    } else {
+        decode_with_options(bytes, side, side >= LARGE)
+    }
+}
+
+pub fn decode_artist(bytes: &[u8], side: u32) -> Option<Decoded> {
+    let (max_w, max_h) = artist_bounds(side);
+    let (w, h, rgba) =
+        rune::image::raster_rgba_contain(bytes, max_w, max_h, rune::image::ImageLimits::default())
+            .ok()?;
+    if side > LARGE && w.max(h) <= LARGE {
+        return None;
+    }
+    Some(Decoded {
+        bytes: rgba.len(),
+        palette: Some(dominant(&rgba)),
+        px: Pixels::from_rgba(w, h, rgba),
+    })
 }
 
 fn decode_with_options(bytes: &[u8], side: u32, compute_palette: bool) -> Option<Decoded> {
@@ -1463,8 +1535,7 @@ mod tests {
         let url = "https://example.test/later/{w}x{h}.jpg";
         assert!(cache.claim(url, SMALL));
         cache.finish(url.into(), SMALL, None);
-        *cache.map.get_mut(url).unwrap().slot_mut(SizeTier::Small) =
-            Slot::Missing(std::time::Instant::now() - super::MISSING_RETRY);
+        cache.expire_missing(url, SMALL);
         assert!(cache.claim(url, SMALL));
         for i in 0..CAP {
             let tpl = format!("https://example.test/{i}/{{w}}x{{h}}.jpg");
@@ -1813,7 +1884,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn artist_pictures_keep_their_shape_and_preview_during_upgrades() {
+        let art = Artwork {
+            width: 4320,
+            height: 1080,
+            url_template: "https://test/{w}x{h}bb.jpg".into(),
+            ..Artwork::default()
+        };
+        assert_eq!(super::artist_size(&art, LARGE), (600, 150));
+        let (w, h) = super::artist_size(&art, super::BANNER_MAX);
+        assert_eq!(art.url_for_size(w, h), "https://test/4320x1080bb.jpg");
+        let decoded =
+            super::decode_artist(&test_png([42, 64, 96], w, h), super::BANNER_MAX).unwrap();
+        assert_eq!(decoded.px.size(), (w, h));
+        assert!(decoded.bytes <= 26 * 1024 * 1024);
+        let mut cache = ArtCache::default();
+        let key = super::artist_key(&art);
+        assert_eq!(cache.artist_picture(&art, 2880.0).request, Some(LARGE));
+        cache.finish(key.clone(), LARGE, None);
+        let failed = cache.artist_picture(&art, 1440.0);
+        assert!(failed.image.is_none() && failed.request.is_none() && !failed.pending);
+        cache.clear_missing();
+        let retry = cache.artist_picture(&art, 1440.0);
+        assert!(!retry.pending && retry.request == Some(LARGE));
+        let bytes = test_png([42, 64, 96], 600, 150);
+        cache.finish(key.clone(), LARGE, super::decode_artist(&bytes, LARGE));
+        assert_eq!(cache.artist_picture(&art, 1280.0).request, Some(FULLSCREEN));
+        assert_eq!(
+            cache.artist_picture(&art, 2560.0).request,
+            Some(super::ARTIST_MAX)
+        );
+        assert!(cache.claim(&key, FULLSCREEN));
+        cache.finish(key, FULLSCREEN, super::decode_artist(&bytes, FULLSCREEN));
+        assert_eq!(
+            cache.artist_picture(&art, 1280.0).image.unwrap().px.size(),
+            (600, 150)
+        );
+        assert!(cache.get(Some(&art)).is_none());
+    }
+
     fn test_png_1x1(rgb: [u8; 3]) -> Vec<u8> {
+        test_png(rgb, 1, 1)
+    }
+
+    fn test_png(rgb: [u8; 3], w: u32, h: u32) -> Vec<u8> {
         use flate2::{Compression, Crc, write::ZlibEncoder};
         use std::io::Write;
 
@@ -1829,13 +1944,17 @@ mod tests {
 
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         let mut ihdr = Vec::with_capacity(13);
-        ihdr.extend_from_slice(&1u32.to_be_bytes());
-        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
         ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
         chunk(b"IHDR", &ihdr, &mut png);
 
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-        enc.write_all(&[0, rgb[0], rgb[1], rgb[2]]).unwrap();
+        let row = rgb.repeat(w as usize);
+        for _ in 0..h {
+            enc.write_all(&[0]).unwrap();
+            enc.write_all(&row).unwrap();
+        }
         let idat = enc.finish().unwrap();
         chunk(b"IDAT", &idat, &mut png);
         chunk(b"IEND", &[], &mut png);

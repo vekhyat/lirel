@@ -101,6 +101,11 @@ pub struct Artwork {
 impl Artwork {
     /// Concrete URL for a square `px`-sized image.
     pub fn url(&self, px: u32) -> String {
+        self.url_for_size(px, px)
+    }
+
+    /// Request an editorial crop in its original proportions.
+    pub fn url_for_size(&self, width: u32, height: u32) -> String {
         use std::fmt::Write;
 
         let template = self.url_template.as_str();
@@ -113,6 +118,7 @@ impl Artwork {
                 match bytes[i + 1] {
                     b'w' | b'h' => {
                         out.push_str(&template[seg_start..i]);
+                        let px = if bytes[i + 1] == b'w' { width } else { height };
                         let _ = write!(out, "{px}");
                         i += 3;
                         seg_start = i;

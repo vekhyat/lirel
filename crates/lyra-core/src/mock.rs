@@ -412,7 +412,10 @@ fn mock_artist(i: usize) -> Artist {
             "{name} works between the studio and the road, pairing live instruments with carefully edited electronics. The catalog notes were written in {city}."
         )),
         artwork: art(i),
-        banner: art(i),
+        banner: art(i).map(|mut photo| {
+            photo.height = photo.width / 2;
+            photo
+        }),
         origin: Some(city.into()),
         born_or_formed: Some(FORMED[i % FORMED.len()].into()),
         is_group: i % 3 != 1,
@@ -742,7 +745,7 @@ struct AddedRecord {
 pub struct MockCatalog {
     added: Mutex<Vec<AddedRecord>>,
     library: Mutex<LibraryEdits>,
-    art_cache: Mutex<HashMap<(usize, u32), Vec<u8>>>,
+    art_cache: Mutex<HashMap<(usize, u32, u32), Vec<u8>>>,
 }
 
 impl MockCatalog {
@@ -1289,13 +1292,19 @@ impl Catalog for MockCatalog {
             .next()
             .and_then(|s| s.parse().ok())
             .ok_or(Error::NotFound)?;
-        let side: u32 = parts
+        let mut dims = parts.next().unwrap_or_default().split('x');
+        let side = dims
             .next()
-            .and_then(|dim| dim.split('x').next())
-            .and_then(|w| w.parse().ok())
-            .unwrap_or(320)
-            .clamp(64, mock_art::MAX_SIDE);
-        if let Some(hit) = lock(&self.art_cache).get(&(idx, side)) {
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(320);
+        let height = dims
+            .next()
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(side);
+        let width = side.clamp(64, mock_art::MAX_SIDE);
+        let height = (height as f64 * width as f64 / side.max(1) as f64).round() as u32;
+        let height = height.clamp(1, width);
+        if let Some(hit) = lock(&self.art_cache).get(&(idx, width, height)) {
             return Ok(hit.clone());
         }
         let (title, artist) = if idx < ALBUMS.len() {
@@ -1306,8 +1315,8 @@ impl Catalog for MockCatalog {
                 "Playlist",
             )
         };
-        let bytes = mock_art::render_cover_png(idx, title, artist, side);
-        lock(&self.art_cache).insert((idx, side), bytes.clone());
+        let bytes = mock_art::render_cover_png(idx, title, artist, width, height);
+        lock(&self.art_cache).insert((idx, width, height), bytes.clone());
         Ok(bytes)
     }
 
@@ -1862,6 +1871,9 @@ mod tests {
             .image(&format!("mock://art/0/{max}x{max}"))
             .expect("cached cover png");
         assert_eq!(bytes, cached);
+        let banner = cat.artist("artist-0").unwrap().banner.unwrap();
+        let wide = cat.image(&banner.url_for_size(2880, 1440)).unwrap();
+        assert_eq!(&wide[20..24], &(max / 2).to_be_bytes());
         assert!(cat.image("https://example.com/nope.jpg").is_err());
     }
 

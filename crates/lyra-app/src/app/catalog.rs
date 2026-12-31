@@ -1160,7 +1160,9 @@ impl Lyra {
                 if s.record_popular_tracks(&a.top_songs) {
                     s.propagate_popular_to_loaded_albums();
                 }
-                s.want_art(a.banner.as_ref().or(a.artwork.as_ref()), crate::art::LARGE);
+                if let Some(banner) = &a.banner {
+                    s.want_artist_picture(banner, crate::art::LARGE);
+                }
                 s.want_art(a.artwork.as_ref(), crate::art::LARGE);
                 let arts = a
                     .top_songs
@@ -1938,14 +1940,20 @@ impl Lyra {
         let Some(art) = art.filter(|a| !a.url_template.is_empty()) else {
             return;
         };
-        if !self.sync && self.handle.is_none() {
+        self.request_image(&art.url_template, px, || art.url(px));
+    }
+
+    pub fn want_artist_picture(&mut self, art: &lyra_core::Artwork, px: u32) {
+        let (w, h) = crate::art::artist_size(art, px);
+        self.request_image(&crate::art::artist_key(art), px, || art.url_for_size(w, h));
+    }
+
+    fn request_image(&mut self, key: &str, px: u32, url: impl FnOnce() -> String) {
+        if (!self.sync && self.handle.is_none()) || !self.art.claim(key, px) {
             return;
         }
-        if !self.art.claim(&art.url_template, px) {
-            return;
-        }
-        let template = art.url_template.clone();
-        let url = art.url(px);
+        let template = key.to_string();
+        let url = url();
         let offline = self.offline_mode;
         let check_downloads = !self.be.mock
             && (offline

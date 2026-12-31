@@ -1242,7 +1242,7 @@ impl<'a> ItemRef<'a> {
 enum CardAction {
     Album(String),
     Playlist(String),
-    Artist(String),
+    Artist(String, Option<Box<Artwork>>),
     Station(Box<Station>),
     Track(Box<Track>),
 }
@@ -1252,7 +1252,7 @@ impl CardAction {
         match item {
             ItemRef::Album(a) => Self::Album(a.id.clone()),
             ItemRef::Playlist(p) => Self::Playlist(p.id.clone()),
-            ItemRef::Artist(a) => Self::Artist(a.id.clone()),
+            ItemRef::Artist(a) => Self::Artist(a.id.clone(), a.artwork.clone().map(Box::new)),
             ItemRef::Station(st) => Self::Station(Box::new(st.clone())),
             ItemRef::Track(t) => Self::Track(Box::new(t.clone())),
         }
@@ -1262,7 +1262,7 @@ impl CardAction {
         match self {
             Self::Album(id) => s.go_from(Page::Album(id.clone()), matched),
             Self::Playlist(id) => s.go_from(Page::Playlist(id.clone()), matched),
-            Self::Artist(id) => s.go_from(Page::Artist(id.clone()), matched),
+            Self::Artist(id, art) => s.open_artist_card(id.clone(), matched, art.as_deref()),
             Self::Station(st) => s.open_station((**st).clone()),
             Self::Track(t) => s.play_tracks(vec![(**t).clone()], Start::Track(0)),
         }
@@ -1273,7 +1273,7 @@ impl CardAction {
         Some(match self {
             Self::Album(id) => MenuTarget::Album(id.clone()),
             Self::Playlist(id) => MenuTarget::Playlist(id.clone()),
-            Self::Artist(id) => MenuTarget::Artist(id.clone()),
+            Self::Artist(id, _) => MenuTarget::Artist(id.clone()),
             Self::Track(track) => MenuTarget::Track {
                 track: track.clone(),
                 playlist: None,
@@ -1286,7 +1286,7 @@ impl CardAction {
         match self {
             Self::Album(id) => s.play_album(id, Start::Play),
             Self::Playlist(id) => s.play_playlist(id, Start::Play),
-            Self::Artist(id) => s.go(Page::Artist(id.clone())),
+            Self::Artist(id, _) => s.go(Page::Artist(id.clone())),
             Self::Station(st) => s.open_station((**st).clone()),
             Self::Track(t) => s.play_tracks(vec![(**t).clone()], Start::Track(0)),
         }
@@ -1449,6 +1449,10 @@ pub fn item_card_ref_guarded(
     } else {
         let base = match item {
             ItemRef::Playlist(p) => playlist_artwork(s, p, w, w, radius, t),
+            // Back starts at the wide hero. Keep the face in that crop
+            // until the frame returns to its square proportions.
+            ItemRef::Artist(a) => artwork(s, a.artwork.as_ref(), w, w, radius, t)
+                .surface_anchor(rune::Align::Center, rune::Align::Start),
             _ => artwork(s, item.artwork(), w, w, radius, t),
         }
         .key("art");
