@@ -11,6 +11,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Sung words in lyrics rise and stay raised until the line ends, and long held words glow softly letter by letter, as in the Apple Music app.
 
 ### Fixed
+- Fixed an intermittent startup crash on X11 by updating the window toolkit.
 - Artists with only a square photo have it across the full header, and going back from their page fades cleanly.
 - Both Play buttons on an artist page follow the accent colour you picked.
 - Artist pages show Top Songs and the latest release as soon as they arrive. The rest of the page and the albums follow without moving the songs already on screen.
