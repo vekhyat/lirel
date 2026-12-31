@@ -35,7 +35,7 @@ Apple does not make, support or endorse Lirel.
 
 The Linux builds run on x86_64 desktops with PipeWire, including Ubuntu 24.04 or
 newer, Fedora, Arch Linux and CachyOS. Choose the terminal installer below,
-[download the AppImage](#appimage) or [use the AUR](#arch-linux-and-cachyos-aur).
+[download the AppImage](#appimage) or [build an Arch package](#arch-linux-and-cachyos).
 
 On ARM64, including Apple Silicon Linux with 16 KiB pages, you'll need to
 [build from source](android/aarch64/README.md). ARM64 support is experimental.
@@ -73,11 +73,11 @@ The AppImage needs no terminal. To use the terminal player from it, add `tui`:
    managers call this Allow executing file as program.
 3. Double-click the file to open Lirel. You do not need to install `libfuse2`.
 
-#### Arch Linux and CachyOS (AUR)
+#### Arch Linux and CachyOS
 
-Choose `lyra-bin` for the prebuilt x86_64 release or `lyra-git` to build from
-source on x86_64 or ARM64. See the [AUR installation guide](packaging/aur/README.md)
-for dependencies and build instructions.
+Use the [local packaging guide](packaging/aur/README.md) to install the prebuilt
+x86_64 release (`lirel-bin`) or build from source (`lyra-git`) on x86_64 or ARM64.
+The public AUR package named `lyra-bin` is unrelated to Lirel.
 
 ### Windows
 
@@ -379,7 +379,7 @@ crates/
   lyra-app        The `lyra` binary and GPU-accelerated Rune UI
   lyra-cli        Command-line player and interactive terminal (Unix only for the TUI)
 android/          libhybris runtime, linker shim, Android stubs, FairPlay lockfiles
-packaging/        Windows installer, Linux desktop entry, scalable SVG icon, and Arch/CachyOS AUR PKGBUILDs
+packaging/        Windows installer, Linux desktop entry, scalable SVG icon, and Arch/CachyOS PKGBUILDs
 scripts/          Build, packaging, installation, FairPlay setup, and lint scripts
 site/             Website published to lirel.vekhyat.com
 install.sh        One-line release installer for end users

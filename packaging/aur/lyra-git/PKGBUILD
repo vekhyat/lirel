@@ -36,7 +36,7 @@ makedepends=(
     'librsvg'
 )
 provides=('lyra-cli')
-conflicts=('lyra-bin')
+conflicts=('lirel-bin' 'lyra-bin')
 options=('!lto' '!strip')
 install="${pkgname}.install"
 source=("${pkgname}::git+${url}.git")

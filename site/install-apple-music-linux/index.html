@@ -89,9 +89,9 @@
       <h2>Build an Arch Linux package</h2>
       <p>On Arch Linux, CachyOS or EndeavourOS, you can use <code>pacman</code> to manage Lirel. Install <code>git</code> and <code>base-devel</code> first.</p>
       <pre><code>git clone https://github.com/vekhyat/lirel.git
-cd lirel/packaging/aur/lyra-bin
+cd lirel/packaging/aur/lirel-bin
 makepkg -si</code></pre>
-      <p>This builds a package from the x86_64 release. For a source build, see the <a href="https://github.com/vekhyat/lirel/tree/main/packaging/aur">instructions for <code>lyra-git</code></a>.</p>
+      <p>This builds <code>lirel-bin</code> locally from the x86_64 release. For a source build, see the <a href="https://github.com/vekhyat/lirel/tree/main/packaging/aur">instructions for <code>lyra-git</code></a>.</p>
     </section>
     <section id="account">
       <h2>Sign in to Apple Music</h2>
@@ -105,13 +105,13 @@ makepkg -si</code></pre>
     <section id="update">
       <h2>Update Lirel</h2>
       <p>Open <strong>Software update</strong> in Settings. This works for both the AppImage and the install script.</p>
-      <p>If you installed <code>lyra-bin</code>, use <code>makepkg</code> with the latest packaging files to rebuild and install it. Lirel disables its own updater for system packages.</p>
+      <p>To update <code>lirel-bin</code>, run <code>git pull</code> and then <code>makepkg -si</code> in <code>packaging/aur/lirel-bin</code>. Lirel disables its own updater for system packages.</p>
     </section>
     <section id="remove">
       <h2>Remove Lirel</h2>
       <p>If you installed Lirel with the script, run the command below. It leaves your account and settings in <code>~/.config/lyra</code>.</p>
       <pre><code>curl -fsSL https://raw.githubusercontent.com/vekhyat/lirel/main/install.sh | bash -s -- --uninstall</code></pre>
-      <p>If you downloaded the AppImage, delete it. To remove the <code>lyra-bin</code> package on Arch, run <code>sudo pacman -R lyra-bin</code>.</p>
+      <p>If you downloaded the AppImage, delete it. To remove the <code>lirel-bin</code> package on Arch, run <code>sudo pacman -R lirel-bin</code>.</p>
     </section>
   </div>
 </main>

@@ -1,9 +1,9 @@
-pkgbase = lyra-bin
+pkgbase = lirel-bin
 	pkgdesc = Native Linux Apple Music desktop client with lossless ALAC playback
-	pkgver = 0.8.0
+	pkgver = 0.8.1
 	pkgrel = 1
 	url = https://github.com/vekhyat/lirel
-	install = lyra-bin.install
+	install = lirel-bin.install
 	arch = x86_64
 	license = MIT
 	license = Apache-2.0
@@ -23,9 +23,10 @@ pkgbase = lyra-bin
 	optdepends = xdg-desktop-portal: Wayland file pickers and link opening
 	provides = lyra-cli
 	conflicts = lyra-git
+	conflicts = lyra-bin
 	options = !strip
 	options = !debug
-	source_x86_64 = Lyra-0.8.0-x86_64.tar.gz::https://github.com/vekhyat/lirel/releases/download/v0.8.0/Lyra-0.8.0-x86_64.tar.gz
-	sha256sums_x86_64 = 5f980fa552b7017edef75900f463a67236fc1442742689dbdc8b57399bd275d9
+	source_x86_64 = https://github.com/vekhyat/lirel/releases/download/v0.8.1/Lirel-0.8.1-x86_64.tar.gz
+	sha256sums_x86_64 = a486ae9b42fd5c2a0954178e4a321b9e65a08c57a6bf63f0c42573176fac204d
 
-pkgname = lyra-bin
+pkgname = lirel-bin

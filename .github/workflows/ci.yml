@@ -56,6 +56,8 @@ jobs:
           done
       - name: AppImage launcher routing
         run: sh scripts/test-apprun.sh
+      - name: Installer release selection and checksums
+        run: bash scripts/test-install.sh
       - name: Android linker runs on older processors
         run: bash scripts/check-cpu.sh android
 

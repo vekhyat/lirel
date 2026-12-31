@@ -39,6 +39,9 @@ done
 section "AppImage launcher routing"
 check sh scripts/test-apprun.sh
 
+section "Installer release selection and checksums"
+check bash scripts/test-install.sh
+
 section "Android linker runs on older processors"
 check bash scripts/check-cpu.sh android
 
