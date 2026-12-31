@@ -1,6 +1,7 @@
 //! Synchronised lyric selection, word-fill cadence, and auto-scroll following.
 
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::Duration;
 
 use lyra_core::{LyricLine, LyricWord, Lyrics, PlayerState};
@@ -68,19 +69,59 @@ fn ease((from, to): (f64, f64), pos: f64) -> f32 {
     f * f * (3.0 - 2.0 * f)
 }
 
-// The times are the ones of Apple Music's web player. A word of at most `HOLD_GRAPHEMES` letters
-// that is held for `HOLD_MS` rises letter by letter.
+/// CSS cubic-bezier(0, 0, 0.58, 1).
+fn ease_out(u: f32) -> f32 {
+    if u <= 0.0 {
+        return 0.0;
+    }
+    if u >= 1.0 {
+        return 1.0;
+    }
+    let x = f64::from(u);
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..18 {
+        let t = (lo + hi) * 0.5;
+        let at = 1.74 * t * t - 0.74 * t * t * t;
+        if at < x {
+            lo = t;
+        } else {
+            hi = t;
+        }
+    }
+    let t = (lo + hi) * 0.5;
+    (3.0 * t * t - 2.0 * t * t * t) as f32
+}
+
+fn smooth(t: f64) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    (t * t * (3.0 - 2.0 * t)) as f32
+}
+
+// The times are the ones of Apple Music's phone app. A word rises for `RISE_MS` from its start;
+// one held for `HOLD_MS` with at most `HOLD_GRAPHEMES` letters moves letter by letter.
 const HOLD_MS: f64 = 1000.0;
 const HOLD_GRAPHEMES: usize = 7;
-const HOLD_SWEEP_MS: f64 = 500.0;
-const HOLD_LIFT_MS: f64 = 1000.0;
-const LIFT_DELAY_MS: f64 = 100.0;
+const HOLD_STAGGER: f64 = 0.4;
+const RISE_MS: f64 = 730.0;
 
-/// The byte range and color sweep of one timed slice inside a grouped piece.
+/// The byte range and color sweep of one timed slice inside a word.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PieceSlice {
     pub range: Range<usize>,
     pub sweep: (f64, f64),
+}
+
+/// The timed slices of a whole displayed word, shared by its held letters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Word {
+    pub range: Range<usize>,
+    pub slices: Vec<PieceSlice>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Held {
+    swell: f32,
+    d_per_n: f32,
 }
 
 /// A part of a word-timed line that rises on its own.
@@ -88,38 +129,75 @@ pub struct PieceSlice {
 pub struct Piece {
     /// Byte range in the line text, trimmed of whitespace.
     pub range: Range<usize>,
-    /// Start and end of the lift, in milliseconds.
-    pub lift: (f64, f64),
-    /// A letter of a held word, which also swells.
-    pub swell: bool,
-    /// The timed slices, each with its own color sweep.
-    pub slices: Vec<PieceSlice>,
+    /// Start of the rise, in milliseconds.
+    pub start: f64,
+    held: Option<Held>,
+    /// The whole word that this piece sweeps across.
+    pub word: Rc<Word>,
 }
 
 impl Piece {
     /// How far the piece has risen, from 0 to 1.
     pub fn rise(&self, pos: f64) -> f32 {
-        if self.swell {
-            let mid = (self.lift.0 + self.lift.1) * 0.5;
-            ease((self.lift.0, mid), pos)
-        } else {
-            ease(self.lift, pos)
-        }
-    }
-
-    /// The held-letter scale, from 1 to 1.05 and back to 1.
-    pub fn scale(&self, pos: f64) -> f32 {
-        if !self.swell {
-            return 1.0;
-        }
-        let mid = (self.lift.0 + self.lift.1) * 0.5;
-        1.0 + 0.05 * (ease((self.lift.0, mid), pos) - ease((mid, self.lift.1), pos))
+        let u = ((pos - self.start) / RISE_MS).clamp(0.0, 1.0) as f32;
+        ease_out(u)
     }
 
     /// Whether the piece has started to sweep or lift.
     pub fn begun(&self, pos: f64) -> bool {
-        pos >= self.slices[0].sweep.0
+        pos >= self.word.slices[0].sweep.0
     }
+
+    /// The shared swell and glow envelope of a held letter, from 0 to 1 to 0.
+    pub fn envelope(&self, pos: f64) -> f32 {
+        let Some(held) = self.held else { return 0.0 };
+        let t = (pos - self.start) / 1000.0;
+        let up = 0.3 + 1.2 * f64::from(held.d_per_n);
+        let down = RISE_MS / 1000.0;
+        if t <= 0.0 || t >= up + down {
+            0.0
+        } else if t < up {
+            smooth(t / up)
+        } else {
+            1.0 - smooth((t - up) / down)
+        }
+    }
+
+    /// Peak swell of a held letter, as a fraction of the font size.
+    pub fn swell(&self) -> f32 {
+        self.held.map_or(0.0, |h| h.swell)
+    }
+
+    /// Seconds per letter, D / N, of a held word.
+    pub fn d_per_n(&self) -> f32 {
+        self.held.map_or(0.0, |h| h.d_per_n)
+    }
+
+    fn envelope_end(&self) -> Option<f64> {
+        let held = self.held?;
+        let up = 0.3 + 1.2 * f64::from(held.d_per_n);
+        Some(self.start + (up + RISE_MS / 1000.0) * 1000.0)
+    }
+}
+
+fn no_space_script(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0E00..=0x0EFF
+            | 0x1000..=0x109F
+            | 0x1780..=0x17FF
+            | 0x2E80..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x3FFFF
+    )
+}
+
+fn has_no_space(text: &str) -> bool {
+    text.chars().any(no_space_script)
+}
+
+fn has_indic(text: &str) -> bool {
+    text.chars().any(|c| matches!(c as u32, 0x0900..=0x0DFF))
 }
 
 /// Splits a line's timed slices into the pieces that rise on their own.
@@ -151,63 +229,62 @@ pub fn pieces(words: &[LyricWord]) -> Vec<Piece> {
     let mut i = 0;
     while i < timed.len() {
         let mut j = i + 1;
-        while j < timed.len() && timed[j].range.start == timed[j - 1].range.end {
+        while j < timed.len()
+            && timed[j].range.start == timed[j - 1].range.end
+            && !has_no_space(timed[j - 1].text)
+            && !has_no_space(timed[j].text)
+        {
             j += 1;
         }
         let cluster = &timed[i..j];
-        if cluster.iter().any(|s| {
-            s.text
-                .chars()
-                .any(|c| ('\u{0900}'..='\u{0DFF}').contains(&c))
-        }) {
-            let first = &cluster[0];
-            let last = &cluster[cluster.len() - 1];
-            out.push(Piece {
-                range: first.range.start..last.range.end,
-                lift: (first.start + LIFT_DELAY_MS, last.end + LIFT_DELAY_MS),
-                swell: false,
-                slices: cluster
-                    .iter()
-                    .map(|s| PieceSlice {
-                        range: s.range.clone(),
-                        sweep: (s.start, s.end),
-                    })
-                    .collect(),
-            });
+        let joined;
+        let text = if cluster.len() == 1 {
+            cluster[0].text
         } else {
-            for s in cluster {
-                if s.end - s.start >= HOLD_MS {
-                    let graphemes = s.text.graphemes(true).count();
-                    if graphemes <= HOLD_GRAPHEMES {
-                        let duration = s.end - s.start;
-                        let n = graphemes as f64;
-                        for (l, (b, letter)) in s.text.grapheme_indices(true).enumerate() {
-                            let start = s.start + duration / n * l as f64;
-                            let a = s.range.start + b;
-                            let range = a..a + letter.len();
-                            out.push(Piece {
-                                range: range.clone(),
-                                lift: (start, start + HOLD_LIFT_MS),
-                                swell: true,
-                                slices: vec![PieceSlice {
-                                    range,
-                                    sweep: (start, start + HOLD_SWEEP_MS),
-                                }],
-                            });
-                        }
-                        continue;
-                    }
-                }
+            joined = cluster.iter().map(|s| s.text).collect::<String>();
+            joined.as_str()
+        };
+        let range = cluster[0].range.start..cluster[cluster.len() - 1].range.end;
+        let slices = cluster
+            .iter()
+            .map(|s| PieceSlice {
+                range: s.range.clone(),
+                sweep: (s.start, s.end),
+            })
+            .collect::<Vec<_>>();
+        let word = Rc::new(Word {
+            range: range.clone(),
+            slices,
+        });
+        let start = cluster[0].start;
+        let end = cluster[cluster.len() - 1].end;
+        let duration = end - start;
+        let graphemes = text.graphemes(true).count();
+        let indic = cluster.iter().any(|s| has_indic(s.text));
+        if !indic && duration >= HOLD_MS && graphemes <= HOLD_GRAPHEMES {
+            let total = duration / 1000.0;
+            let n = graphemes.max(1) as f64;
+            let held = Held {
+                swell: (0.038 * (total - 0.65)).clamp(0.0, 0.05) as f32,
+                d_per_n: (total / n) as f32,
+            };
+            let stagger = HOLD_STAGGER * duration / n;
+            for (l, (b, letter)) in text.grapheme_indices(true).enumerate() {
+                let a = range.start + b;
                 out.push(Piece {
-                    range: s.range.clone(),
-                    lift: (s.start + LIFT_DELAY_MS, s.end + LIFT_DELAY_MS),
-                    swell: false,
-                    slices: vec![PieceSlice {
-                        range: s.range.clone(),
-                        sweep: (s.start, s.end),
-                    }],
+                    range: a..a + letter.len(),
+                    start: start + stagger * l as f64,
+                    held: Some(held),
+                    word: Rc::clone(&word),
                 });
             }
+        } else {
+            out.push(Piece {
+                range,
+                start,
+                held: None,
+                word,
+            });
         }
         i = j;
     }
@@ -279,16 +356,25 @@ fn moment(ly: &Lyrics, pos: f64, ty: LyricsType, reduce_motion: bool) -> (f64, O
             }
         }
         let shown_line = shown(line, ty);
-        if reduce_motion {
-            for word in shown_line.words {
-                period(word.start_ms as f64, word.end_ms as f64);
+        let lit = !reduce_motion && light(ly, i, pos, ty, reduce_motion).text > 0.0;
+        if lit {
+            let mut word = None;
+            for piece in pieces(shown_line.words) {
+                let key = (piece.word.range.start, piece.word.range.end);
+                if word != Some(key) {
+                    word = Some(key);
+                    for slice in &piece.word.slices {
+                        period(slice.sweep.0, slice.sweep.1);
+                    }
+                }
+                period(piece.start, piece.start + RISE_MS);
+                if let Some(end) = piece.envelope_end() {
+                    period(piece.start, end);
+                }
             }
         } else {
-            for piece in pieces(shown_line.words) {
-                for slice in &piece.slices {
-                    period(slice.sweep.0, slice.sweep.1);
-                }
-                period(piece.lift.0, piece.lift.1);
+            for word in shown_line.words {
+                period(word.start_ms as f64, word.end_ms as f64);
             }
         }
         change(line.start_ms as f64);
@@ -722,43 +808,67 @@ mod tests {
         }]);
         let at = |pos| app.lyric_fill(pos, true);
         assert_eq!(at(1_200.0), (Some(1_200.0), Some(Duration::ZERO)));
+        assert_eq!(at(1_500.0), (Some(1_500.0), Some(Duration::ZERO)));
         assert_eq!(
-            at(1_500.0),
-            (Some(1_500.0), Some(Duration::from_millis(500)))
+            at(1_800.0),
+            (Some(1_730.0), Some(Duration::from_millis(200)))
         );
         assert_eq!(at(2_000.0).1, Some(Duration::ZERO));
         assert_eq!(at(3_100.0).1, None, "nothing is left to change");
     }
 
     #[test]
-    fn moment_covers_lift_tails_and_held_letters() {
-        let word = |text: &str, start_ms, end_ms| lyra_core::LyricWord {
+    fn ease_out_ends_exactly_and_is_monotonic() {
+        assert_eq!(ease_out(0.0), 0.0);
+        assert_eq!(ease_out(1.0), 1.0);
+        assert_eq!(ease_out(-1.0), 0.0);
+        assert_eq!(ease_out(2.0), 1.0);
+        let mut last = 0.0;
+        for i in 0..=1_000 {
+            let at = ease_out(i as f32 / 1_000.0);
+            assert!(at >= last, "went down at {i}");
+            assert!((0.0..=1.0).contains(&at));
+            last = at;
+        }
+        assert!(ease_out(0.5) > 0.5);
+    }
+
+    #[test]
+    fn moment_covers_word_tails_held_envelopes_and_ignores_unlit_lines() {
+        let word = |text: &'static str, start_ms, end_ms| lyra_core::LyricWord {
             text: text.into(),
             start_ms,
             end_ms,
         };
         let ty = LyricsType::default();
-        let single = |words| Lyrics {
+        let single = |start_ms, end_ms, text: &str, words| Lyrics {
             synced: true,
             lines: vec![LyricLine {
+                start_ms,
+                end_ms,
+                text: text.into(),
                 words,
-                ..line(1_000, 3_000, "One")
+                ..Default::default()
             }],
             ..Default::default()
         };
-        let tail = single(vec![word("One", 1_000, 2_000)]);
+        let tail = single(1_000, 3_000, "One", vec![word("One", 2_000, 2_500)]);
         assert_eq!(
-            moment(&tail, 2_050.0, ty, false),
-            (2_050.0, Some(0.0)),
-            "still rising 50 ms after the last word"
+            moment(&tail, 2_600.0, ty, false),
+            (2_600.0, Some(0.0)),
+            "still rising after the last slice"
         );
-        let held = single(vec![word("Home", 1_000, 2_000)]);
-        assert_eq!(
-            moment(&held, 2_700.0, ty, false),
-            (2_700.0, Some(0.0)),
-            "the last letter is still settling"
-        );
+        let held = single(1_000, 2_000, "Home", vec![word("Home", 1_000, 2_000)]);
+        assert_eq!(moment(&held, 2_629.0, ty, false), (2_629.0, Some(0.0)));
+        assert_eq!(moment(&held, 2_630.0, ty, false), (2_630.0, None));
+        assert_eq!(moment(&held, 2_700.0, ty, false), (2_630.0, None));
         assert_eq!(moment(&held, 1_500.0, ty, true), (1_000.0, Some(500.0)));
+        let unlit = single(10_000, 20_000, "Home", vec![word("Home", 1_000, 2_000)]);
+        assert_eq!(
+            moment(&unlit, 2_020.0, ty, false),
+            (2_000.0, Some(7_750.0)),
+            "an unlit line has no piece times"
+        );
     }
 
     #[test]
