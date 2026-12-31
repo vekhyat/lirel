@@ -1,7 +1,7 @@
 //! Settings page: Apple Music account, audio quality, playback, appearance, and desktop integration.
 
 use lyra_core::{QualityPref, SpatialMode};
-use rune::{Color, El, Shadow, col, el, row, secret_input, text, text_input};
+use rune::{Anim, Color, El, Shadow, Transition, col, el, row, secret_input, text, text_input};
 
 use super::pages::page_header;
 use crate::app::{
@@ -13,6 +13,18 @@ use crate::ui::font_menu::{self, FontMenu};
 use crate::ui::kit::{self, ChildOpt, accent_btn, flex_col, rise, secondary_btn};
 
 const CARD_PAD_X: f32 = 18.0;
+
+/// Light reveal for conditional detail panels: brief fade delay while siblings glide open,
+/// instant removal so rising siblings or swapped trays never pass over fading ghost text.
+pub(super) fn detail_reveal(e: El) -> El {
+    let (fade_in, _) = theme::page_fade();
+    e.transition(Transition::asymmetric(
+        Transition::offset(0.0, -4.0).combined(Transition::opacity()),
+        Transition::none(),
+    ))
+    .transition_motion(theme::POPOVER_IN, Anim::INSTANT)
+    .transition_opacity_motion(fade_in, Anim::INSTANT)
+}
 
 pub(super) fn settings_card(key: &str, t: Theme) -> El {
     let border_c = if t.dark {
@@ -48,6 +60,7 @@ pub(super) fn page(s: &Lyra, w: f32, own_frame: bool, t: Theme) -> El {
             .max_w(780.0)
             .gap(16.0)
             .pb(24.0)
+            .motion(theme::SNAP)
             .child(page_header(tr!("settings.title"), None, t))
             .child(rise(super::support::card(t), 0))
             .child(rise(account_card(s, inner_w, t), 0))
@@ -987,18 +1000,13 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
             .label(tr!("settings.appearance.mode_group"));
         for (val, label) in mode_opts {
             let on = s.appearance == val;
-            let fill = if on {
-                if t.dark { t.surface } else { t.bg }
-            } else {
-                Color::TRANSPARENT
-            };
-            let mut cell = el()
+            let cell = el()
                 .key(format!("theme-{val:?}"))
+                .paint_order(-i16::from(on))
                 .grow(1.0)
                 .h_full()
                 .radius(6.5)
                 .center()
-                .fill(fill)
                 .hover(if on { Color::TRANSPARENT } else { t.hover })
                 .motion(theme::SNAP)
                 .role("radio")
@@ -1007,18 +1015,23 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
                 .focusable(true)
                 .cursor(rune::Cursor::Pointer)
                 .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| s.select_appearance(val, tx))
-                .child(kit::label(
-                    label,
-                    if on {
-                        theme::SMALL_STRONG
-                    } else {
-                        theme::SMALL
-                    },
-                    if on { t.text } else { t.text2 },
-                ));
-            if on {
-                cell = cell.shadow(1.0, 3.0, t.shadow_soft);
-            }
+                .child_opt(on.then(|| {
+                    kit::sliding_pill("appearance-selection", 6.5)
+                        .fill(if t.dark { t.surface } else { t.bg })
+                        .shadow(1.0, 3.0, t.shadow_soft)
+                }))
+                .child(
+                    kit::label(
+                        label,
+                        if on {
+                            theme::SMALL_STRONG
+                        } else {
+                            theme::SMALL
+                        },
+                        if on { t.text } else { t.text2 },
+                    )
+                    .key("label"),
+                );
             mode_seg = mode_seg.child(cell);
         }
         let theme_note = kit::label_wrap(
@@ -1383,6 +1396,7 @@ fn quality_card(s: &Lyra, t: Theme) -> El {
         let on = s.pref == q;
         let row_el = row()
             .key(format!("q-{q:?}"))
+            .paint_order(-i16::from(on))
             .w_full()
             .min_h(48.0)
             .px(10.0)
@@ -1397,8 +1411,16 @@ fn quality_card(s: &Lyra, t: Theme) -> El {
             .checked(on)
             .focusable(true)
             .on_press(move |s: &mut Lyra| s.set_quality(q))
+            .child_opt(on.then(|| {
+                kit::sliding_pill("quality-selection", 8.0).fill(t.accent.alpha(if t.dark {
+                    0.08
+                } else {
+                    0.06
+                }))
+            }))
             .child(
-                el().size(17.0, 17.0)
+                el().key("dot")
+                    .size(17.0, 17.0)
                     .radius(8.5)
                     .center()
                     .border(
@@ -1409,59 +1431,39 @@ fn quality_card(s: &Lyra, t: Theme) -> El {
             )
             .child(
                 flex_col()
+                    .key("copy")
                     .gap(1.0)
                     .child(kit::label_wrap(title, theme::BODY_STRONG, t.text))
                     .child(kit::label_wrap(desc, theme::SMALL, t.text3)),
             )
-            .child(kit::label(
-                spec,
-                theme::NUM,
-                if on { t.text } else { t.text2 },
-            ));
-        list = list.child(if on {
-            row_el.fill(t.accent.alpha(if t.dark { 0.08 } else { 0.06 }))
-        } else {
-            row_el
-        });
+            .child(kit::label(spec, theme::NUM, if on { t.text } else { t.text2 }).key("spec"));
+        list = list.child(row_el);
         if idx < 2 {
             list = list.child(el().w_full().px(10.0).child(kit::divider_subtle(t)));
         }
     }
     let exact = s.bit_perfect_enabled();
-    let mut c = settings_card("quality", t)
-        .child(card_head(
-            tr!("label.audio_quality"),
-            tr!("settings.quality_note"),
-            t,
-        ))
-        .child(list)
-        .child(kit::divider_subtle(t))
-        .child(kit::bypassed(
-            toggle_row(
-                "dolby-atmos-switch",
-                tr!("label.atmos"),
-                tr!("settings.atmos_note"),
-                s.dolby_atmos,
-                t,
-                Lyra::toggle_dolby_atmos,
-            ),
-            exact,
-        ));
+    let mut atmos_section = col()
+        .key("settings-atmos")
+        .w_full()
+        .gap(14.0)
+        .motion(theme::SNAP)
+        .child(
+            kit::bypassed(
+                toggle_row(
+                    "dolby-atmos-switch",
+                    tr!("label.atmos"),
+                    tr!("settings.atmos_note"),
+                    s.dolby_atmos,
+                    t,
+                    Lyra::toggle_dolby_atmos,
+                ),
+                exact,
+            )
+            .key("atmos-head"),
+        );
     // Bit-perfect audio is always stereo.
     if s.dolby_atmos && !exact {
-        c = c
-            .child(kit::divider_subtle(t).key("atmos-spatial-sep"))
-            .child(
-                toggle_row(
-                    "atmos-spatial-switch",
-                    tr!("settings.atmos_only"),
-                    tr!("settings.atmos_only_note"),
-                    s.atmos_spatial_only,
-                    t,
-                    Lyra::toggle_atmos_spatial_only,
-                )
-                .key("atmos-spatial-row"),
-            );
         let spatial = segmented_choice(
             "spatial-audio",
             s.spatial_audio,
@@ -1474,34 +1476,65 @@ fn quality_card(s: &Lyra, t: Theme) -> El {
             t,
             |s, mode, _| s.set_spatial_audio(mode),
         );
-        c = c
-            .child(kit::divider_subtle(t).key("spatial-audio-sep"))
-            .child(
-                row()
-                    .key("spatial-audio-row")
-                    .w_full()
-                    .center_y()
-                    .gap(14.0)
-                    .child(
-                        flex_col()
-                            .gap(2.0)
-                            .child(
-                                row()
-                                    .gap(6.0)
-                                    .center_y()
-                                    .flex_wrap()
-                                    .child(kit::label(tr!("settings.spatial"), theme::BODY, t.text))
-                                    .child(kit::beta_badge("spatial-beta", t)),
-                            )
-                            .child(kit::label_wrap(
-                                tr!("settings.spatial_note"),
-                                theme::SMALL,
-                                t.text3,
-                            )),
+        atmos_section = atmos_section.child(detail_reveal(
+            col()
+                .key("atmos-spatial-details")
+                .w_full()
+                .gap(14.0)
+                .child(kit::divider_subtle(t).key("atmos-spatial-sep"))
+                .child(
+                    toggle_row(
+                        "atmos-spatial-switch",
+                        tr!("settings.atmos_only"),
+                        tr!("settings.atmos_only_note"),
+                        s.atmos_spatial_only,
+                        t,
+                        Lyra::toggle_atmos_spatial_only,
                     )
-                    .child(spatial),
-            );
+                    .key("atmos-spatial-row"),
+                )
+                .child(kit::divider_subtle(t).key("spatial-audio-sep"))
+                .child(
+                    row()
+                        .key("spatial-audio-row")
+                        .w_full()
+                        .center_y()
+                        .gap(14.0)
+                        .child(
+                            flex_col()
+                                .gap(2.0)
+                                .child(
+                                    row()
+                                        .gap(6.0)
+                                        .center_y()
+                                        .flex_wrap()
+                                        .child(kit::label(
+                                            tr!("settings.spatial"),
+                                            theme::BODY,
+                                            t.text,
+                                        ))
+                                        .child(kit::beta_badge("spatial-beta", t)),
+                                )
+                                .child(kit::label_wrap(
+                                    tr!("settings.spatial_note"),
+                                    theme::SMALL,
+                                    t.text3,
+                                )),
+                        )
+                        .child(spatial),
+                ),
+        ));
     }
+    let c = settings_card("quality", t)
+        .motion(theme::SNAP)
+        .child(card_head(
+            tr!("label.audio_quality"),
+            tr!("settings.quality_note"),
+            t,
+        ))
+        .child(list)
+        .child(kit::divider_subtle(t))
+        .child(atmos_section);
     c.child_opt(s.quality.as_ref().map(|q| {
         row()
             .key("q-now-row")
@@ -2219,5 +2252,108 @@ mod tests {
         rt.click("offline-mode-switch");
         rt.frame(0.2);
         assert!(!rt.state.offline_mode);
+    }
+
+    #[test]
+    fn quality_and_appearance_pills_glide_without_shifting_sibling_text() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.pref = QualityPref::High;
+        app.appearance = Appearance::System;
+        app.go(Page::Settings);
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 2800.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+
+        let text_rect = |rt: &Runtime<Lyra>, needle: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.text.as_deref() == Some(needle))
+                .unwrap_or_else(|| panic!("missing live text `{needle}`"))
+                .rect
+        };
+        let has_exiting_text = |rt: &Runtime<Lyra>, needle: &str| {
+            rt.elements()
+                .into_iter()
+                .any(|e| e.exiting && e.text.as_deref() == Some(needle))
+        };
+
+        let high_row = rt.presented("q-High").expect("q-High").0;
+        let lossless_row = rt.presented("q-Lossless").expect("q-Lossless").0;
+        let high_title_x = text_rect(&rt, tr!("settings.quality_high"))[0];
+        let high_spec_x = text_rect(&rt, "AAC 256 kbps")[0];
+        let lossless_title_x = text_rect(&rt, tr!("label.lossless"))[0];
+        let lossless_spec_x = text_rect(&rt, tr!("settings.quality_lossless_spec"))[0];
+
+        rt.click("q-Lossless");
+        rt.frame(0.06);
+        let mid_pill = rt.presented("q-Lossless/pill").expect("q-Lossless/pill").0;
+        assert!(
+            high_row[1] < mid_pill[1] && mid_pill[1] < lossless_row[1],
+            "quality pill should glide mid-flight: high={high_row:?}, mid={mid_pill:?}, lossless={lossless_row:?}"
+        );
+        for (label, rest_x) in [
+            (tr!("settings.quality_high"), high_title_x),
+            ("AAC 256 kbps", high_spec_x),
+            (tr!("label.lossless"), lossless_title_x),
+            (tr!("settings.quality_lossless_spec"), lossless_spec_x),
+        ] {
+            let now_x = text_rect(&rt, label)[0];
+            assert!(
+                (now_x - rest_x).abs() < 0.5,
+                "quality label `{label}` shifted horizontally mid-flight: rest={rest_x}, now={now_x}"
+            );
+            assert!(
+                !has_exiting_text(&rt, label),
+                "quality label `{label}` should not unmount/exit when pill toggles"
+            );
+        }
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+        assert!(!rt.frame(0.02), "quality selection must settle idle");
+
+        // Appearance System -> Dark glides the pill without remounting or shifting labels.
+        let sys_cell = rt.presented("theme-System").expect("theme-System").0;
+        let dark_cell = rt.presented("theme-Dark").expect("theme-Dark").0;
+        let sys_lbl_x = text_rect(&rt, tr!("settings.appearance.system"))[0];
+        let dark_lbl_x = text_rect(&rt, tr!("settings.appearance.dark"))[0];
+
+        rt.click("theme-Dark");
+        rt.frame(0.06);
+        let mid_app = rt.presented("theme-Dark/pill").expect("theme-Dark/pill").0;
+        assert!(
+            sys_cell[0] < mid_app[0] && mid_app[0] < dark_cell[0],
+            "appearance pill should glide mid-flight: sys={sys_cell:?}, mid={mid_app:?}, dark={dark_cell:?}"
+        );
+        assert!(
+            (text_rect(&rt, tr!("settings.appearance.system"))[0] - sys_lbl_x).abs() < 0.5
+                && !has_exiting_text(&rt, tr!("settings.appearance.system")),
+            "System label must stay mounted and stationary"
+        );
+        assert!(
+            (text_rect(&rt, tr!("settings.appearance.dark"))[0] - dark_lbl_x).abs() < 0.5
+                && !has_exiting_text(&rt, tr!("settings.appearance.dark")),
+            "Dark label must stay mounted and stationary"
+        );
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+        assert!(!rt.frame(0.02), "appearance selection must settle idle");
+
+        // Reduce Motion lands both pills at their destination immediately.
+        rt.update(|s, _| s.reduce_motion = true);
+        rt.frame(0.02);
+        let hires_row = rt.presented("q-HiResLossless").expect("q-HiResLossless").0;
+        rt.click("q-HiResLossless");
+        rt.frame(0.02);
+        let rm_pill = rt.presented("q-HiResLossless/pill").expect("rm pill").0;
+        assert!(
+            (rm_pill[1] - hires_row[1]).abs() < 1.0,
+            "Reduce Motion must skip quality pill flight: rm={rm_pill:?}, dest={hires_row:?}"
+        );
     }
 }

@@ -215,6 +215,14 @@ impl Progress {
         }
     }
 
+    /// Drop a scrub without seeking, including while the clock is paused.
+    pub fn cancel_preview(&mut self, now: f64) {
+        self.scrub = None;
+        self.bar.set(self.fraction(now));
+        self.shown_sec = -1;
+        self.tick_text(now);
+    }
+
     /// Drag preview: the bar follows the pointer through `Live` (no commit per move).
     pub fn preview(&mut self, frac: f32) {
         self.bar.set(frac.clamp(0.0, 1.0));
@@ -349,5 +357,20 @@ mod tests {
         p.scrub = None;
         p.tick(5.0);
         assert!((p.bar.get() - 0.025).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cancel_preview_restores_remaining_within_the_same_elapsed_second() {
+        let mut p = Progress::default();
+        p.sync(24_200.0, 100_500.0, false, 0.0);
+        assert_eq!(p.elapsed.get().as_ref(), "0:24");
+        assert_eq!(p.remaining.get().as_ref(), "-1:16");
+        p.preview((24_800.0 / 100_500.0) as f32);
+        assert_eq!(p.elapsed.get().as_ref(), "0:24");
+        assert_eq!(p.remaining.get().as_ref(), "-1:15");
+        p.cancel_preview(0.0);
+        assert!(p.scrub.is_none());
+        assert_eq!(p.elapsed.get().as_ref(), "0:24");
+        assert_eq!(p.remaining.get().as_ref(), "-1:16");
     }
 }

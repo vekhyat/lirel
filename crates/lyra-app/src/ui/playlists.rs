@@ -5,15 +5,17 @@
 use std::rc::Rc;
 
 use lyra_core::Playlist;
-use rune::{Color, Cursor, Drag, El, Phase, PopupItem, PopupMenu, Tx, col, el, row, text};
+use rune::{
+    Color, Cursor, Drag, El, Phase, PopupItem, PopupMenu, Transition, Tx, col, el, row, text,
+};
 
 use crate::app::{LibTab, Lyra, Page, PlaylistDrag, PlaylistMenu};
 use crate::icons;
 use crate::smart_playlist::{RuleField, SmartPlaylist};
 use crate::theme::{self, Theme};
 
-use super::kit::{self, ic};
-use super::{apply_active_row, section_header};
+use super::kit::{self, ChildOpt, ic};
+use super::{ActiveSelection, section_header, sidebar_selection_pill};
 
 const ART: f32 = 22.0;
 const ART_R: f32 = 5.0;
@@ -21,6 +23,10 @@ const ROW_H: f32 = 30.0;
 /// Row height plus the list's 1 pt gap. Drag steps are measured in this stride.
 const STRIDE: f32 = 31.0;
 pub(super) const REORDER_SLOP: f32 = 6.0;
+
+pub(super) fn is_drag_armed(d: &PlaylistDrag) -> bool {
+    d.applied != 0 || d.dy.abs() >= REORDER_SLOP
+}
 
 static FAVORITE_STAR: rune::Icon = rune::Icon {
     name: "favorite-songs",
@@ -157,8 +163,15 @@ fn smart_playlist_icon(sp: &SmartPlaylist) -> &'static rune::Icon {
     &icons::SLIDERS
 }
 
-fn smart_playlist_row(s: &Lyra, sp: &SmartPlaylist, t: Theme) -> El {
+fn smart_playlist_row(
+    s: &Lyra,
+    sp: &SmartPlaylist,
+    selection: &mut ActiveSelection,
+    t: Theme,
+) -> El {
     let on = matches!(&s.page, Page::SmartPlaylist(cur) if cur == &sp.id);
+    let claimed = selection.claim(on);
+    let pill = on.then(|| sidebar_selection_pill(8.0, claimed, t));
     let id = sp.id.clone();
     let tile_bg = if on {
         t.accent
@@ -181,7 +194,7 @@ fn smart_playlist_row(s: &Lyra, sp: &SmartPlaylist, t: Theme) -> El {
             if on { Color::WHITE } else { t.accent_text },
         ));
 
-    let r = row()
+    row()
         .key(format!("smart-pl-{}", sp.id))
         .w_full()
         .h(ROW_H)
@@ -204,7 +217,8 @@ fn smart_playlist_row(s: &Lyra, sp: &SmartPlaylist, t: Theme) -> El {
             s.sidebar_overlay = false;
             s.go(Page::SmartPlaylist(id.clone()));
         })
-        .child(el().a11y_hidden().child(badge))
+        .child_opt(pill)
+        .child(el().key("art").a11y_hidden().child(badge))
         .child(
             text(sp.shown_name())
                 .key("label")
@@ -217,15 +231,14 @@ fn smart_playlist_row(s: &Lyra, sp: &SmartPlaylist, t: Theme) -> El {
                 .grow(1.0)
                 .shrink()
                 .truncate(),
-        );
-    apply_active_row(r, on, t)
+        )
 }
 
 /// Sidebar Pins and unified Playlists sections (including Smart Playlists, matching Apple Music).
-pub fn sections(s: &Lyra, t: Theme) -> (Option<El>, Option<El>) {
+pub(super) fn sections(s: &Lyra, selection: &mut ActiveSelection, t: Theme) -> Option<El> {
     let has_library = s.lib_playlists.ready().is_some();
     if !has_library && s.smart_playlists.is_empty() {
-        return (None, None);
+        return None;
     }
     let ordered = if has_library {
         s.ordered_playlists()
@@ -241,34 +254,38 @@ pub fn sections(s: &Lyra, t: Theme) -> (Option<El>, Option<El>) {
             rest_rows.push(p);
         }
     }
-    let pins = (!pinned_rows.is_empty()).then(|| {
-        let mut list = col()
-            .key("sec-pins-block")
-            .w_full()
-            .gap(1.0)
-            .child(section_header("sec-pins", tr!("player.pins"), 12.0, t));
+    // Keep Pins and Playlists rows in one column so pinning, unpinning, and menu reordering glide
+    // smoothly on the sidebar's inherited layout spring without per-row matched-geometry overhead.
+    let mut list = col().key("sec-pl-block").w_full().gap(1.0);
+    if !pinned_rows.is_empty() {
+        let (fade_in, fade_out) = theme::quick_fade();
+        list = list.child(
+            section_header("sec-pins", tr!("player.pins"), 12.0, t)
+                .transition(Transition::opacity())
+                .transition_opacity_motion(fade_in, fade_out),
+        );
         for (i, p) in pinned_rows.iter().enumerate() {
-            list = list.child(playlist_row(s, p, i, pinned_rows.len(), t));
+            list = list.child(playlist_row(s, p, i, pinned_rows.len(), selection, t));
         }
-        list
-    });
-    let mut list = col()
-        .key("sec-pl-block")
-        .w_full()
-        .gap(1.0)
-        .child(playlists_header(s, t));
+    }
+    list = list.child(playlists_header(s, selection, t));
     for (i, p) in rest_rows.iter().enumerate() {
-        list = list.child(playlist_row(s, p, i, rest_rows.len(), t));
+        list = list.child(playlist_row(s, p, i, rest_rows.len(), selection, t));
     }
-    for sp in &s.smart_playlists {
-        list = list.child(smart_playlist_row(s, sp, t));
+    for (i, sp) in s.smart_playlists.iter().enumerate() {
+        if !sp.id.is_empty() && s.smart_playlists[..i].iter().any(|prev| prev.id == sp.id) {
+            continue;
+        }
+        list = list.child(smart_playlist_row(s, sp, selection, t));
     }
-    (pins, Some(list))
+    Some(list)
 }
 
-fn playlists_header(s: &Lyra, t: Theme) -> El {
+fn playlists_header(s: &Lyra, selection: &mut ActiveSelection, t: Theme) -> El {
     let on = s.page == Page::Library(LibTab::Playlists);
-    let mut title_btn = row()
+    let claimed = selection.claim(on);
+    let pill = on.then(|| sidebar_selection_pill(6.0, claimed, t));
+    let title_btn = row()
         .key("nav-playlists")
         .grow(1.0)
         .shrink()
@@ -296,6 +313,7 @@ fn playlists_header(s: &Lyra, t: Theme) -> El {
             s.sidebar_overlay = false;
             s.go(Page::Library(LibTab::Playlists));
         })
+        .child_opt(pill)
         .child(
             text(tr!("label.playlists"))
                 .key("label")
@@ -306,21 +324,16 @@ fn playlists_header(s: &Lyra, t: Theme) -> El {
                 .min_w(0.0)
                 .truncate(),
         )
-        .child(if on {
-            ic(&icons::CHEVRON_RIGHT, 11.0, t.accent_text).a11y_hidden()
-        } else {
-            ic(&icons::CHEVRON_RIGHT, 11.0, t.text2)
-                .group_opacity(0.0, 1.0)
-                .a11y_hidden()
-        });
-    if on {
-        let rim = if t.dark {
-            Color::WHITE.alpha(0.09)
-        } else {
-            Color::BLACK.alpha(0.075)
-        };
-        title_btn = title_btn.fill(t.glass.sel).border(t.hair, rim);
-    }
+        .child(
+            (if on {
+                ic(&icons::CHEVRON_RIGHT, 11.0, t.accent_text).a11y_hidden()
+            } else {
+                ic(&icons::CHEVRON_RIGHT, 11.0, t.text2)
+                    .group_opacity(0.0, 1.0)
+                    .a11y_hidden()
+            })
+            .key("chevron"),
+        );
 
     let actions = row()
         .gap(2.0)
@@ -367,17 +380,28 @@ fn playlists_header(s: &Lyra, t: Theme) -> El {
         )
 }
 
-fn playlist_row(s: &Lyra, p: &Playlist, index: usize, len: usize, t: Theme) -> El {
+fn playlist_row(
+    s: &Lyra,
+    p: &Playlist,
+    index: usize,
+    len: usize,
+    selection: &mut ActiveSelection,
+    t: Theme,
+) -> El {
     let id: Rc<str> = Rc::from(p.id.as_str());
     let on = matches!(&s.page, Page::Playlist(cur) if cur == &p.id);
+    let claimed = selection.claim(on);
     let row_key = format!("nav-pl-{}", p.id);
     let more_key = format!("nav-pl-{}-more", p.id);
     let menu_open = s.playlist_menu.as_ref().is_some_and(|m| m.id == p.id);
     let drag = s.playlist_drag.as_ref().filter(|d| d.id == p.id);
-    let armed = drag.is_some_and(|d| d.applied != 0 || d.dy.abs() >= REORDER_SLOP);
+    let armed = drag.is_some_and(is_drag_armed);
     let lift = drag
         .filter(|_| armed)
         .map_or(0.0, |d| d.dy - d.applied as f32 * STRIDE);
+    // Keep the dragged row's active backdrop static while lifted/raised so drag offsets
+    // and reorders never fight a matched-geometry flight.
+    let pill = on.then(|| sidebar_selection_pill(8.0, claimed && !armed, t));
 
     let mark = if is_favorite_songs(p) {
         el().size(ART, ART)
@@ -454,6 +478,7 @@ fn playlist_row(s: &Lyra, p: &Playlist, index: usize, len: usize, t: Theme) -> E
         .on_drag(move |s: &mut Lyra, d: &mut Drag, tx: &mut Tx| {
             drag_row(s, &drag_id, index, len, d, tx);
         })
+        .child_opt(pill)
         .child(el().key("art").a11y_hidden().child(mark))
         .child(
             text(&p.title)
@@ -469,7 +494,6 @@ fn playlist_row(s: &Lyra, p: &Playlist, index: usize, len: usize, t: Theme) -> E
                 .truncate(),
         )
         .child(more);
-    row = apply_active_row(row, on, t);
     if armed {
         row = row.offset(0.0, lift).raise().offset_motion(theme::SNAP);
     }
@@ -477,7 +501,6 @@ fn playlist_row(s: &Lyra, p: &Playlist, index: usize, len: usize, t: Theme) -> E
 }
 
 fn drag_row(s: &mut Lyra, id: &str, index: usize, len: usize, d: &mut Drag, tx: &mut Tx) {
-    tx.instant();
     match d.phase {
         Phase::Down => {
             s.playlist_drag = Some(PlaylistDrag {
@@ -493,9 +516,10 @@ fn drag_row(s: &mut Lyra, id: &str, index: usize, len: usize, d: &mut Drag, tx: 
                     return;
                 };
                 drag.dy = d.dy;
-                if d.dy.abs() < REORDER_SLOP && d.dx.abs() < REORDER_SLOP && drag.applied == 0 {
+                if !is_drag_armed(drag) {
                     return;
                 }
+                tx.instant();
                 let max = len.saturating_sub(1) as i32;
                 let steps = ((d.dy / STRIDE).round() as i32).clamp(-drag.origin, max - drag.origin);
                 let delta = steps - drag.applied;
@@ -508,11 +532,13 @@ fn drag_row(s: &mut Lyra, id: &str, index: usize, len: usize, d: &mut Drag, tx: 
             s.move_playlist(&moved, delta);
         }
         Phase::Up => {
-            if let Some(drag) = s.playlist_drag.take()
-                && d.cancelled()
-                && drag.applied != 0
-            {
-                s.move_playlist(&drag.id, -drag.applied);
+            if let Some(drag) = s.playlist_drag.take() {
+                if is_drag_armed(&drag) {
+                    tx.instant();
+                }
+                if d.cancelled() && drag.applied != 0 {
+                    s.move_playlist(&drag.id, -drag.applied);
+                }
             }
         }
     }
@@ -618,5 +644,329 @@ mod tests {
         rt.click("new-playlist-close");
         rt.frame(0.1);
         assert!(rt.state.new_playlist.is_none());
+    }
+
+    #[test]
+    fn sidebar_selection_flows_across_playlists_header_pins_and_smart_playlists_and_deduplicates() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.toggle_playlist_pin("pl-0");
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+
+        let rect_of = |rt: &Runtime<Lyra>, key: &str| {
+            rt.presented(key)
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .0
+        };
+        let live_sidebar_pills = |rt: &Runtime<Lyra>| {
+            rt.elements()
+                .into_iter()
+                .filter(|e| {
+                    !e.exiting
+                        && e.key.as_deref() == Some("pill")
+                        && e.path.starts_with("root/sidebar/")
+                })
+                .count()
+        };
+
+        // Home -> pinned playlist glides smoothly (playlist click must not suppress animation).
+        let home = rect_of(&rt, "nav-home");
+        let pins_hdr = rect_of(&rt, "sec-pins");
+        let pl_hdr = rect_of(&rt, "sec-pl");
+        let pl0 = rect_of(&rt, "sec-pl-block/nav-pl-pl-0");
+        assert!(pins_hdr[1] < pl0[1] && pl0[1] < pl_hdr[1]);
+        rt.click("nav-pl-pl-0");
+        rt.frame(0.06);
+        let mid_pl0 = rect_of(&rt, "sec-pl-block/nav-pl-pl-0/pill");
+        assert!(
+            home[1] < mid_pl0[1] && mid_pl0[1] < pl0[1],
+            "pill should glide into pinned playlist: home={home:?}, mid={mid_pl0:?}, pl0={pl0:?}"
+        );
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        assert_eq!(live_sidebar_pills(&rt), 1);
+        assert!(!rt.frame(0.02));
+
+        // Pinned playlist -> Playlists header button morphs smoothly.
+        let hdr = rect_of(&rt, "nav-playlists");
+        rt.click("nav-playlists");
+        rt.frame(0.06);
+        let mid_hdr = rect_of(&rt, "nav-playlists/pill");
+        assert!(
+            pl0[1] < mid_hdr[1] && mid_hdr[1] < hdr[1],
+            "pill should glide into nav-playlists: pl0={pl0:?}, mid={mid_hdr:?}, hdr={hdr:?}"
+        );
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        let landed_hdr = rect_of(&rt, "nav-playlists/pill");
+        assert!((landed_hdr[3] - hdr[3]).abs() < 1.5);
+
+        // Playlists header -> unpinned playlist pl-1, then pin pl-1 while active.
+        rt.click("nav-pl-pl-1");
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        let pl1_unpinned = rect_of(&rt, "sec-pl-block/nav-pl-pl-1");
+        rt.update(|s, _| s.toggle_playlist_pin("pl-1"));
+        rt.frame(0.0);
+        rt.frame(0.06);
+        let mid_row = rect_of(&rt, "sec-pl-block/nav-pl-pl-1");
+        let mid_pin = rect_of(&rt, "sec-pl-block/nav-pl-pl-1/pill");
+        assert!(
+            (mid_pin[1] - mid_row[1]).abs() < 1.5,
+            "active pill should ride with gliding row: row={mid_row:?}, pill={mid_pin:?}"
+        );
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        let pl1_pinned = rect_of(&rt, "sec-pl-block/nav-pl-pl-1");
+        assert!(
+            pl1_pinned[1] < mid_row[1] && mid_row[1] < pl1_unpinned[1],
+            "pinning active playlist should glide row from Playlists ({pl1_unpinned:?}) to Pins ({pl1_pinned:?}), got {mid_row:?}"
+        );
+        assert!(
+            pl1_pinned[1] < mid_pin[1] && mid_pin[1] < pl1_unpinned[1],
+            "pinning active playlist should glide pill from Playlists ({pl1_unpinned:?}) to Pins ({pl1_pinned:?}), got {mid_pin:?}"
+        );
+        assert_eq!(live_sidebar_pills(&rt), 1);
+
+        // Duplicate pinned and smart-playlist IDs never create duplicate live pills.
+        rt.update(|s, _| {
+            s.pinned_playlists.push("pl-1".into());
+            if let Some(first) = s.smart_playlists.first().cloned() {
+                s.smart_playlists.push(first);
+            }
+        });
+        rt.frame(0.02);
+        assert_eq!(live_sidebar_pills(&rt), 1);
+        rt.click("smart-pl-smart-recent-30");
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        assert_eq!(live_sidebar_pills(&rt), 1);
+        assert!(!rt.frame(0.02));
+    }
+
+    #[test]
+    fn dragging_active_playlist_row_keeps_selection_stable_and_resumes_continuity_after_drop() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Playlist("pl-0".into()));
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+
+        let start_row = rt.presented("nav-pl-pl-0").expect("pl-0").0;
+        let (cx, cy) = (start_row[0] + 40.0, start_row[1] + start_row[3] * 0.5);
+
+        rt.pointer_down(cx, cy);
+        rt.frame(0.016);
+        assert!(
+            rt.state
+                .playlist_drag
+                .as_ref()
+                .is_some_and(|d| !is_drag_armed(d)),
+            "pointer down before slop should not arm drag"
+        );
+
+        let drop_y = cy + STRIDE + 8.0;
+        rt.pointer_move(cx, drop_y);
+        rt.frame(0.016);
+        assert!(
+            rt.state.playlist_drag.as_ref().is_some_and(is_drag_armed),
+            "drag past slop should arm"
+        );
+        let dragged_row = rt.presented("nav-pl-pl-0").expect("dragged pl-0").0;
+        let dragged_pill = rt.presented("nav-pl-pl-0/pill").expect("dragged pill").0;
+        assert!(
+            (dragged_pill[1] - dragged_row[1]).abs() < 1.5,
+            "active pill must stay locked to dragged row: pill={dragged_pill:?} vs row={dragged_row:?}"
+        );
+
+        rt.pointer_up(cx, drop_y);
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        assert!(rt.state.playlist_drag.is_none());
+        let dropped_row = rt.presented("nav-pl-pl-0").expect("dropped pl-0").0;
+        assert!(
+            dropped_row[1] > start_row[1] + STRIDE * 0.5,
+            "pl-0 should have moved down: start={start_row:?} -> dropped={dropped_row:?}"
+        );
+        let dropped_pill = rt.presented("nav-pl-pl-0/pill").expect("dropped pill").0;
+        assert!((dropped_pill[1] - dropped_row[1]).abs() < 1.5);
+        assert!(!rt.frame(0.02), "dropped row must settle idle");
+
+        // After drop, clicking nav-home smoothly glides the pill back up from the dropped position.
+        let home = rt.presented("nav-home").expect("nav-home").0;
+        rt.click("nav-home");
+        rt.frame(0.06);
+        let mid_home = rt.presented("nav-home/pill").expect("returning pill").0;
+        assert!(
+            home[1] < mid_home[1] && mid_home[1] < dropped_row[1],
+            "pill should glide from dropped pl-0 ({dropped_row:?}) to nav-home ({home:?}), got {mid_home:?}"
+        );
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        assert!(!rt.frame(0.02));
+    }
+
+    #[test]
+    fn sidebar_playlist_pin_unpin_move_glide_while_drag_tracks_pointer_and_long_list_stays_idle() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use rune::{Env, Runtime, WheelEvent};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+
+        let rect_of = |rt: &Runtime<Lyra>, key: &str| {
+            rt.presented(key)
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .0
+        };
+
+        // 1. Pinning an INACTIVE playlist glides the row itself from Playlists up into Pins.
+        let pl1_before = rect_of(&rt, "nav-pl-pl-1");
+        rt.click("nav-pl-pl-1-more");
+        rt.frame(0.05);
+        rt.click("pl-menu-pin");
+        rt.frame(0.06);
+        let mid_pin = rect_of(&rt, "nav-pl-pl-1");
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        let pl1_pinned = rect_of(&rt, "nav-pl-pl-1");
+        assert!(
+            pl1_pinned[1] < mid_pin[1] && mid_pin[1] < pl1_before[1],
+            "inactive pinned row must glide upward: before={pl1_before:?}, mid={mid_pin:?}, pinned={pl1_pinned:?}"
+        );
+        assert!(!rt.frame(0.02), "sidebar must settle idle after pin");
+
+        // 2. Unpinning glides the row smoothly back down into Playlists.
+        rt.click("nav-pl-pl-1-more");
+        rt.frame(0.05);
+        rt.click("pl-menu-pin");
+        rt.frame(0.06);
+        let mid_unpin = rect_of(&rt, "nav-pl-pl-1");
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        let pl1_unpinned = rect_of(&rt, "nav-pl-pl-1");
+        assert!(
+            pl1_pinned[1] < mid_unpin[1] && mid_unpin[1] < pl1_unpinned[1],
+            "unpinned row must glide downward: pinned={pl1_pinned:?}, mid={mid_unpin:?}, unpinned={pl1_unpinned:?}"
+        );
+
+        // 3. Menu Move Down glides swapped rows smoothly.
+        let pl0_before = rect_of(&rt, "nav-pl-pl-0");
+        rt.click("nav-pl-pl-0-more");
+        rt.frame(0.05);
+        rt.click("pl-menu-down");
+        rt.frame(0.06);
+        let mid_down = rect_of(&rt, "nav-pl-pl-0");
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        let pl0_after = rect_of(&rt, "nav-pl-pl-0");
+        assert!(
+            pl0_before[1] < mid_down[1] && mid_down[1] < pl0_after[1],
+            "Move Down must glide row: before={pl0_before:?}, mid={mid_down:?}, after={pl0_after:?}"
+        );
+
+        // 4. Dragging stays 1:1 locked on the pointer across slot crossings.
+        let start = rect_of(&rt, "nav-pl-pl-1");
+        let (cx, cy) = (start[0] + 40.0, start[1] + start[3] * 0.5);
+        rt.pointer_down(cx, cy);
+        rt.frame(0.016);
+        for dy in [12.0, STRIDE + 8.0, STRIDE * 2.0 + 4.0] {
+            rt.pointer_move(cx, cy + dy);
+            rt.frame(0.016);
+            let now = rect_of(&rt, "nav-pl-pl-1");
+            assert!(
+                (now[1] - (start[1] + dy)).abs() < 0.75,
+                "dragged row drifted from pointer at dy={dy}: start={start:?}, now={now:?}"
+            );
+        }
+        rt.pointer_up(cx, cy + STRIDE * 2.0 + 4.0);
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        assert!(!rt.frame(0.02));
+
+        // 5. Reduce Motion lands pin immediately with zero travel.
+        rt.update(|s, _| s.reduce_motion = true);
+        rt.frame(0.02);
+        let before_rm = rect_of(&rt, "nav-pl-pl-1");
+        rt.update(|s, _| s.toggle_playlist_pin("pl-1"));
+        rt.frame(0.016);
+        let at_rm = rect_of(&rt, "nav-pl-pl-1");
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+        let settled_rm = rect_of(&rt, "nav-pl-pl-1");
+        assert!(settled_rm[1] < before_rm[1] - 10.0);
+        assert!(
+            (at_rm[1] - settled_rm[1]).abs() < 0.5,
+            "Reduce Motion must land pin immediately: at_rm={at_rm:?}, settled={settled_rm:?}"
+        );
+
+        // 6. Long sidebar (200 playlists) stays idle at rest and triggers zero rebuilds when scrolling.
+        rt.update(|s, _| {
+            s.reduce_motion = false;
+            s.lib_playlists = crate::app::Load::Ready(
+                (0..200)
+                    .map(|i| Playlist {
+                        id: format!("p.long-{i:03}"),
+                        title: format!("Long Playlist {i:03}"),
+                        is_library: true,
+                        ..Playlist::default()
+                    })
+                    .collect(),
+            );
+        });
+        for _ in 0..60 {
+            rt.frame(0.02);
+        }
+        assert!(!rt.frame(0.02), "200-playlist sidebar must rest idle");
+        let sb = rect_of(&rt, "sidebar-scroll");
+        let rebuilds0 = rt.stats.rebuilds;
+        for _ in 0..60 {
+            rt.wheel_event(
+                WheelEvent::new(0.0, -18.0)
+                    .at(sb[0] + sb[2] * 0.5, sb[1] + sb[3] * 0.5)
+                    .precise(true),
+            );
+            rt.frame(1.0 / 120.0);
+        }
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds0,
+            "scrolling 200-playlist sidebar at 120 Hz must trigger zero rebuilds"
+        );
     }
 }

@@ -360,8 +360,7 @@ impl Lyra {
             return;
         }
         self.search_scope = scope;
-        self.search_filter = SearchFilter::All;
-        self.expanded_shelf = None;
+        self.reset_search_filter();
         match scope {
             SearchScope::Library => {
                 self.ensure_library_loaded_for_search();
@@ -386,7 +385,24 @@ impl Lyra {
         if self.search_filter == filter {
             return;
         }
+        let mut visible = std::mem::take(&mut self.visible_search_artwork);
+        if self.search_filter == SearchFilter::All {
+            self.top_result_artwork.clone_from(&visible);
+        } else if filter == SearchFilter::All {
+            visible.retain(|mid| self.top_result_artwork.contains(mid));
+        }
+        self.artwork_flights.get_or_insert(visible);
         self.search_filter = filter;
+        self.expanded_shelf = None;
+    }
+
+    fn reset_search_filter(&mut self) {
+        if self.search_filter != SearchFilter::All {
+            self.visible_search_artwork.clear();
+        }
+        self.search_filter = SearchFilter::All;
+        self.top_result_artwork.clear();
+        self.artwork_flights = None;
         self.expanded_shelf = None;
     }
 
@@ -453,8 +469,7 @@ impl Lyra {
     pub fn on_query_changed(&mut self) {
         self.suggestions_dismissed = false;
         self.suggestion_cursor = None;
-        self.search_filter = SearchFilter::All;
-        self.expanded_shelf = None;
+        self.reset_search_filter();
         let q = self.query.text.trim().to_string();
         if q.is_empty() {
             self.suggestions = SearchSuggestions::default();
@@ -704,8 +719,7 @@ impl Lyra {
     pub fn search_for(&mut self, text: &str) {
         self.query = TextEdit::new(text);
         self.query.set_caret(text.len());
-        self.search_filter = SearchFilter::All;
-        self.expanded_shelf = None;
+        self.reset_search_filter();
         self.suggestions = SearchSuggestions::default();
         self.suggestions_dismissed = true;
         self.suggestion_cursor = None;
@@ -787,8 +801,7 @@ impl Lyra {
         self.searcher.cancel();
         self.suggestion_cursor = None;
         self.suggestions_dismissed = false;
-        self.search_filter = SearchFilter::All;
-        self.expanded_shelf = None;
+        self.reset_search_filter();
     }
 
     fn store_suggestions(&mut self, list: SearchSuggestions) {

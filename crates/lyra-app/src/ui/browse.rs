@@ -2,8 +2,10 @@
 //!
 //! Tiles are flat storefront colours. No glow, no gradient blobs.
 
+use std::collections::HashSet;
+
 use lyra_core::{Genre, Item, Shelf};
-use rune::{Color, Cursor, El, col, el, row, text};
+use rune::{Color, Cursor, El, Transition, Vec2, col, el, row, text};
 
 use crate::app::{Load, Lyra, Page};
 use crate::icons;
@@ -36,8 +38,10 @@ pub fn new_page(s: &Lyra, w: f32, t: Theme) -> El {
             if !page.genres.is_empty() {
                 column = column.child(genre_row(&page.genres, t));
             }
+            let mut seen_shelves = HashSet::with_capacity(page.charts.len());
             for (index, shelf) in page.charts.iter().enumerate() {
-                column = column.child(chart_shelf(s, shelf, w, index, t));
+                let key = unique_shelf_key("browse", &shelf.id, index, &mut seen_shelves);
+                column = column.child(chart_shelf(s, shelf, &key, w, index, t));
             }
             column
         }
@@ -64,8 +68,11 @@ pub fn genre_page(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
                     t,
                 ));
             }
+            let shelf_prefix = format!("genre-{id}");
+            let mut seen_shelves = HashSet::with_capacity(detail.shelves.len());
             for (index, shelf) in detail.shelves.iter().enumerate() {
-                column = column.child(chart_shelf(s, shelf, w, index, t));
+                let key = unique_shelf_key(&shelf_prefix, &shelf.id, index, &mut seen_shelves);
+                column = column.child(chart_shelf(s, shelf, &key, w, index, t));
             }
             column
         }
@@ -105,7 +112,15 @@ fn floating_search_card(list: El, t: Theme) -> El {
     if !t.glass.solid {
         panel = panel.fill(t.glass.bar.alpha((t.glass.bar.a + 0.10).min(0.96)));
     }
+    let (fade_in, fade_out) = theme::quick_fade();
     panel
+        .transition(
+            Transition::scale_anchor(0.96, Vec2::new(0.0, 0.0))
+                .combined(Transition::offset(0.0, -4.0))
+                .combined(Transition::opacity()),
+        )
+        .transition_motion(theme::POPOVER_IN, theme::POPOVER_OUT)
+        .transition_opacity_motion(fade_in, fade_out)
         .role("listbox")
         .label(tr!("browse.suggestions"))
         // Keep focus on the search field during pointer-down inside the popover so clicks on
@@ -119,7 +134,7 @@ fn floating_search_card(list: El, t: Theme) -> El {
 
 /// Live search terms and direct top hits rendered as a clickable, keyboard-navigable
 /// Liquid Glass dialog anchored below the search field.
-pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
+pub fn suggestion_panel(s: &Lyra, sidebar_docked: bool, t: Theme) -> El {
     let terms = s.visible_suggestion_terms();
     let hits = s.visible_suggestion_hits();
     let term_count = terms.len();
@@ -149,7 +164,7 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
         } else {
             &icons::SEARCH
         };
-        let mut r = row()
+        let r = row()
             .key(format!("sug-term-{index}"))
             .w_full()
             .h(34.0)
@@ -158,7 +173,11 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
             .center_y()
             .radius(7.0)
             .continuous_corners()
-            .hover(t.glass.hover)
+            .hover(if selected {
+                Color::TRANSPARENT
+            } else {
+                t.glass.hover
+            })
             .press(t.press)
             .motion(theme::SNAP)
             .cursor(Cursor::Pointer)
@@ -168,6 +187,9 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
             .focusable(true)
             .preserve_focus_on_press(true)
             .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| s.pick_suggestion_tx(&query, tx))
+            .child_opt(
+                selected.then(|| kit::sliding_pill("sug-cursor-pill", 7.0).fill(active_fill)),
+            )
             .child(ic(
                 icon,
                 13.0,
@@ -185,9 +207,6 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
                     .grow(1.0)
                     .shrink(),
             );
-        if selected {
-            r = r.fill(active_fill);
-        }
         list = list.child(r);
     }
 
@@ -195,6 +214,7 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
         list = list.child(kit::padded_divider(8.0, 4.0, t.sep, t).key("sug-rule"));
     }
 
+    let mut seen_matched = HashSet::with_capacity(hits.len());
     for (index, item) in hits.iter().enumerate() {
         let flat_idx = term_count + index;
         let selected = s.suggestion_cursor == Some(flat_idx);
@@ -208,6 +228,19 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
             Item::Album(al) => al.explicit,
             _ => false,
         };
+        let mut art = match item {
+            Item::Playlist(p) => kit::playlist_artwork(s, p, 36.0, 36.0, radius, t),
+            _ => artwork(s, item.artwork(), 36.0, 36.0, radius, t),
+        }
+        .key("art");
+        // The sidebar paints above page artwork, hiding a flight from its search box.
+        if !sidebar_docked
+            && matches!(item, Item::Album(_) | Item::Playlist(_) | Item::Artist(_))
+            && !item.id().is_empty()
+            && seen_matched.insert(item.id())
+        {
+            art = kit::apply_flight_match(art, s, kit::matched_id("suggest", item.id()));
+        }
         let play_btn = (!disabled).then(|| {
             let play_item = item.clone();
             el().key(format!("sug-hit-play-{index}"))
@@ -240,14 +273,21 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
             .radius(8.0)
             .continuous_corners()
             .hover_group()
-            .hover(t.glass.hover)
+            .hover(if selected {
+                Color::TRANSPARENT
+            } else {
+                t.glass.hover
+            })
             .press(t.press)
             .motion(theme::SNAP)
             .role("option")
             .label(label)
             .a11y_selected(selected)
             .preserve_focus_on_press(true)
-            .child(artwork(s, item.artwork(), 36.0, 36.0, radius, t))
+            .child_opt(
+                selected.then(|| kit::sliding_pill("sug-cursor-pill", 8.0).fill(active_fill)),
+            )
+            .child(art)
             .child(
                 col()
                     .gap(1.0)
@@ -272,9 +312,6 @@ pub fn suggestion_panel(s: &Lyra, t: Theme) -> El {
                     ),
             )
             .child_opt(play_btn);
-        if selected {
-            hit = hit.fill(active_fill);
-        }
         hit = if disabled {
             hit.disabled(true).opacity(0.5)
         } else {
@@ -325,8 +362,13 @@ fn hit_meta(s: &Lyra, item: &Item) -> String {
 
 fn genre_row(genres: &[Genre], t: Theme) -> El {
     let mut strip = row().key("genre-strip").gap(12.0).pb(8.0).pt(2.0);
+    let mut seen = HashSet::with_capacity(genres.len());
     for (index, genre) in genres.iter().enumerate() {
-        strip = strip.child(rise(genre_tile(genre, index, 168.0, 88.0, t), index.min(8)));
+        let unique = !genre.id.is_empty() && seen.insert(genre.id.as_str());
+        strip = strip.child(rise(
+            genre_tile(genre, index, 168.0, 88.0, unique, t),
+            index.min(8),
+        ));
     }
     col()
         .key("genre-row")
@@ -347,44 +389,64 @@ fn genre_grid(genres: &[Genre], w: f32, t: Theme) -> El {
     };
     let tile_w = ((w - gap * (cols - 1.0)) / cols).floor();
     let mut grid = row().key("genres").w_full().flex_wrap().gaps(gap, gap);
+    let mut seen = HashSet::with_capacity(genres.len());
     for (index, genre) in genres.iter().enumerate() {
+        let unique = !genre.id.is_empty() && seen.insert(genre.id.as_str());
         grid = grid.child(rise(
-            genre_tile(genre, index, tile_w, 104.0, t),
+            genre_tile(genre, index, tile_w, 104.0, unique, t),
             index.min(10),
         ));
     }
     grid
 }
 
-fn genre_tile(genre: &Genre, index: usize, w: f32, h: f32, t: Theme) -> El {
+fn genre_tile(genre: &Genre, index: usize, w: f32, h: f32, unique: bool, t: Theme) -> El {
     let id = genre.id.clone();
-    el().key(format!("genre-{id}"))
-        .w(w)
-        .h(h)
-        .radius(8.0)
-        .clip_rounded(8.0)
-        .fill(Color::srgb(TILES[index % TILES.len()]))
-        .border(t.hair, t.art_border)
-        .hover_scale(1.015)
-        .press_scale(0.985)
-        .motion(theme::SNAP)
-        .role("button")
-        .label(genre.name.as_str())
-        .focusable(true)
-        .on_press(move |s: &mut Lyra| s.go(Page::Genre(id.clone())))
-        .child(
-            text(genre.name.as_str())
-                .font(theme::H3)
-                .color(Color::WHITE)
-                .wrap()
-                .pin(Some(14.0), None, Some(14.0), Some(12.0)),
-        )
+    el().key(if unique {
+        format!("genre-{id}")
+    } else {
+        format!("genre-{id}-{index}")
+    })
+    .w(w)
+    .h(h)
+    .radius(8.0)
+    .clip_rounded(8.0)
+    .fill(Color::srgb(TILES[index % TILES.len()]))
+    .border(t.hair, t.art_border)
+    .hover_scale(1.015)
+    .press_scale(0.985)
+    .motion(theme::SNAP)
+    .cursor(Cursor::Pointer)
+    .role("button")
+    .label(genre.name.as_str())
+    .focusable(true)
+    .on_press(move |s: &mut Lyra| s.go(Page::Genre(id.clone())))
+    .child(
+        text(genre.name.as_str())
+            .font(theme::H3)
+            .color(Color::WHITE)
+            .wrap()
+            .pin(Some(14.0), None, Some(14.0), Some(12.0)),
+    )
 }
 
-fn chart_shelf(s: &Lyra, shelf: &Shelf, width: f32, index: usize, t: Theme) -> El {
+fn unique_shelf_key<'a>(
+    prefix: &str,
+    id: &'a str,
+    index: usize,
+    seen: &mut HashSet<&'a str>,
+) -> String {
+    if !id.is_empty() && seen.insert(id) {
+        format!("{prefix}-shelf-{id}")
+    } else {
+        format!("{prefix}-shelf-{id}-{index}")
+    }
+}
+
+fn chart_shelf(s: &Lyra, shelf: &Shelf, key: &str, width: f32, index: usize, t: Theme) -> El {
     pages::shelf_iter(
         s,
-        &format!("shelf-{}", shelf.id),
+        key,
         &shelf.title,
         shelf.items.iter().map(ItemRef::from),
         168.0,
@@ -414,7 +476,7 @@ mod tests {
         use rune::{Cx, Env, Runtime};
 
         fn panel(s: &Lyra, _: &mut Cx<Lyra>) -> El {
-            suggestion_panel(s, Theme::resolve(true, 1.0, s.accent))
+            suggestion_panel(s, false, Theme::resolve(true, 1.0, s.accent))
         }
 
         let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
@@ -451,5 +513,248 @@ mod tests {
             name("sug-hit-play-1"),
             tr!("action.play_item", title = rated)
         );
+    }
+
+    #[test]
+    fn suggestion_cursor_glides_and_artwork_only_flies_from_page_search() {
+        for sidebar in [true, false] {
+            check_suggestion_artwork(sidebar);
+        }
+    }
+
+    fn check_suggestion_artwork(sidebar: bool) {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use lyra_core::{Album, SearchSuggestions};
+        use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.sidebar_open = sidebar;
+        app.search_suggestions_popup = true;
+        app.go(Page::Search);
+        app.query = TextEdit::new("ne");
+        app.search_focused = true;
+        app.suggestions_dismissed = false;
+        app.suggestions = SearchSuggestions {
+            terms: vec!["neon tides".into(), "night drive".into()],
+            top: vec![Item::Album(Album {
+                id: "album-0".into(),
+                title: "Midnight Arcade".into(),
+                artist: "Neon Tides".into(),
+                ..Album::default()
+            })],
+        };
+        app.suggestion_cursor = Some(0);
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.on_key = Some(crate::keys::on_key);
+        rt.frame(0.0);
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+
+        let term0 = rt.presented("sug-term-0").expect("sug-term-0").0;
+        let hit0 = rt.presented("sug-hit-0").expect("sug-hit-0").0;
+        assert!(hit0[1] > term0[1] + 40.0);
+
+        // Step down across term 1 into hit 0: sliding pill glides smoothly to hit 0.
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.frame(0.06);
+        assert_eq!(rt.state.suggestion_cursor, Some(2));
+        let pill_path = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.key.as_deref() == Some("pill") && e.path.contains("sug-hit-0") && !e.exiting
+            })
+            .expect("suggestion cursor pill")
+            .path;
+        let pill_mid = rt.presented(&pill_path).expect("gliding suggestion pill").0;
+        assert!(
+            pill_mid[1] > term0[1] + 1.0 && pill_mid[1] < hit0[1] - 1.0,
+            "expected suggestion pill to glide from {} to {}, got {pill_mid:?}",
+            term0[1],
+            hit0[1]
+        );
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+        let pill_landed = rt.presented(&pill_path).unwrap().0;
+        assert!((pill_landed[1] - hit0[1]).abs() < 1.0);
+
+        // Only a suggestion anchored in the page has an unobstructed path to the hero.
+        let hit_art_path = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("art") && e.path.contains("sug-hit-0") && !e.exiting)
+            .expect("suggestion hit artwork")
+            .path;
+        let hit_art_rect = rt.presented(&hit_art_path).unwrap().0;
+        assert!((hit_art_rect[2] - 36.0).abs() < 1.0);
+
+        rt.click("sug-hit-0");
+        assert_eq!(rt.state.page, Page::Album("album-0".into()));
+        assert_eq!(rt.state.hero_match.as_deref(), Some("art:suggest:album-0"));
+        for _ in 0..5 {
+            rt.frame(0.02);
+        }
+        let hero_mid = rt.presented("hero-art").expect("flying album hero").0;
+        if sidebar {
+            for _ in 0..40 {
+                rt.frame(0.02);
+            }
+            let landed = rt.presented("hero-art").unwrap().0;
+            assert!(
+                (hero_mid[2] - landed[2]).abs() < 1.0,
+                "{hero_mid:?} -> {landed:?}"
+            );
+            return;
+        }
+        assert!(
+            hero_mid[2] > 38.0 && hero_mid[2] < 258.0,
+            "expected mid-flight suggestion->album hero artwork width, got {hero_mid:?}"
+        );
+    }
+
+    #[test]
+    fn browse_to_genre_uses_plain_page_header_and_flies_no_unclicked_chart_cards() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Browse);
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 800.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..45 {
+            rt.frame(0.02);
+        }
+
+        // Confirm Browse and Genre 21 share chart items so the test genuinely exercises collision.
+        let browse_ids: HashSet<String> = rt
+            .state
+            .browse
+            .ready()
+            .expect("browse loaded")
+            .charts
+            .iter()
+            .flat_map(|sh| sh.items.iter().map(|it| it.id().to_string()))
+            .collect();
+
+        rt.click("genre-21");
+        assert_eq!(rt.state.page, Page::Genre("21".into()));
+        assert_eq!(rt.state.hero_match, None);
+        assert!(rt.find("genre-hero").is_none());
+        assert!(rt.find("genre-surface").is_none());
+
+        let genre_ids: HashSet<String> = rt
+            .state
+            .genre_pages
+            .get("21")
+            .and_then(Load::ready)
+            .expect("genre 21 loaded")
+            .shelves
+            .iter()
+            .flat_map(|sh| sh.items.iter().map(|it| it.id().to_string()))
+            .collect();
+        assert!(
+            browse_ids.intersection(&genre_ids).next().is_some(),
+            "test setup: Browse and Genre 21 must share chart items"
+        );
+
+        let handovers = rt.matched_handovers();
+        assert!(
+            handovers.is_empty(),
+            "Browse -> Genre must not fly unclicked chart cards, got handovers={handovers:?}"
+        );
+
+        for _ in 0..50 {
+            rt.frame(0.02);
+        }
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(
+            texts.iter().any(|t| t == "Rock"),
+            "expected plain page_header title Rock on genre page"
+        );
+
+        // Back: Genre -> Browse also flies no unclicked chart cards.
+        rt.click("back");
+        assert_eq!(rt.state.page, Page::Browse);
+        let back_handovers = rt.matched_handovers();
+        assert!(
+            back_handovers.is_empty(),
+            "Genre -> Browse Back must not fly unclicked chart cards, got handovers={back_handovers:?}"
+        );
+    }
+
+    #[test]
+    fn chart_shelf_keeps_blank_ids_and_different_item_kinds_sharing_an_id() {
+        use lyra_core::{Album, Playlist};
+        use rune::{Cx, Env, Runtime};
+
+        let shelf = Shelf {
+            id: "mixed".into(),
+            title: "Mixed Chart".into(),
+            items: vec![
+                Item::Album(Album {
+                    id: String::new(),
+                    title: "Blank One".into(),
+                    ..Album::default()
+                }),
+                Item::Album(Album {
+                    id: String::new(),
+                    title: "Blank Two".into(),
+                    ..Album::default()
+                }),
+                Item::Album(Album {
+                    id: "shared-7".into(),
+                    title: "Shared Album".into(),
+                    ..Album::default()
+                }),
+                Item::Playlist(Playlist {
+                    id: "shared-7".into(),
+                    title: "Shared Playlist".into(),
+                    ..Playlist::default()
+                }),
+            ],
+        };
+
+        struct State {
+            lyra: Lyra,
+            shelf: Shelf,
+        }
+        fn render(st: &State, _: &mut Cx<State>) -> El {
+            let t = Theme::resolve(true, 1.0, st.lyra.accent);
+            chart_shelf(&st.lyra, &st.shelf, "browse-shelf-mixed", 960.0, 0, t)
+        }
+
+        let lyra = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        let mut rt = Runtime::new(
+            State { lyra, shelf },
+            render,
+            (1000.0, 400.0),
+            Env::default(),
+        );
+        rt.frame(0.0);
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        for expected in ["Blank One", "Blank Two", "Shared Album", "Shared Playlist"] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "chart_shelf dropped {expected:?}; rendered texts={texts:?}"
+            );
+        }
     }
 }

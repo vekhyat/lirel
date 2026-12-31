@@ -632,15 +632,7 @@ impl Lyra {
         self.last_deleted_smart_playlist = Some((pos, removed.clone()));
         self.smart_playlist_cache.get_mut().clear();
         let save_res = self.persist_smart_playlists();
-        self.back
-            .retain(|p| !matches!(p, Page::SmartPlaylist(have) if have == id));
-        self.fwd
-            .retain(|p| !matches!(p, Page::SmartPlaylist(have) if have == id));
-        if matches!(&self.page, Page::SmartPlaylist(have) if have == id) {
-            self.page = self.back.pop().unwrap_or(Page::Home);
-            let next = self.page.clone();
-            self.ensure_page(&next);
-        }
+        self.remove_history_pages(|p| matches!(p, Page::SmartPlaylist(have) if have == id));
         match save_res {
             Ok(()) => self.show_undo_toast(
                 tr!("smart.deleted", name = removed.shown_name()),

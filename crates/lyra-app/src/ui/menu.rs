@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use lyra_core::Track;
-use rune::{Color, Drag, El, Phase, PopupItem, PopupMenu, Tx, col, el};
+use rune::{Color, Cursor, Drag, El, Phase, PopupItem, PopupMenu, Tx, col, el};
 
 use crate::app::downloads::downloadable_song;
 use crate::app::{Load, Lyra, Page};
@@ -53,8 +53,13 @@ pub struct QueueDrag {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowDrag {
     pub playlist: String,
+    /// The playlist's track ids at the press, which give `from` and `to` their meaning.
+    pub tracks: Rc<[String]>,
     pub from: usize,
     pub to: usize,
+    pub dy: f32,
+    pub start_scroll_y: f64,
+    pub armed: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -371,6 +376,14 @@ fn playlist_len(s: &Lyra, id: &str) -> usize {
         .map_or(0, |p| p.tracks.len())
 }
 
+fn playlist_track_ids<'a>(s: &'a Lyra, id: &str) -> impl Iterator<Item = &'a String> {
+    s.playlists
+        .get(id)
+        .and_then(Load::ready)
+        .into_iter()
+        .flat_map(|p| p.tracks.iter().map(|t| &t.id))
+}
+
 fn tracks_for(s: &Lyra, target: &MenuTarget) -> Vec<Track> {
     match target {
         MenuTarget::Track { track, .. } => vec![(**track).clone()],
@@ -507,6 +520,7 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
             },
         ) => {
             let to = if id == "up" { i.wrapping_sub(1) } else { i + 1 };
+            s.row_drag_settle = None;
             s.move_playlist_track(pid, *i, to);
         }
         ("station", MenuTarget::Track { track, .. }) => s.create_station_from_song(&track.id),
@@ -675,34 +689,83 @@ pub fn popover(s: &Lyra, m: &OpenMenu, t: Theme) -> El {
 }
 
 /// The grip that drags playlist row `i` into a new place (`row_h` tall rows).
-pub fn grip(pid: String, i: usize, row_h: f32, t: Theme) -> El {
+pub fn grip(pid: String, track: String, i: usize, row_h: f32, t: Theme) -> El {
+    use crate::ui::playlists::REORDER_SLOP;
     el().key(format!("grip-{pid}-{i}"))
         .size(22.0, 26.0)
         .center()
         .group_opacity(0.0, 1.0)
+        .cursor(Cursor::Grab)
+        .click_slop(REORDER_SLOP)
         .role("button")
         .label(tr!("action.drag_to_reorder"))
         .child(ic(&icons::GRIP, 14.0, t.text3))
         .on_drag(
-            move |s: &mut Lyra, d: &mut Drag, _: &mut Tx| match d.phase {
+            move |s: &mut Lyra, d: &mut Drag, tx: &mut Tx| match d.phase {
                 Phase::Down => {
+                    tx.instant();
+                    s.row_drag_settle = None;
+                    let tracks: Rc<[String]> = playlist_track_ids(s, &pid).cloned().collect();
+                    // The list can change before this row is drawn again.
+                    if tracks.get(i) != Some(&track) {
+                        return;
+                    }
                     s.row_drag = Some(RowDrag {
                         playlist: pid.clone(),
+                        tracks,
                         from: i,
                         to: i,
+                        dy: 0.0,
+                        start_scroll_y: s.current_scroll_y(),
+                        armed: false,
                     });
                 }
                 Phase::Move => {
                     let last = playlist_len(s, &pid).saturating_sub(1) as f32;
+                    let cur_scroll = s.current_scroll_y();
+                    let mut target_changed = false;
                     if let Some(r) = &mut s.row_drag {
-                        r.to = (i as f32 + d.dy / row_h).round().clamp(0.0, last) as usize;
+                        let origin = r.from as f32;
+                        let raw_dy = d.dy + (cur_scroll - r.start_scroll_y) as f32;
+                        if !r.armed && raw_dy.abs() >= REORDER_SLOP {
+                            r.armed = true;
+                        }
+                        if r.armed {
+                            let prev_to = r.to;
+                            r.dy = raw_dy.clamp(-origin * row_h, (last - origin) * row_h);
+                            r.to = (origin + r.dy / row_h).round().clamp(0.0, last) as usize;
+                            target_changed = r.to != prev_to;
+                        } else {
+                            r.dy = 0.0;
+                            r.to = r.from;
+                        }
+                    }
+                    if target_changed {
+                        tx.animated();
                     }
                 }
                 Phase::Up => {
-                    if let Some(r) = s.row_drag.take()
-                        && !d.cancelled()
-                    {
-                        s.move_playlist_track(&r.playlist, r.from, r.to);
+                    if let Some(r) = s.row_drag.take() {
+                        if !playlist_track_ids(s, &r.playlist).eq(r.tracks.iter()) {
+                            tx.instant();
+                            return;
+                        }
+                        if !d.cancelled() && r.from != r.to {
+                            if r.armed {
+                                tx.animated();
+                            } else {
+                                tx.instant();
+                            }
+                            s.move_playlist_track(&r.playlist, r.from, r.to);
+                            s.row_drag_settle = r.armed.then_some((r.playlist, r.to, false));
+                        } else {
+                            if r.armed {
+                                tx.motion(crate::theme::SNAP);
+                            } else {
+                                tx.instant();
+                            }
+                            s.row_drag_settle = r.armed.then_some((r.playlist, r.from, true));
+                        }
                     }
                 }
             },

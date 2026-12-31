@@ -236,13 +236,7 @@ impl Lyra {
         self.pinned_playlists.retain(|have| have != id);
         self.track_order.remove(id);
         self.session_playlists.retain(|playlist| playlist.id != id);
-        self.back.retain(|page| !is_playlist_page(page, id));
-        self.fwd.retain(|page| !is_playlist_page(page, id));
-        if is_playlist_page(&self.page, id) {
-            self.page = self.back.pop().unwrap_or(Page::Home);
-            let page = self.page.clone();
-            self.ensure_page(&page);
-        }
+        self.remove_history_pages(|page| is_playlist_page(page, id));
         self.save_soon();
     }
 
@@ -271,12 +265,27 @@ impl Lyra {
                 *id = to.to_string();
             }
         };
+        let rewrite_match = |matched: &mut Option<String>| {
+            if let Some(mid) = matched.as_deref()
+                && let Some(prefix) = mid.strip_suffix(from)
+                && prefix.ends_with(':')
+            {
+                *matched = Some(format!("{prefix}{to}"));
+            }
+        };
         rewrite_page(&mut self.page);
+        rewrite_match(&mut self.hero_match);
         for page in &mut self.back {
             rewrite_page(page);
         }
+        for meta in &mut self.back_meta {
+            rewrite_match(&mut meta.hero_match);
+        }
         for page in &mut self.fwd {
             rewrite_page(page);
+        }
+        for meta in &mut self.fwd_meta {
+            rewrite_match(&mut meta.hero_match);
         }
     }
 

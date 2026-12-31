@@ -290,6 +290,7 @@ fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {
     changed |= s.drain_search();
     changed |= s.drain_art();
     changed |= s.tick(t, tx);
+    changed |= s.tick_gestures(t, tx);
     changed |= s.tick_downloads(tx);
     changed |= s.films.tick(tx);
     changed |= s.tick_updates(tx);
@@ -306,6 +307,9 @@ fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {
 
 fn on_focus(s: &mut Lyra, focused: bool, tx: &mut Tx) {
     s.window_focused = focused;
+    if !focused {
+        s.cancel_gestures(tx);
+    }
     s.films.focus(focused);
     s.sync_lyrics_display_awake(tx);
 }

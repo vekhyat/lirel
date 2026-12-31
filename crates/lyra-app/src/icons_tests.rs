@@ -5,15 +5,21 @@
 use rune::text::icon_coverage;
 
 use super::{
-    AIRPLAY, ALBUM, ALERT, ARTIST, BACK, BLUETOOTH, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CLOCK,
-    CLOSE, DAC, DISPLAY, DOLBY, DOWNLOAD, EXPAND, FORWARD, GRIP, HEADPHONES, HOME, INFINITY, INFO,
-    LOCK, LYRICS, MADE, MIC, MINI_SQUARE, MINI_STRIP, MORE, NEXT, NOTE, PAUSE, PIN, PLAY, PLAYLIST,
-    PLUS, PREV, QUEUE, RADIO, REPEAT, REPEAT_ONE, SEARCH, SETTINGS, SHUFFLE, SIDEBAR, SLIDERS,
-    SPEAKER, STAR, VIEW_GRID, VIEW_LIST, VOLUME, VOLUME_LOW, VOLUME_MUTED, WAVE,
+    AIRPLAY, ALBUM, ALERT, ARTIST, BACK, BAR_LYRICS, BAR_QUEUE, BAR_VOLUME, BAR_VOLUME_LOW,
+    BAR_VOLUME_MUTED, BLUETOOTH, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CLOCK, CLOSE, DAC, DISPLAY,
+    DOLBY, DOWNLOAD, EXPAND, FORWARD, GRIP, HEADPHONES, HOME, INFINITY, INFO, LOCK, LOSSLESS,
+    LYRICS, MADE, MIC, MINI_SQUARE, MINI_STRIP, MORE, NEXT, NOTE, PAUSE, PIN, PLAY, PLAYLIST, PLUS,
+    PREV, QUEUE, RADIO, REPEAT, REPEAT_ONE, SEARCH, SETTINGS, SHUFFLE, SIDEBAR, SLIDERS, SPEAKER,
+    STAR, VIEW_GRID, VIEW_LIST, VOLUME, VOLUME_LOW, VOLUME_MUTED, WAVE,
 };
 
-fn all() -> [&'static rune::Icon; 54] {
+fn all() -> [&'static rune::Icon; 60] {
     [
+        &BAR_LYRICS,
+        &BAR_QUEUE,
+        &BAR_VOLUME,
+        &BAR_VOLUME_LOW,
+        &BAR_VOLUME_MUTED,
         &AIRPLAY,
         &ALERT,
         &PLAY,
@@ -56,6 +62,7 @@ fn all() -> [&'static rune::Icon; 54] {
         &PLUS,
         &LOCK,
         &WAVE,
+        &LOSSLESS,
         &DOLBY,
         &SLIDERS,
         &PIN,
@@ -242,4 +249,94 @@ fn dolby_is_two_marks_not_a_stroke() {
         c.max()
     );
     assert_eq!(c.edge(20), 0);
+}
+
+#[test]
+fn lossless_keeps_three_separate_waves_at_play_bar_size() {
+    // Play bar draws LOSSLESS at ~30 pt (~30 px at 1x, 60 px at 2x, 90 px at 3x).
+    for (px, min_thin_alpha) in [(30u32, 60u8), (60, 140), (90, 180)] {
+        let c = Cov::new(&LOSSLESS, px);
+        assert_eq!(c.edge(20), 0, "clipped at {px}px\n{}", ascii(&c));
+        let mid_y = (px / 2) as usize;
+        // Count the three thick central descending ribbons (clearly separated by white gaps).
+        let mut thick_waves = 0;
+        let x_start = (px as f32 * 0.34) as usize;
+        let x_end = (px as f32 * 0.66) as usize;
+        for x in (x_start + 1)..x_end {
+            if c.at(x, mid_y) >= 128 && c.at(x - 1, mid_y) < 128 {
+                thick_waves += 1;
+            }
+        }
+        assert_eq!(
+            thick_waves,
+            3,
+            "expected 3 separate waves at {px}px (got {thick_waves})\n{}",
+            ascii(&c)
+        );
+        // Both outer thin rising legs stay visible at midline.
+        let left_thin = (0..x_start).map(|x| c.at(x, mid_y)).max().unwrap_or(0);
+        let right_thin = (x_end..px as usize)
+            .map(|x| c.at(x, mid_y))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            left_thin >= min_thin_alpha && right_thin >= min_thin_alpha,
+            "thin ends faded at {px}px (left={left_thin}, right={right_thin})\n{}",
+            ascii(&c)
+        );
+    }
+
+    // At 3x (90 px), verify 180-degree rotational symmetry (allowing scanline AA rounding).
+    let c = Cov::new(&LOSSLESS, 90);
+    let n = 90usize;
+    let mut total_diff = 0usize;
+    for y in 0..n {
+        for x in 0..n {
+            total_diff += c.at(x, y).abs_diff(c.at(n - 1 - x, n - 1 - y)) as usize;
+        }
+    }
+    let mean_diff = total_diff as f32 / (n * n) as f32;
+    assert!(
+        mean_diff < 1.5,
+        "lossless lost 180-deg symmetry (mean alpha diff {mean_diff:.2})\n{}",
+        ascii(&c)
+    );
+}
+
+#[test]
+fn apple_bar_icons_keep_quotes_bullets_and_a_solid_speaker() {
+    for scale in [1, 2, 3] {
+        let lyrics = Cov::new(&BAR_LYRICS, 18 * scale);
+        let queue = Cov::new(&BAR_QUEUE, 18 * scale);
+        let volume = Cov::new(&BAR_VOLUME, 21 * scale);
+        let runs = |c: &Cov, y: usize| {
+            let mut ink = false;
+            (0..c.px as usize)
+                .filter(|&x| {
+                    let prev = ink;
+                    ink = c.at(x, y) > 90;
+                    ink && !prev
+                })
+                .count()
+        };
+        // A horizontal slice through both quotes and the two bubble sides.
+        assert_eq!(runs(&lyrics, 7 * scale as usize), 4, "{}", ascii(&lyrics));
+        assert_eq!(queue.peaks(90), 2, "{}", ascii(&queue));
+        for y in [4.0, 9.0, 13.8] {
+            assert_eq!(
+                runs(&queue, (y * scale as f32) as usize),
+                2,
+                "{}",
+                ascii(&queue)
+            );
+        }
+        // The two arcs overlap in horizontal extent but separate at the centre.
+        assert_eq!(
+            runs(&volume, volume.px as usize / 2),
+            3,
+            "{}",
+            ascii(&volume)
+        );
+        assert!(volume.at(8 * scale as usize, 10 * scale as usize) > 220);
+    }
 }

@@ -151,9 +151,13 @@ pub fn apply(language: Option<&str>) {
             translator.negotiate(system.iter().map(String::as_str))
         });
     translator.set_locale(locale);
-    // Han characters take the shapes of the interface's language.
-    let info = translator.info();
-    rune::text::set_language((info.id() != SOURCE).then_some(info.tag()));
+    // Han characters take the shapes of the interface's language. Rune keeps this for the whole
+    // process and lays out every window again, which would cut short other tests' animations.
+    #[cfg(not(test))]
+    {
+        let info = translator.info();
+        rune::text::set_language((info.id() != SOURCE).then_some(info.tag()));
+    }
 }
 
 #[cfg(test)]

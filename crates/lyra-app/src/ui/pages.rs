@@ -1,6 +1,7 @@
 //! Content pages inside the main column: Home, New, Search, Library, Album, Playlist, Artist, Settings.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::f32::consts::PI;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use rune::{
     text,
 };
 
-use crate::app::{Load, Lyra, Page};
+use crate::app::{Load, Lyra, Page, PageTransition};
 use crate::i18n;
 use crate::icons;
 use crate::queue::Start;
@@ -56,35 +57,335 @@ pub fn page(
     own_frame: bool,
     t: Theme,
 ) -> El {
+    let current = page_entry(
+        s,
+        &s.page,
+        s.hero_match.as_deref(),
+        false,
+        avail_w,
+        lead,
+        sidebar_docked,
+        panel_w,
+        own_frame,
+        t,
+    );
+    let staged_departing = s.active_flight_stage().map(|stage| {
+        let el = page_entry(
+            s,
+            &stage.departing_page,
+            stage.departing_hero_match.as_deref(),
+            true,
+            avail_w,
+            lead,
+            sidebar_docked,
+            panel_w,
+            own_frame,
+            t,
+        );
+        (stage.departing_page.key(), el)
+    });
+    keyed(s, current, staged_departing, t)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn page_entry(
+    s: &Lyra,
+    target_page: &Page,
+    hero_match: Option<&str>,
+    is_departing_stage: bool,
+    avail_w: f32,
+    lead: f32,
+    sidebar_docked: bool,
+    panel_w: f32,
+    own_frame: bool,
+    t: Theme,
+) -> El {
     let pad = page_pad(avail_w);
     let (w, trail) = column_box(avail_w, pad, panel_w);
-    let body = match &s.page {
+    let body = match target_page {
         Page::Home => home(s, w, t),
         Page::Browse => browse::new_page(s, w, t),
         Page::Radio => super::radio::page(s, w, t),
         Page::Search => search(s, w, sidebar_docked, t),
         Page::Genre(id) => browse::genre_page(s, id, w, t),
         Page::Library(tab) => super::library::page(s, *tab, w, t),
-        Page::Album(id) => return keyed(s, album_page(s, id, lead, pad, trail, w, t)),
-        Page::Playlist(id) => return keyed(s, playlist_page(s, id, lead, pad, trail, w, t)),
+        Page::Album(id) => {
+            return album_page(
+                s,
+                target_page,
+                id,
+                hero_match,
+                is_departing_stage,
+                lead,
+                pad,
+                trail,
+                w,
+                t,
+            );
+        }
+        Page::Playlist(id) => {
+            return playlist_page(
+                s,
+                target_page,
+                id,
+                hero_match,
+                is_departing_stage,
+                lead,
+                pad,
+                trail,
+                w,
+                t,
+            );
+        }
         Page::SmartPlaylist(id) => super::smart_playlist::page(s, id, w, t),
-        Page::Artist(id) => return keyed(s, artist::page(s, id, lead, pad, trail, w, t)),
+        Page::Artist(id) => return artist::page(s, id, lead, pad, trail, w, t),
         Page::Settings => super::settings::page(s, w, own_frame, t),
     };
-    keyed(s, scroller(s, body, lead, pad, trail))
+    scroller(s, body, lead, pad, trail, is_departing_stage)
 }
 
-fn keyed(s: &Lyra, e: El) -> El {
+const PAGE_ENTER_X: f32 = 16.0;
+const PAGE_EXIT_X: f32 = 12.0;
+const PAGE_NEUTRAL_Y: f32 = 8.0;
+
+fn page_transitions(dir: PageTransition, reduced_motion: bool) -> (Transition, Transition) {
+    if reduced_motion {
+        return (Transition::opacity(), Transition::opacity());
+    }
+    match dir {
+        PageTransition::Neutral => (
+            Transition::offset(0.0, PAGE_NEUTRAL_Y).combined(Transition::opacity()),
+            Transition::opacity(),
+        ),
+        PageTransition::Forward => (
+            Transition::offset(PAGE_ENTER_X, 0.0).combined(Transition::opacity()),
+            Transition::offset(-PAGE_EXIT_X, 0.0).combined(Transition::opacity()),
+        ),
+        PageTransition::Backward => (
+            Transition::offset(-PAGE_ENTER_X, 0.0).combined(Transition::opacity()),
+            Transition::offset(PAGE_EXIT_X, 0.0).combined(Transition::opacity()),
+        ),
+    }
+}
+
+fn keyed(s: &Lyra, e: El, staged_departing: Option<(String, El)>, t: Theme) -> El {
     let (fade_in, fade_out) = theme::page_fade();
-    pin_fill(el().key(format!("page-{}", s.page.key())))
-        .motion(theme::GLIDE)
-        .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()))
-        .transition_motion(theme::GLIDE, theme::GLIDE_EXIT)
-        .transition_opacity_motion(fade_in, fade_out)
-        .child(e)
+    let (enter, exit) = page_transitions(s.page_transition, t.reduced_motion || s.reduce_motion);
+    let wrap = |key: String, child: El| {
+        pin_fill(el().key(format!("page-{key}")))
+            .motion(theme::GLIDE)
+            .transition(enter)
+            .transition_motion(theme::GLIDE, theme::GLIDE_EXIT)
+            .transition_opacity_motion(fade_in, fade_out)
+            .child(child)
+    };
+    let mut stage = pin_fill(el().key("page-stage"))
+        .child_exit(exit)
+        .child_exit_motion(theme::GLIDE_EXIT)
+        .child_exit_opacity_motion(fade_out)
+        .child(wrap(s.page.key(), e));
+    if let Some((dep_key, dep_el)) = staged_departing
+        && dep_key != s.page.key()
+    {
+        stage = stage.child(wrap(dep_key, dep_el));
+    }
+    stage
 }
 
-fn scroller(s: &Lyra, content: El, lead: f32, pad: f32, trail: f32) -> El {
+/// Tracks the active page's live scroll offset/max/viewport without rebuilding the view during
+/// 120 Hz scrolling, and cancels any pending async Back/Forward restore on direct user scroll.
+fn follow_page_scroll(s: &Lyra) -> impl Fn(rune::ScrollPos) + 'static {
+    let live = Rc::clone(&s.live_scroll);
+    let seq = s.page_seq();
+    move |at| {
+        let mut st = live.get();
+        if st.seq != seq {
+            return;
+        }
+        st.offset_y = f64::from(at.offset[1]).max(0.0);
+        st.max_y = f64::from(at.max[1]).max(0.0);
+        st.viewport_h = at.viewport[1].max(0.0);
+        if matches!(
+            at.source,
+            rune::ScrollSource::Direct | rune::ScrollSource::Momentum
+        ) {
+            st.user_scrolled = true;
+        }
+        live.set(st);
+    }
+}
+
+pub(super) fn attach_scroll_restore_body(s: &Lyra, body: El, is_departing_stage: bool) -> El {
+    if is_departing_stage {
+        return body;
+    }
+    let Some(pending) = s.active_pending_scroll() else {
+        return body;
+    };
+    let seq = pending.page_seq;
+    let target_y = pending.target_y;
+    let anchor = Lyra::scroll_anchor_key(seq);
+    body.on_layout_tx(move |s: &mut Lyra, [_, _, _, body_h], tx: &mut rune::Tx| {
+        if s.page_seq() != seq {
+            tx.live_only();
+            return;
+        }
+        let Some(pending) = s.active_pending_scroll() else {
+            tx.live_only();
+            return;
+        };
+        let staged = pending.flight_stage.is_some();
+        let st = s.live_scroll.get();
+        if st.seq == seq && st.user_scrolled {
+            s.clear_pending_scroll_restore(seq);
+            return;
+        }
+        let layout_max = if st.viewport_h > 0.0 {
+            (f64::from(body_h) - f64::from(st.viewport_h)).max(0.0)
+        } else {
+            0.0
+        };
+        let max_y = st.max_y.max(layout_max);
+        if staged {
+            if let Some(y) = s.finish_flight_stage(seq) {
+                tx.animated();
+                if (st.offset_y - y).abs() > 1.5 {
+                    tx.scroll_to_instant_f64(anchor.clone(), 0.0, y);
+                }
+            }
+            if max_y + 1.0 >= target_y && (st.offset_y - target_y).abs() <= 1.5 {
+                s.clear_pending_scroll_restore(seq);
+            }
+            return;
+        }
+        if max_y + 1.0 >= target_y {
+            if (st.offset_y - target_y).abs() > 1.5 {
+                tx.scroll_to_instant_f64(anchor.clone(), 0.0, target_y);
+            }
+            s.clear_pending_scroll_restore(seq);
+        } else if !s.is_current_page_loading() {
+            if max_y > 0.5 && (st.offset_y - max_y).abs() > 1.5 {
+                tx.scroll_to_instant_f64(anchor.clone(), 0.0, target_y);
+            }
+            s.clear_pending_scroll_restore(seq);
+        } else {
+            tx.live_only();
+        }
+    })
+}
+
+pub(super) fn attach_scroll_restore_viewport(
+    s: &Lyra,
+    mut viewport: El,
+    is_departing_stage: bool,
+) -> El {
+    if is_departing_stage {
+        return viewport;
+    }
+    let seq = s.page_seq();
+    viewport = viewport
+        .chain_scroll_offset(super::caption::follow_scroll(s))
+        .chain_scroll_offset(follow_page_scroll(s));
+
+    let pending = s.active_pending_scroll();
+    let suppressed = s
+        .suppressed_return_match
+        .as_ref()
+        .is_some_and(|(s_seq, _)| *s_seq == seq);
+
+    if pending.is_none() && !suppressed {
+        return viewport;
+    }
+
+    let anchor_key = Lyra::scroll_anchor_key(seq);
+    let target_y = pending.map(|p| p.target_y);
+    let staged = pending.is_some_and(|p| p.flight_stage.is_some());
+    let loading = s.is_current_page_loading();
+
+    viewport = viewport.child(
+        el().key(anchor_key.clone())
+            .pin(Some(0.0), Some(0.0), None, None)
+            .size(0.0, 0.0)
+            .a11y_hidden(),
+    );
+
+    if pending.is_some() {
+        viewport = viewport.on_wheel(move |s: &mut Lyra, e: rune::WheelEvent, _| {
+            if e.dy.is_finite() && e.dy.abs() > e.dx.abs() && e.dy.abs() > 0.0 {
+                s.note_user_scroll_intent(seq);
+            }
+            false
+        });
+    }
+
+    let mount_anchor = anchor_key.clone();
+    viewport = viewport.on_mount(move |s: &mut Lyra, tx: &mut rune::Tx| {
+        if s.page_seq() != seq {
+            tx.live_only();
+            return;
+        }
+        let mut mutated = false;
+        if s.clear_suppressed_return_match(seq) {
+            tx.instant();
+            mutated = true;
+        }
+        if let Some(y) = target_y {
+            let st = s.live_scroll.get();
+            if st.seq == seq && st.user_scrolled {
+                if s.clear_pending_scroll_restore(seq) {
+                    mutated = true;
+                }
+            } else if !s.is_current_page_loading() {
+                if staged {
+                    s.note_stage_scroll_requested(seq);
+                }
+                tx.scroll_to_instant_f64(mount_anchor.clone(), 0.0, y);
+            }
+        }
+        if !mutated {
+            tx.live_only();
+        }
+    });
+
+    if let Some(y) = target_y
+        && !loading
+        && !staged
+    {
+        let ready_anchor = anchor_key;
+        viewport = viewport.child(
+            el().key(format!("scroll-ready-{seq}"))
+                .pin(Some(0.0), Some(0.0), None, None)
+                .size(0.0, 0.0)
+                .a11y_hidden()
+                .on_mount(move |s: &mut Lyra, tx: &mut rune::Tx| {
+                    if s.page_seq() != seq {
+                        tx.live_only();
+                        return;
+                    }
+                    let st = s.live_scroll.get();
+                    if st.seq == seq && st.user_scrolled {
+                        s.clear_pending_scroll_restore(seq);
+                        return;
+                    }
+                    if (st.offset_y - y).abs() > 1.5 {
+                        tx.scroll_to_instant_f64(ready_anchor.clone(), 0.0, y);
+                    }
+                    tx.live_only();
+                }),
+        );
+    }
+
+    viewport
+}
+
+fn scroller(
+    s: &Lyra,
+    content: El,
+    lead: f32,
+    pad: f32,
+    trail: f32,
+    is_departing_stage: bool,
+) -> El {
     let instant_reflow = matches!(
         s.page,
         Page::Library(crate::app::LibTab::Songs) | Page::SmartPlaylist(_)
@@ -99,7 +400,8 @@ fn scroller(s: &Lyra, content: El, lead: f32, pad: f32, trail: f32) -> El {
     if instant_reflow {
         body = body.motion(rune::Spring::NONE);
     }
-    col()
+    let body = attach_scroll_restore_body(s, body.child(content), is_departing_stage);
+    let viewport = col()
         .key("scroll")
         .w_full()
         .h_full()
@@ -107,8 +409,8 @@ fn scroller(s: &Lyra, content: El, lead: f32, pad: f32, trail: f32) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .chain_scroll_offset(super::caption::follow_scroll(s))
-        .child(body.child(content))
+        .child(body);
+    attach_scroll_restore_viewport(s, viewport, is_departing_stage)
 }
 
 pub(super) fn page_header(title: &str, subtitle: Option<&str>, t: Theme) -> El {
@@ -150,7 +452,7 @@ pub(crate) fn shelf(
     )
 }
 
-/// Zero-allocation shelf builder accepting any exact-size iterator of [`ItemRef`].
+/// Shelf builder accepting any exact-size iterator of [`ItemRef`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shelf_iter<'a, I>(
     s: &Lyra,
@@ -209,7 +511,7 @@ where
         );
     }
     let body = if expanded {
-        grid_iter(s, "expanded-grid", iter, width, t)
+        grid_iter_scoped(s, "expanded-grid", key, iter, width, true, t)
     } else {
         let mut strip = row()
             .key("strip")
@@ -218,14 +520,27 @@ where
             .pt(4.0)
             .pr(if expandable { PAD } else { 8.0 });
         let mut featured_used = false;
-        for it in iter {
-            let key_override = if feature_first_album && !featured_used && it.is_album() {
+        let mut seen = HashSet::with_capacity(count);
+        for (idx, it) in iter.enumerate() {
+            let unique = !it.id().trim().is_empty() && seen.insert(it.id());
+            let featured = if feature_first_album && !featured_used && it.is_album() {
                 featured_used = true;
                 Some("featured")
             } else {
                 None
             };
-            strip = strip.child(item_card_ref(s, it, key, card, key_override, t));
+            let dup_key =
+                (featured.is_none() && !unique).then(|| format!("card-{key}-{}#{idx}", it.id()));
+            let key_override = featured.or(dup_key.as_deref());
+            strip = strip.child(kit::item_card_ref_guarded(
+                s,
+                it,
+                key,
+                card,
+                key_override,
+                unique,
+                t,
+            ));
         }
         kit::horizontal_strip("strip-scroll", strip, 20.0)
     };
@@ -251,6 +566,26 @@ where
     shelf_iter(s, key, title, items, card, width, false, true, i, t)
 }
 
+/// Keep the original grid at the default zoom. On either side, gain or
+/// lose columns while keeping the smallest card usable on narrow windows.
+pub(super) fn library_grid(w: f32, zoom: i8) -> (usize, f32, f32) {
+    let base = kit::grid_metrics(w, 18.0, 210.0);
+    if zoom == 0 {
+        return base;
+    }
+    let (normal, _, gap) = base;
+    let target = normal as f32 / 1.22_f32.powi(zoom.clamp(-2, 2).into());
+    let most = ((w + gap) / (112.0 + gap)).floor().max(1.0);
+    let cols = if zoom > 0 {
+        target.floor()
+    } else {
+        target.ceil()
+    }
+    .clamp(1.0, most);
+    let card = ((w + gap) / cols - gap).floor().min(318.0);
+    (cols as usize, card, gap)
+}
+
 pub(super) fn grid_iter<'a>(
     s: &Lyra,
     key: &str,
@@ -258,43 +593,106 @@ pub(super) fn grid_iter<'a>(
     w: f32,
     t: Theme,
 ) -> El {
-    let (_, card, gap) = kit::grid_metrics(w, 18.0, 210.0);
-    let mut g = row().key(key).w_full().flex_wrap().gaps(24.0, gap);
-    for (i, it) in items.into_iter().enumerate() {
-        g = g.child(rise(item_card_ref(s, it, key, card, None, t), i.min(10)));
+    grid_iter_scoped(s, key, key, items, w, false, t)
+}
+
+fn grid_iter_scoped<'a>(
+    s: &Lyra,
+    container_key: &str,
+    first_row_scope: &str,
+    items: impl IntoIterator<Item = ItemRef<'a>>,
+    w: f32,
+    skip_first_row_rise: bool,
+    t: Theme,
+) -> El {
+    let library = matches!(s.page, Page::Library(_));
+    let zoom = if library { s.library_sort.grid_zoom } else { 0 };
+    let (cols, card, gap) = library_grid(w, zoom);
+    let mut g = row()
+        .key(container_key)
+        .w_full()
+        .flex_wrap()
+        .gaps(24.0, gap);
+    if library {
+        g = g.on_magnify(Lyra::magnify_grid);
+    }
+    let iter = items.into_iter();
+    let mut seen = HashSet::with_capacity(iter.size_hint().0);
+    let share_first_row = first_row_scope != container_key;
+    for (i, it) in iter.enumerate() {
+        let unique = !it.id().trim().is_empty() && seen.insert(it.id());
+        let in_first_row = i < cols;
+        let scope = if share_first_row && in_first_row {
+            first_row_scope
+        } else {
+            container_key
+        };
+        let dup_key = (!unique).then(|| format!("card-{scope}-{}#{i}", it.id()));
+        let card_el = kit::item_card_ref_guarded(s, it, scope, card, dup_key.as_deref(), unique, t);
+        let child = if skip_first_row_rise && in_first_row {
+            card_el
+        } else {
+            let step = if skip_first_row_rise { i - cols } else { i };
+            rise(card_el, step.min(10))
+        };
+        g = g.child(child);
     }
     g
 }
+
+pub(super) const GRID_ROW_GAP: f32 = 24.0;
+pub(super) const GRID_CAPTION_H: f32 = 46.0;
 
 /// Virtualized 2D card grid for large library collections (only visible rows mount).
 pub(super) fn virtual_card_grid(
     key: &'static str,
     count: usize,
     w: f32,
+    zoom: i8,
     version: impl std::hash::Hash,
     t: Theme,
     item_at: impl for<'a> Fn(&'a Lyra, usize) -> Option<ItemRef<'a>> + Clone + 'static,
 ) -> El {
-    let (cols, card, gap) = kit::grid_metrics(w, 18.0, 210.0);
+    let (cols, card, gap) = library_grid(w, zoom);
     let item_for_key = item_at.clone();
     col()
         .key(key)
         .w_full()
-        .gaps(24.0, gap)
+        .on_magnify(Lyra::magnify_grid)
+        .gaps(GRID_ROW_GAP, gap)
         .virtual_grid(
             count,
-            (card, card + 46.0),
+            (card, card + GRID_CAPTION_H),
             move |s: &Lyra, i| match item_for_key(s, i) {
                 Some(it) => Cow::Owned(format!("card-{key}-{}-{i}", it.id())),
                 None => Cow::Owned(format!("card-{key}-missing-{i}")),
             },
             move |s: &Lyra, i| match item_at(s, i) {
-                Some(it) => item_card_ref(s, it, key, card, None, t),
+                Some(it) => {
+                    let mut card_el =
+                        item_card_ref(s, it, key, card, None, t).h(card + GRID_CAPTION_H);
+                    if s.flight_stage_fallback_mount() {
+                        let seq = s.page_seq();
+                        card_el = card_el.on_mount(move |s: &mut Lyra, tx: &mut rune::Tx| {
+                            if let Some(target_y) = s.finish_flight_stage(seq) {
+                                tx.animated();
+                                tx.scroll_to_instant_f64(
+                                    Lyra::scroll_anchor_key(seq),
+                                    0.0,
+                                    target_y,
+                                );
+                            } else {
+                                tx.live_only();
+                            }
+                        });
+                    }
+                    card_el
+                }
                 None => el(),
             },
         )
         .virtual_grid_cols(cols)
-        .virtual_rows_version((crate::i18n::revision(), version))
+        .virtual_rows_version((crate::i18n::revision(), version, zoom))
         .virtual_overscan(1.0, 0.5)
         .virtual_fill(VirtualFill::Lazy)
 }
@@ -360,6 +758,7 @@ fn search_scope_toggle(scope: SearchScope, t: Theme) -> El {
         let active = scope == target;
         row()
             .key(key)
+            .paint_order(-i16::from(active))
             .h(seg_h)
             .px(12.0)
             .center()
@@ -379,15 +778,18 @@ fn search_scope_toggle(scope: SearchScope, t: Theme) -> El {
                     .fill(active_fill)
                     .shadow(0.5, 2.0, t.shadow_soft)
             }))
-            .child(kit::label(
-                target.label(),
-                if active {
-                    theme::SMALL_STRONG
-                } else {
-                    theme::SMALL
-                },
-                if active { t.text } else { t.text2 },
-            ))
+            .child(
+                kit::label(
+                    target.label(),
+                    if active {
+                        theme::SMALL_STRONG
+                    } else {
+                        theme::SMALL
+                    },
+                    if active { t.text } else { t.text2 },
+                )
+                .key("label"),
+            )
     };
     row()
         .key("search-scope")
@@ -457,31 +859,34 @@ fn search_filter_pills(
         .center_y()
         .role("tablist")
         .label(tr!("search.filter_results"));
+    let inactive_fill = if t.dark {
+        Color::WHITE.alpha(0.05)
+    } else {
+        Color::BLACK.alpha(0.04)
+    };
     for (key, filter, count) in tabs {
         let on = active == filter;
         let title = match count {
             Some(n) => tr!("search.count_any", category = filter.label(), count = n),
             None => filter.label().to_string(),
         };
-        let fill = if on { t.accent } else { t.surface };
         let ink = if on { Color::WHITE } else { t.text2 };
-        let mut pill = row()
+        let pill = row()
             .key(key)
+            .paint_order(-i16::from(on))
             .h(30.0)
             .px(12.0)
             .center()
             .radius(15.0)
-            .fill(fill)
+            .continuous_corners()
+            .fill(inactive_fill)
+            .border(t.hair, if on { Color::TRANSPARENT } else { t.sep })
             .role("tab")
             .label(filter.label())
             .checked(on)
             .focusable(true)
             .cursor(Cursor::Pointer)
-            .hover(if on {
-                Color::WHITE.alpha(0.10)
-            } else {
-                t.hover
-            })
+            .hover(if on { Color::TRANSPARENT } else { t.hover })
             .press(if on {
                 Color::BLACK.alpha(0.12)
             } else {
@@ -490,18 +895,19 @@ fn search_filter_pills(
             .press_scale(0.97)
             .motion(theme::SNAP)
             .on_press(move |s: &mut Lyra| s.set_search_filter(filter))
-            .child(kit::label(
-                title,
-                if on {
-                    theme::SMALL_STRONG
-                } else {
-                    theme::SMALL
-                },
-                ink,
-            ));
-        if !on {
-            pill = pill.border(t.hair, t.sep);
-        }
+            .child_opt(on.then(|| kit::sliding_pill("search-filter-pill", 15.0).fill(t.accent)))
+            .child(
+                kit::label(
+                    title,
+                    if on {
+                        theme::SMALL_STRONG
+                    } else {
+                        theme::SMALL
+                    },
+                    ink,
+                )
+                .key("label"),
+            );
         bar = bar.child(pill);
     }
     bar
@@ -744,8 +1150,29 @@ fn search_results_body(
     };
 
     c = c.child(search_filter_pills(filter, r, smart_playlists.len(), t));
+    if s.artwork_flights.is_some() {
+        c = c.child(
+            el().key(format!("search-filter-mounted-{filter:?}"))
+                .absolute(0.0, 0.0)
+                .size(0.0, 0.0)
+                .a11y_hidden()
+                .on_mount(|s: &mut Lyra, tx: &mut rune::Tx| {
+                    s.artwork_flights = None;
+                    tx.live_only();
+                }),
+        );
+    }
 
-    match filter {
+    // Remove the old results as a unit before the next grid fades in. The pills
+    // stay mounted and visible artwork can still hand over between sections.
+    let shell = c;
+    let mut c = col()
+        .key(format!("results-{filter:?}"))
+        .w_full()
+        .gap(24.0)
+        .transition(Transition::opacity())
+        .transition_opacity_motion(theme::quick_fade().0, rune::Anim::INSTANT);
+    let results = match filter {
         SearchFilter::All => {
             let mut idx = 1;
             if !r.top.is_empty() || !r.songs.is_empty() {
@@ -762,7 +1189,7 @@ fn search_results_body(
                 idx += 1;
             }
             if !smart_playlists.is_empty() {
-                c = c.child(rise(smart_playlist_shelf(smart_playlists, t), idx));
+                c = c.child(rise(smart_playlist_shelf(s, smart_playlists, t), idx));
                 idx += 1;
             }
             if !r.albums.is_empty() {
@@ -848,11 +1275,13 @@ fn search_results_body(
                     &tr!("search.count_albums", count = r.albums.len()),
                     t,
                 ))
-                .child(grid_iter(
+                .child(grid_iter_scoped(
                     s,
                     "grid-res-albums",
+                    "res-albums",
                     r.albums.iter().map(ItemRef::Album),
                     w,
+                    true,
                     t,
                 )),
         ),
@@ -865,18 +1294,20 @@ fn search_results_body(
                     &tr!("search.count_artists", count = r.artists.len()),
                     t,
                 ))
-                .child(grid_iter(
+                .child(grid_iter_scoped(
                     s,
                     "grid-res-artists",
+                    "res-artists",
                     r.artists.iter().map(ItemRef::Artist),
                     w,
+                    true,
                     t,
                 )),
         ),
         SearchFilter::Playlists => {
             let mut section = col().key("search-all-playlists").w_full().gap(20.0);
             if !smart_playlists.is_empty() {
-                section = section.child(smart_playlist_shelf(smart_playlists, t));
+                section = section.child(smart_playlist_shelf(s, smart_playlists, t));
             }
             if !r.playlists.is_empty() {
                 section = section.child(
@@ -887,11 +1318,13 @@ fn search_results_body(
                             &tr!("search.count_playlists", count = r.playlists.len()),
                             t,
                         ))
-                        .child(grid_iter(
+                        .child(grid_iter_scoped(
                             s,
                             "grid-res-playlists",
+                            "res-playlists",
                             r.playlists.iter().map(ItemRef::Playlist),
                             w,
+                            true,
                             t,
                         )),
                 );
@@ -907,15 +1340,18 @@ fn search_results_body(
                     &tr!("search.count_stations", count = r.stations.len()),
                     t,
                 ))
-                .child(grid_iter(
+                .child(grid_iter_scoped(
                     s,
                     "grid-res-stations",
+                    "res-stations",
                     r.stations.iter().map(ItemRef::Station),
                     w,
+                    true,
                     t,
                 )),
         ),
-    }
+    };
+    shell.child(results)
 }
 
 /// Up to 3 complementary Artist/Album/Playlist/Station items from `top[1..]` so a song-led search
@@ -982,16 +1418,18 @@ fn top_companions_row(s: &Lyra, items: &[&Item], w: f32, t: Theme) -> El {
         } else {
             format!("{kind} · {sub}")
         };
-        let art = artwork(
+        let art = kit::apply_flight_match(
+            artwork(
+                s,
+                item.artwork(),
+                48.0,
+                48.0,
+                if round { 24.0 } else { 6.0 },
+                t,
+            ),
             s,
-            item.artwork(),
-            48.0,
-            48.0,
-            if round { 24.0 } else { 6.0 },
-            t,
-        )
-        .matched(mid)
-        .matched_motion(theme::FLIGHT);
+            mid,
+        );
         let card = ItemRef::from(*item)
             .action(row().key(format!("top-more-{i}")), move |s| {
                 s.open_item(&it, mid2.clone())
@@ -1032,29 +1470,52 @@ fn top_companions_row(s: &Lyra, items: &[&Item], w: f32, t: Theme) -> El {
     r
 }
 
-fn smart_playlist_card(sp: &SmartPlaylist, card: f32, t: Theme) -> El {
+fn smart_playlist_card(
+    s: &Lyra,
+    sp: &SmartPlaylist,
+    card: f32,
+    match_scope: Option<&str>,
+    key_override: Option<&str>,
+    t: Theme,
+) -> El {
     let id = sp.id.clone();
     let play_id = sp.id.clone();
+    let mid = match_scope
+        .filter(|_| !sp.id.trim().is_empty())
+        .map(|scope| kit::matched_id(scope, &sp.id))
+        .unwrap_or_default();
+    let art_surface = kit::apply_flight_match(
+        el().key("art")
+            .size(card, card)
+            .radius(8.0)
+            .continuous_corners()
+            .fill(t.surface_alt)
+            .border(t.hair, t.art_border)
+            .center()
+            .child(ic(&icons::PLAYLIST, card * 0.34, t.accent_text)),
+        s,
+        mid,
+    );
     let art = el()
         .key("art-box")
         .size(card, card)
         .radius(8.0)
         .continuous_corners()
-        .fill(t.surface_alt)
-        .border(t.hair, t.art_border)
         .shadow(3.0, 12.0, t.shadow_soft)
-        .center()
         .hover_scale(1.02)
         .motion(theme::SNAP)
-        .child(ic(&icons::PLAYLIST, card * 0.34, t.accent_text))
+        .child(art_surface)
         .child(
             kit::card_hover_play(!t.glass.solid)
                 .role("button")
                 .label(tr!("action.play_item", title = sp.shown_name()))
                 .on_press(move |s: &mut Lyra| s.play_smart_playlist(&play_id, Start::Play)),
         );
+    let key = key_override
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("card-smart-{}", sp.id));
     col()
-        .key(format!("card-smart-{}", sp.id))
+        .key(key)
         .w(card)
         .gap(7.0)
         .hover_group()
@@ -1073,10 +1534,21 @@ fn smart_playlist_card(sp: &SmartPlaylist, card: f32, t: Theme) -> El {
         ))
 }
 
-fn smart_playlist_shelf(smart: &[SmartPlaylist], t: Theme) -> El {
+fn smart_playlist_shelf(s: &Lyra, smart: &[SmartPlaylist], t: Theme) -> El {
     let mut strip = row().key("smart-strip").gap(18.0).pb(8.0).pt(4.0).pr(PAD);
-    for sp in smart {
-        strip = strip.child(smart_playlist_card(sp, 152.0, t));
+    for (idx, sp) in smart.iter().enumerate() {
+        let blank = sp.id.trim().is_empty();
+        let dup = !blank && smart[..idx].iter().any(|prev| prev.id == sp.id);
+        let unique = !blank && !dup;
+        let fallback_key = (!unique).then(|| format!("card-smart-{}-{idx}", sp.id));
+        strip = strip.child(smart_playlist_card(
+            s,
+            sp,
+            152.0,
+            unique.then_some("res-smart"),
+            fallback_key.as_deref(),
+            t,
+        ));
     }
     col()
         .key("res-smart-playlists")
@@ -1127,17 +1599,28 @@ fn library_hits_shelf(s: &Lyra, hits: &[LibraryHit], _index: usize, t: Theme) ->
         .pb(8.0)
         .pt(4.0)
         .pr(PAD);
-    for hit in hits {
+    let mut seen = HashSet::with_capacity(hits.len());
+    for (idx, hit) in hits.iter().enumerate() {
         let card = match hit {
-            LibraryHit::Item(item) => item_card_ref(
-                s,
-                ItemRef::from(item.as_ref()),
-                "res-library",
-                152.0,
-                None,
-                t,
-            ),
-            LibraryHit::SmartPlaylist(sp) => smart_playlist_card(sp, 152.0, t),
+            LibraryHit::Item(item) => {
+                let it = ItemRef::from(item.as_ref());
+                let unique = !it.id().trim().is_empty() && seen.insert(it.id());
+                let dup_key = (!unique).then(|| format!("card-res-library-{}#{idx}", it.id()));
+                kit::item_card_ref_guarded(
+                    s,
+                    it,
+                    "res-library",
+                    152.0,
+                    dup_key.as_deref(),
+                    unique,
+                    t,
+                )
+            }
+            LibraryHit::SmartPlaylist(sp) => {
+                let unique = !sp.id.trim().is_empty() && seen.insert(sp.id.as_str());
+                let dup_key = (!unique).then(|| format!("card-smart-{}#{idx}", sp.id));
+                smart_playlist_card(s, sp, 152.0, None, dup_key.as_deref(), t)
+            }
         };
         strip = strip.child(card);
     }
@@ -1355,16 +1838,18 @@ fn top_results(s: &Lyra, top: &[Item], songs: &[Track], w: f32, t: Theme) -> El 
             ))
             .child(kit::label(kind_meta, theme::SMALL, t.text3));
         let card = if stacked {
-            let art = artwork(
+            let art = kit::apply_flight_match(
+                artwork(
+                    s,
+                    first.artwork(),
+                    76.0,
+                    76.0,
+                    if round { 38.0 } else { 7.0 },
+                    t,
+                ),
                 s,
-                first.artwork(),
-                76.0,
-                76.0,
-                if round { 38.0 } else { 7.0 },
-                t,
-            )
-            .matched(mid)
-            .matched_motion(theme::FLIGHT);
+                mid,
+            );
             ItemRef::from(first)
                 .action(row().key("top-card"), move |s| {
                     s.open_item(&it, mid2.clone())
@@ -1393,7 +1878,7 @@ fn top_results(s: &Lyra, top: &[Item], songs: &[Track], w: f32, t: Theme) -> El 
                 .size(96.0, 96.0)
                 .radius(if round { 48.0 } else { 8.0 })
                 .shadow(4.0, 14.0, t.shadow_soft)
-                .child(
+                .child(kit::apply_flight_match(
                     artwork(
                         s,
                         first.artwork(),
@@ -1401,10 +1886,10 @@ fn top_results(s: &Lyra, top: &[Item], songs: &[Track], w: f32, t: Theme) -> El 
                         96.0,
                         if round { 48.0 } else { 8.0 },
                         t,
-                    )
-                    .matched(mid)
-                    .matched_motion(theme::FLIGHT),
-                );
+                    ),
+                    s,
+                    mid,
+                ));
             ItemRef::from(first)
                 .action(col().key("top-card"), move |s| {
                     s.open_item(&it, mid2.clone())
@@ -1523,8 +2008,18 @@ struct Hero<'a> {
     in_library: bool,
 }
 
+fn hero_matched_id_for(page: &Page, hero_match: Option<&str>) -> String {
+    hero_match
+        .map(str::to_owned)
+        .unwrap_or_else(|| kit::matched_id("hero", &page.key()))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn hero(
     s: &Lyra,
+    page: &Page,
+    hero_match: Option<&str>,
+    is_departing_stage: bool,
     h: Hero<'_>,
     width: f32,
     t: Theme,
@@ -1537,11 +2032,11 @@ fn hero(
     } else {
         (width - 310.0).clamp(160.0, 260.0)
     };
-    let mid = s
-        .hero_match
-        .clone()
-        .unwrap_or_else(|| kit::matched_id("hero", h.id));
-    let art = if h.favorite_art {
+    if !is_departing_stage {
+        s.note_hero_bottom(TOP + 8.0 + side);
+    }
+    let mid = hero_matched_id_for(page, hero_match);
+    let art_base = if h.favorite_art {
         kit::favorite_songs_artwork(side, side, 10.0, true, t)
     } else {
         kit::artwork_surface(s, h.art, side, side, 10.0, false, t)
@@ -1551,9 +2046,12 @@ fn hero(
             )
             .child(kit::artwork_border(10.0, t))
     }
-    .key("hero-art")
-    .matched(mid)
-    .matched_motion(theme::FLIGHT)
+    .key("hero-art");
+    let art = if is_departing_stage {
+        art_base.matched(mid).matched_motion(theme::FLIGHT)
+    } else {
+        kit::apply_flight_match(art_base, s, mid)
+    }
     .shadow(10.0, 28.0, t.shadow);
 
     let by_link = {
@@ -1752,6 +2250,9 @@ fn unplayed_dot(tr: &Track, t: Theme) -> El {
         .label(tr!("label.unplayed"))
 }
 
+const ROW_DRAG_MATCH: &str = "playlist-row-drag";
+const PLAYLIST_ROW_H: f32 = 48.0;
+
 /// One track row: number (or accent bars while playing; play glyph on hover), title,
 /// optional thumbnail/artist/album, hover "…" menu button and right-aligned duration.
 #[allow(clippy::too_many_arguments)]
@@ -1848,7 +2349,15 @@ pub(crate) fn song_row(
     let drag = s
         .row_drag
         .as_ref()
-        .filter(|d| Some(d.playlist.as_str()) == reorder);
+        .filter(|d| d.armed && Some(d.playlist.as_str()) == reorder);
+    let settle_this = drag.is_none()
+        && s.row_drag_settle
+            .as_ref()
+            .is_some_and(|(p, idx, _)| Some(p.as_str()) == reorder && *idx == i);
+    let settle_cancelled = drag.is_none()
+        && s.row_drag_settle
+            .as_ref()
+            .is_some_and(|(p, _, cancelled)| *cancelled && Some(p.as_str()) == reorder);
 
     let row_label: Cow<'_, str> = match tr.availability {
         Availability::Available => Cow::Borrowed(tr.title.as_str()),
@@ -1899,29 +2408,37 @@ pub(crate) fn song_row(
     .child_opt(lead);
 
     let dragging_this = drag.is_some_and(|d| d.from == i);
-    if let Some(d) = drag
-        && d.from != i
-        && d.to == i
-    {
-        let (top, bottom) = if d.to < d.from {
-            (Some(0.0), None)
-        } else {
-            (None, Some(0.0))
-        };
-        r = r.child(
-            el().pin(Some(10.0), top, Some(10.0), bottom)
-                .h(2.0)
-                .radius(1.0)
-                .fill(t.accent)
-                .a11y_hidden(),
-        );
-    }
-    if dragging_this {
-        r = r.fill(t.accent.alpha(0.16));
-    } else if current {
+    if current {
         r = r.fill(active_fill);
     } else if !i.is_multiple_of(2) {
         r = r.fill(t.row_alt);
+    }
+    if let Some(d) = drag {
+        r = r.animated_changes();
+        if dragging_this {
+            // Keep the grabbed row's grip mounted for drag capture while the lifted proxy paints
+            // above neighbors, tracking `dy` 1:1 so cancel/same-slot release springs smoothly back.
+            r = r
+                .opacity(0.0)
+                .opacity_motion(rune::Spring::NONE)
+                .offset(0.0, d.dy)
+                .offset_motion(rune::Spring::NONE);
+        } else if d.from < i && i <= d.to {
+            r = r.offset(0.0, -row_h).offset_motion(theme::SNAP);
+        } else if d.to <= i && i < d.from {
+            r = r.offset(0.0, row_h).offset_motion(theme::SNAP);
+        } else {
+            r = r.offset_motion(theme::SNAP);
+        }
+    } else if settle_this {
+        r = r
+            .animated_changes()
+            .opacity_motion(rune::Spring::NONE)
+            .matched(ROW_DRAG_MATCH)
+            .matched_in_place()
+            .matched_motion(theme::SNAP);
+    } else if settle_cancelled {
+        r = r.animated_changes();
     }
 
     if with_thumb {
@@ -2032,7 +2549,7 @@ pub(crate) fn song_row(
     };
     r.child(title_col)
         .child_opt(album_col)
-        .child_opt(reorder.map(|pid| menu::grip(pid.to_string(), i, row_h, t)))
+        .child_opt(reorder.map(|pid| menu::grip(pid.to_string(), tr.id.clone(), i, row_h, t)))
         .child(super::library::row_mark(s, tr, t))
         .child(
             menu::more_button_rc(
@@ -2052,6 +2569,110 @@ pub(crate) fn song_row(
                 .justify_end()
                 .child(text(time).font(theme::NUM).color(t.text3)),
         )
+}
+
+/// Elevated visual copy of the actively dragged playlist track row. Lives outside `virtual_rows`
+/// so it remains smoothly glued to the pointer even if auto-scroll moves the origin slot outside
+/// the virtualized window, then hands off to the destination row via `ROW_DRAG_MATCH`.
+fn song_row_drag_proxy(s: &Lyra, tr: &Track, i: usize, album_col_w: Option<f32>, t: Theme) -> El {
+    let playable = tr.playable();
+    let current = playable && s.now.as_ref().is_some_and(|n| n.id == tr.id);
+    let playing = current && s.is_playing();
+    let lead = if current {
+        el().w(28.0)
+            .center()
+            .child(kit::equalizer("drag-eq", playing, t.accent))
+    } else {
+        el().w(28.0)
+            .h(20.0)
+            .center()
+            .child(text(format!("{}", i + 1)).font(theme::NUM).color(t.text3))
+    };
+    let title_row = kit::title_with_explicit(
+        &tr.title,
+        if current {
+            theme::BODY_STRONG
+        } else {
+            theme::BODY
+        },
+        if current { t.accent_text } else { t.text },
+        6.0,
+        tr.explicit,
+        false,
+        t,
+    )
+    .child_opt(
+        tr.is_music_video
+            .then(|| text(tr!("label.video")).font(theme::SMALL).color(t.text3)),
+    );
+    let thumb = el()
+        .size(34.0, 34.0)
+        .radius(4.0)
+        .clip_rounded(4.0)
+        .child(kit::thumb(s, tr, 34.0, t));
+    let title_col = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(1.0)
+        .child(title_row)
+        .child(
+            text(tr.artist.as_str())
+                .font(theme::SMALL)
+                .color(t.text2)
+                .w_full()
+                .truncate(),
+        );
+    let album_col = album_col_w.map(|aw| {
+        text(tr.album.as_str())
+            .font(theme::SMALL)
+            .color(t.text2)
+            .w(aw)
+            .truncate()
+    });
+    let time = match tr.availability {
+        Availability::Unreleased => tr
+            .release_date
+            .as_deref()
+            .and_then(i18n::release_date_short)
+            .unwrap_or_default(),
+        Availability::Unavailable if tr.duration_ms == 0 => String::new(),
+        _ => fmt_time(tr.duration_ms),
+    };
+    let mut r = row()
+        .key("row-drag-proxy")
+        .w_full()
+        .h(PLAYLIST_ROW_H)
+        .px(10.0)
+        .gap(12.0)
+        .center_y()
+        .radius(8.0)
+        .continuous_corners()
+        .fill(t.surface)
+        .border(t.hair, t.sep)
+        .shadow(4.0, 14.0, t.shadow)
+        .cursor(Cursor::Grabbing)
+        .child(lead)
+        .child(thumb)
+        .child(title_col)
+        .child_opt(album_col)
+        .child(
+            el().size(22.0, 26.0)
+                .center()
+                .child(ic(&icons::GRIP, 14.0, t.text2)),
+        )
+        .child(el().size(26.0, 26.0))
+        .child(el().size(26.0, 26.0))
+        .child(
+            row()
+                .w(44.0)
+                .justify_end()
+                .child(text(time).font(theme::NUM).color(t.text3)),
+        );
+    if !playable {
+        r = r.opacity(0.5);
+    }
+    r
 }
 
 const DISC_H: f32 = 38.0;
@@ -2090,6 +2711,8 @@ fn disc_heading(disc: u32, t: Theme) -> El {
 #[allow(clippy::too_many_arguments)]
 fn track_scroller(
     s: &Lyra,
+    target_page: &Page,
+    is_departing_stage: bool,
     head: El,
     footer: Option<El>,
     extras: Option<El>,
@@ -2102,15 +2725,15 @@ fn track_scroller(
     trail: f32,
     t: Theme,
 ) -> El {
-    let page = s.page.clone();
-    let page2 = s.page.clone();
+    let page = target_page.clone();
+    let page2 = target_page.clone();
     let row_h = if with_thumb { 48.0 } else { 42.0 };
-    let order_ver = match &s.page {
+    let order_ver = match target_page {
         Page::Playlist(id) => s.track_order.get(id).map(|v| v.as_slice()),
         _ => None,
     };
     let version = (
-        s.page.key(),
+        target_page.key(),
         album_col_w.map(f32::to_bits),
         tracks.as_ptr() as usize,
         tracks.len(),
@@ -2188,7 +2811,9 @@ fn track_scroller(
         .child_opt(extras)
         .child_opt(footer);
 
-    col()
+    let inner = attach_scroll_restore_body(s, inner, is_departing_stage);
+
+    let viewport = col()
         .key("scroll")
         .w_full()
         .h_full()
@@ -2196,14 +2821,14 @@ fn track_scroller(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .chain_scroll_offset(super::caption::follow_scroll(s))
         .child(
             col()
                 .key("scroll-wrap")
                 .w_full()
                 .child(header_tint(tint, t))
                 .child(inner),
-        )
+        );
+    attach_scroll_restore_viewport(s, viewport, is_departing_stage)
 }
 
 /// A wash of the artwork's own background colour behind an album or playlist header.
@@ -2287,7 +2912,7 @@ fn album_shelves(s: &Lyra, album: &Album, w: f32, t: Theme) -> Option<El> {
     let mut body = col().key("album-shelves").w_full().pt(28.0).gap(28.0);
     let mut i = 0usize;
     let more_title = (!album.more_by.is_empty()).then(|| more_by_title(&album.artist));
-    for (key, title, list) in [
+    for (base_key, title, list) in [
         (
             "more-by",
             more_title.as_deref().unwrap_or(""),
@@ -2305,9 +2930,10 @@ fn album_shelves(s: &Lyra, album: &Album, w: f32, t: Theme) -> Option<El> {
         ),
     ] {
         if !list.is_empty() {
+            let key = format!("{base_key}-{}", album.id);
             body = body.child(shelf_row(
                 s,
-                key,
+                &key,
                 title,
                 list.iter().map(ItemRef::Album),
                 168.0,
@@ -2351,7 +2977,19 @@ fn collection_footer(
         .child_opt(copyright.map(|cp| kit::label_wrap(cp, theme::SMALL, t.text3)))
 }
 
-fn album_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t: Theme) -> El {
+#[allow(clippy::too_many_arguments)]
+fn album_page(
+    s: &Lyra,
+    target_page: &Page,
+    id: &str,
+    hero_match: Option<&str>,
+    is_departing_stage: bool,
+    lead: f32,
+    pad: f32,
+    trail: f32,
+    w: f32,
+    t: Theme,
+) -> El {
     match s.albums.get(id) {
         Some(Load::Ready(a)) => {
             let total: u64 = a.tracks.iter().map(|tr| tr.duration_ms).sum();
@@ -2365,6 +3003,9 @@ fn album_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t: Th
             let aid_add = a.id.clone();
             let h = hero(
                 s,
+                target_page,
+                hero_match,
+                is_departing_stage,
                 Hero {
                     id: &a.id,
                     title: &a.title,
@@ -2402,6 +3043,8 @@ fn album_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t: Th
             );
             track_scroller(
                 s,
+                target_page,
+                is_departing_stage,
                 h,
                 Some(foot),
                 album_shelves(s, a, w, t),
@@ -2415,12 +3058,38 @@ fn album_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t: Th
                 t,
             )
         }
-        Some(Load::Failed(e)) => scroller(s, failed("album-failed", e, t), lead, pad, trail),
-        _ => scroller(s, hero_loading(s, w, t), lead, pad, trail),
+        Some(Load::Failed(e)) => scroller(
+            s,
+            failed("album-failed", e, t),
+            lead,
+            pad,
+            trail,
+            is_departing_stage,
+        ),
+        _ => scroller(
+            s,
+            hero_loading(s, target_page, hero_match, is_departing_stage, w, t),
+            lead,
+            pad,
+            trail,
+            is_departing_stage,
+        ),
     }
 }
 
-fn playlist_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t: Theme) -> El {
+#[allow(clippy::too_many_arguments)]
+fn playlist_page(
+    s: &Lyra,
+    target_page: &Page,
+    id: &str,
+    hero_match: Option<&str>,
+    is_departing_stage: bool,
+    lead: f32,
+    pad: f32,
+    trail: f32,
+    w: f32,
+    t: Theme,
+) -> El {
     match s.playlists.get(id) {
         Some(Load::Ready(p)) => {
             let (total, traits) = summarize_playlist_tracks(&p.tracks);
@@ -2436,6 +3105,9 @@ fn playlist_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t:
                 && s.art.get(p.artwork.as_ref()).is_none();
             let h = hero(
                 s,
+                target_page,
+                hero_match,
+                is_departing_stage,
                 Hero {
                     id: &p.id,
                     title: &p.title,
@@ -2485,6 +3157,8 @@ fn playlist_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t:
             };
             playlist_track_scroller(
                 s,
+                target_page,
+                is_departing_stage,
                 id,
                 h,
                 tools,
@@ -2500,8 +3174,22 @@ fn playlist_page(s: &Lyra, id: &str, lead: f32, pad: f32, trail: f32, w: f32, t:
                 t,
             )
         }
-        Some(Load::Failed(e)) => scroller(s, failed("playlist-failed", e, t), lead, pad, trail),
-        _ => scroller(s, hero_loading(s, w, t), lead, pad, trail),
+        Some(Load::Failed(e)) => scroller(
+            s,
+            failed("playlist-failed", e, t),
+            lead,
+            pad,
+            trail,
+            is_departing_stage,
+        ),
+        _ => scroller(
+            s,
+            hero_loading(s, target_page, hero_match, is_departing_stage, w, t),
+            lead,
+            pad,
+            trail,
+            is_departing_stage,
+        ),
     }
 }
 
@@ -2630,6 +3318,8 @@ pub fn playlist_sort_popover(s: &Lyra, t: Theme) -> Option<El> {
 #[allow(clippy::too_many_arguments)]
 fn playlist_track_scroller(
     s: &Lyra,
+    target_page: &Page,
+    is_departing_stage: bool,
     playlist_id: &str,
     head: El,
     tools: El,
@@ -2670,7 +3360,7 @@ fn playlist_track_scroller(
         let row_indices = Arc::clone(&indices);
         let order_ver = s.track_order.get(playlist_id).map(|v| v.as_slice());
         let version = (
-            s.page.key(),
+            target_page.key(),
             album_col_w.map(f32::to_bits),
             s.library_sort.playlist_tracks as u8,
             s.library_sort.playlist_tracks_desc,
@@ -2683,13 +3373,14 @@ fn playlist_track_scroller(
             indices.len(),
             order_ver,
         );
-        col()
+        let tracks_list = col()
             .key("tracks")
             .w_full()
             .growth(GrowthSpec::default())
+            .instant_changes()
             .virtual_rows_key_with(
                 indices.len(),
-                48.0,
+                PLAYLIST_ROW_H,
                 move |s: &Lyra, i, emit| {
                     let tr = s
                         .playlists
@@ -2727,7 +3418,35 @@ fn playlist_track_scroller(
             )
             .virtual_rows_version((crate::i18n::revision(), version))
             .virtual_overscan(1.0, 0.5)
-            .virtual_fill(VirtualFill::Lazy)
+            .virtual_fill(VirtualFill::Lazy);
+        let drag_proxy = s
+            .row_drag
+            .as_ref()
+            .filter(|d| d.armed && d.playlist == playlist_id && s.can_reorder(playlist_id))
+            .and_then(|d| {
+                let tr = tracks.get(*indices.get(d.from)?)?;
+                Some(
+                    song_row_drag_proxy(s, tr, d.from, album_col_w, t)
+                        .pin(
+                            Some(0.0),
+                            Some(d.from as f32 * PLAYLIST_ROW_H),
+                            Some(0.0),
+                            None,
+                        )
+                        .offset(0.0, d.dy)
+                        .offset_motion(rune::Spring::NONE)
+                        .raise()
+                        .matched(ROW_DRAG_MATCH)
+                        .matched_in_place()
+                        .matched_motion(theme::SNAP)
+                        .a11y_hidden(),
+                )
+            });
+        col()
+            .key("tracks-stage")
+            .w_full()
+            .child(tracks_list)
+            .child_opt(drag_proxy)
     };
 
     let inner = col()
@@ -2749,7 +3468,9 @@ fn playlist_track_scroller(
         .child(list_body)
         .child_opt(footer);
 
-    col()
+    let inner = attach_scroll_restore_body(s, inner, is_departing_stage);
+
+    let mut viewport = col()
         .key("scroll")
         .w_full()
         .h_full()
@@ -2757,14 +3478,21 @@ fn playlist_track_scroller(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .chain_scroll_offset(super::caption::follow_scroll(s))
         .child(
             col()
                 .key("scroll-wrap")
                 .w_full()
                 .child(header_tint(tint, t))
                 .child(inner),
-        )
+        );
+    if !is_departing_stage && s.can_reorder(playlist_id) {
+        viewport = viewport.scroll_drag_auto_scroll(
+            rune::DragAutoScroll::new(BOTTOM_CLEAR, 720.0)
+                .min_speed(90.0)
+                .on_pointer_drag(true),
+        );
+    }
+    attach_scroll_restore_viewport(s, viewport, is_departing_stage)
 }
 
 fn summarize_playlist_tracks(tracks: &[Track]) -> (u64, lyra_core::AudioTraits) {
@@ -2791,25 +3519,35 @@ fn summarize_playlist_tracks(tracks: &[Track]) -> (u64, lyra_core::AudioTraits) 
     )
 }
 
-fn hero_loading(s: &Lyra, width: f32, t: Theme) -> El {
-    let mid = s
-        .hero_match
-        .clone()
-        .unwrap_or_else(|| "hero-loading".into());
+fn hero_loading(
+    s: &Lyra,
+    target_page: &Page,
+    hero_match: Option<&str>,
+    is_departing_stage: bool,
+    width: f32,
+    t: Theme,
+) -> El {
+    let mid = hero_matched_id_for(target_page, hero_match);
     let stacked = width < 580.0;
     let side = if stacked {
         (width * 0.42).clamp(150.0, 220.0)
     } else {
         (width - 310.0).clamp(160.0, 260.0)
     };
+    if !is_departing_stage {
+        s.note_hero_bottom(TOP + 8.0 + side);
+    }
     let bar_w = if stacked {
         width.min(320.0)
     } else {
         (width - side - 28.0).clamp(140.0, 320.0)
     };
-    let art = kit::skeleton("sk-art", side, side, 10.0, t)
-        .matched(mid)
-        .matched_motion(theme::FLIGHT);
+    let sk = kit::skeleton("sk-art", side, side, 10.0, t);
+    let art = if is_departing_stage {
+        sk.matched(mid).matched_motion(theme::FLIGHT)
+    } else {
+        kit::apply_flight_match(sk, s, mid)
+    };
     let bars = col()
         .gap(12.0)
         .pt(8.0)
@@ -3597,6 +4335,1795 @@ mod tests {
         assert_eq!(
             card("top-more-1").accessible_name.as_deref(),
             Some(format!("Nights · {}", tr!("label.explicit")).as_str())
+        );
+    }
+
+    fn nav_runtime(size: (f32, f32), reduce_motion: bool) -> rune::Runtime<Lyra> {
+        use rune::{Env, Runtime};
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.reduce_motion = reduce_motion;
+        app.boot();
+        let mut rt = Runtime::new(app, crate::ui::view, size, Env::default());
+        for _ in 0..45 {
+            rt.frame(0.02);
+        }
+        rt
+    }
+
+    fn settle_nav(rt: &mut rune::Runtime<Lyra>) {
+        for _ in 0..60 {
+            rt.frame(0.02);
+        }
+    }
+
+    fn page_info(rt: &rune::Runtime<Lyra>, key: &str, exiting: bool) -> Option<rune::ElementInfo> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && e.exiting == exiting)
+    }
+
+    fn card_art_rect(rt: &rune::Runtime<Lyra>, card_key: &str) -> [f32; 4] {
+        let path = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("art") && e.path.contains(card_key) && !e.exiting)
+            .unwrap_or_else(|| panic!("missing live artwork for {card_key}"))
+            .path;
+        rt.presented(&path)
+            .unwrap_or_else(|| panic!("missing presented rect for {path}"))
+            .0
+    }
+
+    #[test]
+    fn page_transitions_are_direction_aware_and_restrained() {
+        let mut rt = nav_runtime((1440.0, 900.0), false);
+
+        // Forward drill-in: entering page glides in from the right, exiting page leaves to the left.
+        rt.update(|s, tx| {
+            s.go_from(
+                Page::Album("album-0".into()),
+                kit::matched_id("shelf-recent", "album-0"),
+            );
+            tx.animated();
+        });
+        rt.frame(0.0);
+        rt.frame(0.04);
+        let entering = page_info(&rt, "page-album-album-0", false).expect("album entering");
+        let exiting = page_info(&rt, "page-home", true).expect("home exiting");
+        assert!(
+            entering.rect[0] > 4.0 && entering.rect[0] <= PAGE_ENTER_X + 0.5,
+            "Forward enter should come from right within restrained travel: {:?}",
+            entering.rect
+        );
+        assert!(entering.rect[1].abs() < 0.5, "{:?}", entering.rect);
+        assert!(
+            exiting.rect[0] < -1.0 && exiting.rect[0] >= -PAGE_EXIT_X - 0.5,
+            "Forward exit should leave to left within restrained travel: {:?}",
+            exiting.rect
+        );
+        assert!(exiting.rect[1].abs() < 0.5, "{:?}", exiting.rect);
+        settle_nav(&mut rt);
+        assert!(page_info(&rt, "page-home", true).is_none());
+        let settled = page_info(&rt, "page-album-album-0", false).expect("album settled");
+        assert!(settled.rect[0].abs() < 0.5 && settled.opacity > 0.99);
+
+        // Backward history step: entering page glides in from the left, exiting page leaves right.
+        rt.update(|s, tx| {
+            s.go_back();
+            tx.animated();
+        });
+        rt.frame(0.0);
+        rt.frame(0.04);
+        let entering = page_info(&rt, "page-home", false).expect("home entering");
+        let exiting = page_info(&rt, "page-album-album-0", true).expect("album exiting");
+        assert!(
+            entering.rect[0] < -4.0 && entering.rect[0] >= -PAGE_ENTER_X - 0.5,
+            "Backward enter should come from left: {:?}",
+            entering.rect
+        );
+        assert!(entering.rect[1].abs() < 0.5, "{:?}", entering.rect);
+        assert!(
+            exiting.rect[0] > 1.0 && exiting.rect[0] <= PAGE_EXIT_X + 0.5,
+            "Backward exit should leave to right: {:?}",
+            exiting.rect
+        );
+        assert!(exiting.rect[1].abs() < 0.5, "{:?}", exiting.rect);
+        settle_nav(&mut rt);
+
+        // Forward history step mirrors Forward drill-in.
+        rt.update(|s, tx| {
+            s.go_forward();
+            tx.animated();
+        });
+        rt.frame(0.0);
+        rt.frame(0.04);
+        let entering = page_info(&rt, "page-album-album-0", false).expect("album re-entering");
+        let exiting = page_info(&rt, "page-home", true).expect("home exiting forward");
+        assert!(entering.rect[0] > 4.0, "{:?}", entering.rect);
+        assert!(exiting.rect[0] < -1.0, "{:?}", exiting.rect);
+        settle_nav(&mut rt);
+
+        // Top-level peer switch stays Neutral (subtle vertical settle, no horizontal drift).
+        rt.update(|s, tx| {
+            s.go(Page::Browse);
+            tx.animated();
+        });
+        rt.frame(0.0);
+        rt.frame(0.04);
+        let entering = page_info(&rt, "page-browse", false).expect("browse entering");
+        let exiting = page_info(&rt, "page-album-album-0", true).expect("album exiting neutral");
+        assert!(
+            entering.rect[0].abs() < 0.5
+                && entering.rect[1] > 1.0
+                && entering.rect[1] <= PAGE_NEUTRAL_Y + 0.5,
+            "Peer switch should settle vertically without horizontal slide: {:?}",
+            entering.rect
+        );
+        assert!(
+            exiting.rect[0].abs() < 0.5 && exiting.rect[1].abs() < 0.5,
+            "Peer switch exit should fade cleanly in place: {:?}",
+            exiting.rect
+        );
+    }
+
+    #[test]
+    fn nested_back_and_forward_preserve_source_aware_artwork_and_skip_stale_ordinary_flights() {
+        let mut rt = nav_runtime((1600.0, 1500.0), false);
+
+        // Album 5 appears in both shelf-recent (top) and shelf-new (lower). Opening from shelf-new
+        // must fly from, return to, and re-launch forward from shelf-new (never shelf-recent).
+        let recent_rect = card_art_rect(&rt, "card-shelf-recent-album-5");
+        let new_rect = card_art_rect(&rt, "card-shelf-new-album-5");
+        assert!(
+            new_rect[1] - recent_rect[1] > 300.0,
+            "expected distinct vertical shelves: recent={recent_rect:?}, new={new_rect:?}"
+        );
+
+        rt.click("card-shelf-new-album-5");
+        rt.frame(0.02);
+        assert_eq!(rt.state.page, Page::Album("album-5".into()));
+        assert_eq!(
+            rt.state.hero_match.as_deref(),
+            Some("art:shelf-new:album-5")
+        );
+        let takeoff = rt.presented("hero-art").expect("hero taking off").0;
+        assert!(
+            (takeoff[1] - new_rect[1]).abs() < (takeoff[1] - recent_rect[1]).abs()
+                && takeoff[1] > 400.0,
+            "forward takeoff must originate from shelf-new {new_rect:?}, got {takeoff:?}"
+        );
+        settle_nav(&mut rt);
+        let hero_rest = rt.presented("hero-art").expect("hero settled").0;
+        assert!(hero_rest[1] < 200.0, "{hero_rest:?}");
+
+        // Back flies into shelf-new while shelf-recent stays stationary.
+        rt.click("back");
+        rt.frame(0.0);
+        rt.frame(0.04);
+        assert_eq!(rt.state.page, Page::Home);
+        let returning_new = card_art_rect(&rt, "card-shelf-new-album-5");
+        let staying_recent = card_art_rect(&rt, "card-shelf-recent-album-5");
+        assert!(
+            returning_new[1] < new_rect[1] - 40.0,
+            "Back must fly artwork back down into shelf-new {new_rect:?}, got {returning_new:?}"
+        );
+        assert!(
+            (staying_recent[1] - recent_rect[1]).abs() < 20.0,
+            "unclicked shelf-recent card must not hijack return flight: {staying_recent:?} vs {recent_rect:?}"
+        );
+        settle_nav(&mut rt);
+
+        // Forward restores shelf-new origin and flies from shelf-new again.
+        rt.click("forward");
+        rt.frame(0.02);
+        assert_eq!(rt.state.page, Page::Album("album-5".into()));
+        assert_eq!(
+            rt.state.hero_match.as_deref(),
+            Some("art:shelf-new:album-5")
+        );
+        let fwd_takeoff = rt.presented("hero-art").expect("forward hero takeoff").0;
+        assert!(
+            fwd_takeoff[1] > 400.0,
+            "Forward must take off from shelf-new {new_rect:?}, got {fwd_takeoff:?}"
+        );
+        settle_nav(&mut rt);
+
+        // Nested chain: Home -> featured (album-0) -> related album-1 -> ordinary go(Artist 0).
+        rt.click("back");
+        settle_nav(&mut rt);
+        let featured_rect = card_art_rect(&rt, "featured");
+
+        rt.click("featured");
+        settle_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Album("album-0".into()));
+        assert_eq!(
+            rt.state.hero_match.as_deref(),
+            Some("art:shelf-recent:album-0")
+        );
+        let hero0_rest = rt.presented("hero-art").expect("album-0 hero").0;
+        let rel_key = "card-related-albums-album-0-album-1";
+        let rel_rect = card_art_rect(&rt, rel_key);
+        assert!(
+            rel_rect[1] > hero0_rest[1] + 400.0,
+            "related shelf card should sit well below hero: hero={hero0_rest:?}, rel={rel_rect:?}"
+        );
+
+        rt.click(rel_key);
+        rt.frame(0.02);
+        assert_eq!(rt.state.page, Page::Album("album-1".into()));
+        assert_eq!(
+            rt.state.hero_match.as_deref(),
+            Some("art:related-albums-album-0:album-1")
+        );
+        let rel_takeoff = rt.presented("hero-art").expect("album-1 takeoff").0;
+        assert!(
+            rel_takeoff[1] > hero0_rest[1] + 200.0,
+            "nested album-1 should take off from related card {rel_rect:?}, got {rel_takeoff:?}"
+        );
+        settle_nav(&mut rt);
+
+        // Ordinary detail-to-detail navigation must NOT reuse Album 1's hero_match.
+        rt.update(|s, tx| {
+            s.go(Page::Artist("artist-0".into()));
+            tx.animated();
+        });
+        rt.frame(0.0);
+        rt.frame(0.02);
+        assert_eq!(rt.state.hero_match, None);
+        let artist_banner = rt.presented("artist-hero-art").expect("artist hero").0;
+        assert!(
+            artist_banner[2] > 1000.0,
+            "ordinary go() to Artist must not morph from square Album cover: {artist_banner:?}"
+        );
+        settle_nav(&mut rt);
+
+        // Back #1: Artist 0 -> Album 1 restores Album 1's related-shelf origin.
+        rt.click("back");
+        settle_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Album("album-1".into()));
+        assert_eq!(
+            rt.state.hero_match.as_deref(),
+            Some("art:related-albums-album-0:album-1")
+        );
+
+        // Back #2: Album 1 -> Album 0 flies back down to Album 0's related shelf card and restores
+        // Album 0's Home origin.
+        rt.click("back");
+        rt.frame(0.0);
+        rt.frame(0.04);
+        assert_eq!(rt.state.page, Page::Album("album-0".into()));
+        assert_eq!(
+            rt.state.hero_match.as_deref(),
+            Some("art:shelf-recent:album-0")
+        );
+        let rel_returning = card_art_rect(&rt, rel_key);
+        assert!(
+            rel_returning[1] < rel_rect[1] - 40.0,
+            "Back #2 must return artwork into Album 0's related card {rel_rect:?}, got {rel_returning:?}"
+        );
+        settle_nav(&mut rt);
+
+        // Back #3: Album 0 -> Home still flies back into Home's featured card.
+        rt.click("back");
+        rt.frame(0.0);
+        rt.frame(0.04);
+        assert_eq!(rt.state.page, Page::Home);
+        let feat_returning = card_art_rect(&rt, "featured");
+        assert!(
+            feat_returning[2] > featured_rect[2] + 20.0,
+            "Back #3 must shrink hero back into featured card {featured_rect:?}, got {feat_returning:?}"
+        );
+        settle_nav(&mut rt);
+
+        // Forward #1 & #2 reverse the full nested chain with source-aware flights.
+        rt.click("forward");
+        rt.frame(0.02);
+        assert_eq!(rt.state.page, Page::Album("album-0".into()));
+        let fwd0 = rt.presented("hero-art").expect("forward album-0 takeoff").0;
+        assert!(
+            fwd0[2] < 245.0,
+            "Forward #1 must grow from featured card width into 260pt hero, got {fwd0:?}"
+        );
+        settle_nav(&mut rt);
+
+        rt.click("forward");
+        rt.frame(0.02);
+        assert_eq!(rt.state.page, Page::Album("album-1".into()));
+        let fwd1 = rt.presented("hero-art").expect("forward album-1 takeoff").0;
+        assert!(
+            fwd1[1] > hero0_rest[1] + 200.0,
+            "Forward #2 must take off from Album 0's related card {rel_rect:?}, got {fwd1:?}"
+        );
+    }
+
+    #[test]
+    fn async_detail_load_keeps_matched_origin_across_loading_ready_back_and_forward() {
+        let mut rt = nav_runtime((1600.0, 1100.0), false);
+        let card_rect = card_art_rect(&rt, "card-shelf-new-album-9");
+        assert!(card_rect[1] > 500.0, "{card_rect:?}");
+
+        // Keep album-9 in Load::Loading while navigating from shelf-new.
+        rt.state.albums.remove("album-9");
+        rt.state.sync = false;
+        rt.click("card-shelf-new-album-9");
+        rt.frame(0.02);
+        assert_eq!(rt.state.page, Page::Album("album-9".into()));
+        assert!(matches!(
+            rt.state.albums.get("album-9"),
+            Some(Load::Loading)
+        ));
+        let sk_takeoff = rt.presented("sk-art").expect("loading hero skeleton").0;
+        assert!(
+            sk_takeoff[1] > 400.0,
+            "loading skeleton should take off from clicked card {card_rect:?}, got {sk_takeoff:?}"
+        );
+        settle_nav(&mut rt);
+
+        // Async load lands while on Album 9: hero-art retains the exact origin for Back.
+        rt.update(|s, tx| {
+            s.albums
+                .insert("album-9".into(), Load::Ready(lyra_core::mock::album(9)));
+            tx.animated();
+        });
+        rt.frame(0.0);
+        rt.frame(0.02);
+        assert_eq!(
+            rt.state.hero_match.as_deref(),
+            Some("art:shelf-new:album-9")
+        );
+        let hero_rect = rt.presented("hero-art").expect("loaded hero-art").0;
+        assert!(hero_rect[1] < 200.0, "{hero_rect:?}");
+        settle_nav(&mut rt);
+
+        rt.click("back");
+        rt.frame(0.0);
+        rt.frame(0.04);
+        let ret_rect = card_art_rect(&rt, "card-shelf-new-album-9");
+        assert!(
+            ret_rect[1] < card_rect[1] - 40.0,
+            "Back after async load must fly into clicked card {card_rect:?}, got {ret_rect:?}"
+        );
+        settle_nav(&mut rt);
+
+        // Forward while uncached (Loading) -> Back before load finishes -> load finishes on Home
+        // -> Forward again still takes off from the clicked card into the loaded hero.
+        rt.state.albums.remove("album-9");
+        rt.click("forward");
+        rt.frame(0.02);
+        assert!(matches!(
+            rt.state.albums.get("album-9"),
+            Some(Load::Loading)
+        ));
+        assert!(rt.presented("sk-art").expect("loading sk-art").0[1] > 400.0);
+
+        rt.click("back");
+        settle_nav(&mut rt);
+        rt.update(|s, _| {
+            s.albums
+                .insert("album-9".into(), Load::Ready(lyra_core::mock::album(9)));
+        });
+        rt.frame(0.0);
+
+        rt.click("forward");
+        rt.frame(0.02);
+        assert_eq!(rt.state.page, Page::Album("album-9".into()));
+        assert_eq!(
+            rt.state.hero_match.as_deref(),
+            Some("art:shelf-new:album-9")
+        );
+        let ready_takeoff = rt.presented("hero-art").expect("ready forward hero-art").0;
+        assert!(
+            ready_takeoff[1] > 400.0,
+            "Forward after background load must still fly from shelf-new {card_rect:?}, got {ready_takeoff:?}"
+        );
+    }
+
+    #[test]
+    fn reduce_motion_suppresses_directional_page_travel_and_artwork_flight() {
+        for dir in [
+            PageTransition::Neutral,
+            PageTransition::Forward,
+            PageTransition::Backward,
+        ] {
+            assert_eq!(
+                page_transitions(dir, true),
+                (Transition::opacity(), Transition::opacity())
+            );
+        }
+
+        let mut rt = nav_runtime((1600.0, 1100.0), true);
+        let card_rect = card_art_rect(&rt, "card-shelf-new-album-9");
+        assert!(card_rect[1] > 500.0, "{card_rect:?}");
+
+        // Forward under Reduce Motion: zero page offset travel and zero artwork flight.
+        rt.update(|s, tx| {
+            s.go_from(
+                Page::Album("album-9".into()),
+                kit::matched_id("shelf-new", "album-9"),
+            );
+            tx.animated();
+        });
+        rt.frame(0.0);
+        rt.frame(0.04);
+        let entering = page_info(&rt, "page-album-album-9", false).expect("album entering");
+        assert!(
+            entering.rect[0].abs() < 0.01 && entering.rect[1].abs() < 0.01,
+            "Reduce Motion must not translate entering page: {:?}",
+            entering.rect
+        );
+        if let Some(exiting) = page_info(&rt, "page-home", true) {
+            assert!(
+                exiting.rect[0].abs() < 0.01 && exiting.rect[1].abs() < 0.01,
+                "Reduce Motion must not translate exiting page: {:?}",
+                exiting.rect
+            );
+        }
+        let hero_rect = rt.presented("hero-art").expect("hero-art at rest").0;
+        assert!(
+            hero_rect[1] < 200.0,
+            "Reduce Motion must skip artwork flight from lower shelf: {hero_rect:?}"
+        );
+        settle_nav(&mut rt);
+
+        // Back under Reduce Motion: zero page travel and card lands immediately at its slot.
+        rt.update(|s, tx| {
+            s.go_back();
+            tx.animated();
+        });
+        rt.frame(0.0);
+        rt.frame(0.04);
+        let home = page_info(&rt, "page-home", false).expect("home entering");
+        assert!(home.rect[0].abs() < 0.01 && home.rect[1].abs() < 0.01);
+        if let Some(exiting) = page_info(&rt, "page-album-album-9", true) {
+            assert!(exiting.rect[0].abs() < 0.01 && exiting.rect[1].abs() < 0.01);
+        }
+        let card_now = card_art_rect(&rt, "card-shelf-new-album-9");
+        assert!(
+            (card_now[1] - card_rect[1]).abs() < 1.0,
+            "Reduce Motion Back must not fly card from hero: {card_now:?} vs {card_rect:?}"
+        );
+        settle_nav(&mut rt);
+
+        // Forward still retains origin metadata without flying while Reduce Motion stays enabled.
+        rt.update(|s, tx| {
+            s.go_forward();
+            tx.animated();
+        });
+        rt.frame(0.0);
+        rt.frame(0.04);
+        assert_eq!(
+            rt.state.hero_match.as_deref(),
+            Some("art:shelf-new:album-9")
+        );
+        let re_entering = page_info(&rt, "page-album-album-9", false).expect("album re-entering");
+        assert!(re_entering.rect[0].abs() < 0.01 && re_entering.rect[1].abs() < 0.01);
+    }
+
+    #[test]
+    fn rapid_mid_transition_interruptions_settle_cleanly_without_stuck_pages() {
+        let mut rt = nav_runtime((1600.0, 1100.0), false);
+
+        // Rapid reversals and deeper pushes mid-transition (before 100ms page exits finish).
+        rt.update(|s, tx| {
+            s.go_from(
+                Page::Album("album-0".into()),
+                kit::matched_id("shelf-recent", "album-0"),
+            );
+            tx.animated();
+        });
+        rt.frame(0.0);
+        rt.frame(0.03);
+
+        rt.update(|s, tx| {
+            s.go_back();
+            tx.animated();
+        });
+        rt.frame(0.0);
+        rt.frame(0.03);
+
+        rt.update(|s, tx| {
+            s.go_forward();
+            tx.animated();
+        });
+        rt.frame(0.0);
+        rt.frame(0.03);
+
+        rt.update(|s, tx| {
+            s.go_from(
+                Page::Album("album-1".into()),
+                kit::matched_id("related-albums-album-0", "album-1"),
+            );
+            tx.animated();
+        });
+        rt.frame(0.0);
+        rt.frame(0.03);
+
+        rt.update(|s, tx| {
+            s.go_back();
+            tx.animated();
+        });
+        rt.frame(0.0);
+        rt.frame(0.02);
+
+        rt.update(|s, tx| {
+            s.go_back();
+            tx.animated();
+        });
+        rt.frame(0.0);
+        rt.frame(0.02);
+
+        rt.update(|s, tx| {
+            s.go_forward();
+            tx.animated();
+        });
+        rt.frame(0.0);
+        rt.frame(0.02);
+
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+
+        assert_eq!(rt.state.page, Page::Album("album-0".into()));
+        assert_eq!(
+            rt.state.hero_match.as_deref(),
+            Some("art:shelf-recent:album-0")
+        );
+        assert_eq!(rt.state.back, vec![Page::Home]);
+        assert_eq!(rt.state.fwd, vec![Page::Album("album-1".into())]);
+
+        let pages: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("page-") && k != "page-stage")
+            })
+            .collect();
+        assert_eq!(
+            pages.len(),
+            1,
+            "all interrupted exiting pages must unmount after settle: {:?}",
+            pages
+                .iter()
+                .map(|e| (&e.key, e.exiting))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(pages[0].key.as_deref(), Some("page-album-album-0"));
+        assert!(!pages[0].exiting);
+        assert!(pages[0].rect[0].abs() < 0.5 && pages[0].rect[1].abs() < 0.5);
+        assert!(pages[0].opacity > 0.99);
+        let hero_rect = rt.presented("hero-art").expect("settled hero-art").0;
+        assert!(hero_rect[1] < 200.0 && (hero_rect[2] - 260.0).abs() < 1.0);
+    }
+
+    fn scroll_wheel(rt: &mut rune::Runtime<Lyra>, at: (f32, f32), dy: f32, steps: usize) {
+        for _ in 0..steps {
+            rt.wheel_event(rune::WheelEvent::new(0.0, dy).at(at.0, at.1).precise(true));
+            rt.frame(1.0 / 60.0);
+        }
+        for _ in 0..20 {
+            rt.frame(0.02);
+        }
+    }
+
+    fn tall_mock_album(n: usize, track_count: usize) -> lyra_core::Album {
+        let mut alb = lyra_core::mock::album(n);
+        let base_tracks = alb.tracks.clone();
+        alb.tracks = (0..track_count)
+            .map(|i| {
+                let mut tr = base_tracks[i % base_tracks.len()].clone();
+                tr.id = format!("{}-t-{i}", alb.id);
+                tr.title = format!("Track {}", i + 1);
+                tr.track_number = Some((i + 1) as u32);
+                tr
+            })
+            .collect();
+        alb
+    }
+
+    #[test]
+    fn back_and_forward_restore_scroll_on_ordinary_pages_and_fly_cover_home() {
+        let mut rt = nav_runtime((1280.0, 640.0), false);
+        rt.update(|s, _| {
+            s.albums
+                .insert("album-9".into(), Load::Ready(tall_mock_album(9, 40)));
+        });
+        settle_nav(&mut rt);
+
+        // Scroll Home down so shelf-new's album-9 card sits inside the lower viewport.
+        scroll_wheel(&mut rt, (760.0, 320.0), -60.0, 6);
+        let saved_home_y = rt.scroll_offset_f64("scroll").expect("home scroll").1;
+        assert!(
+            saved_home_y > 200.0,
+            "expected scrolled Home, got {saved_home_y}"
+        );
+        let card_before = card_art_rect(&rt, "card-shelf-new-album-9");
+        assert!(
+            card_before[1] > 180.0 && card_before[1] + card_before[3] < 640.0,
+            "card should be visible in scrolled Home viewport: {card_before:?}"
+        );
+
+        // Open Album 9 from the scrolled Home card: new navigation starts at y = 0.
+        rt.click("card-shelf-new-album-9");
+        settle_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Album("album-9".into()));
+        assert!(
+            rt.scroll_offset_f64("scroll")
+                .is_some_and(|p| p.1.abs() < 1.0),
+            "fresh navigation must start at top"
+        );
+        // Scroll Album 9 slightly (hero still visible) so Forward also tests scroll restore.
+        scroll_wheel(&mut rt, (760.0, 320.0), -30.0, 3);
+        let saved_album_y = rt.scroll_offset_f64("scroll").expect("album scroll").1;
+        assert!(
+            saved_album_y > 40.0 && saved_album_y < 180.0,
+            "expected modest album scroll keeping hero visible, got {saved_album_y}"
+        );
+
+        // Back must restore Home's scroll offset AND fly the cover back down to the clicked card.
+        rt.click("back");
+        rt.frame(0.0);
+        rt.frame(0.03);
+        assert_eq!(rt.state.page, Page::Home);
+        let restored_home_y = rt.scroll_offset_f64("scroll").expect("restored home").1;
+        assert!(
+            (restored_home_y - saved_home_y).abs() < 2.0,
+            "Back must restore Home scroll {saved_home_y}, got {restored_home_y}"
+        );
+        let returning = card_art_rect(&rt, "card-shelf-new-album-9");
+        assert!(
+            returning[1] < card_before[1] - 30.0,
+            "Back must fly artwork from hero down into scrolled card {card_before:?}, got {returning:?}"
+        );
+        settle_nav(&mut rt);
+        let landed = card_art_rect(&rt, "card-shelf-new-album-9");
+        assert!(
+            (landed[1] - card_before[1]).abs() < 2.0,
+            "card must settle at scrolled slot {card_before:?}, got {landed:?}"
+        );
+        assert!(!rt.frame(0.02), "Home must settle idle after Back restore");
+
+        // Forward must restore Album 9's scroll offset.
+        rt.click("forward");
+        settle_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Album("album-9".into()));
+        let restored_album_y = rt.scroll_offset_f64("scroll").expect("restored album").1;
+        assert!(
+            (restored_album_y - saved_album_y).abs() < 2.0,
+            "Forward must restore Album scroll {saved_album_y}, got {restored_album_y}"
+        );
+
+        // Fresh sidebar navigation to Home starts at top (0.0), not the prior Back offset.
+        rt.click("nav-home");
+        settle_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Home);
+        assert!(
+            rt.scroll_offset_f64("scroll")
+                .is_some_and(|p| p.1.abs() < 1.0),
+            "fresh navigation to Home must start at top, got {:?}",
+            rt.scroll_offset_f64("scroll")
+        );
+    }
+
+    #[test]
+    fn back_to_scrolled_virtualized_library_restores_scroll_and_flies_cover_home() {
+        let mut rt = nav_runtime((1280.0, 720.0), false);
+        let many: Vec<lyra_core::Album> = (0..300)
+            .map(|i| {
+                let mut a = lyra_core::mock::album(i % 12);
+                a.id = format!("lib-alb-{i:03}");
+                a.title = format!("Library Album {i:03}");
+                a
+            })
+            .collect();
+        rt.update(|s, _| {
+            for a in &many {
+                s.albums.insert(a.id.clone(), Load::Ready(a.clone()));
+            }
+            s.lib_albums = Load::Ready(many);
+            s.go(Page::Library(crate::app::LibTab::Albums));
+        });
+        settle_nav(&mut rt);
+
+        // Scroll deeply down into the virtualised grid (far beyond initial rows 0..4).
+        scroll_wheel(&mut rt, (760.0, 360.0), -180.0, 22);
+        let saved_y = rt.scroll_offset_f64("scroll").expect("lib-albums scroll").1;
+        assert!(
+            saved_y > 2500.0,
+            "expected deep virtualised scroll, got {saved_y}"
+        );
+
+        // Pick a live card comfortably inside the lower half of the viewport so takeoff/landing
+        // geometry is distinct from the top-left Album hero.
+        let picked = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("card-lib-albums-lib-alb-"))
+                    && e.rect[1] >= 210.0
+                    && e.rect[1] <= 480.0
+            })
+            .expect("visible deep library album card");
+        let card_key = picked.key.clone().expect("card key");
+        let card_before = card_art_rect(&rt, &card_key);
+        let album_id = card_key
+            .strip_prefix("card-lib-albums-")
+            .and_then(|s| s.rsplit_once('-'))
+            .expect("lib-alb id")
+            .0
+            .to_string();
+
+        rt.click(&card_key);
+        settle_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Album(album_id.clone()));
+        // Confirm the old library page has fully exited and pruned before pressing Back.
+        assert!(page_info(&rt, "page-lib-albums", true).is_none());
+        let hero_rest = rt.presented("hero-art").expect("album hero").0;
+        assert!(
+            hero_rest[1] + 150.0 < card_before[1],
+            "hero {hero_rest:?} should sit well above deep card {card_before:?}"
+        );
+
+        // Back: virtualised scroll must jump immediately AND fly hero-art into the deep card.
+        rt.click("back");
+        rt.frame(0.0);
+        rt.frame(0.03);
+        assert_eq!(rt.state.page, Page::Library(crate::app::LibTab::Albums));
+        let restored_y = rt
+            .scroll_offset_f64("scroll")
+            .expect("restored lib scroll")
+            .1;
+        assert!(
+            (restored_y - saved_y).abs() < 2.0,
+            "Back must restore virtualised scroll {saved_y}, got {restored_y}"
+        );
+        let returning = card_art_rect(&rt, &card_key);
+        assert!(
+            returning[1] < card_before[1] - 35.0,
+            "Back must fly cover from hero {hero_rest:?} down into deep virtualised card {card_before:?}, got {returning:?}"
+        );
+        assert!(rt.duplicate_keys().is_empty());
+
+        settle_nav(&mut rt);
+        let live_pages: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("page-") && k != "page-stage")
+            })
+            .collect();
+        assert_eq!(live_pages.len(), 1, "departing album must unmount cleanly");
+        let landed = card_art_rect(&rt, &card_key);
+        assert!(
+            (landed[1] - card_before[1]).abs() < 2.0,
+            "virtualised card must land at {card_before:?}, got {landed:?}"
+        );
+        assert!(!rt.frame(0.02), "virtualised Back must settle idle");
+    }
+
+    #[test]
+    fn async_page_restores_scroll_when_ready_and_never_fights_user_scroll() {
+        // Part A: async page restores scroll once Load::Ready arrives and content is tall enough.
+        let mut rt = nav_runtime((1280.0, 640.0), false);
+        let tall = tall_mock_album(0, 60);
+        rt.update(|s, _| {
+            s.albums.insert("album-0".into(), Load::Ready(tall.clone()));
+            s.go(Page::Album("album-0".into()));
+        });
+        settle_nav(&mut rt);
+
+        scroll_wheel(&mut rt, (760.0, 320.0), -100.0, 8);
+        let saved_y = rt.scroll_offset_f64("scroll").expect("album scroll").1;
+        assert!(
+            saved_y > 500.0,
+            "expected scrolled tall album, got {saved_y}"
+        );
+
+        rt.update(|s, _| s.go(Page::Home));
+        settle_nav(&mut rt);
+
+        // Simulate album-0 needing an async reload on Back.
+        rt.update(|s, _| {
+            s.sync = false;
+            s.albums.insert("album-0".into(), Load::Loading);
+        });
+        rt.click("back");
+        settle_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Album("album-0".into()));
+        assert!(
+            rt.scroll_offset_f64("scroll")
+                .is_some_and(|p| p.1.abs() < 1.0),
+            "loading skeleton has no overflow yet"
+        );
+        assert!(
+            rt.state.active_pending_scroll().is_some(),
+            "pending restore must remain armed while loading"
+        );
+
+        // Deliver async Load::Ready: scroll must restore automatically once content is tall enough.
+        rt.update(|s, _| {
+            s.albums.insert("album-0".into(), Load::Ready(tall.clone()));
+        });
+        settle_nav(&mut rt);
+        let restored_y = rt.scroll_offset_f64("scroll").expect("async restored").1;
+        assert!(
+            (restored_y - saved_y).abs() < 2.0,
+            "async load must restore saved scroll {saved_y}, got {restored_y}"
+        );
+        assert!(rt.state.active_pending_scroll().is_none());
+
+        // Part B: if the user starts scrolling before async content arrives, do not fight them.
+        rt.update(|s, _| s.go(Page::Home));
+        settle_nav(&mut rt);
+        rt.update(|s, _| {
+            s.albums.insert("album-0".into(), Load::Loading);
+        });
+        rt.click("back");
+        settle_nav(&mut rt);
+        assert!(rt.state.active_pending_scroll().is_some());
+
+        // User sends a vertical wheel scroll before Load::Ready lands.
+        rt.wheel_event(
+            rune::WheelEvent::new(0.0, -40.0)
+                .at(760.0, 320.0)
+                .precise(true),
+        );
+        rt.frame(0.02);
+
+        rt.update(|s, _| {
+            s.albums.insert("album-0".into(), Load::Ready(tall));
+        });
+        settle_nav(&mut rt);
+        let after_user_scroll = rt.scroll_offset_f64("scroll").expect("after user").1;
+        assert!(
+            after_user_scroll < 100.0,
+            "pending async restore must not yank scroll back to {saved_y} after user scrolled, got {after_user_scroll}"
+        );
+        assert!(rt.state.active_pending_scroll().is_none());
+    }
+
+    #[test]
+    fn scrolled_past_detail_hero_suppresses_offscreen_cover_flight_on_back() {
+        let mut rt = nav_runtime((1600.0, 1100.0), false);
+        rt.update(|s, _| {
+            s.albums
+                .insert("album-9".into(), Load::Ready(tall_mock_album(9, 60)));
+        });
+        settle_nav(&mut rt);
+        let card_rect = card_art_rect(&rt, "card-shelf-new-album-9");
+        assert!(card_rect[1] > 500.0, "{card_rect:?}");
+
+        rt.click("card-shelf-new-album-9");
+        settle_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Album("album-9".into()));
+
+        // Scroll Album 9 well past its hero artwork so hero-art is completely off screen.
+        scroll_wheel(&mut rt, (800.0, 400.0), -120.0, 8);
+        let album_y = rt.scroll_offset_f64("scroll").expect("album scroll").1;
+        assert!(album_y > 420.0, "expected scroll past hero, got {album_y}");
+
+        // Back must NOT fling Home's card in from off-screen top (no 260pt hero morph and
+        // card stays at or slightly below its resting y from the 10pt card entrance rise).
+        rt.click("back");
+        rt.frame(0.0);
+        rt.frame(0.03);
+        assert_eq!(rt.state.page, Page::Home);
+        let returning = card_art_rect(&rt, "card-shelf-new-album-9");
+        assert!(
+            returning[1] >= card_rect[1] - 1.0
+                && returning[1] <= card_rect[1] + 12.0
+                && (returning[2] - card_rect[2]).abs() < 1.0,
+            "scrolled-past detail hero must not fling card from off screen: expected ~{card_rect:?}, got {returning:?}"
+        );
+        settle_nav(&mut rt);
+
+        // Forward back into the scrolled-down detail page must also avoid flying the card off
+        // the top of the screen while restoring the saved scroll position.
+        rt.click("forward");
+        rt.frame(0.0);
+        rt.frame(0.03);
+        assert_eq!(rt.state.page, Page::Album("album-9".into()));
+        let restored_album_y = rt
+            .scroll_offset_f64("scroll")
+            .expect("forward album scroll")
+            .1;
+        assert!(
+            (restored_album_y - album_y).abs() < 2.0,
+            "Forward must restore album scroll {album_y}, got {restored_album_y}"
+        );
+        let fwd_hero = rt.presented("hero-art").expect("forward hero-art").0;
+        assert!(
+            fwd_hero[1] + fwd_hero[3] <= 0.5,
+            "Forward into scrolled-past detail page must not launch hero-art across viewport: {fwd_hero:?}"
+        );
+        settle_nav(&mut rt);
+
+        // Return to Home and click that same card again: fresh Forward starts at top and flies!
+        rt.click("back");
+        settle_nav(&mut rt);
+        rt.click("card-shelf-new-album-9");
+        rt.frame(0.02);
+        assert_eq!(rt.state.page, Page::Album("album-9".into()));
+        let takeoff = rt.presented("hero-art").expect("re-opened hero-art").0;
+        assert!(
+            takeoff[1] > 400.0,
+            "Forward flight must still work after suppressed Back: {takeoff:?}"
+        );
+    }
+
+    #[test]
+    fn scrolling_at_120hz_triggers_zero_view_rebuilds() {
+        // Check both an ordinary page (Home) and a large virtualised list (Library > Albums).
+        let mut rt = nav_runtime((1280.0, 640.0), false);
+        rt.check_live_only(false);
+        let many: Vec<lyra_core::Album> = (0..500)
+            .map(|i| {
+                let mut a = lyra_core::mock::album(i % 12);
+                a.id = format!("hz-alb-{i:03}");
+                a.title = format!("Scroll Album {i:03}");
+                a
+            })
+            .collect();
+        rt.update(|s, _| {
+            s.lib_albums = Load::Ready(many);
+        });
+
+        for target in [Page::Home, Page::Library(crate::app::LibTab::Albums)] {
+            rt.update(|s, _| s.go(target.clone()));
+            settle_nav(&mut rt);
+            // Retry once if a parallel `i18n` test flipped Rune's global text language mid-remount.
+            let mut clean_burst = false;
+            let mut last_rebuilds = 0;
+            for _attempt in 0..3 {
+                let y0 = rt.scroll_offset_f64("scroll").expect("scroll").1;
+                let rebuilds0 = rt.stats.rebuilds;
+                let dy = if y0 > 200.0 { 18.0 } else { -18.0 };
+                for _ in 0..60 {
+                    rt.wheel_event(
+                        rune::WheelEvent::new(0.0, dy)
+                            .at(760.0, 320.0)
+                            .precise(true),
+                    );
+                    rt.frame(1.0 / 120.0);
+                }
+                let y1 = rt.scroll_offset_f64("scroll").expect("scroll").1;
+                assert!(
+                    (y1 - y0).abs() > 200.0,
+                    "{target:?}: expected real scroll movement, got {y0} -> {y1}"
+                );
+                last_rebuilds = rt.stats.rebuilds - rebuilds0;
+                if last_rebuilds == 0 {
+                    clean_burst = true;
+                    break;
+                }
+            }
+            assert!(
+                clean_burst,
+                "{target:?}: 120 Hz scrolling must not rebuild the view (got {last_rebuilds} rebuilds)"
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_library_artists_returns_to_artist_detail_pane_on_back_using_same_history_entry() {
+        let mut rt = nav_runtime((640.0, 720.0), false);
+        rt.update(|s, _| s.go(Page::Library(crate::app::LibTab::Artists)));
+        settle_nav(&mut rt);
+
+        let first_artist_id = rt
+            .state
+            .lib_artists
+            .ready()
+            .and_then(|list| list.first())
+            .expect("mock library artists")
+            .id
+            .clone();
+        rt.update(|s, _| s.open_library_artist(&first_artist_id));
+        settle_nav(&mut rt);
+        assert!(rt.state.lib_artist_detail_open);
+        assert!(rt.find("lib-artist-back").is_some());
+        assert!(rt.find("artist-list").is_none());
+
+        let back_len_before = rt.state.back.len();
+        rt.update(|s, _| s.go(Page::Artist("artist-0".into())));
+        settle_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Artist("artist-0".into()));
+        assert_eq!(
+            rt.state.back.len(),
+            back_len_before + 1,
+            "detail pane must reuse the same Library > Artists history entry"
+        );
+        assert!(!rt.state.lib_artist_detail_open);
+
+        rt.click("back");
+        settle_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Library(crate::app::LibTab::Artists));
+        assert_eq!(rt.state.back.len(), back_len_before);
+        assert!(
+            rt.state.lib_artist_detail_open,
+            "Back on narrow Library > Artists must return to the artist detail pane"
+        );
+        assert!(rt.find("lib-artist-back").is_some());
+        assert!(rt.find("artist-list").is_none());
+    }
+
+    #[test]
+    fn regression_history_restores_an_expanded_shelf_and_its_scroll() {
+        let mut rt = nav_runtime((1000.0, 640.0), false);
+        let expand = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("expand") && e.path.contains("shelf-recent"))
+            .expect("See All")
+            .path;
+        rt.click(&expand);
+        settle_nav(&mut rt);
+        scroll_wheel(&mut rt, (700.0, 310.0), -122.0, 4);
+        let saved_y = rt.scroll_offset_f64("scroll").unwrap().1;
+        assert!(saved_y > 300.0, "{saved_y}");
+
+        rt.update(|s, _| s.go(Page::Settings));
+        settle_nav(&mut rt);
+        rt.click("back");
+        settle_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Home);
+        assert_eq!(rt.state.expanded_shelf.as_deref(), Some("shelf-recent"));
+        assert!(rt.find("expanded-grid").is_some());
+        let restored_y = rt.scroll_offset_f64("scroll").unwrap().1;
+        assert!(
+            (restored_y - saved_y).abs() < 2.0,
+            "{restored_y} vs {saved_y}"
+        );
+
+        rt.click("forward");
+        settle_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Settings);
+        assert!(rt.state.expanded_shelf.is_none());
+    }
+
+    #[test]
+    fn shelf_see_all_and_show_less_glide_first_row_cards_and_respect_reduce_motion() {
+        let mut rt = nav_runtime((1280.0, 800.0), false);
+        let expand_path = |rt: &rune::Runtime<Lyra>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| {
+                    !e.exiting
+                        && e.key.as_deref() == Some("expand")
+                        && e.path.contains("shelf-recent")
+                })
+                .expect("shelf-recent expand button")
+                .path
+        };
+
+        let strip_rect = card_art_rect(&rt, "card-shelf-recent-album-3");
+        assert!(
+            (strip_rect[2] - 176.0).abs() < 1.5,
+            "expected 176pt strip card, got {strip_rect:?}"
+        );
+
+        // Expand ("See All"): visible first-row cards glide from strip into row 1 without
+        // matching off-screen row-2 cards from the clipped horizontal strip.
+        let btn = expand_path(&rt);
+        rt.click(&btn);
+        assert_eq!(rt.state.expanded_shelf.as_deref(), Some("shelf-recent"));
+        let expand_handovers = rt.matched_handovers();
+        assert!(
+            expand_handovers
+                .iter()
+                .any(|h| h.to.contains("card-shelf-recent-album-3")),
+            "See All must hand over visible first-row card artwork, got {expand_handovers:?}"
+        );
+        assert!(
+            !expand_handovers.iter().any(|h| h.to.contains("album-8")),
+            "See All must not fly off-screen row-2 cards across row 1, got {expand_handovers:?}"
+        );
+        rt.frame(0.06);
+        let expand_mid = card_art_rect(&rt, "card-shelf-recent-album-3");
+        settle_nav(&mut rt);
+        let grid_rect = card_art_rect(&rt, "card-shelf-recent-album-3");
+        assert!(
+            grid_rect[2] > strip_rect[2] + 4.0,
+            "expanded grid card {grid_rect:?} should be wider than strip card {strip_rect:?}"
+        );
+        assert!(
+            expand_mid[2] > strip_rect[2] + 0.5 && expand_mid[2] < grid_rect[2] - 0.5,
+            "See All mid-motion width should glide from {} to {}, got {expand_mid:?}",
+            strip_rect[2],
+            grid_rect[2]
+        );
+        assert!(
+            expand_mid[0] > strip_rect[0] + 0.5 && expand_mid[0] < grid_rect[0] - 0.5,
+            "See All mid-motion x should glide from {} to {}, got {expand_mid:?}",
+            strip_rect[0],
+            grid_rect[0]
+        );
+        assert!(
+            !rt.frame(0.02),
+            "expanded shelf must settle completely idle"
+        );
+
+        // Collapse ("Show Less"): first-row cards glide smoothly back into the strip.
+        let btn = expand_path(&rt);
+        rt.click(&btn);
+        assert_eq!(rt.state.expanded_shelf, None);
+        let collapse_handovers = rt.matched_handovers();
+        assert!(
+            collapse_handovers
+                .iter()
+                .any(|h| h.to.contains("card-shelf-recent-album-3")),
+            "Show Less must hand over first-row card back to strip, got {collapse_handovers:?}"
+        );
+        rt.frame(0.06);
+        let collapse_mid = card_art_rect(&rt, "card-shelf-recent-album-3");
+        assert!(
+            collapse_mid[2] > strip_rect[2] + 0.5 && collapse_mid[2] < grid_rect[2] - 0.5,
+            "Show Less mid-motion width should glide back from {} to {}, got {collapse_mid:?}",
+            grid_rect[2],
+            strip_rect[2]
+        );
+        settle_nav(&mut rt);
+        let back_rect = card_art_rect(&rt, "card-shelf-recent-album-3");
+        assert!(
+            (back_rect[0] - strip_rect[0]).abs() < 1.0
+                && (back_rect[2] - strip_rect[2]).abs() < 1.0,
+            "Show Less must land back at strip slot {strip_rect:?}, got {back_rect:?}"
+        );
+        assert!(
+            !rt.frame(0.02),
+            "collapsed shelf must settle completely idle"
+        );
+
+        // Reduce Motion: instant snap with no mid-flight travel.
+        let mut reduced = nav_runtime((1280.0, 800.0), true);
+        let btn = expand_path(&reduced);
+        reduced.click(&btn);
+        reduced.frame(0.02);
+        let reduced_rect = card_art_rect(&reduced, "card-shelf-recent-album-3");
+        assert!(
+            (reduced_rect[2] - grid_rect[2]).abs() < 1.0
+                && (reduced_rect[0] - grid_rect[0]).abs() < 1.0,
+            "Reduce Motion must land immediately at {grid_rect:?}, got {reduced_rect:?}"
+        );
+    }
+
+    #[test]
+    fn search_filter_offscreen_covers_land_with_the_new_cards() {
+        for (tab, result_scope) in [
+            ("search-filter-albums", "res-albums"),
+            ("search-filter-artists", "res-artists"),
+            ("search-filter-playlists", "res-playlists"),
+            ("search-filter-stations", "res-stations"),
+        ] {
+            let mut rt = nav_runtime((1280.0, 800.0), false);
+            rt.update(|s, _| {
+                s.go(Page::Search);
+                s.query = rune::TextEdit::new("Ne");
+                s.on_query_changed();
+            });
+            settle_nav(&mut rt);
+            let prefix = format!("card-{result_scope}-");
+            let card_key = rt
+                .elements()
+                .into_iter()
+                .filter_map(|e| e.key)
+                .find(|key| key.starts_with(&prefix))
+                .expect("card in Top Results");
+            let start = card_art_rect(&rt, &card_key);
+            assert!(start[1] >= 800.0, "{tab}: origin was visible at {start:?}");
+
+            rt.click(tab);
+            rt.frame(0.05);
+            let entering = card_art_rect(&rt, &card_key);
+            assert!(
+                rt.presented("top-results")
+                    .is_none_or(|(_, opacity)| opacity < 0.01),
+                "old songs still painted over {tab}"
+            );
+            settle_nav(&mut rt);
+            let rest = card_art_rect(&rt, &card_key);
+            assert!(
+                rest[1] < 400.0,
+                "{tab}: target is not in the visible grid {rest:?}"
+            );
+            assert!(
+                (entering[1] - rest[1]).abs() < 2.0,
+                "{tab}: cover travelled from off-screen {start:?} through {entering:?} to {rest:?}"
+            );
+            rt.click("search-filter-all");
+            rt.frame(0.08);
+            let returning = card_art_rect(&rt, &card_key);
+            assert!(
+                returning[1] >= 800.0,
+                "{tab}: flew below the bar: {returning:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_filter_covers_stay_opaque_while_they_fly() {
+        let mut rt = nav_runtime((1280.0, 1280.0), false);
+        rt.update(|s, _| {
+            s.go(Page::Search);
+            s.query = rune::TextEdit::new("a");
+            s.results_for = "a".into();
+            s.search_now(false);
+        });
+        settle_nav(&mut rt);
+        let id = rt.state.results.ready().expect("results").albums[0]
+            .id
+            .clone();
+        let card = format!("card-res-albums-{id}");
+        let cover = |rt: &rune::Runtime<Lyra>| {
+            let path = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("art") && e.path.contains(&card) && !e.exiting)
+                .expect("live cover")
+                .path;
+            rt.presented(&path).expect("presented cover")
+        };
+        for tab in ["search-filter-albums", "search-filter-all"] {
+            let from = cover(&rt).0;
+            rt.click(tab);
+            let mut flown = Vec::new();
+            for delta in [0.0, 0.02, 0.03, 0.05, 0.05] {
+                rt.frame(delta);
+                flown.push(cover(&rt));
+                let [x, y, w, h] = cover(&rt).0;
+                let hit = rt.element_at(x + w * 0.5, y + h * 0.5);
+                assert!(
+                    hit.is_some_and(|e| e.path.contains(&card)),
+                    "{tab}: cover clipped or covered at y {y}"
+                );
+                if tab == "search-filter-albums" {
+                    assert!(
+                        rt.presented("top-results")
+                            .is_none_or(|(_, opacity)| opacity < 0.01),
+                        "old songs still painted"
+                    );
+                }
+            }
+            settle_nav(&mut rt);
+            let to = cover(&rt).0;
+            assert!((from[1] - to[1]).abs() > 80.0, "{from:?} -> {to:?}");
+            assert!((flown[0].0[1] - from[1]).abs() < 40.0, "{tab}: {flown:?}");
+            assert!(
+                (flown[3].0[1] - from[1]).abs() > 5.0 && (flown[3].0[1] - to[1]).abs() > 5.0,
+                "{tab}: not in motion: {flown:?}"
+            );
+            assert!(
+                flown.iter().all(|(_, opacity)| *opacity > 0.99),
+                "{tab}: cover faded in flight: {flown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_filter_pills_slide_highlight_and_glide_shared_result_cards() {
+        let setup = |reduce_motion: bool| {
+            let mut rt = nav_runtime((1280.0, 1280.0), reduce_motion);
+            rt.update(|s, _| {
+                s.go(Page::Search);
+                s.query = rune::TextEdit::new("a");
+                s.results_for = "a".into();
+                s.search_now(false);
+            });
+            settle_nav(&mut rt);
+            rt
+        };
+
+        let mut rt = setup(false);
+        assert_eq!(rt.state.search_filter, SearchFilter::All);
+        let first_album_id = rt
+            .state
+            .results
+            .ready()
+            .expect("search results")
+            .albums
+            .first()
+            .expect("search album")
+            .id
+            .clone();
+        let card_key = format!("card-res-albums-{first_album_id}");
+
+        let pill_rect = |rt: &rune::Runtime<Lyra>, tab_key: &str| {
+            let path = rt
+                .elements()
+                .into_iter()
+                .find(|e| {
+                    !e.exiting && e.key.as_deref() == Some("pill") && e.path.contains(tab_key)
+                })
+                .unwrap_or_else(|| panic!("missing sliding pill inside {tab_key}"))
+                .path;
+            rt.presented(&path).expect("presented filter pill").0
+        };
+
+        let all_tab = rt.presented("search-filter-all").expect("all tab").0;
+        let albums_tab = rt.presented("search-filter-albums").expect("albums tab").0;
+        assert!(albums_tab[0] > all_tab[0] + 40.0);
+        let pill_at_all = pill_rect(&rt, "search-filter-all");
+        assert!((pill_at_all[0] - all_tab[0]).abs() < 1.0);
+        let album_in_all = card_art_rect(&rt, &card_key);
+
+        // Switch Top Results -> Albums: highlight pill slides right AND shared album card glides up.
+        rt.click("search-filter-albums");
+        assert_eq!(rt.state.search_filter, SearchFilter::Albums);
+        let handovers = rt.matched_handovers();
+        assert!(
+            handovers
+                .iter()
+                .any(|h| h.to.contains("search-filter-albums") && h.to.ends_with("/pill")),
+            "filter switch must slide search-filter-pill, got {handovers:?}"
+        );
+        assert!(
+            handovers.iter().any(|h| h.to.contains(&card_key)),
+            "filter switch must glide shared album card {card_key}, got {handovers:?}"
+        );
+        assert!(rt.duplicate_keys().is_empty());
+
+        rt.frame(0.05);
+        let pill_mid = pill_rect(&rt, "search-filter-albums");
+        let card_mid = card_art_rect(&rt, &card_key);
+        settle_nav(&mut rt);
+        let pill_at_albums = pill_rect(&rt, "search-filter-albums");
+        let album_in_grid = card_art_rect(&rt, &card_key);
+
+        assert!(
+            pill_mid[0] > all_tab[0] + 2.0 && pill_mid[0] < albums_tab[0] - 2.0,
+            "filter pill must glide from {} to {}, got {pill_mid:?}",
+            all_tab[0],
+            albums_tab[0]
+        );
+        assert!(
+            (pill_at_albums[0] - albums_tab[0]).abs() < 1.0,
+            "filter pill must land on Albums tab {albums_tab:?}, got {pill_at_albums:?}"
+        );
+        assert!(
+            album_in_all[1] > album_in_grid[1] + 80.0,
+            "album shelf {album_in_all:?} should start below Albums grid {album_in_grid:?}"
+        );
+        assert!(
+            card_mid[1] > album_in_grid[1] + 5.0 && card_mid[1] < album_in_all[1] - 5.0,
+            "shared album card must glide from {} to {}, got {card_mid:?}",
+            album_in_all[1],
+            album_in_grid[1]
+        );
+        assert!(!rt.frame(0.02), "Albums filter view must settle idle");
+
+        // Switch back Albums -> Top Results: pill slides left and album glides back down.
+        rt.click("search-filter-all");
+        assert_eq!(rt.state.search_filter, SearchFilter::All);
+        rt.frame(0.05);
+        let pill_back_mid = pill_rect(&rt, "search-filter-all");
+        let card_back_mid = card_art_rect(&rt, &card_key);
+        assert!(
+            pill_back_mid[0] > all_tab[0] + 2.0 && pill_back_mid[0] < albums_tab[0] - 2.0,
+            "return filter pill must glide left from {} to {}, got {pill_back_mid:?}",
+            albums_tab[0],
+            all_tab[0]
+        );
+        assert!(
+            card_back_mid[1] > album_in_grid[1] + 5.0 && card_back_mid[1] < album_in_all[1] - 5.0,
+            "shared album card must glide back from {} to {}, got {card_back_mid:?}",
+            album_in_grid[1],
+            album_in_all[1]
+        );
+        settle_nav(&mut rt);
+        assert!(!rt.frame(0.02), "Top Results return must settle idle");
+
+        // Reduce Motion: pill and card snap immediately without mid-motion travel.
+        let mut reduced = setup(true);
+        reduced.click("search-filter-albums");
+        reduced.frame(0.02);
+        let reduced_pill = pill_rect(&reduced, "search-filter-albums");
+        let reduced_card = card_art_rect(&reduced, &card_key);
+        assert!(
+            (reduced_pill[0] - albums_tab[0]).abs() < 1.0,
+            "Reduce Motion filter pill must land at {albums_tab:?}, got {reduced_pill:?}"
+        );
+        assert!(
+            (reduced_card[1] - album_in_grid[1]).abs() < 1.0,
+            "Reduce Motion result card must land at {album_in_grid:?}, got {reduced_card:?}"
+        );
+    }
+
+    #[test]
+    fn playlist_track_drag_lifts_shifts_neighbors_settles_on_drop_and_respects_reduce_motion() {
+        let setup = |reduce_motion: bool| {
+            let mut rt = nav_runtime((1280.0, 860.0), reduce_motion);
+            let tracks: Vec<Track> = (0..8)
+                .map(|i| Track {
+                    id: format!("pt-{i}"),
+                    title: format!("Playlist Song {i}"),
+                    artist: "Neon Tides".into(),
+                    album: "Midnight Arcade".into(),
+                    duration_ms: 180_000,
+                    ..Track::default()
+                })
+                .collect();
+            let pl = lyra_core::Playlist {
+                id: "p.drag".into(),
+                title: "Drag Mix".into(),
+                is_library: true,
+                can_edit: true,
+                tracks,
+                ..Default::default()
+            };
+            rt.update(|s, _| {
+                s.playlists.insert("p.drag".into(), Load::Ready(pl));
+                s.go(Page::Playlist("p.drag".into()));
+            });
+            settle_nav(&mut rt);
+            rt
+        };
+
+        let mut rt = setup(false);
+        let row0_start = rt.presented("pt-0-0").expect("row 0").0;
+        let row1_start = rt.presented("pt-1-1").expect("row 1").0;
+        let row2_start = rt.presented("pt-2-2").expect("row 2").0;
+        let row3_start = rt.presented("pt-3-3").expect("row 3").0;
+        let grip = rt.presented("grip-p.drag-0").expect("grip 0").0;
+        let gx = grip[0] + grip[2] * 0.5;
+        let gy = grip[1] + grip[3] * 0.5;
+
+        // Pointer down + tiny move below slop: nothing lifts yet.
+        rt.pointer_down(gx, gy);
+        rt.frame(0.016);
+        rt.pointer_move(gx, gy + 2.0);
+        rt.frame(0.016);
+        assert!(rt.find("row-drag-proxy").is_none());
+
+        // Drag down 82pt (target index 2 = +96pt, leaving 14pt settle gap).
+        rt.pointer_move(gx, gy + 82.0);
+        rt.frame(0.016);
+        let proxy = rt.presented("row-drag-proxy").expect("lifted drag proxy").0;
+        assert!(
+            ((proxy[1] - row0_start[1]) - 82.0).abs() < 0.5,
+            "dragged row must follow pointer exactly: start={row0_start:?}, proxy={proxy:?}"
+        );
+        // Neighbor rows animate smoothly out of the way (mid-motion check).
+        rt.frame(0.04);
+        let row1_mid = rt.presented("pt-1-1").expect("row 1 mid").0;
+        assert!(
+            row1_mid[1] < row1_start[1] - 2.0 && row1_mid[1] > row1_start[1] - PLAYLIST_ROW_H + 2.0,
+            "displaced neighbor must glide smoothly from {} to {}, got {row1_mid:?}",
+            row1_start[1],
+            row1_start[1] - PLAYLIST_ROW_H
+        );
+        settle_nav(&mut rt);
+        let row1_shifted = rt.presented("pt-1-1").expect("row 1 shifted").0;
+        let row2_shifted = rt.presented("pt-2-2").expect("row 2 shifted").0;
+        let row3_still = rt.presented("pt-3-3").expect("row 3 still").0;
+        assert!((row1_shifted[1] - (row1_start[1] - PLAYLIST_ROW_H)).abs() < 0.5);
+        assert!((row2_shifted[1] - (row2_start[1] - PLAYLIST_ROW_H)).abs() < 0.5);
+        assert!((row3_still[1] - row3_start[1]).abs() < 0.5);
+
+        // Drop: row 0 moves to index 2 and settles smoothly from release y (+82) into slot 2 (+96).
+        rt.pointer_up(gx, gy + 82.0);
+        rt.frame(0.0);
+        assert!(rt.state.row_drag.is_none());
+        let ids: Vec<&str> = rt
+            .state
+            .playlists
+            .get("p.drag")
+            .and_then(Load::ready)
+            .expect("playlist")
+            .tracks
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(&ids[..4], &["pt-1", "pt-2", "pt-0", "pt-3"]);
+        let handovers = rt.matched_handovers();
+        assert!(
+            handovers.iter().any(|h| h.to.contains("pt-0-2")),
+            "drop must hand over dragged proxy into landed pt-0-2, got {handovers:?}"
+        );
+        rt.frame(0.04);
+        let dropped_mid = rt.presented("pt-0-2").expect("dropped row mid").0;
+        assert!(
+            dropped_mid[1] > row0_start[1] + 82.5 && dropped_mid[1] < row2_start[1] - 0.5,
+            "dropped row must settle smoothly from {} to {}, got {dropped_mid:?}",
+            row0_start[1] + 82.0,
+            row2_start[1]
+        );
+        settle_nav(&mut rt);
+        let dropped_landed = rt.presented("pt-0-2").expect("dropped row landed").0;
+        assert!((dropped_landed[1] - row2_start[1]).abs() < 0.5);
+        assert!(!rt.frame(0.02), "playlist must settle idle after drop");
+
+        // Escape cancels drag without reordering and returns row + neighbors smoothly.
+        let grip0 = rt.presented("grip-p.drag-0").expect("new grip 0").0;
+        let gx0 = grip0[0] + grip0[2] * 0.5;
+        let gy0 = grip0[1] + grip0[3] * 0.5;
+        let first_before = rt.presented("pt-1-0").expect("first row").0;
+        rt.pointer_down(gx0, gy0);
+        rt.frame(0.016);
+        rt.pointer_move(gx0, gy0 + 76.0);
+        rt.frame(0.016);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.row_drag.is_none());
+        rt.frame(0.04);
+        let cancel_mid = rt.presented("pt-1-0").expect("cancelled row mid").0;
+        assert!(
+            cancel_mid[1] > first_before[1] + 2.0 && cancel_mid[1] < first_before[1] + 75.0,
+            "cancelled row must spring smoothly back to {}, got {cancel_mid:?}",
+            first_before[1]
+        );
+        settle_nav(&mut rt);
+        let first_after = rt.presented("pt-1-0").expect("first row restored").0;
+        assert!((first_after[1] - first_before[1]).abs() < 0.5);
+        assert!(!rt.frame(0.02), "playlist must settle idle after cancel");
+
+        // Reduce Motion: dragged row still tracks 1:1, neighbors snap, and drop lands immediately.
+        let mut reduced = setup(true);
+        let r0 = reduced.presented("pt-0-0").expect("r0").0;
+        let r1 = reduced.presented("pt-1-1").expect("r1").0;
+        let r2 = reduced.presented("pt-2-2").expect("r2").0;
+        let rg = reduced.presented("grip-p.drag-0").expect("rg").0;
+        let (rx, ry) = (rg[0] + rg[2] * 0.5, rg[1] + rg[3] * 0.5);
+        reduced.pointer_down(rx, ry);
+        reduced.frame(0.016);
+        reduced.pointer_move(rx, ry + 82.0);
+        reduced.frame(0.016);
+        let rproxy = reduced.presented("row-drag-proxy").expect("rproxy").0;
+        assert!(((rproxy[1] - r0[1]) - 82.0).abs() < 0.5);
+        let r1_now = reduced.presented("pt-1-1").expect("r1 now").0;
+        assert!((r1_now[1] - (r1[1] - PLAYLIST_ROW_H)).abs() < 0.5);
+        reduced.pointer_up(rx, ry + 82.0);
+        reduced.frame(0.016);
+        let r_landed = reduced.presented("pt-0-2").expect("r landed").0;
+        assert!(
+            (r_landed[1] - r2[1]).abs() < 0.5,
+            "Reduce Motion drop must land immediately at {r2:?}, got {r_landed:?}"
+        );
+    }
+
+    #[test]
+    fn long_playlist_track_drag_only_mounts_visible_rows_and_auto_scrolls_at_edges() {
+        let mut rt = nav_runtime((1280.0, 640.0), false);
+        let tracks: Vec<Track> = (0..200)
+            .map(|i| Track {
+                id: format!("long-{i:03}"),
+                title: format!("Long Track {i:03}"),
+                artist: "Neon Tides".into(),
+                album: "Extended Mix".into(),
+                duration_ms: 180_000,
+                ..Track::default()
+            })
+            .collect();
+        let pl = lyra_core::Playlist {
+            id: "p.long".into(),
+            title: "Long Playlist".into(),
+            is_library: true,
+            can_edit: true,
+            tracks,
+            ..Default::default()
+        };
+        rt.update(|s, _| {
+            s.playlists.insert("p.long".into(), Load::Ready(pl));
+            s.go(Page::Playlist("p.long".into()));
+        });
+        settle_nav(&mut rt);
+
+        // Only visible + overscan rows mount, never all 200.
+        let mounted_rows = |rt: &rune::Runtime<Lyra>| {
+            rt.elements()
+                .into_iter()
+                .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("long-")))
+                .count()
+        };
+        assert!(
+            mounted_rows(&rt) < 60,
+            "virtualized playlist mounted {} rows",
+            mounted_rows(&rt)
+        );
+        assert!(rt.find("long-150-150").is_none());
+
+        // Drag track 0 down into the bottom edge zone to trigger edge auto-scroll.
+        let grip = rt.presented("grip-p.long-0").expect("grip 0").0;
+        let gx = grip[0] + grip[2] * 0.5;
+        let gy = grip[1] + grip[3] * 0.5;
+        let edge_y = 626.0;
+        rt.pointer_down(gx, gy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(gx, edge_y);
+        for _ in 0..45 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let scrolled_y = rt.scroll_offset_f64("scroll").expect("scroll").1;
+        assert!(
+            scrolled_y > 180.0,
+            "holding dragged track at bottom edge must auto-scroll playlist, got scroll_y={scrolled_y}"
+        );
+        assert!(
+            mounted_rows(&rt) < 60,
+            "auto-scrolling drag must keep only visible+overscan rows mounted, got {}",
+            mounted_rows(&rt)
+        );
+        let drag_to = rt.state.row_drag.as_ref().expect("active row drag").to;
+        assert!(
+            drag_to >= 8,
+            "auto-scroll must advance target index as content scrolls underneath, got to={drag_to}"
+        );
+        let proxy = rt
+            .presented("row-drag-proxy")
+            .expect("proxy during auto-scroll")
+            .0;
+        assert!(
+            (proxy[1] + proxy[3] * 0.5 - edge_y).abs() < 28.0,
+            "dragged proxy must stay near pointer at edge_y={edge_y}, got {proxy:?}"
+        );
+
+        // Drop commits track 0 at the scrolled-to index and stops auto-scrolling.
+        rt.pointer_up(gx, edge_y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.row_drag.is_none());
+        let stopped_y = rt.scroll_offset_f64("scroll").expect("scroll after up").1;
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            (rt.scroll_offset_f64("scroll").expect("scroll still").1 - stopped_y).abs() < 0.5,
+            "auto-scroll must stop cleanly on release"
+        );
+        let pos = rt
+            .state
+            .playlists
+            .get("p.long")
+            .and_then(Load::ready)
+            .expect("playlist")
+            .tracks
+            .iter()
+            .position(|t| t.id == "long-000")
+            .expect("moved track");
+        assert_eq!(pos, drag_to, "track 0 must commit at scrolled target index");
+    }
+
+    #[test]
+    fn shelves_and_grids_deduplicate_blank_and_repeated_ids_and_match_only_first_non_blank() {
+        use lyra_core::Playlist;
+        use rune::{Cx, Env, Runtime};
+
+        let items = vec![
+            Item::Album(Album {
+                id: String::new(),
+                title: "Blank Empty".into(),
+                ..Album::default()
+            }),
+            Item::Album(Album {
+                id: "   ".into(),
+                title: "Blank Space".into(),
+                ..Album::default()
+            }),
+            Item::Album(Album {
+                id: "dup-1".into(),
+                title: "First Dup Album".into(),
+                ..Album::default()
+            }),
+            Item::Playlist(Playlist {
+                id: "dup-1".into(),
+                title: "Second Dup Playlist".into(),
+                ..Playlist::default()
+            }),
+            Item::Album(Album {
+                id: "unique-2".into(),
+                title: "Unique Album".into(),
+                ..Album::default()
+            }),
+            Item::Album(Album {
+                id: "dup-1".into(),
+                title: "Third Dup Album".into(),
+                ..Album::default()
+            }),
+        ];
+
+        struct State {
+            lyra: Lyra,
+            items: Vec<Item>,
+        }
+        fn render(st: &State, _: &mut Cx<State>) -> El {
+            let t = Theme::resolve(true, 1.0, st.lyra.accent);
+            col()
+                .key("dedup-root")
+                .w_full()
+                .gap(20.0)
+                .child(shelf_iter(
+                    &st.lyra,
+                    "dup-shelf",
+                    "Dup Shelf",
+                    st.items.iter().map(ItemRef::from),
+                    152.0,
+                    1040.0,
+                    false,
+                    true,
+                    0,
+                    t,
+                ))
+                .child(grid_iter(
+                    &st.lyra,
+                    "dup-grid",
+                    st.items.iter().map(ItemRef::from),
+                    1040.0,
+                    t,
+                ))
+        }
+
+        let mut lyra = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        lyra.sync = true;
+        let mut rt = Runtime::new(
+            State { lyra, items },
+            render,
+            (1100.0, 900.0),
+            Env::default(),
+        );
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+
+        assert!(
+            rt.duplicate_keys().is_empty(),
+            "shelf & grid with blank/repeated IDs must have unique keys, got {:?}",
+            rt.duplicate_keys()
+        );
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        for title in [
+            "Blank Empty",
+            "Blank Space",
+            "First Dup Album",
+            "Second Dup Playlist",
+            "Unique Album",
+            "Third Dup Album",
+        ] {
+            assert!(
+                texts.iter().filter(|t| t.as_str() == title).count() == 2,
+                "expected {title:?} once in shelf and once in grid, texts={texts:?}"
+            );
+        }
+
+        // Expand the shelf: ONLY the first non-blank "dup-1" and "unique-2" must hand over;
+        // blank and repeated cards must NOT produce matched flights or duplicate keys.
+        rt.update(|st, _| st.lyra.expanded_shelf = Some("dup-shelf".into()));
+        rt.frame(0.0);
+        assert!(
+            rt.duplicate_keys().is_empty(),
+            "expanded shelf must keep unique keys, got {:?}",
+            rt.duplicate_keys()
+        );
+        let handovers = rt.matched_handovers();
+        let matched_targets: Vec<&str> = handovers.iter().map(|h| h.to.as_str()).collect();
+        assert_eq!(
+            matched_targets.len(),
+            2,
+            "only first non-blank dup-1 and unique-2 should hand over, got {matched_targets:?}"
+        );
+        assert!(
+            matched_targets
+                .iter()
+                .any(|p| p.contains("card-dup-shelf-dup-1/")),
+            "first dup-1 should hand over: {matched_targets:?}"
+        );
+        assert!(
+            matched_targets
+                .iter()
+                .any(|p| p.contains("card-dup-shelf-unique-2/")),
+            "unique-2 should hand over: {matched_targets:?}"
+        );
+        assert!(
+            !matched_targets.iter().any(|p| p.contains('#')),
+            "repeated/blank cards must never hand over: {matched_targets:?}"
         );
     }
 }

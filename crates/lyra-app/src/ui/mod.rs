@@ -6,6 +6,8 @@ mod artist;
 mod automix;
 mod browse;
 pub mod caption;
+#[cfg(test)]
+mod continuity_tests;
 mod downloads;
 mod duplicates;
 pub mod first_run;
@@ -30,8 +32,11 @@ mod support;
 
 use std::hash::{Hash, Hasher};
 
-use rune::{Align, Color, Cursor, Cx, El, Side, Transition, col, el, memo, row, text};
+use rune::{
+    Align, Color, Cursor, Curve, Cx, Easing, El, Side, Transition, col, el, memo, row, text,
+};
 
+use crate::app::gestures::Surface;
 use crate::app::{LibTab, Lyra, Page, Panel, SidebarLogo};
 use crate::i18n;
 use crate::icons;
@@ -188,11 +193,51 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
     } else {
         0.0
     };
-    let content = pin_fill(el().key("content"));
+    let content = kit::pulled(pin_fill(el().key("content")), s, Surface::History, 52.0, t)
+        .on_wheel(Surface::History.wheel());
     // Rune can replace the root fill with a render-target clear. On Windows the clear can
     // appear black during scrolling, so paint the canvas underneath the moving page too.
     #[cfg(windows)]
     let content = content.fill(t.bg);
+    let row_dragging = s.row_drag.is_some();
+    let mut top_bar = top_controls(
+        s,
+        w - sh.lead,
+        sh.lead,
+        sh.sidebar_docked,
+        sh.overlay_mode,
+        chrome_lead,
+        t,
+    )
+    .raise();
+    let mut drag_strip = el()
+        .key("drag")
+        .pin(Some(sh.lead), Some(0.0), Some(0.0), None)
+        .h(TOP)
+        .motion(theme::GLIDE)
+        .window_drag();
+    if row_dragging {
+        top_bar = top_bar.inert();
+        drag_strip = drag_strip.inert();
+    }
+    // Under the Apple-style play bar, the side panel runs full height whenever the remaining
+    // space between sidebar and panel still fits the bar's output/panel toggles.
+    let bar_trail = if show_inspector
+        && s.playbar_style == crate::app::PlaybarStyle::MacOs
+        && w - sh.bar_lead - (panel_w + INSET) - INSET * 2.0 >= player::MACOS_BAR_MIN_W
+    {
+        INSET + panel_w
+    } else {
+        0.0
+    };
+    // Lift the gap mask along with the glass so page flights stay behind both. The shade of
+    // the narrow-window sidebar darkens it with the page.
+    let mut bottom_mask = player::floating_bottom_mask(sh.bar_lead, bar_trail, t)
+        .motion(theme::GLIDE)
+        .raise();
+    if row_dragging {
+        bottom_mask = bottom_mask.inert();
+    }
     let mut root = root
         .child(
             content
@@ -208,47 +253,59 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
                     t,
                 )),
         )
-        .child(
-            el().key("drag")
-                .pin(Some(sh.lead), Some(0.0), Some(0.0), None)
-                .h(TOP)
-                .motion(theme::GLIDE)
-                .window_drag(),
-        )
+        .child(drag_strip)
         // Floating Liquid Glass chrome stays raised above `content` so Rune's
         // shared-element artwork flights (which lift above normal siblings in
         // tree order) glide underneath the bar, sidebar, controls and inspector.
-        .child(
-            top_controls(
-                s,
-                w - sh.lead,
-                sh.lead,
-                sh.sidebar_docked,
-                sh.overlay_mode,
-                chrome_lead,
-                t,
-            )
-            .raise(),
-        );
+        .child(top_bar)
+        .child(bottom_mask);
     if sh.overlay_mode && sh.sidebar_visible {
+        let (fade_in, fade_out) = theme::quick_fade();
+        let sb_right = INSET + sh.sidebar_w;
+        let sb_bottom = if sh.bar_lead == 0.0 {
+            player::bar_clear_bottom(s.playbar_style)
+        } else {
+            INSET
+        };
+        let dismiss = |key: &str, area: El| {
+            area.key(key)
+                .transition(Transition::none())
+                .on_press(|s: &mut Lyra| s.sidebar_overlay = false)
+                .raise()
+        };
         root = root
             .child(
                 pin_fill(el().key("sidebar-scrim-fill"))
                     .fill(Color::BLACK.alpha(0.32))
+                    .transition(Transition::opacity())
+                    .transition_opacity_motion(fade_in, fade_out)
                     .a11y_hidden()
                     .raise(),
             )
-            .child(
-                el().key("sidebar-scrim")
-                    .pin(
-                        Some(INSET + sh.sidebar_w),
-                        Some(0.0),
-                        Some(0.0),
-                        Some(BAR_H + INSET),
-                    )
-                    .on_press(|s: &mut Lyra| s.sidebar_overlay = false)
-                    .raise(),
-            );
+            // Four non-overlapping hitboxes framing the floating sidebar so every darkened
+            // pixel outside the sidebar and play bar dismisses the overlay without placing an
+            // interactive target underneath the sidebar or the top-left window traffic lights.
+            .child(dismiss(
+                "sidebar-scrim",
+                el().pin(Some(sb_right), Some(0.0), Some(0.0), Some(0.0)),
+            ))
+            .child(dismiss(
+                "sidebar-scrim-top",
+                el().pin(Some(0.0), Some(0.0), None, None)
+                    .w(sb_right)
+                    .h(INSET),
+            ))
+            .child(dismiss(
+                "sidebar-scrim-left",
+                el().pin(Some(0.0), Some(INSET), None, Some(sb_bottom))
+                    .w(INSET),
+            ))
+            .child(dismiss(
+                "sidebar-scrim-bottom",
+                el().pin(Some(0.0), None, None, Some(0.0))
+                    .w(sb_right)
+                    .h(sb_bottom),
+            ));
     }
     if sh.sidebar_visible {
         let ver = sidebar_version(
@@ -259,22 +316,31 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
             sh.bar_lead == 0.0,
             t,
         );
-        root = root.child(memo("sidebar", ver, || {
-            sidebar(
+        let sidebar = memo("sidebar", ver, || {
+            kit::pulled(
+                sidebar(
+                    s,
+                    chrome_lead,
+                    sh.sidebar_w,
+                    sh.overlay_mode,
+                    sh.bar_lead == 0.0,
+                    t,
+                )
+                .raise(),
                 s,
-                chrome_lead,
-                sh.sidebar_w,
-                sh.overlay_mode,
-                sh.bar_lead == 0.0,
+                Surface::Sidebar,
+                56.0,
                 t,
             )
-            .raise()
-        }));
+            .on_wheel(Surface::Sidebar.wheel())
+        });
+        root = root.child(sidebar);
     }
-    let bar_w = w - sh.bar_lead - INSET * 2.0;
+    let panel_full_height = bar_trail > 0.0;
+    let bar_w = w - sh.bar_lead - bar_trail - INSET * 2.0;
     let bar_has_quality = match s.playbar_style {
         crate::app::PlaybarStyle::Floating => bar_w >= 720.0,
-        crate::app::PlaybarStyle::MacOs => bar_w >= 760.0,
+        crate::app::PlaybarStyle::MacOs => bar_w >= player::MACOS_QUALITY_MIN_W,
     };
     // The window buttons' glass, where they sit over the page rather than over the sidebar's or
     // the inspector's glass. Rune draws its own buttons over the whole view.
@@ -287,10 +353,21 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
         (cfg!(target_os = "linux") && own_frame && !breeze && room > 0.0 && !over_glass)
             .then(|| caption::round_backdrop(s, room, leading, t).raise())
     };
+    let mut play_bar = player::bar(s, sh.bar_lead, bar_trail, bar_w, t)
+        .wheel_scrolls("scroll")
+        .on_wheel(Surface::Player.wheel())
+        .raise();
+    if row_dragging {
+        play_bar = play_bar.inert();
+    }
     root = root
-        .child(player::floating_bottom_mask(sh.bar_lead, t))
-        .child(player::bar(s, sh.bar_lead, bar_w, t).raise())
-        .child_opt(show_inspector.then(|| player::inspector(s, panel_w, top_trail, t).raise()))
+        .child_opt(show_inspector.then(|| {
+            player::inspector(s, panel_w, top_trail, panel_full_height, t)
+                .on_wheel(Surface::Inspector.wheel())
+                .raise()
+        }))
+        // The panel changes height while the capsule changes width. Keep its controls exposed.
+        .child(play_bar)
         .child_opt(round_glass(insets.leading, true))
         .child_opt(round_glass(insets.trailing, false));
     with_caption(
@@ -328,6 +405,13 @@ fn sidebar_version(
 ) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     i18n::revision().hash(&mut h);
+    let sidebar_pull = if t.reduced_motion {
+        0.0_f32
+    } else {
+        let dx = s.gestures.pull(Surface::Sidebar);
+        if dx < 0.0 { dx } else { 0.0 }
+    };
+    sidebar_pull.to_bits().hash(&mut h);
     (
         leading.to_bits(),
         width.to_bits(),
@@ -336,6 +420,7 @@ fn sidebar_version(
         t.dark,
         t.hair.to_bits(),
         t.glass.solid,
+        t.reduced_motion,
         s.accent,
         s.custom_theme.as_deref(),
         s.sidebar_logo as u8,
@@ -349,6 +434,7 @@ fn sidebar_version(
         kit::color_bits(t.accent_text),
         kit::color_bits(t.glass.panel),
         kit::color_bits(t.glass.opaque),
+        kit::color_bits(t.glass.sel),
     )
         .hash(&mut h);
     let inline_ghost = s.inline_completion_suffix();
@@ -363,6 +449,7 @@ fn sidebar_version(
         s.playlist_menu.as_ref().map(|m| (&m.id, &m.anchor)),
         s.playlist_drag
             .as_ref()
+            .filter(|d| playlists::is_drag_armed(d))
             .map(|d| (&d.id, d.origin, d.applied, d.dy.to_bits())),
     )
         .hash(&mut h);
@@ -407,7 +494,7 @@ fn search_overlay(s: &Lyra, win_w: f32, sidebar_docked: bool, t: Theme) -> Optio
         540.0_f32.min((win_w - 40.0).max(220.0))
     };
     Some(
-        browse::suggestion_panel(s, t)
+        browse::suggestion_panel(s, sidebar_docked, t)
             .w(panel_w)
             .anchored(anchor.to_string(), Side::Bottom, Align::Start, 6.0)
             .raise(),
@@ -445,7 +532,14 @@ fn overlays(
         )
         .child_opt(lyrics_options::popover(s, t).map(El::raise))
         .child_opt(font_menu::popover(s, t).map(El::raise))
-        .child_opt(show_quality_popover.then(|| sound::quality_popover(s, t).raise()))
+        .child_opt(show_quality_popover.then(|| {
+            sound::quality_popover(s, t)
+                .on_unmount(|s: &mut Lyra, tx| {
+                    s.close_quality_popover();
+                    tx.live_only();
+                })
+                .raise()
+        }))
         .child_opt(
             s.eq_open
                 .then(|| sound::equalizer_sheet(s, w, h, t).raise()),
@@ -527,8 +621,15 @@ fn top_controls(
 ) -> El {
     let disabled_ink = t.text3.alpha(if t.dark { 0.36 } else { 0.38 });
     let nav_btn = |key: &str, i: &'static rune::Icon, title: &str, on: bool| {
+        let direction = if key == "back" { 1.0 } else { -1.0 };
+        let pull = (s.gestures.pull(Surface::History) * direction).max(0.0);
         button_box(key, 36.0, 34.0, 0.0, title)
             .disabled(!on)
+            .fill(if on {
+                t.accent.alpha(pull * 0.24)
+            } else {
+                Color::TRANSPARENT
+            })
             .hover(if on {
                 t.glass.hover
             } else {
@@ -562,8 +663,17 @@ fn top_controls(
         Tint::Button,
         t,
     );
+    let (fade_in, fade_out) = theme::quick_fade();
     let mut left = row().key("top-left").gap(8.0).center_y();
     if !docked {
+        let btn_in = Transition::scale(0.92)
+            .combined(Transition::offset(-12.0, 0.0))
+            .combined(Transition::opacity());
+        let btn_out = Transition::scale(0.92)
+            .combined(Transition::offset(-14.0, 0.0))
+            .combined(Transition::opacity());
+        let btn_tr = Transition::asymmetric(btn_in, btn_out);
+        let fast_out = Curve::tween(0.09, Easing::EASE_OUT);
         left = left
             .child(
                 glass_btn(
@@ -572,6 +682,9 @@ fn top_controls(
                     tr!("window.show_sidebar"),
                     t,
                 )
+                .transition(btn_tr)
+                .transition_motion(theme::GLIDE, theme::GLIDE_EXIT)
+                .transition_opacity_motion(fade_in, fast_out)
                 .on_press(move |s: &mut Lyra| {
                     if overlay {
                         s.sidebar_overlay = true;
@@ -583,12 +696,14 @@ fn top_controls(
                 }),
             )
             .child(
-                glass_btn("top-search", &icons::SEARCH, tr!("action.search"), t).on_press(
-                    |s: &mut Lyra, tx: &mut rune::Tx| {
+                glass_btn("top-search", &icons::SEARCH, tr!("action.search"), t)
+                    .transition(btn_tr)
+                    .transition_motion(theme::GLIDE, theme::GLIDE_EXIT)
+                    .transition_opacity_motion(fade_in, fast_out)
+                    .on_press(|s: &mut Lyra, tx: &mut rune::Tx| {
                         s.go(Page::Search);
                         tx.focus("search-input", true);
-                    },
-                ),
+                    }),
             );
     }
     let offline_pill = s.offline_mode.then(|| {
@@ -617,6 +732,9 @@ fn top_controls(
                 t.text,
             ));
         glass(pill, 17.0, Tint::Button, t)
+            .transition(Transition::scale(0.94).combined(Transition::opacity()))
+            .transition_motion(theme::SNAP, theme::GLIDE_EXIT)
+            .transition_opacity_motion(fade_in, fade_out)
     });
     let page_pad = if avail_w < 700.0 { 20.0 } else { 32.0 };
     let leading = if docked {
@@ -679,18 +797,53 @@ const LIBRARY_NAV: [(&str, rune_i18n::Key, &rune::Icon, Page); 6] = [
 ];
 
 pub(super) const SIDEBAR_SLOT: f32 = 22.0;
+const SIDEBAR_SELECTION_ID: &str = "sidebar-selection";
 
-pub(super) fn apply_active_row(r: El, on: bool, t: Theme) -> El {
-    if on {
-        let rim = if t.dark {
-            Color::WHITE.alpha(0.09)
-        } else {
-            Color::BLACK.alpha(0.075)
-        };
-        r.fill(t.glass.sel).border(t.hair, rim)
-    } else {
-        r
+/// Guards sidebar selection pill ownership so at most one active row emits the shared
+/// matched-geometry ID per frame, even if playlist or smart-playlist data has duplicates.
+pub(super) struct ActiveSelection {
+    claimed: bool,
+}
+
+impl ActiveSelection {
+    fn new() -> Self {
+        Self { claimed: false }
     }
+
+    pub(super) fn claim(&mut self, active: bool) -> bool {
+        if active && !self.claimed {
+            self.claimed = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn active_row_rim(t: Theme) -> Color {
+    if t.dark {
+        Color::WHITE.alpha(0.09)
+    } else {
+        Color::BLACK.alpha(0.075)
+    }
+}
+
+/// Active sidebar selection indicator placed behind a row's icon and label.
+///
+/// When `matched` is true, the pill participates in Rune's in-place matched geometry
+/// (`theme::TAB_SLIDE`), flowing cleanly across destinations while respecting scroll clips
+/// and tree paint order. When `matched` is false (e.g., while a playlist row is actively
+/// drag-lifted or if duplicate entries appear), it paints the same tokens statically.
+pub(super) fn sidebar_selection_pill(radius: f32, matched: bool, t: Theme) -> El {
+    let base = if matched {
+        kit::sliding_pill(SIDEBAR_SELECTION_ID, radius)
+    } else {
+        pin_fill(el().key("pill"))
+            .radius(radius)
+            .continuous_corners()
+            .a11y_hidden()
+    };
+    base.fill(t.glass.sel).border(t.hair, active_row_rim(t))
 }
 
 fn nav_row(
@@ -699,10 +852,13 @@ fn nav_row(
     title: &str,
     icon_: &'static rune::Icon,
     page: Page,
+    selection: &mut ActiveSelection,
     t: Theme,
 ) -> El {
     let on = s.page == page;
-    let r = row()
+    let claimed = selection.claim(on);
+    let pill = on.then(|| sidebar_selection_pill(8.0, claimed, t));
+    row()
         .key(key)
         .w_full()
         .h(32.0)
@@ -725,6 +881,7 @@ fn nav_row(
             s.sidebar_overlay = false;
             s.go(page.clone());
         })
+        .child_opt(pill)
         .child(
             el().size(SIDEBAR_SLOT, SIDEBAR_SLOT)
                 .center()
@@ -743,8 +900,7 @@ fn nav_row(
                 .grow(1.0)
                 .shrink()
                 .truncate(),
-        );
-    apply_active_row(r, on, t)
+        )
 }
 
 pub(super) fn section_header(key: &str, title: &str, top_pad: f32, t: Theme) -> El {
@@ -973,24 +1129,25 @@ fn sidebar(s: &Lyra, leading: f32, width: f32, overlay: bool, above_bar: bool, t
             )
     };
 
+    let mut selection = ActiveSelection::new();
     let mut list = col().key("nav").w_full().gap(1.0).px(10.0);
     for (k, lbl, i, p) in BROWSE_NAV {
-        list = list.child(nav_row(s, k, i18n::text(lbl), i, p, t));
+        list = list.child(nav_row(s, k, i18n::text(lbl), i, p, &mut selection, t));
     }
     list = list.child(section_header("sec-lib", tr!("nav.library"), 12.0, t));
     for (k, lbl, i, p) in LIBRARY_NAV {
-        list = list.child(nav_row(s, k, i18n::text(lbl), i, p, t));
+        list = list.child(nav_row(s, k, i18n::text(lbl), i, p, &mut selection, t));
     }
-    let (pins, rest) = playlists::sections(s, t);
-    let inner = col()
-        .key("sidebar-inner")
-        .w(width)
-        .h_full()
-        .child(header)
-        .child(
-            kit::scroll_col("sidebar-scroll", 32.0)
-                .child(list.child_opt(pins).child_opt(rest).pb(6.0)),
-        )
+    let playlists = playlists::sections(s, &mut selection, t);
+    let body = col()
+        .key("sidebar-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        // Clip below the header so selection flights between scrolled items and footer Settings
+        // never paint over the wordmark or search bar.
+        .clip_soft(0.0)
+        .child(kit::scroll_col("sidebar-scroll", 32.0).child(list.child_opt(playlists).pb(6.0)))
         .child(
             col()
                 .key("sidebar-foot")
@@ -1009,9 +1166,17 @@ fn sidebar(s: &Lyra, leading: f32, width: f32, overlay: bool, above_bar: bool, t
                     tr!("nav.settings"),
                     &icons::SETTINGS,
                     Page::Settings,
+                    &mut selection,
                     t,
                 ))),
         );
+    let inner = col()
+        .key("sidebar-inner")
+        .w(width)
+        .h_full()
+        .child(header)
+        .child(body);
+    let (fade_in, _) = theme::quick_fade();
     glass(
         el().key("sidebar")
             .pin(
@@ -1030,6 +1195,7 @@ fn sidebar(s: &Lyra, leading: f32, width: f32, overlay: bool, above_bar: bool, t
                 Transition::offset(-(width + INSET * 2.0), 0.0).combined(Transition::opacity()),
             )
             .transition_motion(theme::GLIDE, theme::GLIDE_EXIT)
+            .transition_opacity_motion(fade_in, theme::GLIDE_EXIT)
             .motion(theme::GLIDE)
             .child(inner),
         PANEL_R,
@@ -1166,6 +1332,12 @@ mod tests {
                 .iter()
                 .any(|occ| rect_matches(occ.rect, player_rect)),
             "player bar must paint above overlapping forward hero-art takeoff",
+        );
+        assert!(
+            rt.drawn_above("hero-art")
+                .iter()
+                .any(|occ| { occ.rect[1] > player_rect[1] && occ.rect[1] + occ.rect[3] >= 899.0 }),
+            "the gap below the bar must cover the hero-art takeoff",
         );
 
         // Settle on the Album page, record hero-art resting y, then press Back to return to Home.
@@ -1564,6 +1736,518 @@ mod tests {
         assert_eq!(rt.state.page, Page::Search);
         assert!(rt.state.search_focused);
         assert!(rt.find("search-input").is_some());
+    }
+
+    #[test]
+    fn sidebar_selection_flows_in_place_across_destinations_and_settles_idle() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        let mut rt = Runtime::new(app, view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+
+        let rect_of = |rt: &Runtime<Lyra>, key: &str| {
+            rt.presented(key)
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .0
+        };
+        let near = |a: [f32; 4], b: [f32; 4], ctx: &str| {
+            assert!(
+                a.into_iter().zip(b).all(|(x, y)| (x - y).abs() < 1.5),
+                "{ctx}: {a:?} vs {b:?}"
+            );
+        };
+
+        let home = rect_of(&rt, "nav-home");
+        let songs = rect_of(&rt, "nav-songs");
+        let settings = rect_of(&rt, "nav-settings");
+        near(rect_of(&rt, "nav-home/pill"), home, "initial home pill");
+
+        // Scrollable -> scrollable destination flows smoothly in place without moving rows
+        // or lifting above sidebar/player chrome.
+        rt.click("nav-songs");
+        rt.frame(0.06);
+        let mid_songs = rect_of(&rt, "nav-songs/pill");
+        assert!(
+            home[1] < mid_songs[1] && mid_songs[1] < songs[1],
+            "pill should glide between nav-home ({home:?}) and nav-songs ({songs:?}), got {mid_songs:?}"
+        );
+        near(rect_of(&rt, "nav-home"), home, "nav-home stays put");
+        near(rect_of(&rt, "nav-songs"), songs, "nav-songs stays put");
+        assert!(rt.drawn_above("sidebar").is_empty());
+        assert!(rt.drawn_above("player").is_empty());
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        near(rect_of(&rt, "nav-songs/pill"), songs, "settled songs pill");
+        assert!(
+            !rt.frame(0.02),
+            "settled sidebar selection must do no idle work"
+        );
+
+        // Scrollable -> footer Settings flows cleanly and settles idle.
+        rt.click("nav-settings");
+        rt.frame(0.06);
+        let mid_settings = rect_of(&rt, "nav-settings/pill");
+        assert!(
+            songs[1] < mid_settings[1] && mid_settings[1] < settings[1],
+            "pill should glide from nav-songs ({songs:?}) to nav-settings ({settings:?}), got {mid_settings:?}"
+        );
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        near(
+            rect_of(&rt, "nav-settings/pill"),
+            settings,
+            "settled settings pill",
+        );
+        assert!(
+            !rt.frame(0.02),
+            "settled settings selection must do no idle work"
+        );
+
+        // Footer Settings -> scrollable Home glides smoothly back into sidebar-scroll.
+        rt.click("nav-home");
+        rt.frame(0.06);
+        let mid_back = rect_of(&rt, "nav-home/pill");
+        assert!(
+            home[1] < mid_back[1] && mid_back[1] < settings[1],
+            "pill should glide from nav-settings ({settings:?}) back to nav-home ({home:?}), got {mid_back:?}"
+        );
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        near(rect_of(&rt, "nav-home/pill"), home, "returned home pill");
+        assert!(!rt.frame(0.02), "returned selection must settle idle");
+
+        // Navigating to a non-sidebar destination clears the pill without idle work.
+        rt.update(|s, _| s.go(Page::Album("album-0".into())));
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        let live_sidebar_pills = rt
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                !e.exiting
+                    && e.key.as_deref() == Some("pill")
+                    && e.path.starts_with("root/sidebar/")
+            })
+            .count();
+        assert_eq!(live_sidebar_pills, 0);
+        assert!(!rt.frame(0.02));
+    }
+
+    #[test]
+    fn sidebar_selection_honors_reduced_motion_and_scroll_clipping() {
+        // 1. Reduced motion lands selection immediately without mid-flight travel and
+        // participates in sidebar memoization versioning.
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.reduce_motion = true;
+        let t_normal = app.active_theme(true, 1.0);
+        let mut t_reduced = t_normal;
+        t_reduced.reduced_motion = true;
+        assert_ne!(
+            sidebar_version(&app, 0.0, SIDEBAR_W, false, false, t_normal),
+            sidebar_version(&app, 0.0, SIDEBAR_W, false, false, t_reduced),
+            "sidebar_version must invalidate when reduced_motion changes"
+        );
+
+        let mut rt = Runtime::new(app, view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.02);
+        let songs = rt.presented("nav-songs").expect("nav-songs").0;
+        rt.click("nav-songs");
+        rt.frame(0.02);
+        let pill = rt.presented("nav-songs/pill").expect("reduced pill").0;
+        assert!(
+            (pill[1] - songs[1]).abs() < 1.0,
+            "reduced motion must skip mid-flight travel: pill={pill:?} vs songs={songs:?}"
+        );
+
+        // 2. When the active row is scrolled above sidebar-scroll, flying to footer Settings
+        // stays clipped below the sidebar header (never crossing search or wordmark).
+        let mut scrolled_app = Lyra::new(Backend::mock(), Saved::default());
+        scrolled_app.sync = true;
+        scrolled_app.boot();
+        if let crate::app::Load::Ready(list) = &mut scrolled_app.lib_playlists {
+            for i in 10..30 {
+                list.push(lyra_core::Playlist {
+                    id: format!("pl-extra-{i}"),
+                    title: format!("Extra Playlist {i}"),
+                    is_library: true,
+                    ..lyra_core::Playlist::default()
+                });
+            }
+        }
+        let mut srt = Runtime::new(scrolled_app, view, (1280.0, 520.0), Env::default());
+        srt.frame(0.0);
+        for _ in 0..20 {
+            srt.frame(0.02);
+        }
+        let scroll_rect = srt.presented("sidebar-scroll").expect("sidebar-scroll").0;
+        let body_top = srt.presented("sidebar-body").expect("sidebar-body").0[1];
+        for _ in 0..8 {
+            srt.wheel_event(
+                rune::WheelEvent::new(0.0, -120.0).at(scroll_rect[0] + 40.0, scroll_rect[1] + 40.0),
+            );
+            srt.frame(0.02);
+        }
+        for _ in 0..20 {
+            srt.frame(0.02);
+        }
+        assert!(
+            srt.scroll_offset_f64("sidebar-scroll")
+                .is_some_and(|p| p.1 > 60.0),
+            "expected sidebar-scroll to scroll past top items"
+        );
+
+        srt.click("nav-settings");
+        for step in 0..15 {
+            srt.frame(0.02);
+            if let Some(pill_el) = srt.elements().into_iter().find(|e| {
+                !e.exiting
+                    && e.key.as_deref() == Some("pill")
+                    && e.path.ends_with("nav-settings/pill")
+            }) && pill_el.visible[3] > 0.5
+            {
+                assert!(
+                    pill_el.visible[1] >= body_top - 0.5,
+                    "step {step}: flying pill visible {:?} crossed above sidebar-body top {body_top}",
+                    pill_el.visible
+                );
+            }
+        }
+        for _ in 0..40 {
+            srt.frame(0.02);
+        }
+        let settings_rect = srt.presented("nav-settings").expect("nav-settings").0;
+        let landed = srt.presented("nav-settings/pill").expect("landed pill").0;
+        assert!((landed[1] - settings_rect[1]).abs() < 1.5);
+    }
+
+    #[test]
+    fn narrow_sidebar_shade_reaches_the_bottom_edge() {
+        for appearance in [crate::app::Appearance::Light, crate::app::Appearance::Dark] {
+            let mut app = Lyra::new(Backend::mock(), Saved::default());
+            app.sync = true;
+            app.boot();
+            app.appearance = appearance;
+            let mut rt = Runtime::new(app, view, (640.0, 600.0), Env::default());
+            for _ in 0..30 {
+                rt.frame(0.02);
+            }
+            rt.click("toggle-sidebar");
+            for delta in [0.03, 0.6] {
+                rt.frame(delta);
+                let (shade, opacity) = rt.presented("sidebar-scrim-fill").expect("shade");
+                assert!(opacity > 0.0);
+                assert_eq!(shade[1] + shade[3], 600.0);
+                let above = rt.drawn_above("sidebar-scrim-fill");
+                assert!(
+                    above.iter().all(|o| o.rect[1] + o.rect[3] < 599.0),
+                    "a strip above the shade at the bottom edge: {above:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_sidebar_overlay_scrim_fades_and_clears_hitbox_without_idle_work() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        let mut rt = Runtime::new(app, view, (640.0, 600.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+        assert!(rt.find("sidebar").is_none());
+        assert!(rt.find("sidebar-scrim").is_none());
+
+        // Open narrow overlay sidebar: scrim fill fades in while hitbox mounts immediately.
+        rt.click("toggle-sidebar");
+        rt.frame(0.03);
+        assert!(rt.state.sidebar_overlay);
+        assert!(rt.find("sidebar-scrim").is_some());
+        let scrim_in = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("sidebar-scrim-fill") && !e.exiting)
+            .expect("scrim fill entering");
+        assert!(
+            scrim_in.opacity > 0.0 && scrim_in.opacity < 1.0,
+            "scrim fill should fade in smoothly, got {}",
+            scrim_in.opacity
+        );
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        let scrim_rest = rt
+            .presented("sidebar-scrim-fill")
+            .expect("settled scrim fill")
+            .1;
+        assert!((scrim_rest - 1.0).abs() < 0.02);
+        assert!(!rt.frame(0.02), "open narrow overlay must settle idle");
+
+        // Dismiss via scrim hitbox: hitbox drops immediately while fill fades out inert.
+        rt.click("sidebar-scrim");
+        rt.frame(0.03);
+        assert!(!rt.state.sidebar_overlay);
+        assert!(
+            rt.elements()
+                .into_iter()
+                .all(|e| e.key.as_deref() != Some("sidebar-scrim")),
+            "scrim hitbox must unmount immediately on close"
+        );
+        let scrim_out = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("sidebar-scrim-fill"))
+            .expect("scrim fill fading out");
+        assert!(scrim_out.exiting && scrim_out.inert);
+        assert!(
+            scrim_out.opacity > 0.0 && scrim_out.opacity < 1.0,
+            "scrim fill should fade out smoothly, got {}",
+            scrim_out.opacity
+        );
+
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        assert!(rt.find("sidebar").is_none());
+        assert!(
+            rt.elements()
+                .into_iter()
+                .all(|e| e.key.as_deref() != Some("sidebar-scrim-fill"))
+        );
+        assert!(!rt.frame(0.02), "closed narrow overlay must settle idle");
+    }
+
+    #[test]
+    fn sidebar_memo_reuses_flattened_span_at_rest_and_follows_swipe() {
+        use rune::{GesturePhase, WheelEvent};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        if let crate::app::Load::Ready(list) = &mut app.lib_playlists {
+            for i in 10..30 {
+                list.push(lyra_core::Playlist {
+                    id: format!("pl-memo-{i}"),
+                    title: format!("Memo Playlist {i}"),
+                    is_library: true,
+                    ..lyra_core::Playlist::default()
+                });
+            }
+        }
+        let mut rt = Runtime::new(app, view, (1440.0, 900.0), Env::default());
+        rt.verify_memos(rune::memo::MemoVerifyMode::STRICT);
+        rt.frame(0.0);
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+
+        let sidebar_els: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.path.starts_with("root/sidebar"))
+            .collect();
+        let sidebar_nodes = sidebar_els.len();
+        let sidebar_visible_text = sidebar_els
+            .iter()
+            .filter(|e| e.text.is_some() && e.visible[3] > 0.0)
+            .count();
+        assert!(
+            sidebar_nodes >= 40 && sidebar_visible_text >= 20,
+            "expected populated sidebar subtree, got nodes={sidebar_nodes}, visible_text={sidebar_visible_text}"
+        );
+        let initial_text_visited = rt.stats.layout_text_visited_nodes;
+        let rest_x = rt.presented("sidebar").expect("sidebar").0[0];
+        let rebuilds0 = rt.stats.rebuilds;
+
+        // Unrelated state change triggers a view rebuild while sidebar inputs stay constant:
+        // Rune must reuse the sidebar's flattened span rather than re-solving or re-laying
+        // out its text nodes.
+        rt.update(|s, _| s.volume = 0.42);
+        rt.frame(0.016);
+        assert_eq!(rt.stats.rebuilds, rebuilds0 + 1);
+        assert!(
+            rt.frame_cache_counts().memo_hits >= 1,
+            "expected sidebar memo hit"
+        );
+        let stats = rt.stats;
+        assert!(
+            stats.layout_solver_visits < sidebar_nodes / 2,
+            "sidebar flattened span must skip Taffy re-solve at rest: solver_visits={}, sidebar_nodes={}, stats={stats:?}",
+            stats.layout_solver_visits,
+            sidebar_nodes
+        );
+        assert!(
+            stats.layout_text_visited_nodes + sidebar_visible_text <= initial_text_visited,
+            "sidebar flattened span must skip sidebar text layout at rest: visited={}, visible_sidebar_text={sidebar_visible_text}, initial={initial_text_visited}",
+            stats.layout_text_visited_nodes
+        );
+        assert!(rt.stale_memo_reuses().is_empty());
+
+        // Left trackpad swipe over the sidebar updates sidebar_version and shifts the sidebar.
+        let sb_rect = rt.presented("sidebar").expect("sidebar").0;
+        let at = (sb_rect[0] + sb_rect[2] * 0.5, sb_rect[1] + 220.0);
+        rt.wheel_event(
+            WheelEvent::new(0.0, 0.0)
+                .at(at.0, at.1)
+                .precise(true)
+                .phase(GesturePhase::Began),
+        );
+        rt.frame(0.016);
+        rt.wheel_event(
+            WheelEvent::new(-crate::app::gestures::mm(10.0), 0.0)
+                .at(at.0, at.1)
+                .precise(true)
+                .phase(GesturePhase::Moved),
+        );
+        rt.frame(0.016);
+        assert!(
+            rt.frame_cache_counts().memo_misses >= 1,
+            "swipe pull must invalidate sidebar_version"
+        );
+        let pulled_x = rt.presented("sidebar").expect("pulled sidebar").0[0];
+        assert!(
+            pulled_x < rest_x - 8.0,
+            "sidebar must follow left swipe: rest_x={rest_x}, pulled_x={pulled_x}"
+        );
+        assert!(rt.stale_memo_reuses().is_empty());
+
+        // Cancelling the swipe springs the sidebar back to rest and settles idle.
+        rt.wheel_event(
+            WheelEvent::new(0.0, 0.0)
+                .at(at.0, at.1)
+                .precise(true)
+                .phase(GesturePhase::Ended)
+                .cancelled(true),
+        );
+        for _ in 0..50 {
+            rt.frame(0.02);
+        }
+        let settled_x = rt.presented("sidebar").expect("settled sidebar").0[0];
+        assert!((settled_x - rest_x).abs() < 1.0, "{settled_x} vs {rest_x}");
+        assert!(rt.state.sidebar_open);
+        assert!(!rt.frame(0.02), "sidebar must settle idle after cancel");
+    }
+
+    #[test]
+    fn narrow_sidebar_overlay_scrim_closes_from_every_darkened_pixel_outside_sidebar_and_bar() {
+        use crate::app::PlaybarStyle;
+        use crate::queue::Start;
+
+        let click_at = |rt: &mut Runtime<Lyra>, x: f32, y: f32| {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.02);
+        };
+        let open_overlay = |rt: &mut Runtime<Lyra>| {
+            if !rt.state.sidebar_overlay {
+                rt.click("toggle-sidebar");
+            }
+            for _ in 0..50 {
+                rt.frame(0.02);
+            }
+            assert!(rt.state.sidebar_overlay);
+        };
+
+        for style in [PlaybarStyle::Floating, PlaybarStyle::MacOs] {
+            let mut app = Lyra::new(Backend::mock(), Saved::default());
+            app.sync = true;
+            app.boot();
+            app.playbar_style = style;
+            app.load_album("album-0");
+            app.play_album("album-0", Start::Track(0));
+            let mut rt = Runtime::new(app, view, (640.0, 600.0), Env::default());
+            rt.frame(0.0);
+            for _ in 0..30 {
+                rt.frame(0.02);
+            }
+
+            open_overlay(&mut rt);
+            let sb = rt.presented("sidebar").expect("sidebar").0;
+            let bar = rt.presented("player").expect("player bar").0;
+            let bar_mid_y = bar[1] + bar[3] * 0.5;
+
+            // Every darkened region outside the sidebar and play bar dismisses the overlay.
+            let mut outside_points = vec![
+                ("left of sidebar", (sb[0] * 0.5, sb[1] + 120.0)),
+                ("above sidebar", (sb[0] + 40.0, sb[1] * 0.5)),
+                ("right of sidebar", (sb[0] + sb[2] + 60.0, 260.0)),
+                ("below play bar", (bar[0] + bar[2] * 0.5, 600.0 - 3.0)),
+            ];
+            if bar[0] > 4.0 {
+                outside_points.push(("left of play bar", (bar[0] * 0.5, bar_mid_y)));
+            }
+            if bar[0] + bar[2] < 636.0 {
+                outside_points.push((
+                    "right of play bar",
+                    ((bar[0] + bar[2] + 640.0) * 0.5, bar_mid_y),
+                ));
+            }
+            if sb[1] + sb[3] + 2.0 < bar[1] {
+                outside_points.push((
+                    "gap below sidebar",
+                    (sb[0] + 40.0, (sb[1] + sb[3] + bar[1]) * 0.5),
+                ));
+            }
+
+            for (label, (x, y)) in outside_points {
+                open_overlay(&mut rt);
+                click_at(&mut rt, x, y);
+                assert!(
+                    !rt.state.sidebar_overlay,
+                    "{style:?}: clicking {label} at ({x:.1}, {y:.1}) must close narrow overlay (sb={sb:?}, bar={bar:?})"
+                );
+            }
+
+            // Clicks inside the play bar still reach playback controls without closing via scrim.
+            open_overlay(&mut rt);
+            // None of the scrim hitboxes may overlap the macOS traffic-light band inside the
+            // sidebar header (`x = 16..76, y = 19..33` for `TOP = 52`).
+            for key in [
+                "sidebar-scrim",
+                "sidebar-scrim-top",
+                "sidebar-scrim-left",
+                "sidebar-scrim-bottom",
+            ] {
+                let r = rt
+                    .presented(key)
+                    .unwrap_or_else(|| panic!("missing {key}"))
+                    .0;
+                let overlaps_lights =
+                    r[0] < 76.0 && r[0] + r[2] > 16.0 && r[1] < 33.0 && r[1] + r[3] > 19.0;
+                assert!(
+                    !overlaps_lights,
+                    "{style:?}: {key} rect {r:?} must not overlap the top-left traffic lights"
+                );
+            }
+            let prev_state = rt.state.status.state;
+            rt.click("play-pause");
+            rt.frame(0.02);
+            assert_ne!(
+                rt.state.status.state, prev_state,
+                "{style:?}: play bar controls must stay clickable above the scrim"
+            );
+            assert!(
+                rt.state.sidebar_overlay,
+                "{style:?}: clicking play bar must not fall through to scrim"
+            );
+
+            // Clicks inside the sidebar still hit sidebar controls directly.
+            rt.click("nav-albums");
+            rt.frame(0.02);
+            assert_eq!(rt.state.page, Page::Library(crate::app::LibTab::Albums));
+        }
     }
 }
 
