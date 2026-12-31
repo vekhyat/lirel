@@ -245,6 +245,78 @@ mod tests {
     }
 
     #[test]
+    fn banner_artwork_accepts_secondary_editorial_hero_keys_and_ignores_logos() {
+        let super_hero = serde_json::json!({
+            "id": "10",
+            "type": "artists",
+            "attributes": {
+                "name": "Wide Hero",
+                "editorialArtwork": {
+                    "brandLogo": { "url": "https://example.test/logo/{w}x{h}bb.png", "width": 3000, "height": 800 },
+                    "superHeroWide": { "url": "https://example.test/super/{w}x{h}bb.jpg", "width": 4320, "height": 1680 }
+                }
+            }
+        });
+        let banner = map::map_artist_resource(&super_hero)
+            .unwrap()
+            .banner
+            .expect("superHeroWide banner");
+        assert!(banner.url_template.contains("/super/"));
+        assert_eq!((banner.width, banner.height), (4320, 1680));
+
+        let brick = serde_json::json!({
+            "id": "11",
+            "type": "artists",
+            "attributes": {
+                "name": "Flowcase Artist",
+                "editorialArtwork": {
+                    "originalFlowcaseBrick": { "url": "https://example.test/brick/{w}x{h}bb.jpg", "width": 3200, "height": 1000 }
+                }
+            }
+        });
+        let banner = map::map_artist_resource(&brick)
+            .unwrap()
+            .banner
+            .expect("originalFlowcaseBrick banner");
+        assert!(banner.url_template.contains("/brick/"));
+
+        let proven = serde_json::json!({
+            "id": "13",
+            "type": "artists",
+            "attributes": {
+                "name": "Proven Hero",
+                "editorialArtwork": {
+                    "superHeroWide": { "url": "https://example.test/super/{w}x{h}bb.jpg", "width": 4320, "height": 1680 },
+                    "storeFlowcase": { "url": "https://example.test/proven/{w}x{h}bb.jpg", "width": 4320, "height": 2160 }
+                }
+            }
+        });
+        let banner = map::map_artist_resource(&proven)
+            .unwrap()
+            .banner
+            .expect("proven banner");
+        assert!(banner.url_template.contains("/proven/"));
+
+        let logo_only = serde_json::json!({
+            "id": "12",
+            "type": "artists",
+            "attributes": {
+                "name": "Logo Only",
+                "editorialArtwork": {
+                    "brandLogo": { "url": "https://example.test/logo/{w}x{h}bb.png", "width": 3000, "height": 800 },
+                    "artistLogo": { "url": "https://example.test/alogo/{w}x{h}bb.png", "width": 2000, "height": 600 }
+                }
+            }
+        });
+        assert!(
+            map::map_artist_resource(&logo_only)
+                .unwrap()
+                .banner
+                .is_none()
+        );
+    }
+
+    #[test]
     fn missing_views_leave_the_shelves_empty() {
         let artist = map::map_artist_resource(&resource("artist_sparse.json")).unwrap();
         assert_eq!(artist.name, "Sparse");

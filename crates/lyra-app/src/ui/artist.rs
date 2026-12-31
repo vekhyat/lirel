@@ -12,7 +12,7 @@ use crate::app::{Load, Lyra, Page};
 use crate::icons;
 use crate::queue::Start;
 use crate::theme::{self, Theme};
-use crate::ui::kit::{self, ItemRef, accent_btn, artwork, ic, rise, section_title};
+use crate::ui::kit::{self, ItemRef, artwork, ic, rise, section_title};
 use crate::ui::pages::{self, failed};
 use crate::ui::{BOTTOM_CLEAR, TOP};
 
@@ -20,6 +20,13 @@ const HERO_NAME: TextStyle = TextStyle::new(48.0, 730.0).tracking(-1.4).lh(50.0)
 const HERO_NAME_NARROW: TextStyle = TextStyle::new(40.0, 730.0).tracking(-1.2).lh(42.0);
 const PORTRAIT_NAME: TextStyle = TextStyle::new(56.0, 720.0).tracking(-1.7).lh(58.0);
 const CAPTION_COVERAGE: f32 = 0.87;
+/// Source top fraction shown for a square-only photo, so hair keeps headroom.
+const SQUARE_TOP: f32 = 0.085;
+/// Keep a square-only photo from becoming an extreme letterbox strip.
+const SQUARE_STAGE_ASPECT: f32 = 3.0;
+const SQUARE_EDGE_FADE: f32 = 0.22;
+const PLAY_HOVER_ALPHA: f32 = 0.08;
+const PLAY_PRESS_ALPHA: f32 = 0.12;
 const LATEST_W: f32 = 208.0;
 const TOP_SONGS_SHELF: &str = "artist-top-songs";
 
@@ -124,18 +131,21 @@ pub(super) fn pill(s: &Lyra, room: f32, t: Theme) -> Option<El> {
     )));
     if !artist.top_songs.is_empty() {
         let id = artist.id.clone();
+        let (fill, ink) = play_colors(t.accent);
         pill = pill.child(
             kit::icon_btn(
                 "artist-pill-play",
                 &icons::PLAY,
                 11.0,
-                Color::WHITE,
+                ink,
                 tr!("action.play"),
                 t,
             )
             .size(24.0, 24.0)
             .radius(12.0)
-            .fill(play_color())
+            .fill(fill)
+            .hover(Color::BLACK.alpha(PLAY_HOVER_ALPHA))
+            .press(Color::BLACK.alpha(PLAY_PRESS_ALPHA))
             .on_press(move |s: &mut Lyra| s.play_artist_top_songs(&id, false, Start::Play)),
         );
     }
@@ -327,6 +337,8 @@ struct Header<'a> {
     height: f32,
     stacked: bool,
     square: bool,
+    square_only: bool,
+    wash: bool,
     tint: Color,
 }
 
@@ -341,71 +353,110 @@ fn picture_height(width: f32) -> f32 {
     (width * 0.255 + 189.0).clamp(358.0, 556.0)
 }
 
+fn hero_display_px(art: &lyra_core::Artwork, width: f32, hair: f32) -> f32 {
+    // A wide photo fills the height and crops at the sides; a square photo fills the width.
+    let aspect = if art.height > 0 {
+        art.width as f32 / art.height as f32
+    } else {
+        1.0
+    };
+    width.max(picture_height(width) * aspect) / hair
+}
+
 impl<'a> Header<'a> {
     fn new(s: &'a Lyra, artist: &Artist, left: f32, right: f32, w: f32, t: Theme) -> Self {
         let width = left + w + right;
         let banner = artist
             .banner
             .as_ref()
-            .filter(|a| !a.url_template.is_empty())
-            .map(|art| {
-                // A wide photo fills the height and crops at the sides.
-                let aspect = if art.height > 0 {
-                    art.width as f32 / art.height as f32
-                } else {
-                    0.0
-                };
-                let displayed = width.max(picture_height(width) * aspect);
-                s.art.artist_picture(art, displayed / t.hair)
-            })
-            .unwrap_or_default();
+            .filter(|a| !a.url_template.is_empty());
         let avatar = artist
             .artwork
             .as_ref()
             .filter(|a| !a.url_template.is_empty());
-        let square = !banner.pending && banner.image.is_none() && avatar.is_some();
+        let square_only = banner.is_none() && avatar.is_some();
+        let picture = if let Some(art) = banner {
+            s.art
+                .artist_picture(art, hero_display_px(art, width, t.hair))
+        } else if let Some(art) = avatar {
+            s.art
+                .artist_avatar_picture(art, hero_display_px(art, width, t.hair))
+        } else {
+            Default::default()
+        };
+        let square =
+            !square_only && !picture.pending && picture.image.is_none() && avatar.is_some();
         let stacked = w < 555.0 || square;
         let height = if square {
             picture_height(width).min(524.0)
-        } else if banner.pending || banner.image.is_some() {
+        } else if square_only || picture.pending || picture.image.is_some() {
             picture_height(width)
         } else if stacked {
             216.0
         } else {
             166.0
         };
-        let picture = banner.image.or_else(|| s.art.get(avatar)).or_else(|| {
-            if banner.pending {
-                s.art.get(s.artist_preview.as_ref())
-            } else {
-                None
-            }
-        });
-        let palette = picture.map_or_else(
-            || s.art.palette(artist.banner.as_ref().or(avatar)),
-            |a| a.palette,
-        );
+        let image = if square_only {
+            picture.image
+        } else {
+            picture.image.or_else(|| s.art.get(avatar)).or_else(|| {
+                if picture.pending {
+                    s.art.get(s.artist_preview.as_ref())
+                } else {
+                    None
+                }
+            })
+        };
+        let wash = square_only
+            && picture.request.is_some()
+            && image.is_some_and(|a| a.px.size().0 <= crate::art::SMALL);
+        let palette = image
+            .and_then(|a| {
+                if square_only {
+                    a.computed_palette()
+                } else {
+                    Some(a.palette)
+                }
+            })
+            .unwrap_or_else(|| s.art.palette(banner.or(avatar)));
         Self {
-            picture,
-            request: banner.request,
-            pending: banner.pending,
+            picture: image,
+            request: picture.request,
+            pending: picture.pending,
             width,
             left,
             right,
             height,
             stacked,
             square,
+            square_only,
+            wash,
             tint: page_tint(palette.bg, t.dark),
         }
     }
 }
 
-fn crop(px: &rune::Pixels, width: f32, height: f32) -> El {
+fn square_stage(max_width: f32, height: f32) -> f32 {
+    max_width.min(height * SQUARE_STAGE_ASPECT).max(1.0)
+}
+
+fn crop_lift(scaled_h: f32, height: f32, square: bool) -> f32 {
+    let excess = (scaled_h - height).max(0.0);
+    if square {
+        // A square-only photo shows the same upper band at every width, with hair
+        // headroom and faces above the caption. The stage cap keeps the band tall.
+        (scaled_h * SQUARE_TOP).min(excess)
+    } else {
+        // Wide banners keep the 0.8.1 5 to 6% top anchor.
+        let base = if height <= 444.0 { 0.05 } else { 0.06 };
+        excess * base
+    }
+}
+
+fn crop(px: &rune::Pixels, width: f32, height: f32, square: bool) -> El {
     let (w, h) = px.size();
-    // Let Rune crop horizontal overflow inside the stage. Move only 5 to 6% of
-    // the excess height above it, so a portrait keeps its headroom.
-    let anchor = if height <= 444.0 { 0.05 } else { 0.06 };
-    let lift = (width * h as f32 / w as f32 - height).max(0.0) * anchor;
+    let scaled_h = width * h as f32 / w as f32;
+    let lift = crop_lift(scaled_h, height, square);
     el().pin(Some(0.0), Some(-lift), None, None)
         .size(width, height + lift)
         .pixels_fit(px, rune::SurfaceFit::Fill)
@@ -417,12 +468,18 @@ fn media(s: &Lyra, artist: &Artist, header: Header<'_>, t: Theme) -> El {
         width,
         height,
         left,
+        right,
         square,
+        square_only,
         ..
     } = header;
-    // Match the sharp photo itself. Matching the full window would recenter
-    // the portrait and include the blurred sidebar in the returning card.
-    let (inset, stage) = if square && s.panel != crate::app::Panel::None {
+    let panel_open = s.panel != crate::app::Panel::None && right > 64.0;
+    let (inset, full_stage) = if square_only && panel_open {
+        let edge = width - right + 16.0;
+        let sidebar_bleed = ((edge - left) * 0.25).clamp(0.0, 112.0);
+        let inset = (left - sidebar_bleed).max(0.0);
+        (inset, edge - inset)
+    } else if square && s.panel != crate::app::Panel::None {
         // Keep the sharp portrait inside the caption column. The blurred copy still
         // fills the whole window behind both glass panels.
         let right = width - header.right;
@@ -437,24 +494,33 @@ fn media(s: &Lyra, artist: &Artist, header: Header<'_>, t: Theme) -> El {
         let inset = (left - 112.0).max(0.0);
         (inset, width - inset)
     };
+    let stage = if square_only {
+        square_stage(full_stage, height)
+    } else {
+        full_stage
+    };
+    let stage_left = inset + (full_stage - stage) * 0.5;
     let photo_h = if square { stage } else { height };
     let top = (height - photo_h).min(TOP);
-    // Parallax moves the pixels inside this clip. The caption and pill still
-    // follow the full header, which can outlast a compact portrait.
     s.note_hero_bottom(top + photo_h);
     let mut media = el().key("artist-media").size(width, height).a11y_hidden();
     let mut image = el()
         .key("artist-hero-art")
-        .pin(Some(inset), Some(top), None, None)
+        .pin(Some(stage_left), Some(top), None, None)
         .size(stage, photo_h)
         .clip_rounded(0.0);
-    if square {
+    if square_only || square {
         image = image.frame_motion(theme::GLIDE);
         if top > 0.0 {
             image = image.mask_fade_y(0.12, 0.18);
         }
     }
-    if let (Some(art), Some(side)) = (&artist.banner, header.request) {
+    let art = if square_only {
+        &artist.artwork
+    } else {
+        &artist.banner
+    };
+    if let (Some(art), Some(side)) = (art, header.request) {
         let art = art.clone();
         media = media.child(
             kit::pin_fill(el().key(format!("artist-load-{side}-{}", art.url_template))).on_visible(
@@ -479,15 +545,15 @@ fn media(s: &Lyra, artist: &Artist, header: Header<'_>, t: Theme) -> El {
     {
         image = image.child(kit::artwork_loader(art, side));
     }
-    if header.pending {
+    if header.pending || header.wash {
         if let Some(a) = header.picture {
-            // The matched card fades into a wash of its own colours. Its
-            // square pixels never have to stand in for an editorial banner.
+            // The matched card, or a small cached thumbnail, fades into a wash
+            // of its own colours instead of stretching over the hero.
             if !t.glass.solid {
                 media = media.child(
                     kit::pin_fill(el().key("artist-preview"))
                         .clip_soft(0.0)
-                        .child(crop(&a.px, width, height).blur(36.0))
+                        .child(crop(&a.px, width, height, square_only).blur(36.0))
                         .child(kit::pin_fill(el()).fill(header.tint.alpha(0.55))),
                 );
             }
@@ -502,27 +568,49 @@ fn media(s: &Lyra, artist: &Artist, header: Header<'_>, t: Theme) -> El {
                 .live_scale(&s.artist_scroll.scale)
                 .live_opacity(&s.artist_scroll.photo)
         };
-        if inset > 0.0 && !t.glass.solid {
+        if !t.glass.solid && (square_only || inset > 0.0) {
             let bleed = moving(el().size(width, height))
-                .child(crop(&a.px, width, height).blur(36.0))
+                .child(crop(&a.px, width, height, square_only).blur(36.0))
                 .child(kit::pin_fill(el()).fill(header.tint.alpha(if square {
                     0.8
                 } else {
                     0.14
                 })));
+            let bleed_w = if square_only || square {
+                width
+            } else {
+                inset + 84.0
+            };
             media = media.child(
-                el().pin(Some(0.0), Some(0.0), None, None)
-                    .size(if square { width } else { inset + 84.0 }, height)
+                el().key("artist-bleed")
+                    .pin(Some(0.0), Some(0.0), None, None)
+                    .size(bleed_w, height)
                     .clip_soft(0.0)
                     .child(bleed),
             );
         }
-        let feather = if square {
-            0.32
+        let (left_feather, right_feather) = if square_only {
+            if stage < full_stage - 0.5 {
+                (SQUARE_EDGE_FADE, SQUARE_EDGE_FADE)
+            } else {
+                let lf = if stage_left > 0.0 {
+                    ((left - inset).min(84.0) / stage).min(0.28)
+                } else {
+                    0.0
+                };
+                let rf = if panel_open && !t.glass.solid {
+                    (32.0 / stage).min(0.12)
+                } else {
+                    0.0
+                };
+                (lf, rf)
+            }
+        } else if square {
+            (0.32, 0.16)
         } else if inset > 0.0 {
-            84.0 / stage
+            (84.0 / stage, 0.0)
         } else {
-            0.0
+            (0.0, 0.0)
         };
         image = image.child(
             moving(
@@ -530,9 +618,9 @@ fn media(s: &Lyra, artist: &Artist, header: Header<'_>, t: Theme) -> El {
                     .size(stage, photo_h)
                     .frame_motion(theme::GLIDE),
             )
-            .mask_fade_x(feather, if square { 0.16 } else { 0.0 })
+            .mask_fade_x(left_feather, right_feather)
             .child(
-                crop(&a.px, stage, photo_h)
+                crop(&a.px, stage, photo_h, square_only)
                     .key("artist-crop")
                     .frame_motion(theme::GLIDE),
             ),
@@ -552,8 +640,15 @@ fn media(s: &Lyra, artist: &Artist, header: Header<'_>, t: Theme) -> El {
     media.child(image)
 }
 
-fn play_color() -> Color {
-    Color::srgb(0xd8183c)
+fn play_colors(accent: Color) -> (Color, Color) {
+    let ink = Color::WHITE;
+    if theme::contrast_ratio(ink, accent) >= 4.5 {
+        return (accent, ink);
+    }
+    // Mixing toward black in linear light gives the minimum darkening at the target ratio.
+    let target_luminance = (ink.luminance() + 0.05) / 4.53 - 0.05;
+    let darkening = 1.0 - target_luminance / accent.luminance();
+    (accent.mix(Color::BLACK, darkening), ink)
 }
 
 fn more(artist: &Artist, key: &'static str, ink: Color, t: Theme) -> El {
@@ -583,15 +678,23 @@ fn actions(artist: &Artist, ink: Color, t: Theme) -> El {
     if !artist.top_songs.is_empty() {
         let id = artist.id.clone();
         let shuffle_id = id.clone();
+        let (play_fill, play_ink) = play_colors(t.accent);
         actions = actions
             .child(
-                accent_btn("artist-play", Some(&icons::PLAY), tr!("action.play"), t)
-                    .h(36.0)
-                    .px(20.0)
-                    .radius(18.0)
-                    .fill(play_color())
-                    .hover(Color::BLACK.alpha(0.08))
-                    .on_press(move |s: &mut Lyra| s.play_artist_top_songs(&id, false, Start::Play)),
+                kit::pill_btn(
+                    "artist-play",
+                    Some(&icons::PLAY),
+                    tr!("action.play"),
+                    20.0,
+                    play_fill,
+                    play_ink,
+                    Color::BLACK.alpha(PLAY_HOVER_ALPHA),
+                    Color::BLACK.alpha(PLAY_PRESS_ALPHA),
+                    None,
+                )
+                .h(36.0)
+                .radius(18.0)
+                .on_press(move |s: &mut Lyra| s.play_artist_top_songs(&id, false, Start::Play)),
             )
             .child(
                 kit::pill_btn(
@@ -1238,6 +1341,8 @@ fn loading(s: &Lyra, id: &str, pad: f32, trail: f32, w: f32, t: Theme) -> El {
         height: h,
         stacked: false,
         square: false,
+        square_only: false,
+        wash: false,
         tint: page_tint(s.art.palette(art).bg, t.dark),
     };
     let artist = Artist {
@@ -1363,6 +1468,7 @@ mod tests {
         let mut app = sample_artist();
         let artist = pending_banner(&mut app);
         let banner = artist.banner.clone().unwrap();
+        app.want_art(artist.artwork.as_ref(), crate::art::LARGE);
         let mut rt =
             rune::Runtime::new(app, crate::ui::view, (1440.0, 900.0), rune::Env::default());
         settle_artist_nav(&mut rt);
@@ -1380,11 +1486,30 @@ mod tests {
         assert_eq!(hero[3], loading_height);
         assert!(play[0] > 1000.0);
         assert!(rt.find("artist-photo").is_none());
+        assert!(rt.find("artist-preview").is_some(), "cached avatar wash");
         rt.update(|s, _| finish_banner(s, &banner));
         settle_artist_nav(&mut rt);
         assert!(rt.find("artist-photo").is_some());
         assert_eq!(rt.presented("artist-hero").unwrap().0, hero);
         assert_eq!(rt.presented("artist-play").unwrap().0, play);
+
+        for panel in [crate::app::Panel::Lyrics, crate::app::Panel::None] {
+            rt.update(|s, tx| {
+                s.panel = panel;
+                tx.animated();
+            });
+            for _ in 0..8 {
+                rt.frame(0.06);
+                assert_eq!(
+                    rt.presented("artist-hero-art").unwrap().0,
+                    [158.0, 0.0, 1282.0, 556.0]
+                );
+                assert_eq!(
+                    rt.presented("artist-bleed").unwrap().0,
+                    [0.0, 0.0, 242.0, 556.0]
+                );
+            }
+        }
     }
 
     #[test]
@@ -1406,6 +1531,8 @@ mod tests {
             let portrait = header(&app, &artist);
             assert!(portrait.square && portrait.request.is_none());
             let height = portrait.height;
+            assert_eq!(height, 524.0);
+            assert!(portrait.stacked);
             app.art.expire_missing(&key, LARGE);
             assert_eq!(header(&app, &artist).request, Some(LARGE));
             assert!(app.art.claim(&key, LARGE));
@@ -1461,26 +1588,29 @@ mod tests {
             if !reduced {
                 rt.frame(0.09);
                 let mid = photo(&rt);
+                let closed_right = closed[0] + closed[2];
+                let mid_right = mid[0] + mid[2];
                 assert!(
-                    mid[0] < closed[0] - 1.0,
-                    "portrait did not move at {width}: {mid:?}"
+                    mid_right < closed_right - 1.0,
+                    "hero did not contract beside inspector at {width}: {mid:?} vs {closed:?}"
                 );
                 let panel_x = rt.presented("inspector").unwrap().0[0];
                 assert!(
-                    mid[0] + mid[2] <= panel_x + 1.0,
-                    "portrait crossed inspector at {width}: {mid:?} vs {panel_x}"
+                    mid_right <= panel_x + 1.0,
+                    "hero crossed inspector at {width}: {mid:?} vs {panel_x}"
                 );
                 change(&mut rt, Panel::None);
+                let rev = photo(&rt);
                 assert!(
-                    (photo(&rt)[0] - mid[0]).abs() < 1.0,
-                    "jump on reversal at {width}"
+                    (rev[0] - mid[0]).abs() < 1.0 && ((rev[0] + rev[2]) - mid_right).abs() < 1.0,
+                    "jump on reversal at {width}: {mid:?} -> {rev:?}"
                 );
                 rt.frame(0.06);
                 let returning = photo(&rt);
                 if let Some((inspector, _)) = rt.presented("inspector") {
                     assert!(
                         returning[0] + returning[2] <= inspector[0] + 1.0,
-                        "portrait crossed closing inspector at {width}: {returning:?} vs {inspector:?}"
+                        "hero crossed closing inspector at {width}: {returning:?} vs {inspector:?}"
                     );
                 }
                 change(&mut rt, panel);
@@ -1489,17 +1619,21 @@ mod tests {
             settle_artist_nav(&mut rt);
             let open = photo(&rt);
             let inspector = rt.presented("inspector").unwrap().0;
-            let caption = rt.presented("artist-caption").unwrap().0;
+            let open_right = open[0] + open[2];
+            let open_center = open[0] + open[2] * 0.5;
             assert!(
-                open[0] >= caption[0] - 1.0 && open[0] + open[2] <= inspector[0],
-                "portrait under chrome at {width}: {open:?}, {inspector:?}"
+                open_right <= inspector[0] + 0.5 && open[2] >= 250.0,
+                "hero overlapped inspector at {width}: {open:?}, {inspector:?}"
             );
-            assert!((open[2] - open[3]).abs() < 1.0 && open[2] >= 200.0);
+            assert!(
+                open_center < inspector[0] - 80.0,
+                "hero focal center too close to inspector at {width}: center={open_center}, inspector={inspector:?}"
+            );
             assert_eq!(rt.presented("artist-media").unwrap().0[2], width);
             if reduced {
                 assert_eq!(start, open);
             } else {
-                assert!(start[0] > open[0] + 1.0);
+                assert!(start[0] + start[2] > open_right + 1.0);
             }
             change(&mut rt, Panel::None);
             if reduced {
@@ -1517,10 +1651,48 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_panel_keeps_the_blurred_backdrop_full_width() {
+        use crate::app::Panel;
+        for (width, height, panel) in [
+            (1440.0, 900.0, Panel::Lyrics),
+            (1440.0, 900.0, Panel::Queue),
+            (640.0, 700.0, Panel::Lyrics),
+            (640.0, 700.0, Panel::Queue),
+        ] {
+            let mut app = artist_scene("artist-square");
+            app.panel = panel;
+            let mut rt =
+                rune::Runtime::new(app, crate::ui::view, (width, height), rune::Env::default());
+            settle_artist_nav(&mut rt);
+            let hero_h = rt.presented("artist-hero").unwrap().0[3];
+            rt.update(|s, tx| {
+                tx.animated();
+                s.panel = Panel::None;
+            });
+            rt.frame(0.0);
+            for step in 0..6 {
+                rt.frame(0.06);
+                let bleed = rt
+                    .presented("artist-bleed")
+                    .unwrap_or_else(|| panic!("bleed missing mid-close at {width} step {step}"))
+                    .0;
+                assert_eq!(
+                    bleed,
+                    [0.0, 0.0, width, hero_h],
+                    "backdrop narrowed mid-close at {width} panel {panel:?} step {step}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn artist_back_flies_only_when_the_card_matches_the_displayed_banner() {
         let card = "card-artist-peers-similar-artist-2";
-        for different in [true, false] {
-            let mut app = artist_scene("artist-card");
+        for (mut app, different) in [
+            (artist_scene("artist-card"), true),
+            (artist_scene("artist-card"), false),
+            (failed_banner_card(), false),
+        ] {
             if different {
                 let artist = pending_banner(&mut app);
                 finish_banner(&mut app, artist.banner.as_ref().unwrap());
@@ -1552,9 +1724,9 @@ mod tests {
     }
 
     #[test]
-    fn portrait_return_uses_the_clipped_photo_bottom_while_the_header_still_scrolls() {
+    fn portrait_return_uses_clean_fade_while_the_header_still_scrolls() {
         let card = "card-artist-peers-similar-artist-2";
-        for (scroll, visible) in [(250.0, true), (330.0, false), (314.0, false)] {
+        for (scroll, visible) in [(250.0, true), (358.0, false), (370.0, false)] {
             let mut app = portrait_card();
             app.panel = crate::app::Panel::Lyrics;
             let mut rt =
@@ -1567,27 +1739,23 @@ mod tests {
                 let [_, y, _, h] = rt.presented(key).unwrap().0;
                 y + h
             };
-            assert_eq!(bottom("artist-hero-art", &rt), 314.0);
+            assert_eq!(bottom("artist-hero-art", &rt), 358.0);
             assert_eq!(bottom("artist-hero", &rt), 358.0);
             scroll_artist_wheel(&mut rt, (200.0, 300.0), -scroll / 4.0, 4);
             assert!((rt.state.current_scroll_y() - f64::from(scroll)).abs() < 0.01);
-            assert!(bottom("artist-hero", &rt) > 0.0);
             assert_eq!(bottom("artist-hero-art", &rt) > 0.0, visible);
-            // Parallax moves the pixels inside the clip, not the matched frame.
             assert!(bottom("artist-photo", &rt) > 0.0);
             assert_eq!(rt.state.artist_scroll.pill.get(), 1.0);
             rt.click("back");
-            assert_eq!(
-                rt.matched_handovers().iter().any(|h| h.to.contains(card)),
-                visible,
-                "scroll={scroll}"
+            assert!(
+                !rt.matched_handovers().iter().any(|h| h.to.contains(card)),
+                "square-only return must use the clean fade (scroll={scroll})"
             );
             rt.frame(0.05);
             let moving = artist_card_art_rect(&rt, card);
-            assert_eq!(
-                moving[2] > rest[2] + 1.0,
-                visible,
-                "scroll={scroll}: {moving:?}"
+            assert!(
+                (moving[2] - rest[2]).abs() < 1.0,
+                "returning square card jumped at scroll={scroll}: {moving:?}"
             );
             settle_artist_nav(&mut rt);
             assert_eq!(artist_card_art_rect(&rt, card), rest);
@@ -1623,9 +1791,8 @@ mod tests {
     }
 
     #[test]
-    fn portrait_return_keeps_a_matching_card_through_back_and_forward() {
+    fn portrait_return_uses_clean_fade_through_back_and_forward() {
         check_card_history(portrait_card(), false);
-        check_card_history(failed_banner_card(), false);
     }
 
     #[test]
@@ -1658,19 +1825,45 @@ mod tests {
             assert_eq!(rt.state.artist_preview, original);
             assert!(rt.find("artist-photo").is_some());
             rt.click("back");
-            assert_eq!(
-                rt.matched_handovers().iter().any(|h| h.to.contains(card)),
-                !stale
-            );
+            assert!(rt.matched_handovers().iter().all(|h| !h.to.contains(card)));
             rt.frame(0.05);
             let width = artist_card_art_rect(&rt, card)[2];
-            assert_eq!(width > rest[2] + 1.0, !stale, "return width {width}");
+            assert!((width - rest[2]).abs() < 1.0, "return width {width}");
             settle_artist_nav(&mut rt);
             assert_eq!(artist_card_art_rect(&rt, card), rest);
             if visit == 0 {
                 rt.click("forward");
                 settle_artist_nav(&mut rt);
             }
+        }
+    }
+
+    #[test]
+    fn square_only_return_fades_cleanly_at_1440_and_2000() {
+        let card = "card-artist-peers-similar-artist-2";
+        for width in [1440.0, 2000.0] {
+            let app = portrait_card();
+            let mut rt =
+                rune::Runtime::new(app, crate::ui::view, (width, 1000.0), rune::Env::default());
+            settle_artist_nav(&mut rt);
+            let rest = artist_card_art_rect(&rt, card);
+            rt.click(card);
+            settle_artist_nav(&mut rt);
+            rt.click("back");
+            assert!(
+                rt.matched_handovers().is_empty(),
+                "square-only Back must fade cleanly at {width}"
+            );
+            for _ in 0..4 {
+                rt.frame(0.05);
+                let moving = artist_card_art_rect(&rt, card);
+                assert!(
+                    (moving[2] - rest[2]).abs() < 1.0,
+                    "square-only card jumped at {width}: {moving:?} vs {rest:?}"
+                );
+            }
+            settle_artist_nav(&mut rt);
+            assert_eq!(artist_card_art_rect(&rt, card), rest);
         }
     }
 
@@ -1770,7 +1963,315 @@ mod tests {
                 }
             }
         }
-        assert!(theme::contrast_ratio(Color::WHITE, play_color()) >= 4.5);
+    }
+
+    #[test]
+    fn artist_play_labels_clear_aa_contrast_at_rest_and_on_hover_in_both_themes() {
+        use crate::theme::Accent;
+
+        let mut accents = Accent::OPTIONS
+            .iter()
+            .map(|(accent, _)| *accent)
+            .collect::<Vec<_>>();
+        accents.extend([
+            Accent::Custom(0xFFFF00),
+            Accent::Custom(0x00FFFF),
+            Accent::Custom(0xFFFFFF),
+            Accent::Custom(0x000000),
+            Accent::Custom(0x22C55E),
+            Accent::Custom(0x707070),
+            Accent::Custom(0xFF2D55),
+        ]);
+        for dark in [true, false] {
+            for accent in &accents {
+                let t = Theme::resolve(dark, 1.0, *accent);
+                let (fill, ink) = play_colors(t.accent);
+                assert_eq!(ink, Color::WHITE);
+                if *accent != Accent::Red {
+                    assert_eq!(fill, t.accent, "{accent:?} dark={dark}");
+                }
+                for (state, alpha) in [
+                    ("rest", 0.0),
+                    ("hover", PLAY_HOVER_ALPHA),
+                    ("press", PLAY_PRESS_ALPHA),
+                ] {
+                    let ratio = theme::contrast_ratio(ink, fill.mix(Color::BLACK, alpha));
+                    assert!(ratio >= 4.5, "{accent:?} dark={dark} {state}: {ratio:.2}");
+                }
+                if *accent == Accent::Red {
+                    assert!(theme::contrast_ratio(ink, fill) <= 4.55);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn square_only_artist_hero_frames_all_widths_and_requests_high_res_avatar() {
+        // The real Akon (2048 square) and Florence (1200 square) photos keep
+        // Florence's hair below the top edge and Akon's face in frame at every
+        // width. Wide banners keep the 0.8.1 anchor at the same widths.
+        let fl_hair_top = 0.105;
+        let akon_face_top = 0.27;
+        let akon_face_bottom = 0.35;
+        for (full_width, hero_h) in [
+            (1440.0, 556.0),
+            (1920.0, 556.0),
+            (2560.0, 556.0),
+            (3440.0, 556.0),
+        ] {
+            let scaled_h = full_width - 158.0;
+            let stage_w = square_stage(full_width - 158.0, hero_h);
+            let lift = crop_lift(stage_w, hero_h, true);
+            let start = lift / stage_w;
+            let end = start + hero_h / stage_w;
+            assert!(
+                start <= 0.095,
+                "{full_width}: Florence's hair clips (start {start:.3})"
+            );
+            assert!(
+                end >= akon_face_bottom,
+                "{full_width}: Akon's face clips (end {end:.3})"
+            );
+            assert!(
+                (akon_face_top - start) * stage_w <= hero_h * 0.60,
+                "{full_width}: Akon's face sits under the caption"
+            );
+            assert!(
+                (fl_hair_top - start) * stage_w >= 12.0,
+                "{full_width}: Florence's hair headroom is too tight"
+            );
+            let banner_excess = scaled_h - hero_h;
+            assert!(
+                (crop_lift(scaled_h, hero_h, false) - banner_excess * 0.06).abs() < 0.01,
+                "{full_width}: banner lift changed from 0.8.1"
+            );
+        }
+
+        let mut app = artist_scene("artist-square");
+        let Some(Load::Ready(artist)) = app.artists.get_mut("artist-2") else {
+            panic!("missing square artist");
+        };
+        let avatar = artist.artwork.as_mut().expect("avatar");
+        avatar.width = 2048;
+        avatar.height = 2048;
+        let avatar = avatar.clone();
+        let preview = crate::art::fetch(
+            &app.be,
+            &avatar.url_template,
+            &avatar.url(crate::art::LARGE),
+            crate::art::LARGE,
+            false,
+            false,
+        );
+        app.art
+            .finish(avatar.url_template.clone(), crate::art::LARGE, preview);
+
+        for (width, height, hero_h, solid) in [
+            (1440.0, 900.0, 556.0, false),
+            (1920.0, 1080.0, 556.0, false),
+            (2000.0, 1200.0, 556.0, false),
+            (2560.0, 1440.0, 556.0, false),
+            (3440.0, 1440.0, 556.0, false),
+            (3440.0, 1440.0, 556.0, true),
+            (640.0, 700.0, 358.0, false),
+        ] {
+            let mut scene = artist_scene("artist-square");
+            scene.reduce_transparency = solid;
+            let mut rt = rune::Runtime::new(
+                scene,
+                crate::ui::view,
+                (width, height),
+                rune::Env::default(),
+            );
+            settle_artist_nav(&mut rt);
+            let hero = rt.presented("artist-hero").unwrap().0;
+            let media = rt.presented("artist-media").unwrap().0;
+            let bleed = rt.presented("artist-bleed").map(|(rect, _)| rect);
+            let stage = rt.presented("artist-hero-art").unwrap().0;
+            let crop = rt.presented("artist-crop").unwrap().0;
+            let full_stage = width - if width > 740.0 { 158.0 } else { 0.0 };
+            let expected_stage = square_stage(full_stage, hero_h);
+            assert_eq!(hero, [0.0, 0.0, width, hero_h], "hero at {width}");
+            assert_eq!(media, [0.0, 0.0, width, hero_h], "media at {width}");
+            assert_eq!(
+                bleed,
+                (!solid).then_some([0.0, 0.0, width, hero_h]),
+                "bleed at {width}"
+            );
+            assert!(
+                (stage[2] - expected_stage).abs() < 0.6,
+                "stage width at {width}: {stage:?} expected {expected_stage}"
+            );
+            let expected_x = if width > 740.0 {
+                158.0 + (full_stage - expected_stage) * 0.5
+            } else {
+                (width - expected_stage) * 0.5
+            };
+            assert!(
+                (stage[0] - expected_x).abs() < 0.6,
+                "stage x at {width}: {stage:?} expected {expected_x}"
+            );
+            assert_eq!(crop[2], stage[2], "crop width must match stage at {width}");
+            let lift = -crop[1];
+            assert!(
+                (lift / stage[2] - SQUARE_TOP).abs() < 0.002,
+                "square top band at {width}: crop {crop:?}"
+            );
+            assert!((crop[1] + crop[3] - hero_h).abs() < 0.6);
+            if width == 3440.0 {
+                let mask = rt
+                    .layer_masks()
+                    .iter()
+                    .find(|mask| mask.box_rect == stage)
+                    .expect("square stage edge fade");
+                assert!(
+                    mask.stop_count == 4
+                        && mask.stops[1][0] >= 0.2
+                        && (mask.stops[1][0] + mask.stops[2][0] - 1.0).abs() < 0.001,
+                    "solid={solid}: {:?}",
+                    mask.stops
+                );
+            }
+            if width >= 1000.0 {
+                let identity = rt.presented("artist-identity").unwrap().0;
+                let play = rt.presented("artist-play").unwrap().0;
+                assert!(
+                    play[0] > identity[0] + identity[2],
+                    "desktop square hero keeps inline Play beside title at {width}: id={identity:?} play={play:?}"
+                );
+            }
+        }
+
+        // High-res upgrade request: 2048x2048 square avatar on 2000px@1x must not stay stuck at 600px.
+        let t = Theme::resolve(true, 1.0, Default::default());
+        let artist = app.artists["artist-2"].ready().unwrap();
+        let header = Header::new(&app, artist, 270.0, 32.0, 1698.0, t);
+        let req_side = header
+            .request
+            .expect("square-only hero at 2000px must request higher resolution than 600px");
+        let (req_w, req_h) = crate::art::artist_size(&avatar, req_side);
+        assert_eq!((req_w, req_h), (2048, 2048));
+    }
+
+    #[test]
+    fn small_cached_square_thumbnail_shows_the_wash_while_upgrading() {
+        let mut app = artist_scene("artist-square");
+        app.art = crate::art::ArtCache::default();
+        let Some(Load::Ready(artist)) = app.artists.get_mut("artist-2") else {
+            panic!("missing square artist");
+        };
+        let avatar = artist.artwork.clone().expect("avatar");
+        let thumb = crate::art::fetch(
+            &app.be,
+            &avatar.url_template,
+            &avatar.url(crate::art::SMALL),
+            crate::art::SMALL,
+            false,
+            false,
+        );
+        app.art
+            .finish(avatar.url_template.clone(), crate::art::SMALL, thumb);
+        let t = Theme::resolve(true, 1.0, Default::default());
+        let mut artist = app.artists["artist-2"].ready().unwrap().clone();
+        let header = Header::new(&app, &artist, 0.0, 32.0, 608.0, t);
+        assert!(header.wash, "small preview must use the wash");
+        let side = header.request.expect("larger photo requested");
+
+        app.art.finish(crate::art::artist_key(&avatar), side, None);
+        let header = Header::new(&app, &artist, 0.0, 32.0, 608.0, t);
+        assert!(
+            !header.wash,
+            "show the best available photo after a failure"
+        );
+
+        app.art.clear_missing();
+        let native = artist.artwork.as_mut().unwrap();
+        native.width = crate::art::SMALL;
+        native.height = crate::art::SMALL;
+        let header = Header::new(&app, &artist, 0.0, 32.0, 608.0, t);
+        assert!(header.picture.is_some() && header.request.is_none());
+        assert!(!header.wash, "a native 360px photo is the finished hero");
+    }
+
+    #[test]
+    fn artist_play_buttons_follow_active_theme_accent_across_modes_and_colors() {
+        use crate::app::Appearance;
+        use crate::theme::Accent;
+
+        fn to_srgb_u8(c: Color) -> [u8; 3] {
+            let enc = |v: f32| {
+                let v = v.clamp(0.0, 1.0);
+                let s = if v <= 0.003_130_8 {
+                    12.92 * v
+                } else {
+                    1.055 * v.powf(1.0 / 2.4) - 0.055
+                };
+                (s.clamp(0.0, 1.0) * 255.0).round() as u8
+            };
+            [enc(c.r), enc(c.g), enc(c.b)]
+        }
+
+        fn assert_fill(rt: &mut rune::Runtime<Lyra>, key: &str, expected: [u8; 3]) {
+            let px = rt.capture_subtree_pixels(key).expect(key);
+            let (_, _, rgba) = px.to_rgba().expect("Play pixels");
+            let close = |rgb: [u8; 3], target: [u8; 3]| {
+                rgb[0].abs_diff(target[0]) <= 4
+                    && rgb[1].abs_diff(target[1]) <= 4
+                    && rgb[2].abs_diff(target[2]) <= 4
+            };
+            let mut opaque = 0usize;
+            let mut matched = 0usize;
+            let mut hardcoded_red = 0usize;
+            let mut white_ink = false;
+            for chunk in rgba.as_chunks::<4>().0 {
+                if chunk[3] < 240 {
+                    continue;
+                }
+                opaque += 1;
+                let rgb = [chunk[0], chunk[1], chunk[2]];
+                white_ink |= close(rgb, [255; 3]);
+                if close(rgb, expected) {
+                    matched += 1;
+                }
+                if close(rgb, [0xd8, 0x18, 0x3c]) {
+                    hardcoded_red += 1;
+                }
+            }
+            assert!(
+                opaque > 100 && matched * 100 / opaque >= 40,
+                "{key} should render {expected:?} (matched {matched}/{opaque})"
+            );
+            assert_eq!(hardcoded_red, 0, "{key} painted hardcoded #D8183C");
+            assert!(white_ink, "{key} should render white ink");
+        }
+
+        for (appearance, accent) in [
+            (Appearance::Dark, Accent::Purple),
+            (Appearance::Light, Accent::Purple),
+            (Appearance::Dark, Accent::Green),
+            (Appearance::Light, Accent::Custom(0xFFFF00)),
+            (Appearance::Dark, Accent::Red),
+            (Appearance::Light, Accent::Red),
+            (Appearance::Dark, Accent::Orange),
+        ] {
+            let dark = appearance == Appearance::Dark;
+            let expected = match (accent, dark) {
+                (Accent::Red, true) => [0xe3, 0x28, 0x40],
+                (Accent::Red, false) => [0xe5, 0x23, 0x3d],
+                _ => to_srgb_u8(Theme::resolve(dark, 1.0, accent).accent),
+            };
+            let mut app = artist_scene("artist-square");
+            app.appearance = appearance;
+            app.accent = accent;
+            let mut rt =
+                rune::Runtime::new(app, crate::ui::view, (1440.0, 900.0), rune::Env::default());
+            settle_artist_nav(&mut rt);
+
+            assert_fill(&mut rt, "artist-play", expected);
+            scroll_artist_wheel(&mut rt, (800.0, 320.0), -25.0, 28);
+            assert!(rt.state.artist_scroll.pill.get() > 0.99);
+            assert_fill(&mut rt, "artist-pill-play", expected);
+        }
     }
 
     #[test]
@@ -1868,9 +2369,9 @@ mod tests {
                 assert!(hero[3] < 220.0 && rt.find("artist-photo").is_none());
                 assert!(rt.presented("artist-identity").unwrap().0[1] >= TOP);
             } else {
+                let stage_x = if width > 1120.0 { 158.0 } else { 0.0 };
                 let [x, y, w, h] = rt.presented("artist-hero-art").unwrap().0;
-                assert_eq!([y, w, h], [0.0, hero[3], hero[3]]);
-                assert_eq!(x + w, width - if width > 1120.0 { 64.0 } else { 16.0 });
+                assert_eq!([x, y, w, h], [stage_x, 0.0, width - stage_x, hero[3]]);
             }
             for key in ["artist-play", "artist-shuffle", "artist-more"] {
                 let [x, y, w, h] = rt.presented(key).unwrap().0;

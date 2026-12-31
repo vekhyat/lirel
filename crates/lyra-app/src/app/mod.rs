@@ -2069,6 +2069,8 @@ impl Lyra {
     }
 
     // A shared return paints the destination card at the size of the departing hero.
+    // Square-only heroes use a wide crop that a square card cannot match, so Back
+    // uses the clean page fade instead.
     fn artist_photo_differs_from_card(&self, leaving: &Page, meta: &HistoryMeta) -> bool {
         let Page::Artist(id) = leaving else {
             return false;
@@ -2076,6 +2078,17 @@ impl Lyra {
         let Some(artist) = self.artists.get(id).and_then(Load::ready) else {
             return false;
         };
+        if artist
+            .banner
+            .as_ref()
+            .is_none_or(|banner| banner.url_template.is_empty())
+            && artist
+                .artwork
+                .as_ref()
+                .is_some_and(|art| !art.url_template.is_empty())
+        {
+            return true;
+        }
         // A decoded banner takes priority. The full artist's portrait can also
         // differ from the one that was on the shelf when the card was pressed.
         let displayed = artist
@@ -2994,6 +3007,8 @@ mod tests {
     struct NavRaceCatalog {
         inner: lyra_core::mock::MockCatalog,
         search_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        artist_override: Option<Artist>,
+        image_urls: std::sync::Mutex<Vec<String>>,
     }
 
     impl NavRaceCatalog {
@@ -3003,6 +3018,8 @@ mod tests {
                 Self {
                     inner: lyra_core::mock::MockCatalog::default(),
                     search_calls: std::sync::Arc::clone(&calls),
+                    artist_override: None,
+                    image_urls: std::sync::Mutex::default(),
                 },
                 calls,
             )
@@ -3020,7 +3037,9 @@ mod tests {
             self.inner.playlist(id)
         }
         fn artist(&self, id: &str) -> lyra_core::Result<lyra_core::Artist> {
-            self.inner.artist(id)
+            self.artist_override
+                .clone()
+                .map_or_else(|| self.inner.artist(id), Ok)
         }
         fn lyrics(&self, track_id: &str) -> lyra_core::Result<lyra_core::Lyrics> {
             self.inner.lyrics(track_id)
@@ -3090,7 +3109,49 @@ mod tests {
             self.inner.suggestions(query)
         }
         fn image(&self, url: &str) -> lyra_core::Result<Vec<u8>> {
+            self.image_urls.lock().unwrap().push(url.to_owned());
             self.inner.image(url)
+        }
+    }
+
+    #[test]
+    fn first_square_artist_visit_requests_avatar_only_from_the_header() {
+        use crate::art::{FULLSCREEN, LARGE};
+        let avatar = lyra_core::Artwork {
+            url_template: "mock://art/902/{w}x{h}".into(),
+            width: 2048,
+            height: 2048,
+            ..Default::default()
+        };
+        for cached_card in [false, true] {
+            let (mut catalog, _) = NavRaceCatalog::new();
+            catalog.artist_override = Some(Artist {
+                id: "artist-2".into(),
+                artwork: Some(avatar.clone()),
+                ..Default::default()
+            });
+            let catalog = std::sync::Arc::new(catalog);
+            let mut backend = Backend::mock();
+            backend.catalog = catalog.clone();
+            let mut app = Lyra::new(backend, Saved::default());
+            app.sync = true;
+            if cached_card {
+                app.want_art(Some(&avatar), LARGE);
+            }
+            app.go(Page::Artist("artist-2".into()));
+            assert_eq!(
+                catalog.image_urls.lock().unwrap().len(),
+                usize::from(cached_card)
+            );
+            let mut rt =
+                rune::Runtime::new(app, crate::ui::view, (1440.0, 900.0), rune::Env::default());
+            for _ in 0..8 {
+                rt.frame(0.06);
+            }
+            assert_eq!(
+                *catalog.image_urls.lock().unwrap(),
+                [avatar.url(LARGE), avatar.url(FULLSCREEN)]
+            );
         }
     }
 
