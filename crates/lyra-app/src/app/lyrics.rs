@@ -1,9 +1,12 @@
 //! Synchronised lyric selection, word-fill cadence, and auto-scroll following.
 
+use std::ops::Range;
+use std::rc::Rc;
 use std::time::Duration;
 
-use lyra_core::{LyricLine, Lyrics, PlayerState};
+use lyra_core::{LyricLine, LyricWord, Lyrics, PlayerState};
 use rune::Tx;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::{Load, Lyra, Panel};
 use crate::theme::LyricsType;
@@ -64,6 +67,253 @@ fn ease((from, to): (f64, f64), pos: f64) -> f32 {
     }
     let f = ((pos - from) / (to - from)).max(0.0) as f32;
     f * f * (3.0 - 2.0 * f)
+}
+
+/// CSS cubic-bezier(0, 0, 0.58, 1).
+fn ease_out(u: f32) -> f32 {
+    if u <= 0.0 {
+        return 0.0;
+    }
+    if u >= 1.0 {
+        return 1.0;
+    }
+    let x = f64::from(u);
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..18 {
+        let t = (lo + hi) * 0.5;
+        let at = 1.74 * t * t - 0.74 * t * t * t;
+        if at < x {
+            lo = t;
+        } else {
+            hi = t;
+        }
+    }
+    let t = (lo + hi) * 0.5;
+    (3.0 * t * t - 2.0 * t * t * t) as f32
+}
+
+fn smooth(t: f64) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    (t * t * (3.0 - 2.0 * t)) as f32
+}
+
+// The times are the ones of Apple Music's phone app. A word rises for `RISE_MS` from its start;
+// one held for `HOLD_MS` with at most `HOLD_GRAPHEMES` letters moves letter by letter.
+const HOLD_MS: f64 = 1000.0;
+const HOLD_GRAPHEMES: usize = 7;
+const HOLD_STAGGER: f64 = 0.4;
+const RISE_MS: f64 = 730.0;
+
+/// The byte range and color sweep of one timed slice inside a word.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PieceSlice {
+    pub range: Range<usize>,
+    pub sweep: (f64, f64),
+}
+
+/// The timed slices of a whole displayed word, shared by its held letters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Word {
+    pub range: Range<usize>,
+    pub slices: Vec<PieceSlice>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Held {
+    swell: f32,
+    d_per_n: f32,
+}
+
+/// A part of a word-timed line that rises on its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Piece {
+    /// Byte range in the line text, trimmed of whitespace.
+    pub range: Range<usize>,
+    /// Start of the rise, in milliseconds.
+    pub start: f64,
+    held: Option<Held>,
+    /// The whole word that this piece sweeps across.
+    pub word: Rc<Word>,
+}
+
+impl Piece {
+    /// How far the piece has risen, from 0 to 1.
+    pub fn rise(&self, pos: f64) -> f32 {
+        let u = ((pos - self.start) / RISE_MS).clamp(0.0, 1.0) as f32;
+        ease_out(u)
+    }
+
+    /// Whether the piece has started to sweep or lift.
+    pub fn begun(&self, pos: f64) -> bool {
+        pos >= self.word.slices[0].sweep.0
+    }
+
+    /// The shared swell and glow envelope of a held letter, from 0 to 1 to 0.
+    pub fn envelope(&self, pos: f64) -> f32 {
+        let Some(held) = self.held else { return 0.0 };
+        let t = (pos - self.start) / 1000.0;
+        let up = 0.3 + 1.2 * f64::from(held.d_per_n);
+        let down = RISE_MS / 1000.0;
+        if t <= 0.0 || t >= up + down {
+            0.0
+        } else if t < up {
+            smooth(t / up)
+        } else {
+            1.0 - smooth((t - up) / down)
+        }
+    }
+
+    /// Peak swell of a held letter, as a fraction of the font size.
+    pub fn swell(&self) -> f32 {
+        self.held.map_or(0.0, |h| h.swell)
+    }
+
+    /// Seconds per letter, D / N, of a held word.
+    pub fn d_per_n(&self) -> f32 {
+        self.held.map_or(0.0, |h| h.d_per_n)
+    }
+
+    fn envelope_end(&self) -> Option<f64> {
+        let held = self.held?;
+        let up = 0.3 + 1.2 * f64::from(held.d_per_n);
+        Some(self.start + (up + RISE_MS / 1000.0) * 1000.0)
+    }
+}
+
+fn no_space_script(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0E00..=0x0EFF
+            | 0x1000..=0x109F
+            | 0x1780..=0x17FF
+            | 0x2E80..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xFF66..=0xFF9F
+            | 0x20000..=0x3FFFF
+    )
+}
+
+fn has_no_space(text: &str) -> bool {
+    text.chars().any(no_space_script)
+}
+
+fn has_indic(text: &str) -> bool {
+    text.chars().any(|c| matches!(c as u32, 0x0900..=0x0DFF))
+}
+
+fn has_rtl(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x0590..=0x08FF
+                | 0xFB1D..=0xFDFF
+                | 0xFE70..=0xFEFC
+                | 0x10800..=0x10FFF
+                | 0x1E800..=0x1EFFF
+        )
+    })
+}
+
+/// Splits a line's timed slices into the pieces that rise on their own. A line with text that
+/// runs from right to left has none. `apart` tells whether the letters of a word can be drawn
+/// one by one.
+pub fn pieces(words: &[LyricWord], apart: impl Fn(&str) -> bool) -> Vec<Piece> {
+    struct Slice<'a> {
+        range: Range<usize>,
+        text: &'a str,
+        start: f64,
+        end: f64,
+    }
+    if words.iter().any(|w| has_rtl(&w.text)) {
+        return Vec::new();
+    }
+    let mut timed = Vec::with_capacity(words.len());
+    let mut byte = 0;
+    for w in words {
+        let trimmed = w.text.trim();
+        if !trimmed.is_empty() {
+            let lead = w.text.len() - w.text.trim_start().len();
+            let start = w.start_ms as f64;
+            let end = w.end_ms.max(w.start_ms.saturating_add(1)) as f64;
+            timed.push(Slice {
+                range: byte + lead..byte + lead + trimmed.len(),
+                text: trimmed,
+                start,
+                end,
+            });
+        }
+        byte += w.text.len();
+    }
+    let mut out = Vec::with_capacity(timed.len());
+    let mut i = 0;
+    while i < timed.len() {
+        let mut j = i + 1;
+        while j < timed.len()
+            && timed[j].range.start == timed[j - 1].range.end
+            && !has_no_space(timed[j - 1].text)
+            && !has_no_space(timed[j].text)
+        {
+            j += 1;
+        }
+        let cluster = &timed[i..j];
+        let joined;
+        let text = if cluster.len() == 1 {
+            cluster[0].text
+        } else {
+            joined = cluster.iter().map(|s| s.text).collect::<String>();
+            joined.as_str()
+        };
+        let range = cluster[0].range.start..cluster[cluster.len() - 1].range.end;
+        let mut slices = cluster
+            .iter()
+            .map(|s| PieceSlice {
+                range: s.range.clone(),
+                sweep: (s.start, s.end),
+            })
+            .collect::<Vec<_>>();
+        // One sweep crosses the word, so an overlapping slice hands over to the next one.
+        for k in 1..slices.len() {
+            let next = slices[k].sweep.0;
+            let (start, end) = slices[k - 1].sweep;
+            slices[k - 1].sweep.1 = end.min(next).max(start);
+        }
+        let word = Rc::new(Word {
+            range: range.clone(),
+            slices,
+        });
+        let start = cluster[0].start;
+        let end = cluster.iter().map(|s| s.end).fold(start, f64::max);
+        let duration = end - start;
+        let graphemes = text.graphemes(true).count();
+        let indic = cluster.iter().any(|s| has_indic(s.text));
+        if !indic && duration >= HOLD_MS && graphemes <= HOLD_GRAPHEMES && apart(text) {
+            let total = duration / 1000.0;
+            let n = graphemes.max(1) as f64;
+            let held = Held {
+                swell: (0.038 * (total - 0.65)).clamp(0.0, 0.05) as f32,
+                d_per_n: (total / n) as f32,
+            };
+            let stagger = HOLD_STAGGER * duration / n;
+            for (l, (b, letter)) in text.grapheme_indices(true).enumerate() {
+                let a = range.start + b;
+                out.push(Piece {
+                    range: a..a + letter.len(),
+                    start: start + stagger * l as f64,
+                    held: Some(held),
+                    word: Rc::clone(&word),
+                });
+            }
+        } else {
+            out.push(Piece {
+                range,
+                start,
+                held: None,
+                word,
+            });
+        }
+        i = j;
+    }
+    out
 }
 
 /// How lit a line is, from 0 to 1.
@@ -130,8 +380,21 @@ fn moment(ly: &Lyrics, pos: f64, ty: LyricsType, reduce_motion: bool) -> (f64, O
                 period(from, to);
             }
         }
-        for word in shown(line, ty).words {
-            period(word.start_ms as f64, word.end_ms as f64);
+        let shown_line = shown(line, ty);
+        // The words of a line only show while it is lit.
+        if light(ly, i, pos, ty, reduce_motion).text > 0.0 {
+            for word in shown_line.words {
+                let end = word.end_ms.max(word.start_ms.saturating_add(1));
+                period(word.start_ms as f64, end as f64);
+            }
+            if !reduce_motion {
+                for piece in pieces(shown_line.words, |_| true) {
+                    period(piece.start, piece.start + RISE_MS);
+                    if let Some(end) = piece.envelope_end() {
+                        period(piece.start, end);
+                    }
+                }
+            }
         }
         change(line.start_ms as f64);
         change(line.end_ms as f64);
@@ -564,12 +827,86 @@ mod tests {
         }]);
         let at = |pos| app.lyric_fill(pos, true);
         assert_eq!(at(1_200.0), (Some(1_200.0), Some(Duration::ZERO)));
+        assert_eq!(at(1_500.0), (Some(1_500.0), Some(Duration::ZERO)));
         assert_eq!(
-            at(1_500.0),
-            (Some(1_410.0), Some(Duration::from_millis(500)))
+            at(1_800.0),
+            (Some(1_730.0), Some(Duration::from_millis(200)))
         );
         assert_eq!(at(2_000.0).1, Some(Duration::ZERO));
         assert_eq!(at(3_100.0).1, None, "nothing is left to change");
+    }
+
+    #[test]
+    fn ease_out_ends_exactly_and_is_monotonic() {
+        assert_eq!(ease_out(0.0), 0.0);
+        assert_eq!(ease_out(1.0), 1.0);
+        assert_eq!(ease_out(-1.0), 0.0);
+        assert_eq!(ease_out(2.0), 1.0);
+        let mut last = 0.0;
+        for i in 0..=1_000 {
+            let at = ease_out(i as f32 / 1_000.0);
+            assert!(at >= last, "went down at {i}");
+            assert!((0.0..=1.0).contains(&at));
+            last = at;
+        }
+        assert!(ease_out(0.5) > 0.5);
+    }
+
+    #[test]
+    fn moment_covers_word_tails_held_envelopes_and_ignores_unlit_lines() {
+        let word = |text: &'static str, start_ms, end_ms| lyra_core::LyricWord {
+            text: text.into(),
+            start_ms,
+            end_ms,
+        };
+        let ty = LyricsType::default();
+        let single = |start_ms, end_ms, text: &str, words| Lyrics {
+            synced: true,
+            lines: vec![LyricLine {
+                start_ms,
+                end_ms,
+                text: text.into(),
+                words,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let tail = single(1_000, 3_000, "One", vec![word("One", 2_000, 2_500)]);
+        assert_eq!(
+            moment(&tail, 2_600.0, ty, false),
+            (2_600.0, Some(0.0)),
+            "still rising after the last slice"
+        );
+        let held = single(1_000, 2_000, "Home", vec![word("Home", 1_000, 2_000)]);
+        assert_eq!(moment(&held, 2_629.0, ty, false), (2_629.0, Some(0.0)));
+        assert_eq!(moment(&held, 2_630.0, ty, false), (2_630.0, None));
+        assert_eq!(moment(&held, 2_700.0, ty, false), (2_630.0, None));
+        assert_eq!(moment(&held, 1_500.0, ty, true), (1_000.0, Some(500.0)));
+        let unlit = single(10_000, 20_000, "Home", vec![word("Home", 1_000, 2_000)]);
+        assert_eq!(
+            moment(&unlit, 1_500.0, ty, false),
+            (f64::NEG_INFINITY, Some(8_270.0)),
+            "the words of an unlit line ask for nothing"
+        );
+        let overlap = vec![
+            word("supercalifra", 1_000, 2_500),
+            word("gilistic", 1_700, 1_900),
+        ];
+        let overlap = single(1_000, 4_000, "supercalifragilistic", overlap);
+        assert_eq!(
+            moment(&overlap, 2_200.0, ty, false),
+            (2_200.0, Some(0.0)),
+            "the first syllable is still lighting up"
+        );
+        let instant = single(1_000, 5_000, "לא", vec![word("לא", 3_000, 3_000)]);
+        assert_eq!(
+            moment(&instant, 3_500.0, ty, false),
+            (3_001.0, Some(1_500.0)),
+            "a word with no length is lit"
+        );
+        let hebrew = single(1_000, 2_000, "לא", vec![word("לא", 1_000, 2_000)]);
+        assert_eq!(moment(&hebrew, 1_500.0, ty, false), (1_500.0, Some(0.0)));
+        assert_eq!(moment(&hebrew, 2_100.0, ty, false), (2_000.0, None));
     }
 
     #[test]
