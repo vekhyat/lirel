@@ -23,8 +23,10 @@ use crate::theme::Palette;
 pub const THUMB: u32 = 128;
 /// Card and medium artwork, in pixels (2× a 180 pt card).
 pub const SMALL: u32 = 360;
-/// Heroes and full-screen Now Playing.
+/// Heroes and the first image shown in Now Playing.
 pub const LARGE: u32 = 600;
+/// One optional upgrade for a large on-screen sleeve, just under 10 MiB decoded.
+pub const FULLSCREEN: u32 = 1600;
 const CAP: usize = 512;
 /// A cover that failed to load is asked for again after this long. The network may be back.
 const MISSING_RETRY: Duration = Duration::from_secs(30);
@@ -57,15 +59,38 @@ pub fn art_side(logical_px: f32) -> u32 {
     }
 }
 
+/// First fill in a regular cover if only a thumbnail is cached. Then request at most one
+/// upgrade, even as the window is dragged. A zero catalogue dimension means unknown.
+pub fn fullscreen_side(art: &Artwork, display_px: f32, cached_px: u32) -> Option<u32> {
+    if display_px <= cached_px as f32 || cached_px > LARGE {
+        return None;
+    }
+    if cached_px < LARGE {
+        return Some(LARGE);
+    }
+    let side = [art.width, art.height]
+        .into_iter()
+        .filter(|&n| n > 0)
+        .fold(FULLSCREEN, u32::min);
+    (side > LARGE).then_some(side)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum SizeTier {
     Thumb = 0,
     Small = 1,
     Large = 2,
+    Fullscreen = 3,
+}
+
+impl SizeTier {
+    const ALL: [Self; 4] = [Self::Thumb, Self::Small, Self::Large, Self::Fullscreen];
 }
 
 fn tier_for(px: u32) -> SizeTier {
-    if px >= LARGE {
+    if px > LARGE {
+        SizeTier::Fullscreen
+    } else if px == LARGE {
         SizeTier::Large
     } else if px <= THUMB {
         SizeTier::Thumb
@@ -138,9 +163,7 @@ enum Slot {
 
 #[derive(Default)]
 struct Entry {
-    thumb: Slot,
-    small: Slot,
-    large: Slot,
+    slots: [Slot; SizeTier::ALL.len()],
     /// Generation stamp for O(1) lazy LRU eviction.
     stamp: u64,
     /// True while this entry is accounted for in `ArtCache::lru_entries`.
@@ -149,66 +172,39 @@ struct Entry {
 
 impl Entry {
     fn slot(&self, tier: SizeTier) -> &Slot {
-        match tier {
-            SizeTier::Thumb => &self.thumb,
-            SizeTier::Small => &self.small,
-            SizeTier::Large => &self.large,
-        }
+        &self.slots[tier as usize]
     }
 
     fn slot_mut(&mut self, tier: SizeTier) -> &mut Slot {
-        match tier {
-            SizeTier::Thumb => &mut self.thumb,
-            SizeTier::Small => &mut self.small,
-            SizeTier::Large => &mut self.large,
-        }
+        &mut self.slots[tier as usize]
     }
 
     fn highest_ready_tier(&self) -> Option<SizeTier> {
-        if matches!(self.large, Slot::Ready(_)) {
-            Some(SizeTier::Large)
-        } else if matches!(self.small, Slot::Ready(_)) {
-            Some(SizeTier::Small)
-        } else if matches!(self.thumb, Slot::Ready(_)) {
-            Some(SizeTier::Thumb)
-        } else {
-            None
-        }
+        SizeTier::ALL
+            .into_iter()
+            .rev()
+            .find(|&tier| matches!(self.slot(tier), Slot::Ready(_)))
     }
 
     fn best(&self) -> Option<&Art> {
-        for slot in [&self.large, &self.small, &self.thumb] {
-            if let Slot::Ready(a) = slot {
-                return Some(a);
-            }
-        }
-        None
-    }
-
-    fn best_palette(&self) -> Option<Palette> {
-        for slot in [&self.large, &self.small, &self.thumb] {
-            if let Slot::Ready(a) = slot
-                && a.palette_computed
-            {
-                return Some(a.palette);
-            }
-        }
-        None
+        self.slots.iter().rev().find_map(|slot| match slot {
+            Slot::Ready(a) => Some(&**a),
+            _ => None,
+        })
     }
 
     fn is_all_empty(&self) -> bool {
-        matches!(
-            (&self.thumb, &self.small, &self.large),
-            (Slot::Empty, Slot::Empty, Slot::Empty)
-        )
+        self.slots.iter().all(|slot| matches!(slot, Slot::Empty))
     }
 
     fn bytes(&self) -> usize {
-        let size = |s: &Slot| match s {
-            Slot::Ready(a) => a.bytes,
-            _ => 0,
-        };
-        size(&self.thumb) + size(&self.small) + size(&self.large)
+        self.slots
+            .iter()
+            .map(|slot| match slot {
+                Slot::Ready(a) => a.bytes,
+                _ => 0,
+            })
+            .sum()
     }
 }
 
@@ -315,15 +311,8 @@ impl ArtCache {
         let before = entry.bytes();
         // Once a larger image is ready, release smaller buffers immediately.
         if is_ready {
-            match tier {
-                SizeTier::Large => {
-                    entry.small = Slot::Empty;
-                    entry.thumb = Slot::Empty;
-                }
-                SizeTier::Small => {
-                    entry.thumb = Slot::Empty;
-                }
-                SizeTier::Thumb => {}
+            for smaller in &mut entry.slots[..tier as usize] {
+                *smaller = Slot::Empty;
             }
         }
         *entry.slot_mut(tier) = slot;
@@ -355,10 +344,8 @@ impl ArtCache {
     /// The palette to tint with: the image's own extracted colours once `LARGE` decoded,
     /// Apple's colour hints before (or for `THUMB` / `SMALL` covers where extraction is skipped).
     pub fn palette(&self, art: Option<&Artwork>) -> Palette {
-        if let Some(a) = art.filter(|a| !a.url_template.is_empty())
-            && let Some(p) = self.map.get(&a.url_template).and_then(Entry::best_palette)
-        {
-            return p;
+        if let Some(a) = self.get(art).filter(|a| a.palette_computed) {
+            return a.palette;
         }
         Palette::from_artwork(art)
     }
@@ -367,14 +354,10 @@ impl ArtCache {
     pub fn clear_missing(&mut self) {
         let lru_entries = &mut self.lru_entries;
         self.map.retain(|_, entry| {
-            if matches!(entry.thumb, Slot::Missing(_)) {
-                entry.thumb = Slot::Empty;
-            }
-            if matches!(entry.small, Slot::Missing(_)) {
-                entry.small = Slot::Empty;
-            }
-            if matches!(entry.large, Slot::Missing(_)) {
-                entry.large = Slot::Empty;
+            for slot in &mut entry.slots {
+                if matches!(slot, Slot::Missing(_)) {
+                    *slot = Slot::Empty;
+                }
             }
             if entry.is_all_empty() {
                 if entry.in_lru {
@@ -992,7 +975,7 @@ impl ArtLoader {
         on_done: impl FnOnce(String, u32, Option<Decoded>) + Send + 'static,
     ) -> EnqueueOutcome {
         let tier = tier_for(req.px);
-        let large = tier == SizeTier::Large;
+        let large = tier >= SizeTier::Large;
         let key = FetchKey {
             template: req.template.clone(),
             tier,
@@ -1002,11 +985,7 @@ impl ArtLoader {
         let accepted = {
             let mut s = self.pool.lock();
             let superseded = |pool_state: &PoolState| -> bool {
-                let higher_tiers: &[SizeTier] = match tier {
-                    SizeTier::Thumb => &[SizeTier::Small, SizeTier::Large],
-                    SizeTier::Small => &[SizeTier::Large],
-                    SizeTier::Large => &[],
-                };
+                let higher_tiers = &SizeTier::ALL[tier as usize + 1..];
                 higher_tiers.iter().any(|&hi| {
                     let hi_key = FetchKey {
                         template: req.template.clone(),
@@ -1028,22 +1007,22 @@ impl ArtLoader {
                 }
                 false
             } else {
-                // If a higher-tier request arrives while any lower-tier counterpart is still
-                // waiting in `normal`, drop the redundant lower-tier job(s) so only the larger
-                // cover downloads.
-                let lower_tiers: &[SizeTier] = match tier {
-                    SizeTier::Large => &[SizeTier::Small, SizeTier::Thumb],
-                    SizeTier::Small => &[SizeTier::Thumb],
-                    SizeTier::Thumb => &[],
-                };
-                for &lo in lower_tiers {
+                // Drop smaller variants that have not started yet, from either queue.
+                for &lo in &SizeTier::ALL[..tier as usize] {
                     let lo_key = FetchKey {
                         template: req.template.clone(),
                         tier: lo,
                     };
-                    if s.queued.remove(&lo_key)
-                        && let Some(pos) = s.normal.iter().position(|j| j.key == lo_key)
-                        && let Some(old) = s.normal.remove(pos)
+                    if !s.queued.remove(&lo_key) {
+                        continue;
+                    }
+                    let queue = if lo >= SizeTier::Large {
+                        &mut s.high
+                    } else {
+                        &mut s.normal
+                    };
+                    if let Some(pos) = queue.iter().position(|j| j.key == lo_key)
+                        && let Some(old) = queue.remove(pos)
                     {
                         evicted.push((old.req.template.clone(), old.req.px));
                         dropped_jobs.push(old);
@@ -1374,8 +1353,20 @@ fn fetch_with_palette(
 }
 
 fn decode_with_options(bytes: &[u8], side: u32, compute_palette: bool) -> Option<Decoded> {
-    let rgba =
-        rune::image::raster_rgba_cover(bytes, side, rune::image::ImageLimits::default()).ok()?;
+    let limits = rune::image::ImageLimits::default();
+    // Downloads store 600 px covers. Upscaling those bytes would mask a real upgrade in
+    // the disk cache or on the network, and evict the fallback for no gain.
+    let side = if side > LARGE {
+        let [w, h] = rune::image::probe_raster(bytes, limits).ok()?.encoded_size;
+        let native = side.min(w).min(h);
+        if native <= LARGE {
+            return None;
+        }
+        native
+    } else {
+        side
+    };
+    let rgba = rune::image::raster_rgba_cover(bytes, side, limits).ok()?;
     let byte_len = rgba.len();
     let palette = compute_palette.then(|| dominant(&rgba));
     Some(Decoded {
@@ -1453,7 +1444,8 @@ mod tests {
     use rune::Pixels;
 
     use super::{
-        ArtCache, ArtDeliveryQueue, CAP, Decoded, DiskArtCache, LARGE, SMALL, Slot, THUMB, art_side,
+        ArtCache, ArtDeliveryQueue, CAP, Decoded, DiskArtCache, FULLSCREEN, LARGE, SMALL, SizeTier,
+        Slot, THUMB, art_side,
     };
     use crate::theme::Palette;
 
@@ -1471,7 +1463,7 @@ mod tests {
         let url = "https://example.test/later/{w}x{h}.jpg";
         assert!(cache.claim(url, SMALL));
         cache.finish(url.into(), SMALL, None);
-        cache.map.get_mut(url).unwrap().small =
+        *cache.map.get_mut(url).unwrap().slot_mut(SizeTier::Small) =
             Slot::Missing(std::time::Instant::now() - super::MISSING_RETRY);
         assert!(cache.claim(url, SMALL));
         for i in 0..CAP {
@@ -1601,17 +1593,73 @@ mod tests {
         // 2. SMALL upgrade releases THUMB slot and satisfies THUMB claims.
         assert!(cache.claim(tpl, SMALL));
         cache.finish(tpl.into(), SMALL, dummy(SMALL));
-        assert!(matches!(cache.map[tpl].thumb, Slot::Empty));
-        assert!(matches!(cache.map[tpl].small, Slot::Ready(_)));
+        assert!(matches!(cache.map[tpl].slot(SizeTier::Thumb), Slot::Empty));
+        assert!(matches!(
+            cache.map[tpl].slot(SizeTier::Small),
+            Slot::Ready(_)
+        ));
         assert!(!cache.claim(tpl, THUMB));
 
         // 3. LARGE upgrade releases SMALL slot.
         assert!(cache.claim(tpl, LARGE));
         cache.finish(tpl.into(), LARGE, dummy(LARGE));
-        assert!(matches!(cache.map[tpl].small, Slot::Empty));
-        assert!(matches!(cache.map[tpl].large, Slot::Ready(_)));
+        assert!(matches!(cache.map[tpl].slot(SizeTier::Small), Slot::Empty));
+        assert!(matches!(
+            cache.map[tpl].slot(SizeTier::Large),
+            Slot::Ready(_)
+        ));
         assert!(!cache.claim(tpl, THUMB));
         assert!(!cache.claim(tpl, SMALL));
+    }
+
+    #[test]
+    fn fullscreen_art_respects_the_display_and_source_resolution() {
+        let mut art = Artwork::default();
+        assert_eq!(super::fullscreen_side(&art, 900.0, SMALL), Some(LARGE));
+        assert_eq!(super::fullscreen_side(&art, 600.0, LARGE), None);
+        assert_eq!(
+            super::fullscreen_side(&art, 1200.0, LARGE),
+            Some(FULLSCREEN)
+        );
+        assert_eq!(super::fullscreen_side(&art, 2000.0, FULLSCREEN), None);
+        art.width = 3000;
+        art.height = 1000;
+        assert_eq!(super::fullscreen_side(&art, 1800.0, LARGE), Some(1000));
+        art.width = 500;
+        assert_eq!(super::fullscreen_side(&art, 1800.0, LARGE), None);
+    }
+
+    #[test]
+    fn fullscreen_art_keeps_the_fallback_until_an_upgrade_succeeds() {
+        let mut cache = ArtCache::default();
+        let art = Artwork {
+            url_template: "cover".into(),
+            ..Default::default()
+        };
+        let current = |cache: &ArtCache| cache.get(Some(&art)).unwrap().px.size().0;
+        cache.finish("cover".into(), LARGE, dummy(LARGE));
+        assert!(cache.claim("cover", FULLSCREEN));
+        assert_eq!(current(&cache), LARGE);
+        let tiny = test_png_1x1([40, 64, 98]);
+        let missed = super::fetch_with(
+            |_| Some(tiny),
+            |_| panic!("offline"),
+            "cover",
+            "offline",
+            FULLSCREEN,
+            true,
+        );
+        assert!(missed.is_none(), "do not upscale the local image");
+        cache.finish("cover".into(), FULLSCREEN, missed);
+        assert_eq!(current(&cache), LARGE);
+        assert!(!cache.claim("cover", FULLSCREEN));
+        cache.clear_missing();
+        assert!(cache.claim("cover", FULLSCREEN));
+        cache.finish("cover".into(), FULLSCREEN, dummy(FULLSCREEN));
+        cache.finish("cover".into(), LARGE, dummy(LARGE));
+        assert_eq!(current(&cache), FULLSCREEN);
+        assert_eq!(cache.bytes, (FULLSCREEN * FULLSCREEN * 4) as usize);
+        assert!(!cache.claim("cover", LARGE));
     }
 
     #[test]
@@ -1728,8 +1776,14 @@ mod tests {
         assert!(cache.claim("cover", LARGE));
         cache.finish("cover".into(), LARGE, dummy(1));
         cache.finish("cover".into(), SMALL, dummy(1));
-        assert!(matches!(cache.map["cover"].small, Slot::Empty));
-        assert!(matches!(cache.map["cover"].large, Slot::Ready(_)));
+        assert!(matches!(
+            cache.map["cover"].slot(SizeTier::Small),
+            Slot::Empty
+        ));
+        assert!(matches!(
+            cache.map["cover"].slot(SizeTier::Large),
+            Slot::Ready(_)
+        ));
     }
 
     #[test]
@@ -1738,13 +1792,19 @@ mod tests {
         let tpl = "https://example.test/cover/{w}x{h}.jpg";
         assert!(cache.claim(tpl, SMALL));
         cache.finish(tpl.into(), SMALL, dummy(4));
-        assert!(matches!(cache.map[tpl].small, Slot::Ready(_)));
+        assert!(matches!(
+            cache.map[tpl].slot(SizeTier::Small),
+            Slot::Ready(_)
+        ));
 
         assert!(cache.claim(tpl, LARGE));
         cache.finish(tpl.into(), LARGE, dummy(8));
-        assert!(matches!(cache.map[tpl].large, Slot::Ready(_)));
+        assert!(matches!(
+            cache.map[tpl].slot(SizeTier::Large),
+            Slot::Ready(_)
+        ));
         assert!(
-            matches!(cache.map[tpl].small, Slot::Empty),
+            matches!(cache.map[tpl].slot(SizeTier::Small), Slot::Empty),
             "small buffer should be released once large is ready"
         );
         assert!(

@@ -6,8 +6,8 @@ use std::f32::consts::PI;
 
 use lyra_core::{StreamQuality, Track};
 use rune::{
-    AnimExt, Beat, Color, Cursor, El, Icon, LoopSpec, Phase, Sequence, Shadow, SurfaceFit,
-    Transition, col, el, memo, row, text,
+    AnimExt, Beat, Color, Cursor, Curve, Easing, El, Icon, LoopSpec, Phase, Sequence, Shadow,
+    SurfaceFit, Transition, col, el, memo, row, text,
 };
 
 use crate::app::gestures::Surface;
@@ -953,6 +953,17 @@ fn macos_scrubber(s: &Lyra, clock_in_slot: bool, t: Theme) -> El {
     })
 }
 
+// The matched frame animates its own corners. A rim inside it would grow from a
+// hairline to a thick outline when a fullscreen cover returns to the player.
+fn bar_cover(s: &Lyra, side: f32, radius: f32, t: Theme) -> El {
+    automix::cover(s, side, side, 0.0, false, t)
+        .key("bar-cover")
+        .radius(radius)
+        .clip_rounded(radius)
+        .matched(NP_ART)
+        .matched_motion(fs_flight(s))
+}
+
 fn tahoe_now_playing(s: &Lyra, art_gap: f32, t: Theme) -> El {
     let shell = row()
         .key("bar-now")
@@ -1009,11 +1020,8 @@ fn tahoe_now_playing(s: &Lyra, art_gap: f32, t: Theme) -> El {
         .label(tr!("player.open_now_playing"))
         .focusable(true)
         .on_press(|s: &mut Lyra| s.open_fullscreen())
-        .child(
-            automix::cover(s, TAHOE_ART_SIDE, TAHOE_ART_SIDE, TAHOE_ART_R, true, t)
-                .matched(NP_ART)
-                .matched_motion(theme::FLIGHT),
-        )
+        .child(bar_cover(s, TAHOE_ART_SIDE, TAHOE_ART_R, t))
+        .child(kit::artwork_border(TAHOE_ART_R, t))
         .child(
             pin_fill(el())
                 .radius(TAHOE_ART_R)
@@ -1782,11 +1790,8 @@ fn bar_now(s: &Lyra, show_favorite: bool, t: Theme) -> El {
         .label(tr!("player.open_now_playing"))
         .focusable(true)
         .on_press(|s: &mut Lyra| s.open_fullscreen())
-        .child(
-            automix::cover(s, side, side, BAR_ART_R, true, t)
-                .matched(NP_ART)
-                .matched_motion(theme::FLIGHT),
-        )
+        .child(bar_cover(s, side, BAR_ART_R, t))
+        .child(kit::artwork_border(BAR_ART_R, t))
         .child(
             pin_fill(el())
                 .radius(BAR_ART_R)
@@ -3093,38 +3098,64 @@ fn fs_live(s: &Lyra, station: &lyra_core::Station, w: f32, h: f32, t: Theme) -> 
         ))
 }
 
-fn fs_art(s: &Lyra, side: f32, compact: bool, reduced: bool, t: Theme) -> El {
+/// Let the regular cover arrive first. The optional larger request can then fail or be
+/// cancelled without leaving a placeholder. Both sleeves remain visible during AutoMix.
+fn fs_detail(s: &Lyra, mut cover: El, display_px: f32) -> El {
+    fn template(tr: &Track) -> Option<&str> {
+        tr.artwork.as_ref().map(|a| a.url_template.as_str())
+    }
+    let tracks = match &s.mix {
+        Some(m) if template(&m.from) != template(&m.to) => [Some(&m.from), Some(&m.to)],
+        _ => [s.now.as_ref(), None],
+    };
+    for art in tracks
+        .into_iter()
+        .flatten()
+        .filter_map(|tr| tr.artwork.as_ref())
+    {
+        // With no image the regular artwork surface already requests its first cover.
+        if let Some(a) = s.art.get(Some(art))
+            && let Some(side) = crate::art::fullscreen_side(art, display_px, a.px.size().0)
+        {
+            cover = cover.child(kit::artwork_loader(art, side));
+        }
+    }
+    cover
+}
+
+fn fs_art(s: &Lyra, side: f32, compact: bool, t: Theme) -> El {
     let (radius, sy, sb, sa) = if compact {
         (10.0, 10.0, 28.0, 0.45)
     } else {
         (12.0, 22.0, 60.0, 0.48)
     };
-    automix::cover(s, side, side, radius, true, t)
+    automix::cover(s, side, side, 0.0, false, t)
         .key("fs-art")
+        .radius(radius)
+        .clip_rounded(radius)
         .matched(NP_ART)
-        .matched_motion(if reduced {
-            rune::Spring::new(0.18, 0.0)
-        } else {
-            theme::FLIGHT
-        })
+        .matched_motion(fs_flight(s))
         .shadow(sy, sb, Color::BLACK.alpha(sa))
         .border(1.0, Color::WHITE.alpha(0.12))
         .scale(if s.is_playing() { 1.0 } else { 0.94 })
         .motion(theme::GLIDE)
 }
 
-fn fs_meta(s: &Lyra, tr: &Track, compact: bool, t: Theme) -> El {
-    let (sub_font, gap) = if compact {
-        (theme::BODY, 3.0)
+fn fs_meta(s: &Lyra, tr: &Track, width: f32, t: Theme) -> El {
+    let (title, sub_font, gap) = if width < 360.0 {
+        (theme::SECTION, theme::BODY, 3.0)
+    } else if width >= 500.0 || (width >= 420.0 && s.fullscreen_layout == FullscreenLayout::Classic)
+    {
+        (theme::ALBUM_TITLE, theme::H3, 4.0)
     } else {
-        (theme::H3, 4.0)
+        (theme::SECTION, theme::H3, 4.0)
     };
     automix::handover(s, col().key("fs-meta"))
         .min_w(0.0)
         .gap(gap)
         .child(kit::title_with_explicit(
             &tr.title,
-            theme::SECTION,
+            title,
             Color::WHITE,
             7.0,
             tr.explicit,
@@ -3137,7 +3168,7 @@ fn fs_meta(s: &Lyra, tr: &Track, compact: bool, t: Theme) -> El {
 const FS_QUALITY_H: f32 = 20.0;
 
 /// The stream quality, between the elapsed and the remaining time.
-fn fs_quality(s: &Lyra, q: &StreamQuality) -> El {
+fn fs_quality(s: &Lyra, q: &StreamQuality, font: rune::TextStyle) -> El {
     let title = kit::format_stream_quality(q);
     let glyph = if q.is_lossless() {
         Some(&icons::WAVE)
@@ -3170,12 +3201,17 @@ fn fs_quality(s: &Lyra, q: &StreamQuality) -> El {
         .press(Color::WHITE.alpha(0.20))
         .motion(theme::SNAP)
         .on_press(|s: &mut Lyra| s.toggle_quality_popover())
-        .child_opt(glyph.map(|i| ic(i, 11.0, ink)))
-        .child(kit::label(title, theme::TINY, ink))
+        .child_opt(glyph.map(|i| ic(i, font.size + 0.5, ink)))
+        .child(kit::label(title, font, ink))
 }
 
 fn fs_times(s: &Lyra, w: f32) -> El {
     let dur = s.progress.duration_ms();
+    let (digits, label) = if s.fullscreen_layout == FullscreenLayout::Classic && w >= 340.0 {
+        (theme::NUM, theme::SMALL_STRONG)
+    } else {
+        (theme::NUM_TINY, theme::TINY)
+    };
     let ink = Color::WHITE.alpha(0.78);
     let el_live = s.progress.elapsed.get();
     let rem_live = s.progress.remaining.get();
@@ -3183,26 +3219,16 @@ fn fs_times(s: &Lyra, w: f32) -> El {
     let remaining = clock_sample(&rem_live, dur, true);
     let times = pin_fill(row())
         .center_y()
-        .child(clock_label(
-            "fs-elapsed",
-            &elapsed,
-            &s.progress.elapsed,
-            ink,
-        ))
+        .child(clock_label("fs-elapsed", &elapsed, &s.progress.elapsed, ink).font(digits))
         .child(el().grow(1.0))
-        .child(clock_label(
-            "fs-remaining",
-            &remaining,
-            &s.progress.remaining,
-            ink,
-        ));
+        .child(clock_label("fs-remaining", &remaining, &s.progress.remaining, ink).font(digits));
     // Pinned times keep the badge at the exact centre, however wide each time is.
-    let badge = s.quality.as_ref().map(|q| fs_quality(s, q));
+    let badge = s.quality.as_ref().map(|q| fs_quality(s, q, label));
     el().key("fs-times")
         .w(w)
         .h(FS_QUALITY_H)
         .child(times)
-        .child(automix::quality(s, badge, theme::TINY))
+        .child(automix::quality(s, badge, label))
 }
 
 fn fs_volume(s: &Lyra, vol_w: f32) -> El {
@@ -3220,33 +3246,60 @@ fn fs_volume(s: &Lyra, vol_w: f32) -> El {
         .child(ic(&icons::VOLUME, 14.0, Color::WHITE.alpha(0.65)))
 }
 
-fn fs_progress_block(s: &Lyra, w: f32, gap: f32) -> El {
+const FS_BAR_H: f32 = TOP + 6.0;
+const FS_META_H: f32 = 56.0;
+const FS_PROGRESS_H: f32 = 18.0;
+const FS_TIME_GAP: f32 = 2.0;
+
+fn fs_play_side(s: &Lyra) -> f32 {
+    match s.fullscreen_layout {
+        FullscreenLayout::Classic => 56.0,
+        FullscreenLayout::Immersive => 48.0,
+    }
+}
+
+// The panel in a single-column window gets all the space the controls leave.
+fn fs_controls_height(s: &Lyra, gap: f32) -> f32 {
+    FS_PROGRESS_H + FS_TIME_GAP + FS_QUALITY_H + fs_play_side(s) + 20.0 + 2.0 * gap
+}
+
+fn fs_controls(s: &Lyra, w: f32, gap: f32) -> El {
+    let (rail, volume) = match s.fullscreen_layout {
+        FullscreenLayout::Classic => (5.5, (w * 0.56).clamp(164.0, 310.0)),
+        FullscreenLayout::Immersive => (4.5, (w * 0.48).clamp(144.0, 260.0)),
+    };
     let track = scrubber_track(
         s,
         "fs-progress",
         "fs-track",
         "fs-fill",
-        18.0,
-        4.5,
+        FS_PROGRESS_H,
+        rail,
         Color::WHITE.alpha(0.22),
         Color::WHITE.alpha(0.32),
         Color::WHITE.alpha(0.90),
     )
     .w(w);
-    col().w(w).gap(gap).child(track).child(fs_times(s, w))
+    let progress = col()
+        .w(w)
+        .gap(FS_TIME_GAP)
+        .child(track)
+        .child(fs_times(s, w));
+    col()
+        .key("fs-controls")
+        .w(w)
+        .gap(gap)
+        .items_center()
+        .child(progress)
+        .child(fs_transport(s, w))
+        .child(fs_volume(s, volume))
 }
 
-/// From this width on, there is room for more than one narrow column.
+/// Below this width the square cover moves into a header above the lyrics.
 const FS_COLUMN_W: f32 = 780.0;
-/// From this width on, the cover and the lyrics can have half of the window each.
-const FS_HALVES_W: f32 = 900.0;
-/// How much of the cover in its half is clear of the backdrop that comes in over its edge.
-const FS_COVER_CLEAR: f32 = 0.82;
-
-/// Whether the window is wide enough for the cover to fill one half of it. In a tall window that
-/// would cut off too much of the cover's sides.
+/// A tall window leaves too little space for the sleeve above the on-cover controls.
 fn fs_halves(w: f32, h: f32) -> bool {
-    w >= FS_HALVES_W && w * 0.5 >= h * 0.6
+    w >= 900.0 && w >= h * 1.2
 }
 
 pub fn fullscreen(
@@ -3255,135 +3308,280 @@ pub fn fullscreen(
     h: f32,
     chrome_lead: f32,
     chrome_trail: f32,
-    reduced: bool,
+    scale: f32,
     t: Theme,
 ) -> El {
+    // The wash stays in place as the sleeve moves between the centre and the edge.
     let root = pin_fill(el().key("fullscreen"))
         .transition(Transition::opacity())
-        .transition_motion(theme::GLIDE, rune::Spring::new(0.24, 0.0));
+        .transition_motion(theme::GLIDE, theme::GLIDE_EXIT)
+        .child(fullscreen_backdrop(s, w, h, t.reduced_motion));
     let top = fs_top_bar(s, chrome_lead, chrome_trail, t);
-    let backdrop = || fullscreen_backdrop(s, w, h, reduced);
     let Some(tr) = s.now.as_ref() else {
         let station = s
             .queue
             .station()
             .filter(|session| session.station.is_stream())
             .map(|session| fs_live(s, &session.station, w, h, t));
-        return root.child(backdrop()).child(top).child_opt(station);
+        return root.child_opt(station).child(top);
     };
-    let panel = s.fs_panel != Panel::None;
+    let stage = match s.fullscreen_layout {
+        FullscreenLayout::Immersive if fs_halves(w, h) => fs_immersive(s, tr, w, h, scale, t),
+        FullscreenLayout::Classic if w >= FS_COLUMN_W => fs_classic(s, tr, w, h, scale, t),
+        _ => fs_stack(s, tr, w, h, scale, t),
+    };
+    root.child(stage).child(top.raise())
+}
 
-    let classic = s.fullscreen_layout == FullscreenLayout::Classic;
-
-    if !classic && panel && fs_halves(w, h) {
-        let half = w * 0.5;
-        let clear = (half * FS_COVER_CLEAR).floor();
-        let from = w * 0.53;
-        return root
-            .child(fs_cover(s, half, h, t))
-            .child(backdrop_over(
-                s,
-                (w, h),
-                [clear, 0.0],
-                [half - clear, 0.0],
-                reduced,
-            ))
-            .child(fs_card(s, tr, half, t))
-            .child(el().absolute(from, TOP + 6.0).child(fs_panel_view(
-                s,
-                w - from - FS_PAD,
-                h - TOP - 6.0,
-                reduced,
-                t,
-            )))
-            .child(top);
-    }
-
-    let root = root.child(backdrop());
-    if panel && (w < FS_COLUMN_W || !classic) {
-        let pad = (w * 0.05).clamp(16.0, 36.0);
-        let content_w = (w - pad * 2.0).max(240.0);
-        let compact_h = h < 700.0;
-        let art_side = if compact_h { 68.0 } else { 88.0 };
-        let gap = if compact_h { 10.0 } else { 14.0 };
-        let header = row()
-            .key("fs-left")
-            .w(content_w)
-            .gap(14.0)
+/// In a narrow window the square shrinks into a header and makes room for the panel.
+/// The controls stay mounted below both layouts so there is only one moving timeline.
+fn fs_stack(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> El {
+    let open = s.fs_panel != Panel::None;
+    let gap = (h * 0.02).clamp(10.0, 18.0).round();
+    let control_gap = gap * 0.75;
+    let controls_h = fs_controls_height(s, control_gap);
+    let content_w = (w * 0.88).min(720.0).floor();
+    let left = (w - content_w) * 0.5;
+    let thumb = (h * 0.105).clamp(60.0, 96.0).round();
+    let header_y = FS_BAR_H + gap * 0.5;
+    let panel_y = header_y + thumb + gap;
+    let under_cover = FS_META_H + controls_h + 2.0 * gap;
+    let side = (w * 0.76)
+        .min(h * 0.56)
+        .min(h - FS_BAR_H - under_cover - gap * 3.0)
+        .floor();
+    let solo_y = ((h - side - under_cover) * 0.5).max(FS_BAR_H + gap).round();
+    let (art, meta, control_w, control_y) = if open {
+        let art = el()
+            .key("fs-thumb")
+            .absolute(left, header_y)
+            .size(thumb, thumb)
+            .child(fs_art(s, thumb, true, t));
+        let width = content_w - thumb - 16.0;
+        let meta = row()
+            .key("fs-heading")
+            .absolute(left + thumb + 16.0, header_y)
+            .size(width, thumb)
             .center_y()
-            .child(fs_art(s, art_side, true, reduced, t))
-            .child(fs_meta(s, tr, true, t).grow(1.0).shrink());
-
-        let controls_h = if compact_h { 126.0 } else { 134.0 };
-        let panel_h = (h - (TOP + 6.0) - art_side - controls_h - gap * 2.0 - 20.0).max(160.0);
-        let controls = col()
-            .key("fs-controls")
-            .w(content_w)
-            .gap(if compact_h { 8.0 } else { 12.0 })
-            .items_center()
-            .child(fs_progress_block(s, content_w, 4.0))
-            .child(fs_transport(s))
-            .child(fs_volume(s, (content_w - 80.0).clamp(120.0, 220.0)));
-
-        let stack = col()
-            .pin(Some(0.0), Some(TOP + 6.0), Some(0.0), Some(0.0))
-            .px(pad)
-            .pb(16.0)
-            .gap(gap)
-            .items_center()
-            .child(header)
-            .child(fs_panel_view(s, content_w, panel_h, reduced, t))
-            .child(controls);
-        return root.child(stack).child(top);
-    }
-
-    // Classic restores the separate square cover and bounded lyrics/queue column.
-    // Both layouts use the same artwork, transport and panel components.
-    let (pad, gap, column_w, art_side, right) = if classic {
-        let pad = ((w - 640.0) * 0.12).clamp(18.0, 72.0);
-        let gap = ((w - 640.0) * 0.14).clamp(24.0, 84.0);
-        let columns = w - 2.0 * pad - gap;
-        let left_w = (columns * 0.44).clamp(260.0, 440.0);
-        let right = panel.then(|| {
-            let right_w = (columns - left_w).min(620.0);
-            let panel_h = (h - TOP - 44.0).max(240.0);
-            fs_panel_view(s, right_w, panel_h, reduced, t)
-        });
-        (pad, gap, left_w, (h - 365.0).clamp(140.0, left_w), right)
+            .child(fs_meta(s, tr, width, t).w(width));
+        (art, meta, content_w, h - gap * 1.5 - controls_h)
     } else {
-        let art_side = (h - 365.0).clamp(140.0, w * 0.5);
-        (0.0, 0.0, art_side.max(320.0), art_side, None)
+        let art = fs_centred_cover(s, w * 0.5, solo_y, side, scale, t);
+        let width = side.max(280.0);
+        let y = solo_y + side + gap;
+        let meta = row()
+            .key("fs-caption")
+            .absolute((w - width) * 0.5, y)
+            .size(width, FS_META_H)
+            .center_y()
+            .child(fs_meta(s, tr, width, t).w(width));
+        (art, meta, width, y + FS_META_H + gap)
     };
+    pin_fill(el().key("fs-stack"))
+        .child(art)
+        .child(
+            meta.transition(Transition::opacity())
+                .transition_motion(fs_fade_in(), FS_FADE),
+        )
+        .child_opt(open.then(|| {
+            let height = control_y - gap - panel_y;
+            el().key("fs-panel-area")
+                .absolute(left, panel_y)
+                .size(content_w, height)
+                .transition(Transition::opacity())
+                .transition_motion(fs_fade_in(), FS_FADE)
+                .child(fs_panel_view(s, content_w, height, t))
+        }))
+        .child(
+            fs_controls(s, control_w, control_gap)
+                .absolute((w - control_w) * 0.5, control_y)
+                // Keep the width and the children's centres on the same spring.
+                .motion(theme::SNAP),
+        )
+}
+
+/// Classic keeps a separate square and a timeline aligned to its edges.
+fn fs_classic(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> El {
+    let panel = s.fs_panel != Panel::None;
+    // Give each half its own alignment. Bound the whole stage on ultrawide displays.
+    let stage_w = w.min(h * 2.0).min(2240.0);
+    let half = stage_w * 0.5;
+    let space = (h * 0.02).clamp(10.0, 22.0).round();
+    // Reserve the two metadata lines and the gaps above and below them.
+    let under_cover = FS_META_H + fs_controls_height(s, space * 0.75) + space * 2.0;
+    let max_side = h - FS_BAR_H - under_cover - space * 3.0;
+    let target = if panel {
+        (stage_w * 0.325).max(336.0).min(half - 80.0)
+    } else {
+        (w * 0.325).max(420.0)
+    };
+    let side = target
+        .round()
+        .min(max_side)
+        .min(h * 0.56)
+        .min(680.0)
+        .floor();
+    let column_w = side.max(280.0);
     let column = col()
         .key("fs-left")
         .w(column_w)
-        .gap(18.0)
+        .gap(space)
         .items_center()
-        .child(fs_art(s, art_side, false, reduced, t))
-        .child(fs_meta(s, tr, false, t).w(column_w))
-        .child(fs_progress_block(s, column_w, 5.0))
-        .child(fs_transport(s))
-        .child(fs_volume(s, 180.0));
-    let stage = row()
-        .pin(Some(0.0), Some(TOP), Some(0.0), Some(0.0))
-        .px(pad)
-        .gap(gap)
+        .child(fs_detail(s, fs_art(s, side, false, t), side * scale))
+        .child(fs_meta(s, tr, column_w, t).w(column_w))
+        .child(fs_controls(s, column_w, space * 0.75));
+    // Centre the player as a whole when there is room to clear the top bar.
+    let bottom = (h - FS_BAR_H - side - under_cover).clamp(space, FS_BAR_H);
+    let player = row()
+        .w(if panel { half } else { w })
+        .pb(bottom - space)
         .center()
-        .child(column)
-        .child_opt(right);
-    root.child(stage).child(top)
+        .child(column);
+    let stage = row()
+        .key("fs-square")
+        .pin(Some(0.0), Some(FS_BAR_H), Some(0.0), Some(space))
+        .center()
+        .child(player);
+    if !panel {
+        return stage;
+    }
+    // Lyrics begin just inside the right half. The two voices of a duet share its width.
+    let panel_w = (stage_w * 0.43).floor();
+    let inset = (stage_w * 0.013).round();
+    let right = fs_panel_view(s, panel_w, h - FS_BAR_H - space * 2.0, t);
+    stage.child(row().w(half).pl(inset).center_y().child(right))
 }
 
-/// The cover, filling its half of the window.
-fn fs_cover(s: &Lyra, w: f32, h: f32, t: Theme) -> El {
-    el().key("fs-art")
-        .absolute(0.0, 0.0)
-        .size(w, h)
-        .child(automix::cover(s, w, h, 0.0, false, t))
+/// Both tabs take the same path to and from the centred player. When one tab replaces the
+/// other only the panel contents change. The cover, its backdrop and the controls stay put.
+const FS_HALF_TIME: f32 = 0.18;
+const FS_SLIDE: rune::Anim = Curve::tween_proportional(2.0 * FS_HALF_TIME, Easing::EASE_IN_OUT);
+const FS_FADE: Curve = Curve::tween(FS_HALF_TIME, Easing::EASE_IN_OUT);
+
+fn fs_fade_in() -> rune::Anim {
+    FS_FADE.delay(FS_HALF_TIME)
+}
+
+fn fs_flight(s: &Lyra) -> rune::Anim {
+    match s.fullscreen_layout {
+        FullscreenLayout::Classic => theme::FLIGHT.into(),
+        FullscreenLayout::Immersive => FS_SLIDE,
+    }
+}
+
+fn fs_centred_cover(s: &Lyra, mid: f32, top: f32, side: f32, scale: f32, t: Theme) -> El {
+    el().key("fs-centred-cover")
+        .absolute(mid - side * 0.5, top)
+        .size(side, side)
+        // The moving fade follows the square's edges on the way to the full sleeve.
+        .clip_soft(0.0)
+        .child(fs_detail(s, fs_art(s, side, false, t), side * scale))
+}
+
+fn fs_immersive(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> El {
+    let open = s.fs_panel != Panel::None;
+    let mid = w * 0.5;
+    // Keep the two halves equally far from the middle, even when an ultrawide display
+    // leaves more room than a square sleeve can fill.
+    let half = mid.min(h * 1.2);
+    let feather = (half * 0.08).round();
+    let sleeve_w = (half + feather).min(h * 1.08);
+    let sleeve_y = (FS_BAR_H - h.min(sleeve_w) * 0.085).max(0.0).round();
+    let sleeve_h = (h - sleeve_y).min(sleeve_w * 1.08).floor();
+
+    // Share one live title, scrubber and transport between the two positions. They keep
+    // their sizes and remain usable while the glass behind them fades in or out.
+    let card_w = (half * 0.70)
+        .min(sleeve_w * 0.76)
+        .clamp(344.0, 632.0)
+        .round();
+    let pad = (card_w * 0.05).round();
+    let inner = card_w - 2.0 * pad;
+    let song_h = if inner >= 500.0 { FS_META_H } else { 50.0 };
+    let card_h = 1.5 * pad + song_h + 10.0 + fs_controls_height(s, 8.0);
+    let side = inner.min(h - FS_BAR_H - card_h - 16.0).floor();
+    let top = ((h - side - card_h) * 0.5).max(FS_BAR_H).round();
+    let (art, cx, cy) = if open {
+        let x = mid + feather - sleeve_w;
+        let sleeve = fs_sleeve(s, [x, sleeve_y, sleeve_w, sleeve_h], feather, scale, t);
+        let bottom = (h * 0.055)
+            .clamp(22.0, 80.0)
+            .max((h - sleeve_h - sleeve_y) * 0.5);
+        (sleeve, mid - half * 0.5, h - bottom.round() - card_h)
+    } else {
+        let square = fs_centred_cover(s, mid, top, side, scale, t);
+        (square, mid, top + side)
+    };
+
+    let glass_motion = if open { FS_FADE.into() } else { fs_fade_in() };
+    let g = kit::over_art(s, t);
+    let controls = col()
+        .key("fs-left")
+        .absolute(cx - card_w * 0.5, cy)
+        .size(card_w, card_h)
+        .px(pad)
+        .py(pad * 0.75)
+        .gap(10.0)
+        .items_center()
+        .frame_motion(FS_SLIDE)
+        .transition(Transition::offset(0.0, 24.0).combined(Transition::opacity()))
+        .transition_motion(theme::GLIDE, theme::GLIDE_EXIT)
         .child(
-            // Keeps the buttons in the top bar readable on a light cover.
+            glass(pin_fill(el().key("fs-glass")), 24.0, Tint::Bar, g)
+                .opacity(if open { 1.0 } else { 0.0 })
+                .opacity_motion(glass_motion)
+                .a11y_hidden(),
+        )
+        .child(
+            row()
+                .w(inner)
+                .h(song_h)
+                .gap(8.0)
+                .center_y()
+                .child(fs_meta(s, tr, inner, t).grow(1.0).shrink())
+                .child_opt(
+                    s.can_favorite(tr)
+                        .then(|| bar_favorite_btn_sized(s, tr, 32.0, 17.0, g)),
+                ),
+        )
+        .child(fs_controls(s, inner, 8.0));
+
+    let panel = open.then(|| {
+        let panel_w = (half - 2.0 * feather).min(1024.0).floor();
+        let panel_h = h - FS_BAR_H - (h * 0.035).clamp(16.0, 48.0);
+        let x = mid + (half - panel_w) * 0.5;
+        el().key("fs-panel-area")
+            .absolute(x, FS_BAR_H)
+            .size(panel_w, panel_h)
+            .transition(Transition::offset(feather, 0.0).combined(Transition::opacity()))
+            .transition_motion(FS_SLIDE, FS_SLIDE)
+            .transition_opacity_motion(fs_fade_in(), FS_FADE)
+            .child(fs_panel_view(s, panel_w, panel_h, t))
+            .raise()
+    });
+
+    pin_fill(el().key("fs-immersive"))
+        .child(art)
+        .child(controls.raise())
+        .child_opt(panel)
+}
+
+/// The feather starts and ends the same distance from the window centre. Put it on the
+/// parent so the matched cover blends back into a crisp square as it travels.
+fn fs_sleeve(s: &Lyra, [x, y, w, h]: [f32; 4], feather: f32, scale: f32, t: Theme) -> El {
+    let cover = automix::cover(s, w, h, 0.0, false, t)
+        .key("fs-art")
+        .matched(NP_ART)
+        .matched_motion(FS_SLIDE);
+    el().key("fs-sleeve")
+        .absolute(x, y)
+        .size(w, h)
+        .clip_fade((x * 2.0).min(w * 0.14), y * 2.0, feather * 2.0, h * 0.26)
+        .child(fs_detail(s, cover, w.max(h) * scale))
+        .child(
+            // Keep the close button legible on a light sleeve.
             el().absolute(0.0, 0.0)
-                .size(w, (TOP + 6.0) * 2.0)
+                .size(w, FS_BAR_H * 2.0)
                 .linear_gradient(
                     PI,
                     [
@@ -3395,40 +3593,7 @@ fn fs_cover(s: &Lyra, w: f32, h: f32, t: Theme) -> El {
         )
 }
 
-/// The margin around the card on the cover, and beside the lyrics.
-const FS_PAD: f32 = 32.0;
-
-/// The song and its controls, on glass in the middle of the cover's half.
-fn fs_card(s: &Lyra, tr: &Track, half: f32, t: Theme) -> El {
-    const PAD: f32 = 18.0;
-    let g = kit::over_art(s, t);
-    let w = (half * 0.7).clamp(320.0, 480.0);
-    let inner = w - 2.0 * PAD;
-    let song = row()
-        .w(inner)
-        .gap(8.0)
-        .center_y()
-        .child(fs_meta(s, tr, true, t).grow(1.0).shrink())
-        .child_opt(
-            s.can_favorite(tr)
-                .then(|| bar_favorite_btn_sized(s, tr, 30.0, 16.0, g)),
-        );
-    let card = col()
-        .key("fs-left")
-        .pin(Some((half - w) / 2.0), None, None, Some(FS_PAD))
-        .w(w)
-        .px(PAD)
-        .py(14.0)
-        .gap(8.0)
-        .items_center()
-        .child(song)
-        .child(fs_progress_block(s, inner, 2.0))
-        .child(fs_transport(s))
-        .child(fs_volume(s, 160.0));
-    glass(card, 22.0, Tint::Bar, g)
-}
-
-fn fs_panel_view(s: &Lyra, panel_w: f32, panel_h: f32, reduced: bool, t: Theme) -> El {
+fn fs_panel_view(s: &Lyra, panel_w: f32, panel_h: f32, t: Theme) -> El {
     let panel = if s.fs_panel == Panel::Queue {
         el().key("fs-queue")
             .w(panel_w)
@@ -3440,11 +3605,11 @@ fn fs_panel_view(s: &Lyra, panel_w: f32, panel_h: f32, reduced: bool, t: Theme) 
                     .child(playing_next_list(s, panel_w - 24.0, t, true)),
             )
     } else {
-        super::lyrics::big(s, panel_w, panel_h, reduced)
+        super::lyrics::big(s, panel_w, panel_h, t.reduced_motion)
     };
     let (fade_in, fade_out) = theme::page_fade();
     el().key(format!("fs-panel-{:?}", s.fs_panel))
-        .w(panel_w)
+        .size(panel_w, panel_h)
         .transition(Transition::offset(0.0, 12.0).combined(Transition::opacity()))
         .transition_motion(theme::GLIDE, theme::GLIDE_EXIT)
         .transition_opacity_motion(fade_in, fade_out)
@@ -3481,7 +3646,7 @@ fn fs_top_bar(s: &Lyra, chrome_lead: f32, chrome_trail: f32, t: Theme) -> El {
         let g = kit::over_art(s, t);
         row()
             .pin(Some(0.0), Some(0.0), Some(0.0), None)
-            .h(TOP + 6.0)
+            .h(FS_BAR_H)
             .pl((chrome_lead + 12.0).max(22.0))
             .pr((chrome_trail + 12.0).max(22.0))
             .center_y()
@@ -3591,7 +3756,13 @@ fn fs_actions(s: &Lyra, g: &Theme) -> Option<El> {
     )
 }
 
-fn fs_transport(s: &Lyra) -> El {
+fn fs_transport(s: &Lyra, width: f32) -> El {
+    let play_side = fs_play_side(s);
+    let (toggle_size, skip_size, play_size) = match s.fullscreen_layout {
+        FullscreenLayout::Classic => (19.0, 28.0, 37.0),
+        FullscreenLayout::Immersive if width >= 500.0 => (16.0, 25.0, 34.0),
+        FullscreenLayout::Immersive => (16.0, 22.0, 30.0),
+    };
     let in_station = s.queue.station().is_some();
     let playing = s.is_playing();
     let repeat = s.repeat();
@@ -3619,15 +3790,20 @@ fn fs_transport(s: &Lyra) -> El {
                 e
             }
         };
-    row()
+    let transport = match s.fullscreen_layout {
+        FullscreenLayout::Classic => row()
+            .w((width * 0.76).clamp(264.0, 392.0))
+            .justify_between(),
+        FullscreenLayout::Immersive => row().gap((width * 0.05).clamp(12.0, 30.0)),
+    };
+    transport
         .key("transport")
-        .gap(16.0)
         .center_y()
         .child(
             btn(
                 "shuffle",
                 &icons::SHUFFLE,
-                16.0,
+                toggle_size,
                 Some(s.queue.shuffle()),
                 tr!("action.shuffle"),
             )
@@ -3636,29 +3812,35 @@ fn fs_transport(s: &Lyra) -> El {
             .on_press(|s: &mut Lyra| s.toggle_shuffle()),
         )
         .child(
-            btn("prev", &icons::PREV, 22.0, None, tr!("action.previous"))
-                .on_press(|s: &mut Lyra| s.prev()),
+            btn(
+                "prev",
+                &icons::PREV,
+                skip_size,
+                None,
+                tr!("action.previous"),
+            )
+            .on_press(|s: &mut Lyra| s.prev()),
         )
         .child(play_pause_btn(
             "play-pause",
             playing,
-            48.0,
-            48.0,
-            24.0,
-            30.0,
+            play_side,
+            play_side,
+            play_side * 0.5,
+            play_size,
             Color::WHITE,
             Color::WHITE.alpha(0.14),
             Color::WHITE.alpha(0.22),
         ))
         .child(
-            btn("next", &icons::NEXT, 22.0, None, tr!("action.next"))
+            btn("next", &icons::NEXT, skip_size, None, tr!("action.next"))
                 .on_press(|s: &mut Lyra| s.next()),
         )
         .child(
             btn(
                 "repeat",
                 rep_icon,
-                16.0,
+                toggle_size,
                 Some(repeat != Repeat::Off),
                 rep_label,
             )
@@ -3692,12 +3874,173 @@ mod tests {
     }
 
     #[test]
+    fn immersive_sleeve_flies_both_ways_and_can_reverse_midway() {
+        for bar in [PlaybarStyle::Floating, PlaybarStyle::MacOs] {
+            let mut app = fullscreen_player();
+            app.fullscreen = false;
+            app.playbar_style = bar;
+            let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+            let width = |rt: &Runtime<Lyra>, key| rt.presented(key).expect(key).0[2];
+            let advance = |rt: &mut Runtime<Lyra>, frames| {
+                for _ in 0..frames {
+                    rt.frame(1.0 / 60.0);
+                }
+            };
+            advance(&mut rt, 2);
+            let small = width(&rt, "bar-cover");
+            rt.click("bar-meta");
+            advance(&mut rt, 5);
+            let mid = width(&rt, "fs-art");
+            assert!(mid > small && mid < 700.0, "{bar:?}: {mid}");
+            // Runtime::click settles pending motion before dispatching the tap.
+            let [x, y, w, h] = rt.presented("fs-close").unwrap().0;
+            rt.pointer_down(x + w / 2.0, y + h / 2.0);
+            rt.pointer_up(x + w / 2.0, y + h / 2.0);
+            rt.frame(0.0);
+            let reversed = width(&rt, "bar-cover");
+            assert!((reversed - mid).abs() < 4.0, "{bar:?}: {mid} to {reversed}");
+            advance(&mut rt, 50);
+            assert!((width(&rt, "bar-cover") - small).abs() < 0.5);
+            rt.click("bar-meta");
+            advance(&mut rt, 50);
+            let big = width(&rt, "fs-art");
+            assert!(big > 700.0);
+            rt.click("fs-tab-queue");
+            advance(&mut rt, 5);
+            assert!(
+                (width(&rt, "fs-art") - big).abs() < 0.5,
+                "switching panels keeps the sleeve still"
+            );
+            rt.click("fs-close");
+            advance(&mut rt, 5);
+            let returning = width(&rt, "bar-cover");
+            assert!(returning > small && returning < big);
+            advance(&mut rt, 50);
+            assert!((width(&rt, "bar-cover") - small).abs() < 0.5);
+            assert!(rt.presented("fs-art").is_none());
+        }
+    }
+
+    #[test]
+    fn immersive_lyrics_and_queue_share_one_reversible_transition() {
+        fn tap(rt: &mut Runtime<Lyra>, tab: &str) {
+            let (x, y) = rt.find(tab).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+        }
+        let pose = |rt: &Runtime<Lyra>| {
+            let art = rt.presented("fs-art").unwrap().0;
+            let ([x, _, w, _], opacity) = rt.presented("play-pause").unwrap();
+            assert!(opacity > 0.99, "controls remain visible throughout");
+            [art[0], art[2], x + w * 0.5]
+        };
+        let mut s = fullscreen_player();
+        s.status.state = lyra_core::PlayerState::Playing;
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        let spread = pose(&rt);
+        let [x, _, w, _] = rt.presented("fs-panel-area").unwrap().0;
+        assert_eq!(spread[2], 360.0);
+        assert_eq!(x + w * 0.5, 1080.0);
+        assert_eq!(spread[0] + spread[1], x, "fade ends where the lyrics begin");
+
+        for tab in ["fs-tab-lyrics", "fs-tab-queue"] {
+            tap(&mut rt, tab);
+            assert_eq!(rt.state.fs_panel, Panel::None);
+            rt.frame(0.12);
+            let closing = pose(&rt);
+            assert!(closing[0] > spread[0] && closing[1] < spread[1]);
+            assert!((360.0..720.0).contains(&closing[2]));
+            rt.frame(0.40);
+            let centred = pose(&rt);
+            assert_eq!(centred[0] + centred[1] / 2.0, 720.0);
+            assert_eq!(centred[2], 720.0);
+            assert!(rt.presented("fs-panel-area").is_none());
+            tap(&mut rt, tab);
+            rt.frame(0.24);
+            let opening = pose(&rt);
+            for (before, after) in closing.into_iter().zip(opening) {
+                assert!(
+                    (before - after).abs() < 1.0,
+                    "{tab}: {closing:?} vs {opening:?}"
+                );
+            }
+            rt.frame(0.40);
+            assert_eq!(pose(&rt), spread);
+            if tab == "fs-tab-lyrics" {
+                tap(&mut rt, "fs-tab-queue");
+                rt.frame(0.10);
+                assert_eq!(pose(&rt), spread, "tab switch leaves the player in place");
+                rt.frame(0.40);
+            }
+        }
+
+        tap(&mut rt, "fs-tab-queue");
+        rt.frame(0.12);
+        let midway = pose(&rt);
+        tap(&mut rt, "fs-tab-lyrics");
+        assert_eq!(
+            pose(&rt),
+            midway,
+            "reversing starts at the visible position"
+        );
+        rt.frame(0.50);
+        assert_eq!(pose(&rt), spread);
+        assert!(rt.find("fs-panel-Lyrics").is_some());
+        assert!(rt.presented("fs-panel-Queue").is_none());
+    }
+
+    #[test]
+    fn immersive_respects_reduced_motion_on_entry_and_exit() {
+        let mut app = fullscreen_player();
+        app.fullscreen = false;
+        app.reduce_motion = true;
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        let bar = rt.presented("bar-cover").unwrap().0;
+        rt.click("bar-meta");
+        let opened = rt.presented("fs-art").unwrap().0;
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(opened, rt.presented("fs-art").unwrap().0);
+        assert!(opened[2] > bar[2] * 10.0);
+        rt.click("fs-close");
+        assert_eq!(bar, rt.presented("bar-cover").unwrap().0);
+    }
+
+    #[test]
+    fn immersive_requests_detail_for_the_physical_size_of_the_sleeve() {
+        use crate::art::{LARGE, SMALL};
+        for (scale, initial, expected) in
+            [(1.0, LARGE, LARGE), (2.0, LARGE, 1000), (2.0, SMALL, 1000)]
+        {
+            let mut app = fullscreen_player();
+            let art = lyra_core::Artwork {
+                url_template: "mock://art/0/{w}x{h}".into(),
+                width: 1000,
+                height: 1000,
+                ..Default::default()
+            };
+            app.now.as_mut().unwrap().artwork = Some(art.clone());
+            app.want_art(Some(&art), initial);
+            let mut rt = Runtime::new(app, crate::ui::view, (900.0, 520.0), Env::new(true, scale));
+            rt.frame(0.0);
+            rt.frame(0.016);
+            rt.frame(0.016);
+            let px = &rt.state.art.get(Some(&art)).unwrap().px;
+            assert_eq!(px.size(), (expected, expected));
+        }
+    }
+
+    #[test]
     fn now_playing_controls_stay_on_screen_clear_of_the_lyrics() {
         for (w, h) in [
             (560.0, 700.0),
             (899.0, 700.0),
             (900.0, 520.0),
             (900.0, 1000.0),
+            (1280.0, 1040.0),
             (1440.0, 900.0),
             (3440.0, 1440.0),
         ] {
@@ -3736,6 +4079,17 @@ mod tests {
                 assert!(beside || play[1] >= view[1] + view[3], "{at}");
                 assert_eq!(beside, fs_halves(w, h), "{at}");
                 if beside {
+                    let [_, y, width, height] = rt.presented("fs-art").unwrap().0;
+                    let controls = rt.presented("fs-left").unwrap().0;
+                    assert!(
+                        (0.9..=1.12).contains(&(width / height)),
+                        "{at}: excessive crop"
+                    );
+                    assert!(controls[1] < y + height, "{at}: controls below the sleeve");
+                    assert!(
+                        controls[0] + controls[2] < view[0],
+                        "{at}: controls cover the panel"
+                    );
                     let middle = play[0] + play[2] * 0.5;
                     assert!(
                         (middle - w * 0.25).abs() < 1.0,
@@ -3761,7 +4115,7 @@ mod tests {
             (Panel::Queue, escape),
             (Panel::Queue, |rt| rt.click("fs-tab-queue")),
         ];
-        for (w, h) in [(560.0, 520.0), (700.0, 800.0)] {
+        for (w, h) in [(560.0, 520.0), (700.0, 800.0), (560.0, 1000.0)] {
             for layout in [FullscreenLayout::Immersive, FullscreenLayout::Classic] {
                 for (panel, dismiss) in dismissals {
                     let mut s = fullscreen_player();
@@ -3773,6 +4127,22 @@ mod tests {
                     let thumbnail = rt.presented("fs-art").unwrap().0;
 
                     dismiss(&mut rt);
+                    rt.frame(0.12);
+                    for key in ["fs-progress", "play-pause"] {
+                        let ([x, _, width, _], opacity) = rt.presented(key).unwrap();
+                        assert!(opacity > 0.99, "{layout:?} lost {key} during dismissal");
+                        let centre = x + width * 0.5;
+                        assert!(
+                            (centre - w * 0.5).abs() < 1.0,
+                            "{key} moved to {centre} in {w}"
+                        );
+                        let count = rt
+                            .elements()
+                            .iter()
+                            .filter(|e| e.key.as_deref() == Some(key))
+                            .count();
+                        assert_eq!(count, 1, "{layout:?} drew two copies of {key}");
+                    }
                     for _ in 0..90 {
                         rt.frame(1.0 / 60.0);
                     }
@@ -3782,6 +4152,9 @@ mod tests {
 
                     let [x, y, art_w, art_h] = rt.presented("fs-art").unwrap().0;
                     assert!(art_w >= thumbnail[2] * 2.0, "{layout:?} at {w}x{h}");
+                    if h >= 800.0 {
+                        assert!(art_w > w * 0.5, "{layout:?} at {w}x{h}");
+                    }
                     assert!((art_w - art_h).abs() < 1.0);
                     assert!((x + art_w * 0.5 - w * 0.5).abs() < 1.0);
                     let controls = rt.presented("play-pause").unwrap().0;
@@ -3855,12 +4228,19 @@ mod tests {
             let art = rt.presented("fs-art").unwrap().0;
             let controls = rt.presented("play-pause").unwrap().0;
             assert!((art[2] - art[3]).abs() < 1.0, "{panel:?}: {art:?}");
-            assert!(art[2] <= 440.5);
+            let centre = if panel == Panel::None { 720.0 } else { 360.0 };
+            assert!((art[0] + art[2] * 0.5 - centre).abs() < 1.0);
+            let progress = rt.presented("fs-progress").unwrap().0;
+            assert_eq!(progress[2], 468.0);
+            assert!((progress[0] + progress[2] * 0.5 - centre).abs() < 1.0);
+            assert!(art[2] > 435.0 && art[2] <= progress[2]);
+            assert_eq!(controls[2], 56.0);
+            assert!((controls[0] + controls[2] * 0.5 - centre).abs() < 1.0);
             assert!(controls[1] >= art[1] + art[3]);
             assert!(controls[1] + controls[3] <= 900.0);
             if panel != Panel::None {
                 let view = rt.presented(&format!("fs-panel-{panel:?}")).unwrap().0;
-                assert!(view[0] >= art[0] + art[2]);
+                assert!((view[0] - 739.0).abs() < 1.0);
                 assert!(view[2] <= 620.5);
                 assert!(view[1] + view[3] <= 900.0);
             }

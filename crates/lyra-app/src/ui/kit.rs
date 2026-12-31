@@ -943,6 +943,17 @@ pub fn equalizer(key: &str, playing: bool, c: Color) -> El {
 
 // ── Artwork ──────────────────────────────────────────────────────────────────
 
+pub(super) fn artwork_loader(art: &Artwork, px: u32) -> El {
+    let art = art.clone();
+    pin_fill(el().key(format!("load-{px}-{}", art.url_template))).on_visible(
+        move |s: &mut Lyra, visible, _| {
+            if visible {
+                s.want_art(Some(&art), px);
+            }
+        },
+    )
+}
+
 pub fn artwork_surface(
     s: &Lyra,
     art: Option<&Artwork>,
@@ -971,17 +982,9 @@ pub fn artwork_surface(
         } else {
             (w.min(h) * 0.30).clamp(18.0, 64.0)
         };
-        let loader = art.filter(|a| !a.url_template.is_empty()).map(|art| {
-            let art = art.clone();
-            let px = crate::art::art_side(w.max(h));
-            pin_fill(el().key(format!("load-{px}-{}", art.url_template))).on_visible(
-                move |s: &mut Lyra, visible, _| {
-                    if visible {
-                        s.want_art(Some(&art), px);
-                    }
-                },
-            )
-        });
+        let loader = art
+            .filter(|a| !a.url_template.is_empty())
+            .map(|art| artwork_loader(art, crate::art::art_side(w.max(h))));
         base.fill(bg)
             .center()
             .child_opt(loader)

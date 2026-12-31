@@ -127,14 +127,16 @@ pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
                 && !s.mini.active
                 && !s.has_open_modal() =>
         {
-            if !s.toggle_fullscreen() {
+            if !tx.key_repeat() && !s.toggle_fullscreen() {
                 return false;
             }
         }
         Key::Text(t)
             if t.eq_ignore_ascii_case("l") && !ctrl && !e.mods.alt && !s.has_open_modal() =>
         {
-            s.toggle_lyrics(tx);
+            if !tx.key_repeat() {
+                s.toggle_lyrics(tx);
+            }
         }
         Key::Text(t) if t.eq_ignore_ascii_case("m") && !ctrl && !e.mods.alt => {
             if !tx.key_repeat() {
@@ -329,6 +331,10 @@ mod tests {
         rt.frame(0.1);
         assert!(rt.state.fullscreen);
 
+        rt.repeat_key(text_key("f"));
+        rt.frame(0.1);
+        assert!(rt.state.fullscreen);
+
         rt.key(text_key("F"));
         rt.frame(0.2);
         assert!(!rt.state.fullscreen);
@@ -364,6 +370,10 @@ mod tests {
 
         rt.key(text_key("l"));
         rt.frame(0.4);
+        assert_eq!(rt.state.fs_panel, Panel::None);
+
+        rt.repeat_key(text_key("l"));
+        rt.frame(0.1);
         assert_eq!(rt.state.fs_panel, Panel::None);
 
         rt.key(text_key("l"));

@@ -13,6 +13,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 - Artwork and controls now move into place as you switch views. The Apple-style playback bar keeps the song and playback controls visible as the window narrows.
+- Full-screen Now Playing has a sharper cover in large windows and opens the lyrics at the current line. In Immersive, the cover and controls glide into place when you open or close the lyrics or the queue. Classic has a larger cover and controls, and its lyrics grow with the window.
 - The window title, notifications, tray and terminal player now separate names with a middle dot, as in "Song · Artist". Messages use ordinary punctuation instead of long dashes.
 
 ## [0.8.0] - 2026-12-29
