@@ -87,6 +87,15 @@ pub static SCENES: &[Scene] = &[
         lib(s, LibTab::Downloaded);
     }),
     ("now-playing", np13),
+    ("now-playing-classic", |s| {
+        s.fullscreen_layout = crate::app::FullscreenLayout::Classic;
+        np13(s);
+    }),
+    ("now-playing-classic-duet", |s| {
+        s.fullscreen_layout = crate::app::FullscreenLayout::Classic;
+        scripts(s);
+        s.open_fullscreen();
+    }),
     ("now-playing-break", |s| now_playing(s, 8_500.0, None)),
     ("now-playing-scripts", |s| {
         scripts(s);

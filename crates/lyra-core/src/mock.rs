@@ -1853,10 +1853,14 @@ mod tests {
     #[test]
     fn mock_image_returns_valid_png() {
         let cat = MockCatalog::default();
-        let bytes = cat.image("mock://art/0/800x800").expect("cover png");
+        let bytes = cat.image("mock://art/0/3000x3000").expect("cover png");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(bytes.len() > 1000);
-        let cached = cat.image("mock://art/0/600x600").expect("cached cover png");
+        let max = mock_art::MAX_SIDE;
+        assert_eq!(&bytes[16..20], &max.to_be_bytes());
+        let cached = cat
+            .image(&format!("mock://art/0/{max}x{max}"))
+            .expect("cached cover png");
         assert_eq!(bytes, cached);
         assert!(cat.image("https://example.com/nope.jpg").is_err());
     }

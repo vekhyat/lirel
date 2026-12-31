@@ -35,8 +35,8 @@ pub fn palette_hex(idx: usize) -> (String, String, String) {
     )
 }
 
-/// Largest cover side: what Lyra asks for in Now Playing and page headers.
-pub const MAX_SIDE: u32 = 600;
+/// Largest cover side requested for fullscreen Now Playing.
+pub const MAX_SIDE: u32 = 1600;
 
 /// Renders a square record sleeve PNG (`side × side`, clamped to `64..=MAX_SIDE`) for slot `idx`.
 pub fn render_cover_png(idx: usize, title: &str, artist: &str, requested_side: u32) -> Vec<u8> {
