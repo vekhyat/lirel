@@ -458,6 +458,7 @@ impl Lyra {
     pub fn can_animate(&self, target: &MotionTarget) -> bool {
         matches!(self.animated_artwork_px, 486 | 768 | 1080)
             && self.media_cache_gib != 0
+            && self.window_visible
             && !self.reduce_motion
             && !self.be.mock
             && !self.films.decoder_missing()
@@ -686,6 +687,25 @@ mod tests {
         app.reduce_motion = false;
         assert!(app.motion_allowed());
         assert!(app.can_animate(&MotionTarget::Song("123".into())));
+    }
+
+    #[test]
+    fn hidden_window_requests_no_animated_cover_decoder() {
+        let mut app = Lyra::new(Backend::mock(), Default::default());
+        app.sync = true;
+        app.be.mock = false;
+        app.animated_artwork_px = 486;
+        app.media_cache_gib = 1;
+        assert!(app.can_animate("123"));
+        app.set_window_visible(false, &mut Tx::default());
+        assert!(!app.can_animate("123"));
+        app.want_film("cover".into(), "123".into());
+        assert!(
+            app.films.get("cover").is_none(),
+            "hidden window must not load an animated-cover decoder"
+        );
+        app.set_window_visible(true, &mut Tx::default());
+        assert!(app.can_animate("123"));
     }
 
     #[test]

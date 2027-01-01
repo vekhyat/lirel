@@ -435,6 +435,16 @@ impl Lyra {
         self.sync_lyrics_display_awake(tx);
     }
 
+    /// Synchronizes Lyra's visibility gate with Rune's current window visibility. Rune only
+    /// delivers `on_visibility` after the first commit, so a window that starts hidden needs
+    /// its initial poll to sync before playback/film work runs.
+    pub fn sync_window_visibility(&mut self, tx: &mut Tx) {
+        let visible = tx.window_visible();
+        if self.window_visible != visible {
+            self.set_window_visible(visible, tx);
+        }
+    }
+
     /// Applies a native focus transition. Losing focus cancels gestures and pauses cover
     /// decoders; regaining focus resumes them only when the window is also visible.
     pub fn set_window_focused(&mut self, focused: bool, tx: &mut Tx) {

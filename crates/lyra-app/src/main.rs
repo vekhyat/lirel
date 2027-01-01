@@ -279,6 +279,10 @@ fn setup(s: &mut Lyra, waker: rune::Waker) {
 
 fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {
     let shown = s.shown();
+    // Rune reports `on_visibility` only after the first commit; a poll before that still
+    // reads the live state through `tx.window_visible()`. Sync it before any playback or
+    // animated-cover work so a startup-hidden window starts paused.
+    s.sync_window_visibility(tx);
     let mut changed = std::mem::take(&mut s.dirty);
     if !s.custom_fonts_loaded && !s.sync && !s.be.mock {
         s.load_custom_fonts(tx, false);
@@ -289,8 +293,8 @@ fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {
     changed |= s.drain_art();
     changed |= s.tick(t, tx);
     changed |= s.tick_gestures(t, tx);
-    changed |= s.tick_downloads(tx);
     let rendering = s.render_active() && tx.window_visible();
+    changed |= s.tick_downloads(tx);
     changed |= s.films.tick(tx, rendering);
     changed |= s.tick_updates(tx);
     s.tick_station(tx);
@@ -411,6 +415,44 @@ mod tests {
         on_focus(&mut app, false, &mut tx);
         assert!(app.render_active(), "unfocused windows still render");
         assert!(!app.motion_allowed(), "but pause continuous motion");
+    }
+
+    #[test]
+    fn startup_hidden_poll_syncs_visibility_before_playback_and_film_work() {
+        use rune::{Env, Runtime};
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.be.mock = false;
+        app.animated_artwork_px = 486;
+        app.status.state = lyra_core::PlayerState::Playing;
+        app.lyrics_prep.set(true);
+        app.settings.installing = true;
+        let mut rt = Runtime::new(app, |_, _| rune::el(), (400.0, 300.0), Env::default());
+        rt.poll = Some(poll);
+        rt.set_live_visible(false);
+        assert!(
+            !rt.poll_hidden(),
+            "startup-hidden poll must not request a visual change"
+        );
+        assert!(!rt.state.window_visible);
+        assert!(!rt.state.render_active());
+        assert!(
+            !rt.state.can_animate("123"),
+            "hidden startup must not request animated-cover decoders"
+        );
+        assert!(
+            rt.state.lyrics_prep.get(),
+            "hidden startup defers lyrics prep"
+        );
+        assert!(
+            rt.state.settings.installing,
+            "background setup state remains intact"
+        );
+
+        rt.set_live_visible(true);
+        assert!(rt.poll_hidden(), "showing requests a restoring visual poll");
+        assert!(rt.state.window_visible && rt.state.render_active());
+        assert!(rt.state.can_animate("123"));
     }
 
     #[test]

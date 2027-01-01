@@ -1307,7 +1307,14 @@ impl Lyra {
                 tx.wake_after(Duration::from_secs_f64(self.fullscreen_fallback_at - t));
             }
         }
-        changed |= self.retry_recommendations(tx);
+        // AutoPlay queue refill/retry is background playback work and must keep running while
+        // hidden, including a queue that ran out at the end of a song. Its queue changes are
+        // only a visual repaint request when the window is actually rendering; showing the
+        // window marks it dirty and rebuilds from the updated state.
+        let retried = self.retry_recommendations(tx);
+        if rendering {
+            changed |= retried;
+        }
         if rendering && let Some(at) = self.fullscreen_detail_at {
             if !self.fullscreen || t >= at {
                 self.fullscreen_detail_at = None;
@@ -2790,6 +2797,7 @@ mod tests {
         app.sync = false;
         app.status_in_flight = false;
         app.status_wake = true;
+        app.dirty = false;
         let mut tx = Tx::default();
         app.set_window_visible(false, &mut tx);
         assert!(!app.tick(10.0, &mut tx));
@@ -2797,11 +2805,25 @@ mod tests {
             app.status_in_flight && !app.status_wake,
             "hidden window must still dispatch the one-shot status poll"
         );
+        assert!(
+            app.recommendations.loading,
+            "hidden tick must still start the overdue autoplay retry in the background"
+        );
+        assert!(
+            !app.dirty,
+            "background autoplay retry must not request a visual repaint while hidden"
+        );
+        // A following hidden tick keeps polling without asking for any visual change.
+        let mut tx = Tx::default();
+        assert!(!app.tick(10.0, &mut tx));
+        assert!(
+            app.status_in_flight && !app.dirty,
+            "background polling stays active with no hidden repaint request"
+        );
         app.sync = true;
     }
 
-    #[test]
-    fn hidden_window_keeps_autoplay_retry_alive_with_status_polling() {
+    fn player_with_pending_autoplay_retry() -> Lyra {
         let mut app = player();
         app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
         let seq = app.play_seq;
@@ -2815,6 +2837,12 @@ mod tests {
             }),
         );
         app.sync = false;
+        app
+    }
+
+    #[test]
+    fn hidden_window_keeps_autoplay_retry_alive_with_status_polling() {
+        let mut app = player_with_pending_autoplay_retry();
         app.status_in_flight = false;
         app.status_wake = true;
         let mut tx = Tx::default();
@@ -2829,6 +2857,40 @@ mod tests {
             "hiding the window must not stop background AutoPlay retry"
         );
         app.sync = true;
+    }
+
+    #[test]
+    fn hidden_window_keeps_background_retry_timer_without_visual_timers() {
+        use rune::{Env, Runtime};
+        struct NoSave(Runtime<Lyra>);
+        impl Drop for NoSave {
+            fn drop(&mut self) {
+                self.0.state.sync = true;
+                self.0.state.prefs_save_at = None;
+            }
+        }
+        let mut app = player_with_pending_autoplay_retry();
+        app.be.mock = false; // status poll every 1 s
+        app.status_in_flight = true;
+        app.last_status = 4.8;
+        app.settings.installing = true;
+        app.lyrics_prep.set(true);
+        app.show_info_toast("hidden");
+        app.set_window_visible(false, &mut Tx::default());
+
+        let mut rt = NoSave(Runtime::new(
+            app,
+            |_, _| rune::el(),
+            (500.0, 400.0),
+            Env::default(),
+        ));
+        rt.0.poll = Some(|s, t, tx| s.tick(t, tx));
+        rt.0.frame(4.8);
+        let wait = rt.0.next_wake().expect("background wake remains armed");
+        assert!(
+            wait >= Duration::from_millis(190) && wait <= Duration::from_millis(210),
+            "hidden window must keep the 0.2 s autoplay retry wake and omit the 16/150 ms visual timers: {wait:?}"
+        );
     }
 
     #[test]
