@@ -434,16 +434,18 @@ impl Supervisor {
             return false;
         }
         let decoder = match Decoder::apple_with_layout(stream, self.layout) {
-            Ok(decoder) => decoder,
+            Ok(decoder) => decoder.with_sound_check(sound_check.is_some()),
             Err(e) => {
                 log::warn!("cannot decode the {} stream: {e}", codec_name(want));
                 return false;
             }
         };
+        let layout = decoder.layout();
         let loudness = resolve_known_loudness(
             &ctx.loudness_cache,
             &ctx.current_meta.id,
             decoder.format().mix(),
+            layout,
             sound_check,
         );
         let before = ctx.decoded.switches();

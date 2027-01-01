@@ -3,7 +3,8 @@
 
 use crate::{
     Controls, Decoder, EqFilter, Equalizer, Error, GainNormalizer, InFlight, Join, LoudnessMeter,
-    Output, Overlap, QueuedTrack, Result, SingAlongSettings, TrackBoundary, VocalReducer,
+    MeasurementMeta, Output, Overlap, QueuedTrack, Result, SingAlongSettings, TrackBoundary,
+    VocalReducer,
     automix::{self, plan::MixPlan},
     lock, mixer,
 };
@@ -308,6 +309,7 @@ pub(super) fn play(mut decoder: Decoder, mut output: Output, controls: &Controls
                     return Ok(());
                 }
                 let next_format = next.format();
+                let next_layout = next.layout();
                 log::info!(
                     "lyra-audio: reopening the output at {} Hz {} ch (was {} Hz {} ch)",
                     next_format.rate,
@@ -317,7 +319,7 @@ pub(super) fn play(mut decoder: Decoder, mut output: Output, controls: &Controls
                 );
                 controls.next_segment(next_format.rate, next_format.channels);
                 if measured.is_none() {
-                    controls.change_mix(next.loudness, next_format.mix());
+                    controls.change_mix(next.loudness, next_format.mix(), next_layout);
                 }
                 decoder = next;
                 carry = samples;
@@ -595,6 +597,8 @@ fn feed(
         |meter| meter.at_rate(rate),
     );
     let mut mix = decoder.format().mix();
+    let mut layout = decoder.layout();
+    let mut has_sound_check = decoder.has_sound_check();
     let meter_publish_step = (u64::from(rate) * 4 / 10).max(1);
     let mut next_meter_publish = meter.measured_frames() + meter_publish_step;
     let mut prefill = Prefill {
@@ -638,7 +642,11 @@ fn feed(
                         lufs,
                         meter.peak(),
                         meter.measured_secs(),
-                        mix,
+                        MeasurementMeta {
+                            mix,
+                            layout,
+                            has_sound_check,
+                        },
                     );
                 }
                 if !flush_deque(
@@ -652,7 +660,7 @@ fn feed(
                     return Ok(Fed::End);
                 }
                 let samples = block.samples.to_vec();
-                let meter = (block.mix == mix).then(|| Box::new(meter));
+                let meter = (block.mix == mix && block.layout == layout).then(|| Box::new(meter));
                 return Ok(Fed::Format {
                     decoder,
                     carry: samples,
@@ -665,9 +673,11 @@ fn feed(
                 });
             }
 
-            if block.mix != mix {
-                // The network changed the rendition, and the other mix has another level.
+            if block.mix != mix || block.layout != layout {
+                // The network changed the rendition, and the other mix or rendering has
+                // another level.
                 mix = block.mix;
+                layout = block.layout;
                 meter = LoudnessMeter::new(rate, channels);
                 next_meter_publish = meter_publish_step;
                 let at_frame = segment_produced + (tail_a.len() / ch) as u64;
@@ -679,8 +689,9 @@ fn feed(
                         song_db: Some(controls.gain_of(block.loudness)),
                     });
                 }
-                controls.push_mix_change(at_frame, block.loudness, mix);
+                controls.push_mix_change(at_frame, block.loudness, mix, layout);
             }
+            has_sound_check = block.has_sound_check;
             meter.add_frames(block.samples);
             if meter.measured_frames() >= next_meter_publish {
                 next_meter_publish = meter.measured_frames() + meter_publish_step;
@@ -690,7 +701,11 @@ fn feed(
                         lufs,
                         meter.peak(),
                         meter.measured_secs(),
-                        mix,
+                        MeasurementMeta {
+                            mix,
+                            layout,
+                            has_sound_check,
+                        },
                     );
                 }
             }
@@ -792,7 +807,11 @@ fn feed(
                 lufs,
                 meter.peak(),
                 meter.measured_secs(),
-                mix,
+                MeasurementMeta {
+                    mix,
+                    layout,
+                    has_sound_check,
+                },
             );
         }
         // A song left early is only over once the blend with the next one is ready.
@@ -800,7 +819,11 @@ fn feed(
             controls.record_completed_measurement(
                 current_track_id.as_deref(),
                 meter,
-                mix,
+                MeasurementMeta {
+                    mix,
+                    layout,
+                    has_sound_check,
+                },
                 current_start_offset,
                 current_duration,
             );
@@ -837,6 +860,8 @@ fn feed(
         }
 
         let next_fmt = next.decoder.format();
+        let next_layout = next.decoder.layout();
+        let next_sound_check = next.decoder.has_sound_check();
         let next_gen = decode_track_gen + 1;
         let need_overlap = plan.is_some() || join.is_some_and(|join| join != Join::Gapless);
 
@@ -903,6 +928,8 @@ fn feed(
                 current_duration = next_duration;
                 meter = LoudnessMeter::new(rate, channels);
                 mix = next_fmt.mix();
+                layout = next_layout;
+                has_sound_check = next_sound_check;
                 next_meter_publish = meter_publish_step;
                 any = true;
                 continue;
@@ -1049,7 +1076,11 @@ fn feed(
                 lufs,
                 meter_b.peak(),
                 meter_b.measured_secs(),
-                next_fmt.mix(),
+                MeasurementMeta {
+                    mix: next_fmt.mix(),
+                    layout: next_layout,
+                    has_sound_check: next_sound_check,
+                },
             );
         }
         if !prepared.b_remainder.is_empty()
@@ -1072,6 +1103,8 @@ fn feed(
         current_duration = next_duration;
         meter = meter_b;
         mix = next_fmt.mix();
+        layout = next_layout;
+        has_sound_check = next_sound_check;
         next_meter_publish = meter.measured_frames() + meter_publish_step;
         any = true;
     }
@@ -2844,11 +2877,25 @@ mod tests {
                     };
                     assert!(meter.is_none());
                     controls.next_segment(rate, 2);
-                    controls.change_mix(decoder.loudness, Mix::Stereo);
+                    controls.change_mix(
+                        decoder.loudness,
+                        Mix::Stereo,
+                        crate::ChannelLayout::Stereo,
+                    );
                     if known.is_none() {
                         // Not measured yet.
                         gain(0.0);
-                        controls.update_measurement(0, -12.7, 0.23, 1.0, Mix::Stereo);
+                        controls.update_measurement(
+                            0,
+                            -12.7,
+                            0.23,
+                            1.0,
+                            MeasurementMeta {
+                                mix: Mix::Stereo,
+                                layout: crate::ChannelLayout::Stereo,
+                                has_sound_check: false,
+                            },
+                        );
                     }
                 }
                 gain(gain_db as f32);
@@ -2867,6 +2914,29 @@ mod tests {
         assert_eq!(measured.len(), 1);
         assert_eq!(measured[0].mix, Mix::Atmos);
         assert!(measured[0].measured_secs < 0.6, "{measured:?}");
+    }
+
+    #[test]
+    fn a_quality_handoff_updates_the_sound_check_flag_without_changing_mix_or_layout() {
+        for (first, second) in [(true, false), (false, true)] {
+            let mut playing = tone(48_000, 8).with_sound_check(first);
+            let next = tone(48_000, 8).with_sound_check(second);
+            playing.handoff().offer(next, Duration::from_millis(500));
+            let controls = Controls::new(
+                &Output::default(),
+                playing.format(),
+                Some("a".into()),
+                Some(Duration::from_secs(2)),
+            );
+            assert!(matches!(feed_short(playing, &controls).0, Fed::End));
+            let measured = controls.take_completed_measurements();
+            assert_eq!(measured.len(), 1);
+            assert_eq!(measured[0].track_id, "a");
+            assert_eq!(measured[0].mix, Mix::Stereo);
+            assert_eq!(measured[0].layout, crate::ChannelLayout::Stereo);
+            assert_eq!(measured[0].has_sound_check, second);
+            assert_eq!(lock(&controls.measured).unwrap().has_sound_check, second);
+        }
     }
 
     #[test]
@@ -3382,7 +3452,17 @@ mod tests {
             Some(Duration::from_secs(60)),
         );
         // Track A (gen 0) is measured at -10 LUFS (peak 0.9) -> adaptive gain -6 dB.
-        controls.update_measurement(0, -10.0, 0.9, 10.0, Mix::Stereo);
+        controls.update_measurement(
+            0,
+            -10.0,
+            0.9,
+            10.0,
+            MeasurementMeta {
+                mix: Mix::Stereo,
+                layout: crate::ChannelLayout::Stereo,
+                has_sound_check: false,
+            },
+        );
         let (_, gain_a) = controls.effective_loudness();
         assert!((gain_a - (-6.0)).abs() < 0.05, "gain_a={gain_a}");
 
@@ -3399,7 +3479,17 @@ mod tests {
 
         // Track B (gen 1) decodes ahead and measures -20 LUFS (very quiet, wants +4 dB):
         // this MUST stay staged and MUST NOT affect Track A's audible gain or active measurement!
-        controls.update_measurement(1, -20.0, 0.2, 5.0, Mix::Stereo);
+        controls.update_measurement(
+            1,
+            -20.0,
+            0.2,
+            5.0,
+            MeasurementMeta {
+                mix: Mix::Stereo,
+                layout: crate::ChannelLayout::Stereo,
+                has_sound_check: false,
+            },
+        );
         assert_eq!(
             controls.loudness_version.load(Ordering::Acquire),
             ver_before

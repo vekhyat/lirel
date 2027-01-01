@@ -444,6 +444,10 @@ pub struct CompletedMeasurement {
     pub measured_secs: f32,
     /// The mix that has this level.
     pub mix: Mix,
+    /// The channel layout that mix was rendered to.
+    pub layout: ChannelLayout,
+    /// Whether the measured source carried Apple `iTunNORM` Sound Check metadata.
+    pub has_sound_check: bool,
     /// Where playback started inside this track (non-zero on seeks).
     pub start_offset: Duration,
     /// Known total duration of this track, if available.
@@ -458,6 +462,18 @@ pub struct LiveMeasurement {
     pub measured_secs: f32,
     /// The mix that has this level.
     pub mix: Mix,
+    /// The channel layout this mix is rendered to.
+    pub layout: ChannelLayout,
+    /// Whether the measured source carries Apple `iTunNORM` Sound Check metadata.
+    pub has_sound_check: bool,
+}
+
+/// The mix and render source of an online loudness measurement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MeasurementMeta {
+    pub mix: Mix,
+    pub layout: ChannelLayout,
+    pub has_sound_check: bool,
 }
 
 /// Audible track transition point inside the current PipeWire format segment.
@@ -485,9 +501,9 @@ struct TrackClock {
     segment_start_frame: u64,
     /// Pending audible track boundaries in monotonic `at_frame` order.
     boundaries: VecDeque<TrackBoundary>,
-    /// Segment frame at which the song goes on in another mix, with
+    /// Segment frame at which the song goes on in another mix or render layout, with
     /// what [`Controls::change_mix`] takes. The next song is only queued behind it.
-    mix_change: Option<(u64, Option<Loudness>, Mix)>,
+    mix_change: Option<(u64, Option<Loudness>, Mix, ChannelLayout)>,
     /// Mixed overlaps in this segment that have not finished playing.
     overlaps: Overlaps,
 }
@@ -749,15 +765,21 @@ impl Controls {
         self.next_boundary_frame.store(next, Ordering::Release);
     }
 
-    /// Queues a switch to the song's other mix.
-    pub(crate) fn push_mix_change(&self, at_frame: u64, loudness: Option<Loudness>, mix: Mix) {
-        lock(&self.clock).mix_change = Some((at_frame, loudness, mix));
+    /// Queues a switch to the song's other mix or render layout.
+    pub(crate) fn push_mix_change(
+        &self,
+        at_frame: u64,
+        loudness: Option<Loudness>,
+        mix: Mix,
+        layout: ChannelLayout,
+    ) {
+        lock(&self.clock).mix_change = Some((at_frame, loudness, mix, layout));
         self.next_boundary_frame.store(at_frame, Ordering::Release);
     }
 
     /// Goes on with the level of the song's other mix, known or as measured since the switch.
-    pub(crate) fn change_mix(&self, loudness: Option<Loudness>, mix: Mix) {
-        let measured = lock(&self.measured).filter(|m| m.mix == mix);
+    pub(crate) fn change_mix(&self, loudness: Option<Loudness>, mix: Mix, layout: ChannelLayout) {
+        let measured = lock(&self.measured).filter(|m| m.mix == mix && m.layout == layout);
         self.use_loudness(loudness, measured);
     }
 
@@ -815,8 +837,8 @@ impl Controls {
         let change = lock(&self.clock)
             .mix_change
             .take_if(|(at_frame, ..)| frames >= *at_frame);
-        if let Some((_, loudness, mix)) = change {
-            self.change_mix(loudness, mix);
+        if let Some((_, loudness, mix, layout)) = change {
+            self.change_mix(loudness, mix, layout);
         }
         {
             let mut clock = lock(&self.clock);
@@ -1113,8 +1135,8 @@ impl Controls {
         let submitted = self.in_flight.submitted.load(Ordering::Acquire);
         let mix = clock
             .mix_change
-            .filter(|(_, loudness, _)| loudness.is_some())
-            .map(|(at_frame, loudness, _)| (at_frame, loudness));
+            .filter(|(_, loudness, ..)| loudness.is_some())
+            .map(|(at_frame, loudness, ..)| (at_frame, loudness));
         let tracks = clock.boundaries.iter().map(|b| (b.at_frame, b.loudness));
         for (at_frame, loudness) in mix.into_iter().chain(tracks) {
             if at_frame > submitted {
@@ -1193,7 +1215,7 @@ impl Controls {
         integrated_lufs: f32,
         peak: f32,
         measured_secs: f32,
-        mix: Mix,
+        meta: MeasurementMeta,
     ) {
         if !integrated_lufs.is_finite() || !peak.is_finite() {
             return;
@@ -1202,7 +1224,9 @@ impl Controls {
             integrated_lufs,
             peak,
             measured_secs,
-            mix,
+            mix: meta.mix,
+            layout: meta.layout,
+            has_sound_check: meta.has_sound_check,
         };
         let audible_gen = self.transitions.load(Ordering::Acquire);
         if track_gen > audible_gen {
@@ -1237,7 +1261,7 @@ impl Controls {
         &self,
         track_id: Option<&str>,
         meter: &LoudnessMeter,
-        mix: Mix,
+        meta: MeasurementMeta,
         start_offset: Duration,
         duration: Option<Duration>,
     ) {
@@ -1256,7 +1280,9 @@ impl Controls {
             integrated_lufs,
             peak: meter.peak(),
             measured_secs,
-            mix,
+            mix: meta.mix,
+            layout: meta.layout,
+            has_sound_check: meta.has_sound_check,
             start_offset,
             duration,
         });

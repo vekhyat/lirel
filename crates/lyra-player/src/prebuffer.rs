@@ -122,8 +122,7 @@ impl Prebuffer {
         if !completed.is_empty() {
             let mut changed = false;
             for m in completed {
-                let has_sc = bridge.take_sound_check_flag(&m.track_id);
-                if record_completed_if_eligible(&self.loudness_cache, &m, has_sc) {
+                if record_completed_if_eligible(&self.loudness_cache, &m) {
                     changed = true;
                 }
             }
@@ -393,11 +392,14 @@ impl Prebuffer {
         }
 
         let mut decoder = opened.decoder;
+        decoder.set_sound_check(opened.sound_check.is_some());
+        let layout = decoder.layout();
         let handoff = decoder.handoff();
         let loudness = resolve_known_loudness(
             &self.loudness_cache,
             &id,
             decoder.format().mix(),
+            layout,
             opened.sound_check,
         );
         let live_update = LiveUpdate {
@@ -432,13 +434,7 @@ impl Prebuffer {
                 meta: next_meta.clone(),
                 duration: b_duration,
                 downloaded: opened.downloaded,
-                has_sound_check: opened.sound_check.is_some(),
             });
-            if opened.sound_check.is_some() {
-                st.sound_check_tracks.insert(id.clone());
-            } else {
-                st.sound_check_tracks.remove(&id);
-            }
             st.for_monitor.push_back(PromotedMonitor {
                 id: id.clone(),
                 meta: next_meta,

@@ -9,24 +9,41 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use lyra_audio::Mix;
+use lyra_audio::{ChannelLayout, Mix};
 use lyra_core::files;
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of track loudness measurements retained on disk.
 pub const DEFAULT_CAPACITY: usize = 5_000;
-/// On-disk schema version. Files of another version are ignored on load and rebuilt: v0/v1 could
-/// contain partial-seek snippets, and v2 did not say which mix of a song it had measured.
-pub const CACHE_SCHEMA_VERSION: u32 = 3;
+/// On-disk schema version. v0/v1 could contain partial-seek snippets, v2 did not say which mix of
+/// a song it measured, and v3 kept one level for every Atmos rendering (stereo downmix, binaural,
+/// discrete 5.1/7.1). v3 loads keeping its unambiguous entries but drops those ambiguous Atmos
+/// entries; older versions are ignored and rebuilt.
+pub const CACHE_SCHEMA_VERSION: u32 = 4;
 
-/// The key of one of a song's mixes. Their levels can differ by many dB.
-pub(crate) fn key(track_id: &str, mix: Mix) -> String {
+/// The key of one of a song's mixes and render layouts. Dolby Atmos renders to different channel
+/// layouts with levels that can differ, so each gets its own entry; other mixes keep their
+/// existing keys so their cached levels survive.
+pub(crate) fn key(track_id: &str, mix: Mix, layout: ChannelLayout) -> String {
     match mix {
         Mix::Stereo => track_id.to_owned(),
-        Mix::Atmos => format!("{track_id}:atmos"),
+        Mix::Atmos => {
+            let render = match layout {
+                ChannelLayout::Stereo => "stereo",
+                ChannelLayout::Binaural => "binaural",
+                ChannelLayout::Surround51 => "5.1",
+                ChannelLayout::Surround71 => "7.1",
+            };
+            format!("{track_id}:atmos:{render}")
+        }
         Mix::DolbyAudio => format!("{track_id}:dolby-audio"),
         Mix::DolbyAudioInStereo => format!("{track_id}:dolby-audio-stereo"),
     }
+}
+
+/// Whether `key` is a v3 entry that stored one ambiguous level for all Atmos renderings.
+fn legacy_ambiguous_atmos_key(key: &str) -> bool {
+    key.ends_with(":atmos")
 }
 
 fn default_coverage() -> f32 {
@@ -188,9 +205,21 @@ impl LoudnessCache {
     pub fn open_with_capacity(path: PathBuf, capacity: usize) -> Self {
         let capacity = capacity.max(1);
         files::tighten(&path);
+        let mut migrated = false;
         let loaded = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<CacheFile>(&bytes) {
                 Ok(file) if file.version == CACHE_SCHEMA_VERSION => file.entries,
+                Ok(file) if file.version == 3 => {
+                    migrated = true;
+                    log::info!(
+                        "migrating loudness cache schema v3 to v{}: keeping other mixes and dropping ambiguous Atmos entries",
+                        CACHE_SCHEMA_VERSION
+                    );
+                    file.entries
+                        .into_iter()
+                        .filter(|(id, _)| !legacy_ambiguous_atmos_key(id))
+                        .collect()
+                }
                 Ok(file) => {
                     log::info!(
                         "ignoring legacy loudness cache schema v{} (expected v{}); rebuilding cleanly",
@@ -215,7 +244,8 @@ impl LoudnessCache {
             capacity,
             clock: 0,
             entries: HashMap::with_capacity(loaded.len().min(capacity)),
-            revision: 0,
+            // A migrated file must be rewritten even without new measurements.
+            revision: u64::from(migrated),
             saved_revision: 0,
         };
         for (id, entry) in loaded {
@@ -423,6 +453,10 @@ mod tests {
         }
 
         let mut reloaded = LoudnessCache::open(path.clone());
+        assert!(
+            !reloaded.is_dirty(),
+            "clean v4 load must not require a save"
+        );
         assert_eq!(reloaded.len(), 2);
         let (l1, p1) = reloaded.get("track-1").expect("track-1 present");
         assert!((l1 - (-14.2)).abs() < 1e-4);
@@ -481,8 +515,8 @@ mod tests {
 
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(
-            raw.contains("\"version\":3"),
-            "saved cache must include version: 3: {raw}"
+            raw.contains("\"version\":4"),
+            "saved cache must include version: 4: {raw}"
         );
 
         let mut reloaded = LoudnessCache::open(path);
@@ -528,6 +562,154 @@ mod tests {
 
         let mut reloaded = LoudnessCache::open(path);
         assert_eq!(reloaded.get("track-retry"), Some((-15.5, 0.85)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atmos_keys_separate_render_layouts_and_keep_other_keys() {
+        assert_eq!(key("1", Mix::Stereo, ChannelLayout::Stereo), "1");
+        assert_eq!(
+            key("1", Mix::DolbyAudio, ChannelLayout::Surround51),
+            "1:dolby-audio"
+        );
+        assert_eq!(
+            key("1", Mix::DolbyAudioInStereo, ChannelLayout::Stereo),
+            "1:dolby-audio-stereo"
+        );
+        let layouts = [
+            ChannelLayout::Stereo,
+            ChannelLayout::Binaural,
+            ChannelLayout::Surround51,
+            ChannelLayout::Surround71,
+        ];
+        let keys: Vec<_> = layouts.iter().map(|&l| key("1", Mix::Atmos, l)).collect();
+        assert_eq!(keys.len(), 4);
+        for (i, a) in keys.iter().enumerate() {
+            assert!(a.starts_with("1:atmos:"), "{a}");
+            assert_ne!(a, "1:atmos");
+            for b in &keys[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn v3_cache_keeps_other_mixes_and_drops_ambiguous_atmos_entries() {
+        let dir = temp_cache_dir("v3-migrate");
+        let path = dir.join("loudness-cache.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = r#"{
+            "version": 3,
+            "entries": {
+                "1": {"integrated_lufs": -14.0, "peak": 0.9, "coverage": 0.98, "last_used": 1},
+                "1:atmos": {"integrated_lufs": -11.0, "peak": 0.8, "coverage": 0.95, "last_used": 2},
+                "1:dolby-audio": {"integrated_lufs": -18.0, "peak": 0.7, "coverage": 0.94, "last_used": 3},
+                "1:dolby-audio-stereo": {"integrated_lufs": -21.0, "peak": 0.6, "coverage": 0.93, "last_used": 4}
+            }
+        }"#;
+        std::fs::write(&path, legacy).unwrap();
+
+        let mut cache = LoudnessCache::open(path.clone());
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get("1"), Some((-14.0, 0.9)));
+        assert_eq!(cache.get("1:dolby-audio"), Some((-18.0, 0.7)));
+        assert_eq!(cache.get("1:dolby-audio-stereo"), Some((-21.0, 0.6)));
+        assert!(!cache.contains("1:atmos"));
+        assert_eq!(cache.get("1:atmos"), None);
+
+        assert!(cache.record(key("1", Mix::Atmos, ChannelLayout::Surround51), -16.0, 0.85));
+        cache.save().unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"version\":4"), "{raw}");
+        assert!(!raw.contains("\"1:atmos\""), "{raw}");
+        assert!(raw.contains("1:atmos:5.1"), "{raw}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_v3_cache(path: &std::path::Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let legacy = r#"{
+            "version": 3,
+            "entries": {
+                "1": {"integrated_lufs": -14.0, "peak": 0.9, "coverage": 0.98, "last_used": 1},
+                "1:atmos": {"integrated_lufs": -11.0, "peak": 0.8, "coverage": 0.95, "last_used": 2},
+                "1:dolby-audio": {"integrated_lufs": -18.0, "peak": 0.7, "coverage": 0.94, "last_used": 3}
+            }
+        }"#;
+        std::fs::write(path, legacy).unwrap();
+    }
+
+    #[test]
+    fn v3_migration_persists_via_save_without_new_measurements_and_reloads_clean() {
+        let dir = temp_cache_dir("v3-migrate-save");
+        let path = dir.join("loudness-cache.json");
+        write_v3_cache(&path);
+
+        let mut cache = LoudnessCache::open(path.clone());
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get("1"), Some((-14.0, 0.9)));
+        assert_eq!(cache.get("1:dolby-audio"), Some((-18.0, 0.7)));
+        assert!(!cache.contains("1:atmos"));
+        assert!(
+            cache.is_dirty(),
+            "migration must persist without new writes"
+        );
+
+        cache.save().expect("save migrated cache");
+        assert!(!cache.is_dirty());
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"version\":4"), "{raw}");
+        assert!(!raw.contains("\"1:atmos\""), "{raw}");
+        assert!(raw.contains("\"1:dolby-audio\""), "{raw}");
+
+        let mut reloaded = LoudnessCache::open(path);
+        assert!(
+            !reloaded.is_dirty(),
+            "clean v4 reload must not require a save"
+        );
+        assert_eq!(reloaded.len(), 2);
+        assert_eq!(reloaded.get("1"), Some((-14.0, 0.9)));
+        assert!(!reloaded.contains("1:atmos"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_migration_persists_via_saver_without_new_measurements_and_reloads_clean() {
+        let dir = temp_cache_dir("v3-migrate-saver");
+        let path = dir.join("loudness-cache.json");
+        write_v3_cache(&path);
+
+        let cache = Arc::new(Mutex::new(LoudnessCache::open(path.clone())));
+        let saver = CacheSaver::default();
+        {
+            let guard = cache.lock().unwrap();
+            assert_eq!(guard.len(), 2);
+            assert!(
+                guard.is_dirty(),
+                "migration must persist without new writes"
+            );
+            assert!(guard.snapshot_for_save().is_some());
+        }
+
+        saver.save_sync(&cache).expect("save migrated cache");
+        assert!(!cache.lock().unwrap().is_dirty());
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"version\":4"), "{raw}");
+        assert!(!raw.contains("\"1:atmos\""), "{raw}");
+        assert!(raw.contains("\"1:dolby-audio\""), "{raw}");
+
+        let mut reloaded = LoudnessCache::open(path);
+        assert!(
+            !reloaded.is_dirty(),
+            "clean v4 reload must not require a save"
+        );
+        assert_eq!(reloaded.len(), 2);
+        assert_eq!(reloaded.get("1:dolby-audio"), Some((-18.0, 0.7)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

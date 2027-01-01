@@ -108,6 +108,9 @@ pub struct Decoder {
     packets: Packets,
     decoder: CodecBackend,
     format: Format,
+    /// Channel layout the current source renders to (Dolby mixes can share a mix and channel
+    /// count while differing by downmix, binaural rendering or discrete surround).
+    layout: ChannelLayout,
     exact_pcm: bool,
     samples: Vec<i32>,
     /// Frames still to drop; None until the source was asked after its first packet.
@@ -124,6 +127,8 @@ pub struct Decoder {
     damage: FileDamage,
     /// Set when it takes over in the middle of a song (see [`Self::with_loudness`]).
     pub(crate) loudness: Option<Loudness>,
+    /// Whether the current source carries Apple `iTunNORM` Sound Check metadata.
+    has_sound_check: bool,
 }
 
 /// One block of decoded audio.
@@ -137,6 +142,10 @@ pub struct Block<'a> {
     pub(crate) precision: Option<u16>,
     /// Which of the song's mixes they come from.
     pub mix: Mix,
+    /// The channel layout this mix is rendered to.
+    pub layout: ChannelLayout,
+    /// Whether this source carries Apple `iTunNORM` Sound Check metadata.
+    pub has_sound_check: bool,
     pub(crate) loudness: Option<Loudness>,
     /// Interleaved full-scale signed 32-bit PCM.
     pub samples: &'a [i32],
@@ -343,6 +352,7 @@ impl Decoder {
             "atmos",
             Eac3Decoder::new(dec3, layout)?,
             source,
+            layout,
         ))
     }
 
@@ -350,10 +360,15 @@ impl Decoder {
     /// 'dac3' (`AC3SpecificBox`) payload.
     pub fn ac3(dac3: &[u8], layout: ChannelLayout, source: Box<dyn PacketSource>) -> Result<Self> {
         let ac3 = Eac3Decoder::new_ac3(dac3, layout)?;
-        Ok(Self::dolby("dolby-audio", ac3, source))
+        Ok(Self::dolby("dolby-audio", ac3, source, layout))
     }
 
-    fn dolby(codec: &'static str, decoder: Eac3Decoder, source: Box<dyn PacketSource>) -> Self {
+    fn dolby(
+        codec: &'static str,
+        decoder: Eac3Decoder,
+        source: Box<dyn PacketSource>,
+        layout: ChannelLayout,
+    ) -> Self {
         let format = Format {
             codec,
             rate: decoder.rate(),
@@ -363,6 +378,7 @@ impl Decoder {
             packets: Packets::Source(source),
             decoder: CodecBackend::Eac3(Box::new(decoder)),
             format,
+            layout,
             exact_pcm: false,
             samples: Vec::new(),
             discard: None,
@@ -373,6 +389,7 @@ impl Decoder {
             handoff: None,
             damage: FileDamage::default(),
             loudness: None,
+            has_sound_check: false,
         }
     }
 
@@ -393,6 +410,7 @@ impl Decoder {
             packets,
             decoder: CodecBackend::Symphonia(decoder),
             format,
+            layout: ChannelLayout::Stereo,
             exact_pcm: false,
             samples: Vec::new(),
             discard: None,
@@ -403,6 +421,7 @@ impl Decoder {
             handoff: None,
             damage: FileDamage::default(),
             loudness: None,
+            has_sound_check: false,
         })
     }
 
@@ -411,9 +430,30 @@ impl Decoder {
         Self { loudness, ..self }
     }
 
+    /// Marks whether this source carries Apple `iTunNORM` Sound Check metadata.
+    pub fn set_sound_check(&mut self, has_sound_check: bool) {
+        self.has_sound_check = has_sound_check;
+    }
+
+    /// Builder form of [`Self::set_sound_check`].
+    pub fn with_sound_check(mut self, has_sound_check: bool) -> Self {
+        self.has_sound_check = has_sound_check;
+        self
+    }
+
+    /// Whether the current source carries Apple `iTunNORM` Sound Check metadata.
+    pub fn has_sound_check(&self) -> bool {
+        self.has_sound_check
+    }
+
     /// The format of the source playing now (see [`Handoff`]).
     pub fn format(&self) -> Format {
         self.format
+    }
+
+    /// The channel layout the current source renders to.
+    pub fn layout(&self) -> ChannelLayout {
+        self.layout
     }
 
     /// ALAC's source precision, from the magic cookie accepted by the decoder.
@@ -498,12 +538,14 @@ impl Decoder {
             self.frames = 0;
         }
         self.format = next.format;
+        self.layout = next.layout;
         self.skip = time_to_frames(decoded - starts_at, rate);
         // Drops the old source (and its download) here, on the decoding thread.
         self.packets = next.packets;
         self.decoder = next.decoder;
         self.damage = next.damage;
         self.loudness = next.loudness;
+        self.has_sound_check = next.has_sound_check;
         self.discard = None;
         self.left = next.left;
         handoff.0.switches.fetch_add(1, Ordering::AcqRel);
@@ -639,6 +681,8 @@ impl Decoder {
                 channels: self.format.channels,
                 precision: self.pcm_precision(),
                 mix: self.format.mix(),
+                layout: self.layout,
+                has_sound_check: self.has_sound_check,
                 loudness: self.loudness,
                 samples: &self.samples[drop * channels..end * channels],
             }));
