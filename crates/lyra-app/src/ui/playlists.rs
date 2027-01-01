@@ -42,8 +42,8 @@ struct Line {
 
 pub use crate::app::is_favorite_songs;
 
-fn menu_lines(pinned: bool, index: usize, len: usize) -> [Line; 3] {
-    [
+fn menu_lines(pinned: bool, index: usize, len: usize, can_delete: bool) -> Vec<Line> {
+    let mut lines = vec![
         Line {
             id: "pin",
             title: if pinned {
@@ -63,7 +63,15 @@ fn menu_lines(pinned: bool, index: usize, len: usize) -> [Line; 3] {
             title: tr!("action.move_down"),
             enabled: index + 1 < len,
         },
-    ]
+    ];
+    if can_delete {
+        lines.push(Line {
+            id: "delete",
+            title: tr!("action.delete_playlist"),
+            enabled: true,
+        });
+    }
+    lines
 }
 
 fn section_place(s: &Lyra, id: &str) -> (usize, usize) {
@@ -87,13 +95,19 @@ fn apply_menu(s: &mut Lyra, id: &str, action: &str) {
         "pin" => s.toggle_playlist_pin(id),
         "up" => s.move_playlist(id, -1),
         "down" => s.move_playlist(id, 1),
+        "delete" => s.open_delete_playlist(id),
         _ => {}
     }
 }
 
 fn open_menu(s: &mut Lyra, tx: &mut Tx, id: &str, anchor: String) {
     let (index, len) = section_place(s, id);
-    let lines = menu_lines(s.is_playlist_pinned(id), index, len);
+    let lines = menu_lines(
+        s.is_playlist_pinned(id),
+        index,
+        len,
+        s.can_delete_playlist(id),
+    );
     if rune::popup_menu_supported() {
         let mut menu = PopupMenu::new();
         for line in lines {
@@ -548,7 +562,12 @@ fn drag_row(s: &mut Lyra, id: &str, index: usize, len: usize, d: &mut Drag, tx: 
 /// sidebar clip, hanging from the row or the "…" button that opened it.
 pub fn menu(s: &Lyra, m: &PlaylistMenu, t: Theme) -> El {
     let (index, len) = section_place(s, &m.id);
-    let lines = menu_lines(s.is_playlist_pinned(&m.id), index, len);
+    let lines = menu_lines(
+        s.is_playlist_pinned(&m.id),
+        index,
+        len,
+        s.can_delete_playlist(&m.id),
+    );
     let id: Rc<str> = Rc::from(m.id.as_str());
     let mut list = col().key("pl-menu-items").w(188.0).px(5.0).py(5.0);
     for line in lines {
@@ -600,15 +619,20 @@ mod tests {
     }
 
     #[test]
-    fn menu_offers_pin_and_move_and_never_delete_or_rename() {
+    fn menu_offers_pin_move_and_delete_only_for_editable_playlists() {
         for (pinned, index, len) in [(false, 1, 3), (true, 0, 2), (true, 1, 1)] {
-            let lines = menu_lines(pinned, index, len);
+            let lines = menu_lines(pinned, index, len, false);
             let ids: Vec<_> = lines.iter().map(|l| l.id).collect();
             assert_eq!(ids, ["pin", "up", "down"]);
-            assert!(!ids.iter().any(|id| *id == "delete" || *id == "rename"));
             assert_eq!(lines[0].title, if pinned { "Unpin" } else { "Pin" });
             assert_eq!(lines[1].enabled, index > 0);
             assert_eq!(lines[2].enabled, index + 1 < len);
+            let deletable = menu_lines(pinned, index, len, true);
+            let ids: Vec<_> = deletable.iter().map(|l| l.id).collect();
+            assert_eq!(ids, ["pin", "up", "down", "delete"]);
+            assert_eq!(deletable[3].title, "Delete Playlist…");
+            assert!(deletable[3].enabled);
+            assert!(!ids.iter().any(|id| *id == "rename"));
         }
     }
 

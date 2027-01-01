@@ -173,6 +173,17 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             }
             v.push(fav_item(s, track));
             v.push(suggest_less_item(s, track));
+            if s.song_pin_available(track) {
+                v.push(item_if(
+                    "pin-song",
+                    if s.is_song_pinned(track) {
+                        tr!("action.unpin_song")
+                    } else {
+                        tr!("action.pin_song")
+                    },
+                    s.can_toggle_song_pin(track),
+                ));
+            }
             if track.playable() {
                 v.push(item("station", tr!("action.create_station")));
             }
@@ -183,14 +194,20 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 item("info", tr!("action.get_info")),
             ]);
             if let Some((pid, i)) = playlist
-                && s.can_reorder(pid)
+                && s.can_edit_playlist(pid)
             {
+                let reorder = s.can_reorder(pid);
                 let n = playlist_len(s, pid);
-                v.extend([
-                    Line::Sep,
-                    item_if("up", tr!("action.move_up"), *i > 0),
-                    item_if("down", tr!("action.move_down"), i + 1 < n),
-                ]);
+                v.push(Line::Sep);
+                if reorder {
+                    v.push(item_if("up", tr!("action.move_up"), *i > 0));
+                    v.push(item_if("down", tr!("action.move_down"), i + 1 < n));
+                }
+                v.push(item_if(
+                    "remove-from-playlist",
+                    tr!("action.remove_from_playlist"),
+                    s.can_remove_playlist_track(pid),
+                ));
             }
             push_library_share(
                 s,
@@ -264,6 +281,16 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             if s.has_custom_order(id) {
                 v.extend([Line::Sep, item("reset", tr!("action.restore_order"))]);
             }
+            if s.can_edit_playlist(id) {
+                v.extend([
+                    Line::Sep,
+                    item_if(
+                        "delete-playlist",
+                        tr!("action.delete_playlist"),
+                        s.can_delete_playlist(id),
+                    ),
+                ]);
+            }
             push_library_share(
                 s,
                 &mut v,
@@ -308,6 +335,17 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                     fav_item(s, track),
                     suggest_less_item(s, track),
                 ]);
+                if s.song_pin_available(track) {
+                    v.push(item_if(
+                        "pin-song",
+                        if s.is_song_pinned(track) {
+                            tr!("action.unpin_song")
+                        } else {
+                            tr!("action.pin_song")
+                        },
+                        s.can_toggle_song_pin(track),
+                    ));
+                }
                 push_nav_links(s, &mut v, track);
             }
             v
@@ -492,6 +530,12 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
                 s.suggest_less(&track);
             }
         }
+        ("pin-song", MenuTarget::Track { track, .. }) => s.toggle_song_pin(track),
+        ("pin-song", MenuTarget::Player) => {
+            if let Some(track) = s.now.clone() {
+                s.toggle_song_pin(&track);
+            }
+        }
         ("fav-artist", MenuTarget::Artist(id)) => s.toggle_artist_favorite(id),
         ("album", MenuTarget::Player) => {
             if let Some(tr) = s.now.clone() {
@@ -557,7 +601,15 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
         ("station", MenuTarget::Track { track, .. }) => s.create_station_from_song(&track.id),
         ("station", MenuTarget::Album(id)) => s.create_station_from_album(id),
         ("station", MenuTarget::Artist(id)) => s.create_station_from_artist(id),
+        (
+            "remove-from-playlist",
+            MenuTarget::Track {
+                playlist: Some((pid, i)),
+                ..
+            },
+        ) => s.remove_playlist_track(pid, *i),
         ("pin", MenuTarget::Playlist(p)) => s.toggle_playlist_pin(p),
+        ("delete-playlist", MenuTarget::Playlist(p)) => s.open_delete_playlist(p),
         ("reset", MenuTarget::Playlist(p)) => s.reset_track_order(p),
         ("find-duplicates", MenuTarget::Playlist(p)) => s.open_playlist_duplicates(p),
         ("add-rest", MenuTarget::Playlist(p)) => s.add_rest_of_playlist(p),
@@ -1258,6 +1310,112 @@ mod tests {
         let active = titles(&lines(&s, &target));
         assert!(active.contains(&"Remove from Favourites".to_string()));
         assert!(active.contains(&"Suggest Less".to_string()));
+    }
+
+    #[test]
+    fn playlist_edit_menu_actions_require_editable_library_playlists() {
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
+        let tracks = vec![
+            Track {
+                id: "a".into(),
+                title: "A".into(),
+                ..Track::default()
+            },
+            Track {
+                id: "b".into(),
+                title: "B".into(),
+                ..Track::default()
+            },
+        ];
+        let made =
+            s.be.catalog
+                .create_library_playlist("Mine", None, &tracks)
+                .unwrap();
+        let id = made.id.clone();
+        s.playlists.insert(id.clone(), Load::Ready(made.clone()));
+        let track_target = MenuTarget::Track {
+            track: Box::new(tracks[0].clone()),
+            playlist: Some((id.clone(), 0)),
+        };
+        let track_menu = lines(&s, &track_target);
+        assert!(ids(&track_menu).contains(&"up"));
+        assert!(ids(&track_menu).contains(&"down"));
+        assert!(enabled(&track_menu, "remove-from-playlist"));
+
+        s.playlist_filter = rune::TextEdit::new("a");
+        let filtered = lines(&s, &track_target);
+        assert!(!ids(&filtered).contains(&"up"));
+        assert!(!enabled(&filtered, "remove-from-playlist"));
+
+        let playlist_target = MenuTarget::Playlist(id.clone());
+        assert!(enabled(&lines(&s, &playlist_target), "delete-playlist"));
+        s.offline_mode = true;
+        assert!(!enabled(&lines(&s, &playlist_target), "delete-playlist"));
+        assert!(!enabled(&lines(&s, &track_target), "remove-from-playlist"));
+        s.offline_mode = false;
+
+        let mut tx = Tx::default();
+        run(&mut s, &mut tx, &playlist_target, "delete-playlist");
+        assert_eq!(
+            s.delete_playlist_prompt.as_ref().map(|p| p.id.as_str()),
+            Some(id.as_str())
+        );
+        s.cancel_delete_playlist();
+        s.clear_playlist_filter();
+
+        run(&mut s, &mut tx, &track_target, "remove-from-playlist");
+        assert_eq!(s.playlists[&id].ready().unwrap().tracks.len(), 1);
+    }
+
+    #[test]
+    fn song_pin_menu_uses_resolved_library_id_and_toggles_on_account() {
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
+        let catalog_song = Track {
+            id: "101".into(),
+            cloud_id: Some("i.lib101".into()),
+            title: "Pinned Song".into(),
+            ..Track::default()
+        };
+        let target = MenuTarget::Track {
+            track: Box::new(catalog_song.clone()),
+            playlist: None,
+        };
+        let menu = lines(&s, &target);
+        assert!(ids(&menu).contains(&"pin-song"));
+        assert!(enabled(&menu, "pin-song"));
+        assert!(titles(&menu).contains(&"Pin Song".to_string()));
+
+        let mut tx = Tx::default();
+        run(&mut s, &mut tx, &target, "pin-song");
+        assert!(s.is_song_pinned(&catalog_song));
+        assert_eq!(
+            s.be.catalog.library_pins().unwrap()[0].id.as_str(),
+            "i.lib101",
+            "the resolved library ID, not the catalog ID, is sent"
+        );
+        let pinned = lines(&s, &target);
+        assert!(titles(&pinned).contains(&"Unpin Song".to_string()));
+        assert!(enabled(&pinned, "pin-song"));
+
+        s.offline_mode = true;
+        assert!(!enabled(&lines(&s, &target), "pin-song"));
+        s.offline_mode = false;
+        run(&mut s, &mut tx, &target, "pin-song");
+        assert!(!s.is_song_pinned(&catalog_song));
+
+        // Catalog-only songs don't offer a pin action.
+        let catalog_only = Track {
+            id: "202".into(),
+            title: "Catalog only".into(),
+            ..Track::default()
+        };
+        let other = MenuTarget::Track {
+            track: Box::new(catalog_only),
+            playlist: None,
+        };
+        assert!(!ids(&lines(&s, &other)).contains(&"pin-song"));
     }
 
     #[test]

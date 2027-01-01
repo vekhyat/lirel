@@ -307,7 +307,7 @@ impl Lyra {
             move |s, ()| {
                 s.finish_song_favorite_success(&track_done, &keys_done, seq, desired);
             },
-            move |s| {
+            move |s, _| {
                 s.finish_song_favorite_failure(&track_undo, &keys_undo, seq, before);
             },
         );
@@ -392,7 +392,7 @@ impl Lyra {
             tr!("toast.suggest_less_failed"),
             move |be, epoch| epoch.request(|| be.catalog.suggest_less(&id)),
             move |s, ()| s.finish_suggest_less(&track_done, &keys_done, before, true),
-            move |s| s.finish_suggest_less(&track_undo, &keys_undo, before, false),
+            move |s, _| s.finish_suggest_less(&track_undo, &keys_undo, before, false),
         );
     }
 
@@ -566,7 +566,7 @@ impl Lyra {
                     true,
                 );
             },
-            move |s| {
+            move |s, _| {
                 s.finish_artist_favorite(
                     &target_undo,
                     Some(&page_undo),

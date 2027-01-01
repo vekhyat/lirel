@@ -1,7 +1,10 @@
-//! Library playlist writes (`POST /v1/me/library/playlists` and `.../tracks`).
+//! Library playlist writes (`POST /v1/me/library/playlists`, append, rewrite, and delete).
 
-use lyra_core::{Playlist, Track};
+use std::collections::HashSet;
+
+use lyra_core::{Playlist, PlaylistTrackKind, PlaylistTrackRef, Track};
 use serde_json::{Value, json};
+use ureq::http::Method;
 
 use crate::wire::{ApiPage, RawResource};
 use crate::{API_BASE, AppleMusic, encode_segment, map};
@@ -19,6 +22,145 @@ pub(crate) fn create_library_playlist(
     let page: ApiPage<RawResource> = serde_json::from_slice(&posted)
         .map_err(|_| lyra_core::Error::Other("invalid JSON response".into()))?;
     playlist_from_create_response(page, tracks)
+}
+
+/// Fresh, complete paged playlist snapshot for a full-list rewrite.
+///
+/// Any unmapped/unsupported track, pagination loop, or failed page rejects the whole snapshot
+/// so callers cannot replace a partial list.
+pub(crate) fn library_playlist_for_update(
+    client: &AppleMusic,
+    id: &str,
+) -> lyra_core::Result<(Playlist, Vec<PlaylistTrackRef>)> {
+    client.require_user()?;
+    let id = id.trim();
+    if id.is_empty() {
+        return Err(lyra_core::Error::NotFound);
+    }
+    let encoded = encode_segment(id);
+    let page: ApiPage<RawResource> = client.get_query_typed(
+        &format!("/v1/me/library/playlists/{encoded}"),
+        &[
+            ("include", "tracks,catalog"),
+            ("extend[library-playlists]", "tags"),
+        ],
+    )?;
+    let mut resources = page.data.into_iter();
+    let mut resource = resources.next().ok_or(lyra_core::Error::NotFound)?;
+    if resources.next().is_some() {
+        return Err(lyra_core::Error::Incomplete);
+    }
+    let tracks_rel = resource
+        .relationships
+        .as_mut()
+        .map(|rels| std::mem::take(&mut rels.tracks))
+        .unwrap_or_default();
+    let mut raw_next = tracks_rel.next.filter(|next| !next.trim().is_empty());
+    let mut tracks = Vec::new();
+    let mut refs = Vec::new();
+    append_checked_tracks(tracks_rel.data, &mut tracks, &mut refs)?;
+
+    let mut seen = HashSet::new();
+    let mut pages = 1usize;
+    while let Some(candidate) = raw_next.take() {
+        if pages >= crate::MAX_PAGES {
+            return Err(lyra_core::Error::Incomplete);
+        }
+        let Some(url) = crate::accept_page_url_with(
+            &candidate,
+            &mut seen,
+            |url| client.absolute_url(url),
+            |url| client.url_allowed(url),
+        )
+        .map_err(|_| lyra_core::Error::Incomplete)?
+        else {
+            return Err(lyra_core::Error::Incomplete);
+        };
+        let page: ApiPage<RawResource> = client
+            .get_query_typed(&url, &[])
+            .map_err(|_| lyra_core::Error::Incomplete)?;
+        append_checked_tracks(page.data, &mut tracks, &mut refs)?;
+        raw_next = page.next.filter(|next| !next.trim().is_empty());
+        pages += 1;
+    }
+
+    let mut playlist =
+        map::into_playlist(resource, Vec::new()).ok_or(lyra_core::Error::NotFound)?;
+    if playlist.id.trim() != id {
+        return Err(lyra_core::Error::Incomplete);
+    }
+    playlist.is_library = true;
+    playlist.tracks = tracks;
+    for track in &mut playlist.tracks {
+        track.source = Some(lyra_core::PlaySource::Playlist(id.to_string()));
+    }
+    Ok((playlist, refs))
+}
+
+fn append_checked_tracks(
+    raw: Vec<RawResource>,
+    tracks: &mut Vec<Track>,
+    refs: &mut Vec<PlaylistTrackRef>,
+) -> lyra_core::Result<()> {
+    for resource in raw {
+        let reference = raw_track_ref(&resource).ok_or(lyra_core::Error::Incomplete)?;
+        let track = map::into_track(resource).ok_or(lyra_core::Error::Incomplete)?;
+        refs.push(reference);
+        tracks.push(track);
+    }
+    Ok(())
+}
+
+fn raw_track_ref(resource: &RawResource) -> Option<PlaylistTrackRef> {
+    let id = resource.id.as_deref()?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let kind = PlaylistTrackKind::from_api(resource.kind.trim())?;
+    (kind.is_library() == id.starts_with("i.")).then(|| PlaylistTrackRef {
+        id: id.to_string(),
+        kind,
+    })
+}
+
+/// Replaces the complete track list with the exact supplied occurrence identities.
+pub(crate) fn replace_library_playlist_tracks(
+    client: &AppleMusic,
+    id: &str,
+    tracks: &[PlaylistTrackRef],
+) -> lyra_core::Result<()> {
+    client.require_user()?;
+    let id = id.trim();
+    if id.is_empty() {
+        return Err(lyra_core::Error::NotFound);
+    }
+    if tracks.iter().any(|track| {
+        track.id.trim().is_empty() || track.kind.is_library() != track.id.starts_with("i.")
+    }) {
+        return Err(lyra_core::Error::NotFound);
+    }
+    let data: Vec<Value> = tracks
+        .iter()
+        .map(|track| json!({ "id": track.id, "type": track.kind.as_str() }))
+        .collect();
+    let url = format!(
+        "{API_BASE}/v1/me/library/playlists/{}/tracks",
+        encode_segment(id)
+    );
+    client.send_api(Method::PUT, &url, Some(&json!({ "data": data })))?;
+    Ok(())
+}
+
+/// Deletes an editable library playlist from the signed-in account.
+pub(crate) fn delete_library_playlist(client: &AppleMusic, id: &str) -> lyra_core::Result<()> {
+    client.require_user()?;
+    let id = id.trim();
+    if id.is_empty() {
+        return Err(lyra_core::Error::NotFound);
+    }
+    let url = format!("{API_BASE}/v1/me/library/playlists/{}", encode_segment(id));
+    client.send_api(Method::DELETE, &url, None)?;
+    Ok(())
 }
 
 /// `POST /v1/me/library/playlists/{id}/tracks`. An empty track list does not call.

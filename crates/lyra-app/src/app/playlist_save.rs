@@ -28,6 +28,12 @@ pub struct Unfinished {
     failed_at: Instant,
 }
 
+impl Unfinished {
+    pub(super) fn playlist_id(&self) -> &str {
+        &self.id
+    }
+}
+
 type Missing = Option<(Unfinished, Error)>;
 
 /// Creates a library playlist with all of `tracks`, or with the first ones and what is missing.

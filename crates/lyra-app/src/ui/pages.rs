@@ -4038,6 +4038,7 @@ mod tests {
                 title: "Night Drive".into(),
                 curator: "You".into(),
                 is_library: true,
+                can_edit: true,
                 tracks,
                 ..Default::default()
             }),
@@ -4214,6 +4215,7 @@ mod tests {
                 title: "Align Check".into(),
                 curator: "You".into(),
                 is_library: true,
+                can_edit: true,
                 tracks,
                 ..Default::default()
             }),
@@ -5777,7 +5779,7 @@ mod tests {
         assert!(!rt.frame(0.02), "Top Results return must settle idle");
 
         // Reduce Motion: pill and card snap immediately without mid-motion travel.
-        let mut reduced = setup(true);
+        let (mut reduced, rid) = setup(true);
         reduced.click("search-filter-albums");
         reduced.frame(0.02);
         let reduced_pill = pill_rect(&reduced, "search-filter-albums");
@@ -5806,8 +5808,15 @@ mod tests {
                     ..Track::default()
                 })
                 .collect();
+            let made = rt
+                .state
+                .be
+                .catalog
+                .create_library_playlist("Drag Mix", None, &tracks)
+                .unwrap();
+            let id = made.id.clone();
             let pl = lyra_core::Playlist {
-                id: "p.drag".into(),
+                id: id.clone(),
                 title: "Drag Mix".into(),
                 is_library: true,
                 can_edit: true,
@@ -5815,19 +5824,19 @@ mod tests {
                 ..Default::default()
             };
             rt.update(|s, _| {
-                s.playlists.insert("p.drag".into(), Load::Ready(pl));
-                s.go(Page::Playlist("p.drag".into()));
+                s.playlists.insert(id.clone(), Load::Ready(pl));
+                s.go(Page::Playlist(id.clone()));
             });
             settle_nav(&mut rt);
-            rt
+            (rt, id)
         };
 
-        let mut rt = setup(false);
+        let (mut rt, pid) = setup(false);
         let row0_start = rt.presented("pt-0-0").expect("row 0").0;
         let row1_start = rt.presented("pt-1-1").expect("row 1").0;
         let row2_start = rt.presented("pt-2-2").expect("row 2").0;
         let row3_start = rt.presented("pt-3-3").expect("row 3").0;
-        let grip = rt.presented("grip-p.drag-0").expect("grip 0").0;
+        let grip = rt.presented(&format!("grip-{pid}-0")).expect("grip 0").0;
         let gx = grip[0] + grip[2] * 0.5;
         let gy = grip[1] + grip[3] * 0.5;
 
@@ -5870,7 +5879,7 @@ mod tests {
         let ids: Vec<&str> = rt
             .state
             .playlists
-            .get("p.drag")
+            .get(&pid)
             .and_then(Load::ready)
             .expect("playlist")
             .tracks
@@ -5897,7 +5906,10 @@ mod tests {
         assert!(!rt.frame(0.02), "playlist must settle idle after drop");
 
         // Escape cancels drag without reordering and returns row + neighbors smoothly.
-        let grip0 = rt.presented("grip-p.drag-0").expect("new grip 0").0;
+        let grip0 = rt
+            .presented(&format!("grip-{pid}-0"))
+            .expect("new grip 0")
+            .0;
         let gx0 = grip0[0] + grip0[2] * 0.5;
         let gy0 = grip0[1] + grip0[3] * 0.5;
         let first_before = rt.presented("pt-1-0").expect("first row").0;
@@ -5924,11 +5936,11 @@ mod tests {
         assert!(!rt.frame(0.02), "playlist must settle idle after cancel");
 
         // Reduce Motion: dragged row still tracks 1:1, neighbors snap, and drop lands immediately.
-        let mut reduced = setup(true);
+        let (mut reduced, rid) = setup(true);
         let r0 = reduced.presented("pt-0-0").expect("r0").0;
         let r1 = reduced.presented("pt-1-1").expect("r1").0;
         let r2 = reduced.presented("pt-2-2").expect("r2").0;
-        let rg = reduced.presented("grip-p.drag-0").expect("rg").0;
+        let rg = reduced.presented(&format!("grip-{rid}-0")).expect("rg").0;
         let (rx, ry) = (rg[0] + rg[2] * 0.5, rg[1] + rg[3] * 0.5);
         reduced.pointer_down(rx, ry);
         reduced.frame(0.016);
@@ -5960,8 +5972,15 @@ mod tests {
                 ..Track::default()
             })
             .collect();
+        let made = rt
+            .state
+            .be
+            .catalog
+            .create_library_playlist("Long Playlist", None, &tracks)
+            .unwrap();
+        let pid = made.id.clone();
         let pl = lyra_core::Playlist {
-            id: "p.long".into(),
+            id: pid.clone(),
             title: "Long Playlist".into(),
             is_library: true,
             can_edit: true,
@@ -5969,8 +5988,8 @@ mod tests {
             ..Default::default()
         };
         rt.update(|s, _| {
-            s.playlists.insert("p.long".into(), Load::Ready(pl));
-            s.go(Page::Playlist("p.long".into()));
+            s.playlists.insert(pid.clone(), Load::Ready(pl));
+            s.go(Page::Playlist(pid.clone()));
         });
         settle_nav(&mut rt);
 
@@ -5989,7 +6008,7 @@ mod tests {
         assert!(rt.find("long-150-150").is_none());
 
         // Drag track 0 down into the bottom edge zone to trigger edge auto-scroll.
-        let grip = rt.presented("grip-p.long-0").expect("grip 0").0;
+        let grip = rt.presented(&format!("grip-{pid}-0")).expect("grip 0").0;
         let gx = grip[0] + grip[2] * 0.5;
         let gy = grip[1] + grip[3] * 0.5;
         let edge_y = 626.0;
@@ -6039,7 +6058,7 @@ mod tests {
         let pos = rt
             .state
             .playlists
-            .get("p.long")
+            .get(&pid)
             .and_then(Load::ready)
             .expect("playlist")
             .tracks

@@ -298,7 +298,7 @@ fn drop_playlist_row(
     use lyra_core::{Playlist, Track};
 
     let mut rt = player(PlaybarStyle::Floating, false);
-    let tracks = ids
+    let tracks: Vec<Track> = ids
         .iter()
         .enumerate()
         .map(|(i, id)| Track {
@@ -307,27 +307,35 @@ fn drop_playlist_row(
             ..Track::default()
         })
         .collect();
+    let made = rt
+        .state
+        .be
+        .catalog
+        .create_library_playlist("Drag Mix", None, &tracks)
+        .unwrap();
+    let id = made.id.clone();
     rt.update(|s, _| {
+        s.load_library_playlists();
         s.playlists.insert(
-            "p.drag".into(),
+            id.clone(),
             Load::Ready(Playlist {
-                id: "p.drag".into(),
+                id: id.clone(),
                 is_library: true,
                 can_edit: true,
                 tracks,
                 ..Playlist::default()
             }),
         );
-        s.go(Page::Playlist("p.drag".into()));
+        s.go(Page::Playlist(id.clone()));
     });
     settled(&mut rt);
-    let (x, y) = center(&rt, &format!("grip-p.drag-{from}"));
+    let (x, y) = center(&rt, &format!("grip-{id}-{from}"));
     rt.pointer_down(x, y);
     rt.pointer_move(x, y + 82.0);
     rt.frame(0.016);
     assert_eq!(rt.state.row_drag.as_ref().unwrap().to, from + 2);
 
-    let Load::Ready(playlist) = rt.state.playlists.get_mut("p.drag").unwrap() else {
+    let Load::Ready(playlist) = rt.state.playlists.get_mut(&id).unwrap() else {
         panic!("missing playlist");
     };
     refresh(&mut playlist.tracks);
@@ -335,11 +343,20 @@ fn drop_playlist_row(
     rt.frame(0.016);
 
     assert!(rt.state.row_drag.is_none());
-    let tracks = &rt.state.playlists["p.drag"].ready().unwrap().tracks;
-    (
-        tracks.iter().map(|t| t.title.clone()).collect(),
-        rt.state.track_order.contains_key("p.drag"),
-    )
+    let tracks = &rt.state.playlists[&id].ready().unwrap().tracks;
+    let shown: Vec<String> = tracks.iter().map(|t| t.title.clone()).collect();
+    let server: Vec<String> = rt
+        .state
+        .be
+        .catalog
+        .playlist(&id)
+        .unwrap()
+        .tracks
+        .iter()
+        .map(|t| t.title.clone())
+        .collect();
+    let saved = shown == server;
+    (shown, saved)
 }
 
 #[test]

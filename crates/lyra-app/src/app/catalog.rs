@@ -589,7 +589,10 @@ impl Lyra {
         }
         match self.page.clone() {
             Page::Album(id) => drop(self.albums.remove(&id)),
-            Page::Playlist(id) => drop(self.playlists.remove(&id)),
+            Page::Playlist(id) => {
+                self.playlist_write_pending.remove(&id);
+                drop(self.playlists.remove(&id));
+            }
             Page::Artist(id) => {
                 self.artists.remove(&id);
                 self.artist_load = None;
@@ -616,6 +619,9 @@ impl Lyra {
             self.favorites_stale.extend(open);
         }
         self.be.forget_catalog_cache();
+        if !self.settings.creds.signed_in() {
+            self.hydrate_library_pins();
+        }
         let play = self.pending_play.take();
         self.refresh_startup_catalog();
         // The load that a Play button waited for starts over with it.
@@ -1122,7 +1128,9 @@ impl Lyra {
     /// Apple owns the order of Favorite Songs. Discard any previous locally saved order
     /// only with its mark or ID; a title match alone could be a user-named playlist.
     fn apply_saved_playlist_order(&mut self, id: &str, playlist: &mut Playlist) {
-        if playlist.is_library && (playlist.is_favorites || playlist.id == "p.favorites") {
+        if playlist.is_library
+            && (playlist.is_favorites || playlist.id == "p.favorites" || playlist.can_edit)
+        {
             if self.track_order.remove(id).is_some() {
                 self.save_soon();
             }
@@ -1844,6 +1852,7 @@ impl Lyra {
                 s.maybe_load_favorite_songs_playlist();
             },
         );
+        self.hydrate_library_pins();
     }
 
     pub fn load_recent(&mut self) {
@@ -2699,10 +2708,18 @@ mod tests {
         app.startup.force_refresh = true;
         app.load_library_playlists();
         app.startup.force_refresh = false;
-        assert_eq!(app.deferred_spawns.len(), 2, "the playlist and the list");
+        assert_eq!(
+            app.deferred_spawns.len(),
+            3,
+            "playlist, list and pin hydration"
+        );
         app.deferred_spawns.remove(1)(&mut app);
         assert_eq!(app.marked_favorites(), Some("pl-fav"));
-        assert_eq!(app.deferred_spawns.len(), 1, "not asked for twice");
+        assert_eq!(
+            app.deferred_spawns.len(),
+            2,
+            "playlist and pins remain, not asked twice"
+        );
         assert!(matches!(app.playlists["pl-fav"], Load::Loading));
         // Then it comes, in the order that Apple has.
         let mut apples = app.be.catalog.playlist("pl-fav").unwrap();
