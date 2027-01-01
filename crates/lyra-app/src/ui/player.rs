@@ -3379,9 +3379,9 @@ pub(crate) fn fs_panel_box(s: &Lyra, w: f32, h: f32) -> (f32, f32) {
     match s.fullscreen_layout {
         FullscreenLayout::Immersive if fs_halves(w, h) => {
             let half = (w * 0.5).min(h * 1.2);
-            let overhang = (half * FS_DISSOLVE_OVERHANG).round();
+            let inset = (half * FS_PANEL_INSET).round();
             (
-                (half - 2.0 * overhang).min(1024.0).floor(),
+                (half - 2.0 * inset).min(1024.0).floor(),
                 h - FS_BAR_H - (h * 0.035).clamp(16.0, 48.0),
             )
         }
@@ -3651,11 +3651,11 @@ fn fs_centred_cover(s: &Lyra, mid: f32, top: f32, side: f32, scale: f32, t: Them
         .child(fs_detail(s, fs_art(s, side, false, t), side * scale))
 }
 
-/// Right-edge dissolve fractions of `half` for the fullscreen Immersive split.
-/// The ramp starts and ends equally far from the window centre so its middle lands on the
-/// midline, and the panel starts where the dissolve ends with a mirrored right margin.
-const FS_DISSOLVE_LEAD: f32 = 0.08;
-const FS_DISSOLVE_OVERHANG: f32 = 0.08;
+// Fractions of the immersive stage's half-width. The panel keeps its mirrored
+// margins while the artwork fades from 42% to 53%, just clear of the text at 54%.
+const FS_PANEL_INSET: f32 = 0.08;
+const FS_DISSOLVE_LEAD: f32 = 0.16;
+const FS_DISSOLVE_OVERHANG: f32 = 0.06;
 
 fn fs_immersive(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> El {
     let open = s.fs_panel != Panel::None;
@@ -3663,10 +3663,8 @@ fn fs_immersive(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> E
     // Keep the two halves equally far from the middle, even when an ultrawide display
     // leaves more room than a square sleeve can fill.
     let half = mid.min(h * 1.2);
-    let lead = (half * FS_DISSOLVE_LEAD).round();
-    let overhang = (half * FS_DISSOLVE_OVERHANG).round();
-    let fade_w = lead + overhang;
-    let sleeve_w = (half + overhang).min(h * 1.08);
+    let inset = (half * FS_PANEL_INSET).round();
+    let sleeve_w = (half + inset).min(h * 1.08);
     let sleeve_y = (FS_BAR_H - h.min(sleeve_w) * 0.085).max(0.0).round();
     let sleeve_h = (h - sleeve_y).min(sleeve_w * 1.08).floor();
 
@@ -3683,8 +3681,8 @@ fn fs_immersive(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> E
     let side = inner.min(h - FS_BAR_H - card_h - 16.0).floor();
     let top = ((h - side - card_h) * 0.5).max(FS_BAR_H).round();
     let (art, cx, cy) = if open {
-        let x = mid + overhang - sleeve_w;
-        let sleeve = fs_sleeve(s, [x, sleeve_y, sleeve_w, sleeve_h], fade_w, scale, t);
+        let x = mid + inset - sleeve_w;
+        let sleeve = fs_sleeve(s, [x, sleeve_y, sleeve_w, sleeve_h], half, scale, t);
         let bottom = (h * 0.055)
             .clamp(22.0, 80.0)
             .max((h - sleeve_h - sleeve_y) * 0.5);
@@ -3728,13 +3726,13 @@ fn fs_immersive(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> E
         .child(fs_controls(s, inner, 8.0));
 
     let panel = open.then(|| {
-        let panel_w = (half - 2.0 * overhang).min(1024.0).floor();
+        let panel_w = (half - 2.0 * inset).min(1024.0).floor();
         let panel_h = h - FS_BAR_H - (h * 0.035).clamp(16.0, 48.0);
         let x = mid + (half - panel_w) * 0.5;
         el().key("fs-panel-area")
             .absolute(x, FS_BAR_H)
             .size(panel_w, panel_h)
-            .transition(Transition::offset(overhang, 0.0).combined(Transition::opacity()))
+            .transition(Transition::offset(inset, 0.0).combined(Transition::opacity()))
             .transition_motion(FS_SLIDE, FS_SLIDE)
             .transition_opacity_motion(fs_panel_fade_in(s), FS_FADE)
             .child(fs_panel_view(s, panel_w, panel_h, t))
@@ -3748,10 +3746,11 @@ fn fs_immersive(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> E
         .child_opt(panel)
 }
 
-/// Soft-clip the sleeve into the backdrop. The right-edge dissolve starts ahead of the
-/// window centre and finishes just past it so the perceptual blend lands on the midline.
-/// Put it on the parent so the matched cover blends back into a crisp square as it travels.
-fn fs_sleeve(s: &Lyra, [x, y, w, h]: [f32; 4], right_fade: f32, scale: f32, t: Theme) -> El {
+/// Shorten only the clip so the matched artwork keeps its crop and flight geometry.
+fn fs_sleeve(s: &Lyra, [x, y, w, h]: [f32; 4], half: f32, scale: f32, t: Theme) -> El {
+    let lead = (half * FS_DISSOLVE_LEAD).round();
+    let overhang = (half * FS_DISSOLVE_OVERHANG).round();
+    let clip_w = w - (half * FS_PANEL_INSET).round() + overhang;
     let cover = automix::cover(s, w, h, 0.0, false, t)
         .key("fs-art")
         .matched(NP_ART)
@@ -3759,9 +3758,9 @@ fn fs_sleeve(s: &Lyra, [x, y, w, h]: [f32; 4], right_fade: f32, scale: f32, t: T
         .on_anim_complete(note_cover_landed);
     el().key("fs-sleeve")
         .absolute(x, y)
-        .size(w, h)
+        .size(clip_w, h)
         .transition(Transition::none())
-        .clip_fade((x * 2.0).min(w * 0.14), y * 2.0, right_fade, h * 0.26)
+        .clip_fade((x * 2.0).min(w * 0.14), y * 2.0, lead + overhang, h * 0.26)
         .child(fs_detail(s, cover, w.max(h) * scale))
 }
 
@@ -4365,12 +4364,9 @@ mod tests {
     }
 
     #[test]
-    fn immersive_split_optically_centres_dissolve_and_balances_both_halves() {
-        let smoothstep = |t: f32| {
-            let t = t.clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        };
+    fn immersive_sleeve_fades_before_the_panel_without_reframing_art() {
         for (w, h, uncapped_panel) in [
+            (1024.0, 768.0, true),
             (1440.0, 900.0, true),
             (1920.0, 1080.0, true),
             (2560.0, 1080.0, false),
@@ -4381,8 +4377,6 @@ mod tests {
                 let mut rt = Runtime::new(s, crate::ui::view, (w, h), Env::default());
                 rt.frame(0.0);
 
-                let mid = w * 0.5;
-                let half = mid.min(h * 1.2);
                 let sleeve = rt.presented("fs-sleeve").expect("fs-sleeve").0;
                 let sleeve_right = sleeve[0] + sleeve[2];
                 let panel_rect = rt.presented("fs-panel-area").expect("fs-panel-area").0;
@@ -4403,33 +4397,15 @@ mod tests {
                     .expect("fs-sleeve right-edge dissolve instance");
 
                 let fade_start = sleeve_right - right_fade;
-                let lead = mid - fade_start;
-                let overhang = sleeve_right - mid;
-                let alpha_mid = smoothstep(overhang / right_fade);
                 let at = format!("{panel:?} at {w}x{h}");
-
-                // Dissolve is centred on the midline, and ends symmetrically past it.
-                let fade_mid = (fade_start + sleeve_right) * 0.5;
+                let art = rt.presented("fs-art").expect("fs-art").0;
+                assert!((fade_start - w * 0.42).abs() < 1.0, "{at}: fade start");
+                assert!((sleeve_right - w * 0.53).abs() < 1.0, "{at}: fade end");
                 assert!(
-                    (lead - overhang).abs() <= 1.0,
-                    "{at}: lead ({lead}) and overhang ({overhang}) must match"
+                    (art[0] + art[2] - w * 0.54).abs() < 1.0,
+                    "{at}: preserve the cover's original right edge"
                 );
-                assert!(
-                    (fade_mid - mid).abs() < 1.0,
-                    "{at}: fade middle ({fade_mid}) must lie on the screen middle ({mid})"
-                );
-                assert!(
-                    overhang > 0.0 && overhang <= half * 0.09,
-                    "{at}: overhang ({overhang}) should finish just past mid"
-                );
-                assert!(
-                    right_fade > half * 0.14,
-                    "{at}: dissolve ({right_fade}) should be at least 14% of half"
-                );
-                assert!(
-                    (0.45..=0.55).contains(&alpha_mid),
-                    "{at}: alpha at mid ({alpha_mid:.4}) should be halfway through the fade"
-                );
+                assert!(panel_rect[0] > sleeve_right, "{at}: fade clears panel");
 
                 // Controls and lyrics/queue centres remain symmetric at 25% and 75%.
                 assert!(
@@ -4446,15 +4422,9 @@ mod tests {
                 );
 
                 if uncapped_panel {
-                    // Panel starts right where the dissolve hits 0% alpha and mirrors the margin.
                     assert!(
-                        (panel_rect[0] - sleeve_right).abs() < 1.0,
-                        "{at}: panel start {} != dissolve end {sleeve_right}",
-                        panel_rect[0]
-                    );
-                    assert!(
-                        ((w - (panel_rect[0] + panel_rect[2])) - overhang).abs() < 1.0,
-                        "{at}: right panel margin mirrors overhang"
+                        (panel_rect[0] - w * 0.54).abs() < 1.0,
+                        "{at}: preserve the panel inset"
                     );
                     assert!(
                         panel_rect[2] > w * 0.41,
@@ -4465,10 +4435,6 @@ mod tests {
                     assert!(
                         sleeve[0] > 0.0,
                         "{at}: ultrawide sleeve stays inset from left"
-                    );
-                    assert!(
-                        panel_rect[0] >= sleeve_right - 0.5,
-                        "{at}: ultrawide panel clears dissolve end"
                     );
                     assert!(
                         (panel_rect[2] - 1024.0).abs() < 0.5,

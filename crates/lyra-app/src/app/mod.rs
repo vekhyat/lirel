@@ -469,6 +469,8 @@ pub struct Lyra {
     pub recent_searches: Vec<String>,
     pub suggestions: SearchSuggestions,
     pub results: Load<SearchResults>,
+    /// Changes whenever new catalog results are installed, including for the same query.
+    pub(crate) catalog_search_results_generation: u64,
     pub results_for: String,
     artist_load: Option<catalog::ArtistLoad>,
     pub suggest: Latest<(u64, String, Result<SearchSuggestions, String>)>,
@@ -927,6 +929,7 @@ impl Lyra {
             recent_searches: saved.recent_searches.clone(),
             suggestions: SearchSuggestions::default(),
             results: Load::Idle,
+            catalog_search_results_generation: 0,
             results_for: String::new(),
             artist_load: None,
             suggest: Latest::default().debounce(Duration::from_millis(75)),

@@ -10,6 +10,7 @@ mod decode;
 mod devices;
 mod eac3;
 mod eq;
+mod fade;
 pub mod loudness;
 pub mod mixer;
 mod output;

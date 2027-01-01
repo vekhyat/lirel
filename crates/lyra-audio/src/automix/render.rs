@@ -1,10 +1,11 @@
 //! Renders an AutoMix blend: both songs on one beat, the bass changing hands on a bar line, and
 //! the untouched songs joining on at both ends.
 
-use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
+use std::f64::consts::{PI, SQRT_2};
 
 use super::plan::{MixPlan, Moment};
 use super::stretch::stretch;
+use crate::fade::CosSinRamp;
 
 const FULL_SCALE: f64 = 2_147_483_648.0;
 /// Below this the bass changes hands instead of fading.
@@ -87,11 +88,15 @@ pub fn render(plan: &MixPlan, songs: &Songs<'_>) -> Option<Blend> {
         let from_low = low_band(&from, ch, rate);
         let to_low = low_band(&to, ch, rate);
         let swap = (swap_at(plan, &from_low, &to_low, ch, rate) - beat) * rate;
+        let overlap = frames as f64 * OVERLAP;
+        let mut to_high_ramp = CosSinRamp::new(0.0, overlap);
+        let mut from_high_ramp = CosSinRamp::new(frames as f64 - overlap, overlap);
+        // The beat grid counts whole frames, while the ramp samples midpoints.
+        let mut bass_ramp = CosSinRamp::new(swap + 0.5, beat * rate);
         for f in 0..frames {
-            let t = (f as f64 + 0.5) / frames as f64;
-            let (_, to_high) = fade(t / OVERLAP);
-            let (from_high, _) = fade((t - (1.0 - OVERLAP)) / OVERLAP);
-            let (from_bass, to_bass) = fade((f as f64 - swap) / (beat * rate));
+            let (_, to_high) = to_high_ramp.next();
+            let (from_high, _) = from_high_ramp.next();
+            let (from_bass, to_bass) = bass_ramp.next();
             for i in f * ch..(f + 1) * ch {
                 let low = from_low[i] * from_bass as f32 + to_low[i] * to_bass as f32;
                 let high = (from[i] - from_low[i]) * from_high as f32
@@ -101,18 +106,18 @@ pub fn render(plan: &MixPlan, songs: &Songs<'_>) -> Option<Blend> {
         }
         from
     } else if plan.fade_in {
+        let mut ramp = CosSinRamp::new(0.0, frames as f64);
         for f in 0..frames {
-            let t = (f as f64 + 0.5) / frames as f64;
-            let (leaving, entering) = fade(t);
+            let (leaving, entering) = ramp.next();
             for i in f * ch..(f + 1) * ch {
                 to[i] = from[i] * leaving as f32 + to[i] * entering as f32;
             }
         }
         to
     } else {
+        let mut ramp = CosSinRamp::new(0.4 * frames as f64, 0.6 * frames as f64);
         for f in 0..frames {
-            let t = (f as f64 + 0.5) / frames as f64;
-            let (leaving, _) = fade((t - 0.4) / 0.6);
+            let (leaving, _) = ramp.next();
             let entering = (f as f64 / (ENTER_SECS * rate)).min(1.0);
             for i in f * ch..(f + 1) * ch {
                 to[i] = from[i] * leaving as f32 + to[i] * entering as f32;
@@ -144,12 +149,6 @@ fn swap_at(plan: &MixPlan, from_low: &[f32], to_low: &[f32], ch: usize, rate: f6
         .find(|&bar| power(to_low, bar) >= power(from_low, bar) * BASS_SHARE)
         .unwrap_or(last);
     plan.grid[bar].at
-}
-
-/// Equal-power gains of the leaving and the entering song.
-fn fade(t: f64) -> (f64, f64) {
-    let angle = t.clamp(0.0, 1.0) * FRAC_PI_2;
-    (angle.cos(), angle.sin())
 }
 
 fn along(grid: &[Moment], at: f64, of: fn(&Moment) -> f64) -> f64 {
@@ -250,8 +249,12 @@ fn duck(pcm: &mut [f32], ch: usize, reach: usize) {
 /// Fades out the end of a song that is followed without overlap.
 pub fn fade_away(pcm: &mut [i32], ch: usize) {
     let frames = pcm.len() / ch;
-    for (f, frame) in pcm.chunks_exact_mut(ch).enumerate() {
-        let (gain, _) = fade(((f as f64 + 0.5) / frames as f64 - 0.4) / 0.6);
+    if frames == 0 {
+        return;
+    }
+    let mut ramp = CosSinRamp::new(0.4 * frames as f64, 0.6 * frames as f64);
+    for frame in pcm.chunks_exact_mut(ch) {
+        let (gain, _) = ramp.next();
         for x in frame {
             *x = (f64::from(*x) * gain).round() as i32;
         }
@@ -376,6 +379,129 @@ mod tests {
             rate: RATE,
             from_gain: 1.0,
             to_gain: 1.0,
+        }
+    }
+
+    fn direct_gains(progress: f64) -> (f64, f64) {
+        let angle = progress.clamp(0.0, 1.0) * std::f64::consts::FRAC_PI_2;
+        (angle.cos(), angle.sin())
+    }
+
+    #[test]
+    fn automix_pcm_matches_direct_trig() {
+        let rate = f64::from(RATE);
+        let skip = 17;
+        for (beats, fade_in, beat_frames, to_dc, swap_bar) in [
+            (true, false, 13_000.375, 1_420_000_000, 8),
+            (true, false, 13_000.375, 100_000_000, 16),
+            (false, true, 19_661.0, 1_420_000_000, 0),
+            (false, false, 19_663.0, 1_420_000_000, 0),
+            (false, false, 1.0, 1_420_000_000, 0),
+        ] {
+            let intervals = if beats { 16 } else { 1 };
+            let frames = (beat_frames * intervals as f64).round() as usize;
+            // An identity tempo grid gives known input windows without reference time stretching.
+            let grid = (0..=intervals)
+                .map(|k| {
+                    let at = k as f64 * beat_frames / rate;
+                    Moment {
+                        at,
+                        from: at,
+                        to: at + skip as f64 / rate,
+                    }
+                })
+                .collect();
+            let plan = MixPlan {
+                grid,
+                beats,
+                fade_in,
+            };
+            // A constant bass and alternating high band with constant stereo frame power.
+            let signal = |frames: usize, dc: i32, ripple: i32, phase: usize| {
+                (0..frames)
+                    .flat_map(|f| {
+                        let x = if (f + phase).is_multiple_of(2) {
+                            ripple
+                        } else {
+                            -ripple
+                        };
+                        [dc + x, dc - x]
+                    })
+                    .collect::<Vec<i32>>()
+            };
+            let a = signal(frames + 2, 1_450_000_000, 470_000_000, 0);
+            let b = signal(frames + skip + 2, to_dc, 410_000_000, skip);
+            let mut source = songs(&a, &b);
+            source.from_gain = 1.05;
+            source.to_gain = 0.95;
+            let blend = render(&plan, &source).unwrap();
+            assert_eq!(blend.to_frame, skip + frames);
+            assert_eq!(blend.samples.len(), frames * 2);
+
+            let normalized = |raw: &[i32], gain: f64| {
+                raw.iter()
+                    .map(|&x| (f64::from(x) / FULL_SCALE * gain) as f32)
+                    .collect::<Vec<_>>()
+            };
+            let a = normalized(&a[..frames * 2], source.from_gain);
+            let b = normalized(&b[skip * 2..(skip + frames) * 2], source.to_gain);
+            let bass = beats.then(|| (low_band(&a, 2, rate), low_band(&b, 2, rate)));
+            let mut expected = Vec::with_capacity(frames * 2);
+            for f in 0..frames {
+                let t = (f as f64 + 0.5) / frames as f64;
+                let (leaving, entering) = if let Some((a_low, b_low)) = &bass {
+                    let from_high = direct_gains((t - (1.0 - 0.72)) / 0.72).0 as f32;
+                    let to_high = direct_gains(t / 0.72).1 as f32;
+                    let swap = (swap_bar - 1) as f64 * beat_frames;
+                    let (from_bass, to_bass) = direct_gains((f as f64 - swap) / beat_frames);
+                    for i in f * 2..(f + 1) * 2 {
+                        let low = a_low[i] * from_bass as f32 + b_low[i] * to_bass as f32;
+                        let high = (a[i] - a_low[i]) * from_high + (b[i] - b_low[i]) * to_high;
+                        expected.push(low + high);
+                    }
+                    continue;
+                } else if fade_in {
+                    direct_gains(t)
+                } else {
+                    (
+                        direct_gains((t - 0.4) / 0.6).0,
+                        (f as f64 / (0.008 * rate)).min(1.0),
+                    )
+                };
+                for i in f * 2..(f + 1) * 2 {
+                    expected.push(a[i] * leaving as f32 + b[i] * entering as f32);
+                }
+            }
+            duck(&mut expected, 2, (DUCK_SECS * rate) as usize);
+            for (i, (&actual, expected)) in blend.samples.iter().zip(expected).enumerate() {
+                let expected = (f64::from(expected) * FULL_SCALE).round() as i32;
+                // Allow f32 rounding through the blend and limiter (< 0.000025% full scale).
+                assert!(
+                    actual.abs_diff(expected) <= 512,
+                    "beats {beats}, fade_in {fade_in}, swap_bar {swap_bar}, sample {i}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fade_away_pcm_matches_direct_trig_and_preserves_partial_frames() {
+        for frames in [0, 1, 65, 192_001] {
+            let mut pcm = [i32::MIN, i32::MAX].repeat(frames);
+            pcm.push(123);
+            fade_away(&mut pcm, 2);
+            assert_eq!(pcm.pop(), Some(123));
+            for (f, frame) in pcm.as_chunks::<2>().0.iter().enumerate() {
+                let t = (f as f64 + 0.5) / frames as f64;
+                let gain = direct_gains((t - 0.4) / 0.6).0;
+                for (&actual, dry) in frame.iter().zip([i32::MIN, i32::MAX]) {
+                    let expected = (f64::from(dry) * gain).round() as i32;
+                    assert!(
+                        actual.abs_diff(expected) <= 1,
+                        "{frames} frames, frame {f}: {actual} vs {expected}"
+                    );
+                }
+            }
         }
     }
 

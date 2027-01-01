@@ -4,6 +4,7 @@
 #[cfg(test)]
 use crate::Format;
 use crate::automix::{plan::MixPlan, render};
+use crate::fade::CosSinRamp;
 use crate::{Decoder, LoudnessMeter, Result, automix, frames_time};
 use lyra_core::TransitionMode;
 use std::time::Duration;
@@ -179,18 +180,12 @@ pub(crate) fn mix_overlap_with_gains(
     let mut filter_a = bass_swap.then(|| BassSwapFilter::new(rate, BASS_SWAP_HZ));
     let mut filter_b = bass_swap.then(|| BassSwapFilter::new(rate, BASS_SWAP_HZ));
     let (norm_a, norm_b, _ref_db) = overlap_compensation_gains(gain_a_db, gain_b_db);
+    let mut high_ramp = CosSinRamp::new(0.0, denom);
+    let mut low_ramp = bass_swap.then(|| CosSinRamp::new(0.25 * denom, 0.5 * denom));
 
     for i in 0..frames {
-        // Center sample `i + 0.5` in `[0, frames]` so the first frame starts right near 0
-        // and the last frame finishes right near 1 without duplicate endpoint weights.
-        let t = (i as f64 + 0.5) / denom;
-        let (ga_hi, gb_hi) = equal_power_gains(t);
-        let (ga_lo, gb_lo) = if bass_swap {
-            let u = ((t - 0.25) / 0.50).clamp(0.0, 1.0);
-            equal_power_gains(u)
-        } else {
-            (ga_hi, gb_hi)
-        };
+        let (ga_hi, gb_hi) = high_ramp.next();
+        let (ga_lo, gb_lo) = low_ramp.as_mut().map_or((ga_hi, gb_hi), CosSinRamp::next);
 
         let a_base = i * channels;
         let b_base = (b_start_frame + i) * channels;
@@ -717,6 +712,64 @@ pub(crate) mod tests {
             out.push(s);
         }
         out
+    }
+
+    #[test]
+    fn crossfade_pcm_matches_direct_trig() {
+        let direct_gains = |t: f64| {
+            let angle = t.clamp(0.0, 1.0) * std::f64::consts::FRAC_PI_2;
+            (angle.cos(), angle.sin())
+        };
+        for (channels, a_frames, b_frames, skip, requested, bass_swap, a_db, b_db) in [
+            (2, 192_013, 192_011, 7, 192_023, false, 0.0, 0.0),
+            (8, 385, 399, 3, 400, true, -2.0, 1.0),
+            (1, 1, 2, 1, 1, true, 0.0, 0.0),
+            (2, 10, 2, 2, 10, false, 0.0, 0.0),
+        ] {
+            let signal = |frames: usize, polarity: f64| {
+                (0..frames * channels)
+                    .map(|i| {
+                        let low = (i / (channels * 95) % 2) as f64 * 1.4 - 0.7;
+                        let high = (i % 7) as f64 * 0.09 - 0.27;
+                        ((low + high * polarity) * FULL_SCALE) as i32
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let a = signal(a_frames, 1.0);
+            let b = signal(b_frames, -1.0);
+            let rate = 48_000;
+            let mixed = mix_overlap_with_gains(
+                &a, &b, rate, skip, channels, requested, bass_swap, a_db, b_db,
+            );
+            let frames = requested.min(a_frames).min(b_frames - skip);
+            assert_eq!(mixed.consumed_b_frames, frames);
+            assert_eq!(mixed.samples.len(), frames * channels);
+
+            let (norm_a, norm_b, _) = overlap_compensation_gains(a_db, b_db);
+            let mut filter_a = BassSwapFilter::new(rate, BASS_SWAP_HZ);
+            let mut filter_b = BassSwapFilter::new(rate, BASS_SWAP_HZ);
+            for (f, frame) in mixed.samples.chunks_exact(channels).enumerate() {
+                let t = (f as f64 + 0.5) / frames as f64;
+                let (a_high, b_high) = direct_gains(t);
+                let (a_low, b_low) = direct_gains((t - 0.25) / 0.5);
+                for (c, &actual) in frame.iter().enumerate() {
+                    let a = f64::from(a[f * channels + c]) / FULL_SCALE * norm_a;
+                    let b = f64::from(b[(skip + f) * channels + c]) / FULL_SCALE * norm_b;
+                    let expected = if bass_swap {
+                        let (la, ha) = filter_a.split(c, a);
+                        let (lb, hb) = filter_b.split(c, b);
+                        (la * a_low + lb * b_low) + (ha * a_high + hb * b_high)
+                    } else {
+                        a * a_high + b * b_high
+                    };
+                    let expected = soft_clip_to_i32(expected);
+                    assert!(
+                        actual.abs_diff(expected) <= 1,
+                        "bass swap {bass_swap}, {frames} frames, sample ({f}, {c}): {actual} vs {expected}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

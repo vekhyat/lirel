@@ -2552,6 +2552,58 @@ mod tests {
     }
 
     #[test]
+    fn switching_top_songs_keeps_both_thumbnails_square() {
+        use rune::{Env, Runtime};
+
+        let mut rt = Runtime::new(
+            sample_artist(),
+            crate::ui::view,
+            (1440.0, 1600.0),
+            Env::default(),
+        );
+        rt.settle_all();
+        rt.frame(0.0);
+        let songs = &rt.state.artists["artist-2"].ready().unwrap().top_songs;
+        let rows = [0, 1].map(|i| format!("row-{}-{i}", songs[i].id));
+        let elements = rt.elements();
+        let covers = rows.each_ref().map(|key| {
+            let row = elements
+                .iter()
+                .find(|e| e.key.as_ref() == Some(key))
+                .unwrap();
+            elements
+                .iter()
+                .find(|e| {
+                    e.path
+                        .rsplit_once('/')
+                        .is_some_and(|(parent, _)| parent == row.path)
+                        && e.rect[2..] == [34.0, 34.0]
+                })
+                .expect("row thumbnail")
+                .path
+                .clone()
+        });
+
+        for i in [0, 1, 0] {
+            rt.click(&rows[i]);
+            for _ in 0..18 {
+                rt.frame(1.0 / 60.0);
+                for path in &covers {
+                    let ([_, _, w, h], _) = rt.presented(path).expect("thumbnail stays mounted");
+                    assert!(
+                        (w - 34.0).abs() < 0.5 && (h - 34.0).abs() < 0.5,
+                        "{path} stretched to {w}x{h}"
+                    );
+                }
+            }
+            assert_eq!(
+                rt.state.now.as_ref().unwrap().id,
+                rt.state.artists["artist-2"].ready().unwrap().top_songs[i].id
+            );
+        }
+    }
+
+    #[test]
     fn artist_top_songs_expands_fetches_more_plays_expanded_track_and_collapses() {
         use crate::app::Saved;
         use crate::backend::Backend;

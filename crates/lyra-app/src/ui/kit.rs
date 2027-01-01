@@ -20,6 +20,7 @@ use crate::app::gestures::Surface;
 use crate::app::{Lyra, Page};
 use crate::i18n;
 use crate::icons;
+use crate::motion::CoverView;
 use crate::queue::Start;
 pub use crate::theme::color_bits;
 use crate::theme::{self, Theme};
@@ -1028,9 +1029,28 @@ pub fn crossfade_artwork_surface(
             s.now
                 .as_ref()
                 .filter(|_| w.min(h) >= 128.0)
-                .and_then(|tr| motion_cover(s, art, &tr.id, radius, t)),
+                .and_then(|tr| motion_cover(s, art, &tr.id, radius, t, CoverView::NowPlaying)),
         )
         .child_opt(bordered.then(|| artwork_border(radius, t).key("rim")))
+}
+
+fn film_layer(id: rune::NativeSurfaceId, view: CoverView) -> El {
+    let departing = view.clone();
+    pin_fill(el().key(format!("film-{id}")))
+        .a11y_hidden()
+        // Keep a partially clipped cover moving until its last pixel leaves.
+        .on_intersection(
+            rune::IntersectionSpec::new(),
+            move |s: &mut Lyra, entry, tx| {
+                s.films
+                    .set_visible(id, &view, entry.is_intersecting, s.window_focused);
+                tx.live_only();
+            },
+        )
+        .on_unmount(move |s: &mut Lyra, tx| {
+            s.films.set_visible(id, &departing, false, s.window_focused);
+            tx.live_only();
+        })
 }
 
 /// Overlay a catalog album's loop on its still artwork.
@@ -1040,22 +1060,26 @@ pub fn motion_cover(
     song: &str,
     radius: f32,
     t: Theme,
+    view: CoverView,
 ) -> Option<El> {
     let key = &art?.url_template;
     if t.reduced_motion || key.is_empty() || !s.can_animate(song) {
         return None;
     }
-    let layer = |name| pin_fill(el().key(format!("{name}-{key}"))).a11y_hidden();
     match s.films.get(key) {
-        Some(player) => Some(
-            layer("film")
-                .radius(radius)
-                .clip_rounded(radius)
-                .video(player?, SurfaceFit::Fill)
-                .transition(Transition::opacity()),
-        ),
+        Some(player) => {
+            let player = player?;
+            let id = player.surface().id();
+            Some(
+                film_layer(id, view)
+                    .radius(radius)
+                    .clip_rounded(radius)
+                    .video(player, SurfaceFit::Fill)
+                    .transition(Transition::opacity()),
+            )
+        }
         None => {
-            let request = layer("want-film");
+            let request = pin_fill(el().key(format!("want-film-{key}"))).a11y_hidden();
             let (key, song) = (key.clone(), song.to_owned());
             Some(request.on_visible(move |s: &mut Lyra, seen, _| {
                 if seen {
@@ -1836,6 +1860,126 @@ pub fn emit_indexed_key(prefix: &str, id: &str, index: usize, emit: &mut dyn FnM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn animated_cover_mounts_follow_navigation_focus_and_replacement() {
+        use rune::{Cx, Env, PlayerState, Runtime};
+
+        fn view(s: &Lyra, _: &mut Cx<Lyra>) -> El {
+            // Exercise the layer's real visibility and unmount hooks without a decoder.
+            let id = s.films.get("shared-cover").unwrap().unwrap().surface().id();
+            let cover = |key, view| el().key(key).size(48.0, 48.0).child(film_layer(id, view));
+            row()
+                .child_opt(s.sidebar_open.then(|| {
+                    col()
+                        .key("album-scroll")
+                        .size(80.0, 80.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(cover("album", CoverView::Hero(Page::Album("a".into()))))
+                        .child(el().size(48.0, 300.0))
+                }))
+                .child_opt(
+                    s.fullscreen
+                        .then(|| cover("now-playing", CoverView::NowPlaying)),
+                )
+        }
+
+        fn step(rt: &mut Runtime<Lyra>) {
+            // The next frame dispatches the preceding frame's intersections.
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+        }
+
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sidebar_open = false;
+        let cover = app.films.insert_ready("shared-cover");
+        let mut rt = Runtime::new(app, view, (200.0, 100.0), Env::default());
+        rt.frame(0.0);
+        assert!(!cover.is_playing());
+
+        rt.update(|s, tx| crate::on_focus(s, false, tx));
+        rt.update(|s, _| s.sidebar_open = true);
+        step(&mut rt);
+        assert!(!cover.is_playing(), "mount while unfocused");
+
+        rt.update(|s, tx| crate::on_focus(s, true, tx));
+        step(&mut rt);
+        assert!(cover.is_playing(), "first visible route after focus");
+
+        rt.update(|_, tx| tx.scroll_to_y("album-scroll", 36.0));
+        step(&mut rt);
+        assert!(cover.is_playing(), "partially visible artwork keeps moving");
+        rt.update(|_, tx| tx.scroll_to_y("album-scroll", 100.0));
+        step(&mut rt);
+        assert!(!cover.is_playing(), "scrolled out but still mounted");
+        rt.update(|s, tx| crate::on_focus(s, false, tx));
+        rt.update(|s, tx| crate::on_focus(s, true, tx));
+        step(&mut rt);
+        assert!(
+            !cover.is_playing(),
+            "focus cannot restart an offscreen cover"
+        );
+        rt.update(|_, tx| tx.scroll_to_y("album-scroll", 0.0));
+        step(&mut rt);
+        assert!(cover.is_playing(), "back in view");
+
+        rt.update(|s, _| s.fullscreen = true);
+        step(&mut rt);
+        rt.update(|_, tx| tx.scroll_to_y("album-scroll", 100.0));
+        step(&mut rt);
+        assert!(cover.is_playing(), "Now Playing shares the loop");
+        rt.update(|s, _| s.sidebar_open = false);
+        step(&mut rt);
+        assert!(
+            cover.is_playing(),
+            "the second route still mounts the cover"
+        );
+
+        rt.update(|s, tx| crate::on_focus(s, false, tx));
+        step(&mut rt);
+        assert!(!cover.is_playing(), "focus loss pauses a mounted cover");
+        rt.update(|s, tx| crate::on_focus(s, true, tx));
+        step(&mut rt);
+        assert!(cover.is_playing());
+
+        rt.update(|s, _| s.fullscreen = false);
+        step(&mut rt);
+        assert!(!cover.is_playing(), "last route left, even during the exit");
+        rt.update(|s, tx| crate::on_focus(s, true, tx));
+        step(&mut rt);
+        assert!(!cover.is_playing(), "focus leaves cached artwork idle");
+
+        rt.update(|s, _| s.fullscreen = true);
+        step(&mut rt);
+        assert!(cover.is_playing(), "reentry resumes the same player");
+
+        let mut replacement = None;
+        rt.update(|s, _| {
+            s.films.reset();
+            replacement = Some(s.films.insert_ready("shared-cover"));
+            assert!(
+                !cover.is_playing(),
+                "reset pauses the old player immediately"
+            );
+        });
+        let replacement = replacement.unwrap();
+        assert!(!replacement.is_playing());
+        step(&mut rt);
+        assert!(
+            replacement.is_playing(),
+            "same-key replacement mounts its own player"
+        );
+        assert!(!cover.is_playing());
+
+        rt.update(|s, _| s.fullscreen = false);
+        step(&mut rt);
+        assert!(!replacement.is_playing(), "replacement unmounts normally");
+        assert_eq!(cover.state(), PlayerState::Loading);
+        assert_eq!(replacement.state(), PlayerState::Loading);
+    }
 
     #[test]
     fn album_cards_distinguish_explicit_versions_even_with_long_subtitles() {

@@ -359,7 +359,6 @@ pub fn dot_times(line: &LyricLine) -> [f64; 3] {
 /// changed, so that nothing is rebuilt until the next change.
 fn moment(ly: &Lyrics, pos: f64, ty: LyricsType, reduce_motion: bool) -> (f64, Option<f64>) {
     let (mut last, mut next) = (f64::NEG_INFINITY, f64::INFINITY);
-    let mut moving = false;
     let mut change = |at: f64| {
         if at <= pos {
             last = last.max(at);
@@ -371,27 +370,32 @@ fn moment(ly: &Lyrics, pos: f64, ty: LyricsType, reduce_motion: bool) -> (f64, O
         let mut period = |from: f64, to: f64| {
             change(from);
             change(to);
-            moving |= !reduce_motion && from <= pos && pos < to;
+            // Once anything moves, no later event can shorten the wake.
+            !reduce_motion && from <= pos && pos < to
         };
         if !reduce_motion {
             let (from, to) = arrival(ly, i);
-            period(from, to);
-            if let Some((from, to)) = departure(ly, i) {
-                period(from, to);
+            if period(from, to) || departure(ly, i).is_some_and(|(a, b)| period(a, b)) {
+                return (pos, Some(0.0));
             }
         }
         let shown_line = shown(line, ty);
         // The words of a line only show while it is lit.
-        if light(ly, i, pos, ty, reduce_motion).text > 0.0 {
+        if !shown_line.words.is_empty() && light(ly, i, pos, ty, reduce_motion).text > 0.0 {
             for word in shown_line.words {
                 let end = word.end_ms.max(word.start_ms.saturating_add(1));
-                period(word.start_ms as f64, end as f64);
+                if period(word.start_ms as f64, end as f64) {
+                    return (pos, Some(0.0));
+                }
             }
             if !reduce_motion {
                 for piece in pieces(shown_line.words, |_| true) {
-                    period(piece.start, piece.start + RISE_MS);
-                    if let Some(end) = piece.envelope_end() {
-                        period(piece.start, end);
+                    if period(piece.start, piece.start + RISE_MS)
+                        || piece
+                            .envelope_end()
+                            .is_some_and(|end| period(piece.start, end))
+                    {
+                        return (pos, Some(0.0));
                     }
                 }
             }
@@ -402,11 +406,7 @@ fn moment(ly: &Lyrics, pos: f64, ty: LyricsType, reduce_motion: bool) -> (f64, O
             dot_times(line).into_iter().for_each(&mut change);
         }
     }
-    if moving {
-        (pos, Some(0.0))
-    } else {
-        (last, next.is_finite().then_some(next - pos))
-    }
+    (last, next.is_finite().then_some(next - pos))
 }
 
 fn glide_at(ly: &Lyrics, current: usize, pos: f64) -> Option<Glide> {
@@ -478,11 +478,10 @@ impl Lyra {
     }
 
     /// How lit line `i` is, from 0 to 1.
-    pub fn lyric_light(&self, i: usize) -> Light {
-        match (self.lyric_fill_ms, self.current_lyrics()) {
-            (Some(pos), Some(ly)) => light(ly, i, pos, self.lyrics_type(), self.reduce_motion),
-            _ => Light::default(),
-        }
+    pub fn lyric_light(&self, ly: &Lyrics, i: usize, ty: LyricsType) -> Light {
+        self.lyric_fill_ms.map_or_else(Light::default, |pos| {
+            light(ly, i, pos, ty, self.reduce_motion)
+        })
     }
 
     /// Focus and scroll share one playhead, including when playback pauses.
@@ -830,7 +829,12 @@ mod tests {
     fn lights(app: &mut Lyra, pos: f64) -> Vec<f32> {
         app.seek_ms(pos);
         let count = app.current_lyrics().unwrap().lines.len();
-        (0..count).map(|i| app.lyric_light(i).text).collect()
+        (0..count)
+            .map(|i| {
+                app.lyric_light(app.current_lyrics().unwrap(), i, app.lyrics_type())
+                    .text
+            })
+            .collect()
     }
 
     #[test]
@@ -978,7 +982,7 @@ mod tests {
         let mut last = 0.0;
         for ms in (4_700..5_500).step_by(10) {
             app.seek_ms(f64::from(ms));
-            let light = app.lyric_light(1);
+            let light = app.lyric_light(app.current_lyrics().unwrap(), 1, app.lyrics_type());
             assert_eq!(light.text, f32::from(ms >= 5_000));
             assert!((0.0..0.05).contains(&(light.rest - last)), "a jump at {ms}");
             last = light.rest;

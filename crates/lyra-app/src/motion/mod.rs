@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use rune::{Player, PlayerState, Tx};
+use rune::{NativeSurfaceId, Player, PlayerState, Tx};
 
 use crate::app::Lyra;
 use crate::backend::Backend;
@@ -55,7 +55,38 @@ enum State {
     Loading(Arc<()>),
     Absent,
     Failed(Instant),
-    Ready(Player),
+    Ready(Film),
+}
+
+// A departing page and its destination can both show the same loop.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum CoverView {
+    Hero(crate::app::Page),
+    NowPlaying,
+}
+
+struct Film {
+    player: Player,
+    visible: Vec<CoverView>,
+}
+
+impl Film {
+    fn new(player: Player) -> Self {
+        player.set_looping(true);
+        Self {
+            player,
+            visible: Vec::new(),
+        }
+    }
+}
+
+impl Drop for Film {
+    fn drop(&mut self) {
+        // An exiting element can still draw the player's last frame.
+        if !self.visible.is_empty() {
+            self.player.pause();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -73,20 +104,75 @@ impl Films {
     pub fn get(&self, key: &str) -> Option<Option<&Player>> {
         let (_, state) = self.0.iter().find(|(k, _)| k == key)?;
         Some(match state {
-            State::Ready(player) => Some(player),
+            State::Ready(film) => Some(&film.player),
             _ => None,
         })
     }
 
-    pub fn focus(&self, focused: bool) {
-        for (_, state) in &self.0 {
-            if let State::Ready(player) = state {
-                if focused {
-                    player.play()
-                } else {
-                    player.pause()
+    #[cfg(all(
+        test,
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    pub(crate) fn insert_ready(&mut self, key: &str) -> Player {
+        let player = Player::video_only(PathBuf::from("synthetic-cover.mp4"));
+        self.0
+            .push((key.into(), State::Ready(Film::new(player.clone()))));
+        player
+    }
+
+    pub fn set_visible(
+        &mut self,
+        id: NativeSurfaceId,
+        view: &CoverView,
+        visible: bool,
+        focused: bool,
+    ) {
+        let Some(film) = self.0.iter_mut().find_map(|(_, state)| match state {
+            State::Ready(film) if film.player.surface().id() == id => Some(film),
+            _ => None,
+        }) else {
+            return;
+        };
+        // A clipped view can subsequently unmount. Remove it only once.
+        if visible {
+            if !film.visible.contains(view) {
+                film.visible.push(view.clone());
+                if focused && film.visible.len() == 1 {
+                    film.player.play();
                 }
             }
+        } else if let Some(i) = film.visible.iter().position(|v| v == view) {
+            film.visible.swap_remove(i);
+            if film.visible.is_empty() {
+                film.player.pause();
+            }
+        }
+    }
+
+    pub fn focus(&self, focused: bool) {
+        for (_, state) in &self.0 {
+            if let State::Ready(film) = state
+                && !film.visible.is_empty()
+            {
+                if focused {
+                    film.player.play();
+                } else {
+                    film.player.pause();
+                }
+            }
+        }
+    }
+
+    fn make_room(&mut self) {
+        if self.0.len() == 4 {
+            let index = self
+                .0
+                .iter()
+                .position(
+                    |(_, state)| !matches!(state, State::Ready(film) if !film.visible.is_empty()),
+                )
+                .unwrap_or(0);
+            self.0.remove(index);
         }
     }
 
@@ -95,8 +181,8 @@ impl Films {
         let before = self.0.len();
         let mut failed = false;
         self.0.retain_mut(|(_, state)| {
-            if let State::Ready(player) = state
-                && matches!(player.state(), PlayerState::Failed(_))
+            if let State::Ready(film) = state
+                && matches!(film.player.state(), PlayerState::Failed(_))
             {
                 failed = true;
                 *state = State::Failed(now + Duration::from_secs(60));
@@ -128,9 +214,7 @@ impl Lyra {
         if !self.can_animate(&song) || self.films.get(&key).is_some() {
             return;
         }
-        if self.films.0.len() == 4 {
-            self.films.0.remove(0);
-        }
+        self.films.make_room();
         // Dropping the slot cancels subsequent requests and invalidates late completions,
         // even when the same cover is immediately requested again.
         let token = Arc::new(());
@@ -152,14 +236,9 @@ impl Lyra {
                     return false;
                 };
                 *state = match result {
-                    Ok(Some(path)) => {
-                        let player = Player::video_only(path);
-                        player.set_looping(true);
-                        if s.window_focused {
-                            player.play();
-                        }
-                        State::Ready(player)
-                    }
+                    // The request may finish after navigation. Only a visible
+                    // cover should start decoding, including on focus regain.
+                    Ok(Some(path)) => State::Ready(Film::new(Player::video_only(path))),
                     Ok(None) => State::Absent,
                     Err(()) => State::Failed(Instant::now() + Duration::from_secs(60)),
                 };
@@ -241,6 +320,44 @@ mod tests {
         films.reset();
         assert!(job.upgrade().is_none());
         assert!(films.get("missing").is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn eviction_preserves_visible_covers_when_an_inactive_slot_is_available() {
+        let mut films = Films::default();
+        let cover = films.insert_ready("mounted");
+        films.set_visible(cover.surface().id(), &CoverView::NowPlaying, true, true);
+        let token = Arc::new(());
+        let job = Arc::downgrade(&token);
+        films.0.push(("pending".into(), State::Loading(token)));
+        films.insert_ready("cached");
+        films.0.push(("missing".into(), State::Absent));
+
+        films.make_room();
+
+        assert!(cover.is_playing());
+        assert!(films.get("mounted").is_some());
+        assert!(films.get("pending").is_none());
+        assert!(job.upgrade().is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn evicting_a_visible_cover_pauses_the_retained_player() {
+        let mut films = Films::default();
+        let players = ["first", "second", "third", "fourth"].map(|key| {
+            let player = films.insert_ready(key);
+            films.set_visible(player.surface().id(), &CoverView::NowPlaying, true, true);
+            assert!(player.is_playing());
+            player
+        });
+
+        films.make_room();
+
+        assert!(films.get("first").is_none());
+        assert!(!players[0].is_playing());
+        assert!(players[1..].iter().all(Player::is_playing));
     }
 
     #[test]

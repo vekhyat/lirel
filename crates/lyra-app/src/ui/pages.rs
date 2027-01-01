@@ -16,7 +16,7 @@ use crate::app::{Load, Lyra, Page, PageTransition};
 use crate::i18n;
 use crate::icons;
 use crate::queue::Start;
-use crate::search::{LibraryHit, SearchFilter, SearchScope, results_empty};
+use crate::search::{LibraryHit, LibrarySearchResults, SearchFilter, SearchScope, results_empty};
 use crate::smart_playlist::SmartPlaylist;
 use crate::sort::PlaylistSort;
 use crate::theme::{self, Theme, fmt_time, fmt_total, parse_hex};
@@ -30,6 +30,7 @@ use crate::ui::menu::{self, MenuTarget};
 use crate::ui::{BOTTOM_CLEAR, INSET, TOP};
 
 const PAD: f32 = 32.0;
+const THUMBNAIL_SONG_ROW_H: f32 = 48.0;
 
 fn page_pad(avail_w: f32) -> f32 {
     if avail_w < 700.0 { 20.0 } else { PAD }
@@ -1057,7 +1058,7 @@ fn search(s: &Lyra, w: f32, sidebar_docked: bool, t: Theme) -> El {
     }
 
     if s.search_scope == SearchScope::Library {
-        let lib = s.library_search_results(query);
+        let (lib, generation) = s.library_search_results(query);
         if lib.is_empty() {
             match s.library_search_gap() {
                 Some(Load::Failed(why)) => {
@@ -1113,7 +1114,7 @@ fn search(s: &Lyra, w: f32, sidebar_docked: bool, t: Theme) -> El {
                     ),
             );
         }
-        return search_results_body(c, s, &lib.results, &lib.smart_playlists, &[], w, t);
+        return search_results_body(c, s, &lib.results, Some((&lib, generation)), &[], w, t);
     }
 
     match &s.results {
@@ -1128,7 +1129,7 @@ fn search(s: &Lyra, w: f32, sidebar_docked: bool, t: Theme) -> El {
                     t,
                 ));
             }
-            search_results_body(c, s, r, &[], &lib_hits, w, t)
+            search_results_body(c, s, r, None, &lib_hits, w, t)
         }
         Load::Failed(e) => {
             let mut block = col()
@@ -1159,11 +1160,12 @@ fn search_results_body(
     mut c: El,
     s: &Lyra,
     r: &lyra_core::SearchResults,
-    smart_playlists: &[SmartPlaylist],
+    library: Option<(&Arc<LibrarySearchResults>, u64)>,
     lib_hits: &[LibraryHit],
     w: f32,
     t: Theme,
 ) -> El {
+    let smart_playlists = library.map_or(&[][..], |(lib, _)| lib.smart_playlists.as_slice());
     let filter = match s.search_filter {
         SearchFilter::Songs if r.songs.is_empty() => SearchFilter::All,
         SearchFilter::Albums if r.albums.is_empty() => SearchFilter::All,
@@ -1273,24 +1275,66 @@ fn search_results_body(
         }
         SearchFilter::Songs => {
             let album_w = album_col_width(w);
-            let mut list = col().key("search-all-songs").w_full().gap(0.0).child(
+            let list = col().key("search-all-songs").w_full().gap(0.0).child(
                 section_title(&tr!("search.count_songs", count = r.songs.len()), t).pb(10.0),
             );
-            for (i, tr) in r.songs.iter().enumerate() {
-                let selected = tr.clone();
-                list = list.child(song_row(
-                    s,
-                    tr,
-                    i,
-                    true,
-                    album_w,
-                    false,
-                    None,
-                    t,
-                    move |s: &mut Lyra| s.play_tracks(vec![selected.clone()], Start::Track(0)),
-                ));
+            // Keep the library snapshot alive for lazy rows. Catalog results
+            // already live on the app and can be read directly at mount time.
+            fn song<'a>(
+                s: &'a Lyra,
+                lib: Option<&'a LibrarySearchResults>,
+                i: usize,
+            ) -> Option<&'a Track> {
+                let result = match lib {
+                    Some(lib) => &lib.results,
+                    None => s.results.ready()?,
+                };
+                result.songs.get(i)
             }
-            c.child(list)
+            let (snapshot, generation) = library
+                .map(|(lib, generation)| (Some(Arc::clone(lib)), generation))
+                .unwrap_or((None, s.catalog_search_results_generation));
+            let keys = snapshot.clone();
+            let songs = col()
+                .key("search-song-rows")
+                .w_full()
+                .growth(GrowthSpec::default())
+                .virtual_rows_key_with(
+                    r.songs.len(),
+                    THUMBNAIL_SONG_ROW_H,
+                    move |s: &Lyra, i, emit| match song(s, keys.as_deref(), i) {
+                        Some(tr) => kit::emit_indexed_key("row-", &tr.id, i, emit),
+                        None => kit::emit_indexed_key("row-missing-", "", i, emit),
+                    },
+                    move |s: &Lyra, i| {
+                        let Some(tr) = song(s, snapshot.as_deref(), i) else {
+                            return el();
+                        };
+                        let selected = tr.clone();
+                        song_row(
+                            s,
+                            tr,
+                            i,
+                            true,
+                            album_w,
+                            false,
+                            None,
+                            t,
+                            move |s: &mut Lyra| {
+                                s.play_tracks(vec![selected.clone()], Start::Track(0))
+                            },
+                        )
+                    },
+                )
+                .virtual_rows_version((
+                    crate::i18n::revision(),
+                    s.search_scope,
+                    generation,
+                    album_w.map(f32::to_bits),
+                ))
+                .virtual_overscan(1.0, 0.5)
+                .virtual_fill(VirtualFill::Lazy);
+            c.child(list.child(songs))
         }
         SearchFilter::Albums => c.child(
             col()
@@ -2066,10 +2110,16 @@ fn hero(
         kit::favorite_songs_artwork(side, side, 10.0, true, t)
     } else {
         kit::artwork_surface(s, h.art, side, side, 10.0, false, t)
-            .child_opt(
-                h.song
-                    .and_then(|id| kit::motion_cover(s, h.art, id, 10.0, t)),
-            )
+            .child_opt(h.song.and_then(|id| {
+                kit::motion_cover(
+                    s,
+                    h.art,
+                    id,
+                    10.0,
+                    t,
+                    crate::motion::CoverView::Hero(page.clone()),
+                )
+            }))
             .child(kit::artwork_border(10.0, t))
     }
     .key("hero-art");
@@ -2299,7 +2349,11 @@ pub(crate) fn song_row(
     let is_album_row = !with_thumb && in_playlist.is_none();
     let is_popular = is_album_row && s.is_popular_track(tr);
     let is_unplayed = playable && !current && s.play_stats.is_unplayed(tr);
-    let row_h = if with_thumb { 48.0 } else { 42.0 };
+    let row_h = if with_thumb {
+        THUMBNAIL_SONG_ROW_H
+    } else {
+        42.0
+    };
     let active_fill = if t.dark {
         Color::WHITE.alpha(0.08)
     } else {
@@ -2417,12 +2471,18 @@ pub(crate) fn song_row(
         .on_secondary_press(move |s: &mut Lyra, _, tx: &mut rune::Tx| {
             menu::open(s, tx, (*sec_target).clone(), sec_anchor.to_string());
         })
-        .child_opt((!current).then(|| {
+        // Removing the divider shifts every unkeyed child by one, so a track
+        // switch interpolates the thumbnail into a row-wide hairline.
+        .child(
             el().pin(Some(12.0), None, Some(12.0), Some(0.0))
                 .h(t.hair)
-                .fill(t.sep_subtle)
-                .a11y_hidden()
-        }));
+                .fill(if current {
+                    Color::TRANSPARENT
+                } else {
+                    t.sep_subtle
+                })
+                .a11y_hidden(),
+        );
     r = if playable {
         r.hover(t.hover)
             .press(t.press)
