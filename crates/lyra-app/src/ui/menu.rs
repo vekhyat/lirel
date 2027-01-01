@@ -88,11 +88,19 @@ fn fav_item(s: &Lyra, track: &Track) -> Line {
     item_if(
         "fav",
         if s.is_favorite(track) {
-            tr!("action.favourited")
+            tr!("action.unfavourite")
         } else {
             tr!("action.favourite")
         },
-        s.can_favorite(track),
+        s.can_favorite(track) && !s.is_song_rating_pending(track),
+    )
+}
+
+fn suggest_less_item(s: &Lyra, track: &Track) -> Line {
+    item_if(
+        "suggest-less",
+        tr!("action.suggest_less"),
+        s.can_favorite(track) && !s.is_song_rating_pending(track),
     )
 }
 
@@ -164,6 +172,7 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 ]);
             }
             v.push(fav_item(s, track));
+            v.push(suggest_less_item(s, track));
             if track.playable() {
                 v.push(item("station", tr!("action.create_station")));
             }
@@ -264,8 +273,22 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             );
             v
         }
-        MenuTarget::Artist(_) => {
-            let mut v = vec![item("station", tr!("action.create_station"))];
+        MenuTarget::Artist(id) => {
+            let mut v = Vec::new();
+            if s.artist_favorite_available(id) {
+                let favorite = s.artist_favorite_state(id) == lyra_core::FavoriteState::Favorite;
+                v.push(item_if(
+                    "fav-artist",
+                    if favorite {
+                        tr!("action.unfavourite_artist")
+                    } else {
+                        tr!("action.favourite_artist")
+                    },
+                    !s.is_artist_favorite_pending(id),
+                ));
+                v.push(Line::Sep);
+            }
+            v.push(item("station", tr!("action.create_station")));
             push_library_share(s, &mut v, target, true, false);
             v
         }
@@ -283,6 +306,7 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                     item("now-playing", tr!("player.full_screen")),
                     Line::Sep,
                     fav_item(s, track),
+                    suggest_less_item(s, track),
                 ]);
                 push_nav_links(s, &mut v, track);
             }
@@ -459,10 +483,16 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
             s.open_fullscreen();
         }
         ("fav", MenuTarget::Player) => {
-            if let Some(tr) = s.now.clone() {
-                s.favorite(&tr);
+            if let Some(track) = s.now.clone() {
+                s.toggle_favorite(&track);
             }
         }
+        ("suggest-less", MenuTarget::Player) => {
+            if let Some(track) = s.now.clone() {
+                s.suggest_less(&track);
+            }
+        }
+        ("fav-artist", MenuTarget::Artist(id)) => s.toggle_artist_favorite(id),
         ("album", MenuTarget::Player) => {
             if let Some(tr) = s.now.clone() {
                 s.open_track_album(&tr);
@@ -479,7 +509,8 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
         ("shuffle", MenuTarget::Album(a)) => s.play_album(a, Start::Shuffle),
         ("play", MenuTarget::Playlist(p)) => s.play_playlist(p, Start::Play),
         ("shuffle", MenuTarget::Playlist(p)) => s.play_playlist(p, Start::Shuffle),
-        ("fav", MenuTarget::Track { track, .. }) => s.favorite(track),
+        ("fav", MenuTarget::Track { track, .. }) => s.toggle_favorite(track),
+        ("suggest-less", MenuTarget::Track { track, .. }) => s.suggest_less(track),
         ("add-lib", MenuTarget::Track { track, .. }) => s.add_track_to_library(track),
         ("add-lib", MenuTarget::Album(id)) => s.add_album_to_library(id),
         ("add-lib", MenuTarget::Playlist(id)) => s.add_playlist_to_library(id),
@@ -867,7 +898,16 @@ mod tests {
         assert_eq!(
             ids(&l),
             [
-                "next", "last", "fav", "station", "album", "add", "info", "add-lib", "share",
+                "next",
+                "last",
+                "fav",
+                "suggest-less",
+                "station",
+                "album",
+                "add",
+                "info",
+                "add-lib",
+                "share",
             ]
         );
         assert!(titles(&l).contains(&"Add to Library".to_string()));
@@ -894,7 +934,15 @@ mod tests {
         assert_eq!(
             ids(&saved_lines),
             [
-                "next", "last", "fav", "station", "album", "add", "info", "share"
+                "next",
+                "last",
+                "fav",
+                "suggest-less",
+                "station",
+                "album",
+                "add",
+                "info",
+                "share",
             ]
         );
 
@@ -1016,7 +1064,14 @@ mod tests {
         });
         assert_eq!(
             ids(&lines(&s, &MenuTarget::Player)),
-            ["miniplayer", "now-playing", "fav", "album", "artist"]
+            [
+                "miniplayer",
+                "now-playing",
+                "fav",
+                "suggest-less",
+                "album",
+                "artist"
+            ]
         );
     }
 
@@ -1168,5 +1223,64 @@ mod tests {
             assert!(!enabled(&menu_lines, "next"));
             assert!(!enabled(&menu_lines, "last"));
         }
+    }
+
+    #[test]
+    fn song_menu_offers_suggest_less_and_unfavourite_after_favoriting() {
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
+        let track = Track {
+            id: "t1".into(),
+            title: "Song".into(),
+            ..Track::default()
+        };
+        s.hydrate_song_favorites(std::iter::once(&track));
+        let target = MenuTarget::Track {
+            track: Box::new(track.clone()),
+            playlist: None,
+        };
+        let menu = lines(&s, &target);
+        assert_eq!(
+            menu.iter().find_map(|line| match line {
+                Line::Item { id, title, enabled } if *id == "fav" =>
+                    Some((title.as_str(), *enabled)),
+                _ => None,
+            }),
+            Some(("Favourite", true))
+        );
+        assert!(titles(&menu).contains(&"Suggest Less".to_string()));
+
+        s.toggle_favorite(&track);
+        let active = titles(&lines(&s, &target));
+        assert!(active.contains(&"Remove from Favourites".to_string()));
+        assert!(active.contains(&"Suggest Less".to_string()));
+    }
+
+    #[test]
+    fn artist_menu_offers_favourite_only_when_the_state_is_known() {
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        let id = "7";
+        s.artists.insert(
+            id.into(),
+            Load::Ready(lyra_core::Artist {
+                id: id.into(),
+                name: "Artist".into(),
+                favorite: lyra_core::FavoriteState::NotFavorite,
+                ..Default::default()
+            }),
+        );
+        let target = MenuTarget::Artist(id.into());
+        assert_eq!(ids(&lines(&s, &target)), ["fav-artist", "station", "share"]);
+        assert!(titles(&lines(&s, &target)).contains(&"Favourite Artist".to_string()));
+
+        if let Load::Ready(artist) = s.artists.get_mut(id).unwrap() {
+            artist.favorite = lyra_core::FavoriteState::Favorite;
+        }
+        assert!(titles(&lines(&s, &target)).contains(&"Unfavourite Artist".to_string()));
+
+        if let Load::Ready(artist) = s.artists.get_mut(id).unwrap() {
+            artist.favorite = lyra_core::FavoriteState::Unknown;
+        }
+        assert_eq!(ids(&lines(&s, &target)), ["station", "share"]);
     }
 }

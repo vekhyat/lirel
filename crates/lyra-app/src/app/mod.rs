@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use lyra_core::files::StateFile;
 use lyra_core::{
-    Album, Artist, AudioOutputDevice, BrowseHome, DEFAULT_CROSSFADE_SECS, EqualizerSettings, Genre,
-    GenreDetail, Item, LoudnessSettings, Lyrics, PlaybackPref, PlayerStatus, Playlist, QualityPref,
-    RadioHome, SearchResults, SearchSuggestions, Shelf, SingAlongSettings, SpatialMode,
-    StreamQuality, Track, TransitionMode,
+    Album, Artist, AudioOutputDevice, BrowseHome, DEFAULT_CROSSFADE_SECS, EqualizerSettings,
+    FavoriteState, Genre, GenreDetail, Item, LoudnessSettings, Lyrics, PlaybackPref, PlayerStatus,
+    Playlist, QualityPref, RadioHome, SearchResults, SearchSuggestions, Shelf, SingAlongSettings,
+    SpatialMode, StreamQuality, Track, TransitionMode,
 };
 use rune::{AppHandle, Latest, TextEdit, WindowHandle};
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,7 @@ mod catalog;
 mod desktop;
 pub mod downloads;
 mod duplicates;
+mod favorites;
 pub(crate) mod gestures;
 #[cfg(test)]
 mod latency_tests;
@@ -667,8 +668,23 @@ pub struct Lyra {
     /// The IDs of library playlists that are older than the last refresh. The one that the new
     /// list marks as Favorite Songs is loaded again.
     favorites_stale: HashSet<String>,
-    /// How many times each song's favourite mark was toggled. A failed request only
-    /// reverts the mark when it is still the latest toggle.
+    /// Known per-ID rating states from hydration and successful toggles (`Unknown` is omitted).
+    favorite_states: HashMap<String, FavoriteState>,
+    /// In-flight song favourite mutations: key -> (operation sequence, optimistic state).
+    favorite_pending: HashMap<String, (u64, FavoriteState)>,
+    favorite_seq: u64,
+    favorite_hydrate_seq: u64,
+    /// A complete Favorite Songs playlist makes all remaining unmarked songs explicitly false.
+    favorites_catalog_complete: bool,
+    /// Recent local un-favourites, like `favorited_here`, so a lagging playlist cannot restore them.
+    unfavorited_here: HashMap<String, f64>,
+    /// Songs with an in-flight Suggest Less request.
+    suggest_less_pending: HashSet<String>,
+    /// In-flight artist favourite mutations keyed by catalog artist ID.
+    artist_favorite_pending: HashMap<String, u64>,
+    /// Recent optimistic/confirmed artist state keyed by catalog artist ID.
+    artist_favorite_overrides: HashMap<String, (FavoriteState, f64)>,
+    artist_favorite_seq: u64,
     /// Resources added this session (`album:id`, `song:id`, …). Combined with
     /// each model's `in_library` flag, which comes from `include=library`.
     pub library_added: HashSet<String>,
@@ -1047,6 +1063,16 @@ impl Lyra {
             favorited_unsure: HashMap::new(),
             favorites_from: HashSet::new(),
             favorites_stale: HashSet::new(),
+            favorite_states: HashMap::new(),
+            favorite_pending: HashMap::new(),
+            favorite_seq: 0,
+            favorite_hydrate_seq: 0,
+            favorites_catalog_complete: false,
+            unfavorited_here: HashMap::new(),
+            suggest_less_pending: HashSet::new(),
+            artist_favorite_pending: HashMap::new(),
+            artist_favorite_overrides: HashMap::new(),
+            artist_favorite_seq: 0,
             old_sound: None,
             library_added: HashSet::new(),
             library_epoch: 0,
@@ -1572,6 +1598,37 @@ impl Lyra {
             }
             true
         });
+    }
+
+    /// Runs an account mutation with balance against the signed-in library session.
+    /// Stale completions are dropped before success handling, rollback, or error reporting.
+    pub(super) fn spawn_account_change<T: Send + 'static>(
+        &mut self,
+        name: &'static str,
+        failed: &'static str,
+        work: impl FnOnce(&Backend, &account::AccountEpoch) -> lyra_core::Result<T> + Send + 'static,
+        done: impl FnOnce(&mut Lyra, T) + Send + 'static,
+        undo: impl FnOnce(&mut Lyra) + Send + 'static,
+    ) {
+        let epoch = self.settings.epoch();
+        let worker_epoch = epoch.clone();
+        self.spawn(
+            name,
+            move |be| work(be, &worker_epoch),
+            move |s, result| {
+                if !epoch.current() {
+                    return false;
+                }
+                match result {
+                    Ok(value) => done(s, value),
+                    Err(err) => {
+                        undo(s);
+                        s.report_failure(failed, &err);
+                    }
+                }
+                true
+            },
+        );
     }
 
     fn report_failure(&mut self, failed: &str, err: &lyra_core::Error) {

@@ -1722,6 +1722,7 @@ pub(super) fn bar_favorite_btn_sized(
     t: Theme,
 ) -> El {
     let fav = s.is_favorite(tr);
+    let pending = s.is_song_rating_pending(tr);
     let track = tr.clone();
     button_box(
         "bar-favorite",
@@ -1729,17 +1730,18 @@ pub(super) fn bar_favorite_btn_sized(
         side,
         side / 2.0,
         if fav {
-            tr!("action.favourited")
+            tr!("action.unfavourite")
         } else {
             tr!("action.favourite")
         },
     )
     .checked(fav)
+    .opacity(if pending { 0.6 } else { 1.0 })
     .hover(t.glass.hover)
     .press(t.press)
     .press_scale(0.90)
     .motion(theme::SNAP)
-    .on_press(move |s: &mut Lyra| s.favorite(&track))
+    .on_press(move |s: &mut Lyra| s.toggle_favorite(&track))
     .child(ic(
         if fav { &HEART_FILLED } else { &HEART_OUTLINE },
         icon_size,
@@ -5754,7 +5756,7 @@ mod tests {
     }
 
     #[test]
-    fn bar_favorite_toggles_catalog_tracks_and_hides_for_uploads_or_narrow_bars() {
+    fn bar_favorite_toggles_catalog_and_library_tracks_and_hides_on_narrow_bars() {
         let mut s = fullscreen_player();
         s.fullscreen = false;
         let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::default());
@@ -5768,31 +5770,32 @@ mod tests {
         let idle = fav_btn(&rt).expect("bar-favorite mounted for catalog track");
         assert_eq!(idle.label.as_deref(), Some("Favourite"));
 
-        // Clicking invokes `favorite` (in mock mode the cloud call errors and reverts,
-        // while positive recommender signal confirms the click reached `favorite`).
         rt.click("bar-favorite");
         rt.frame(0.1);
         assert!(
-            rt.state.recommender.artist_affinity_score("Jaze") > 0.0,
-            "clicking bar-favorite should invoke favorite"
+            rt.state.is_favorite(rt.state.now.as_ref().unwrap()),
+            "clicking bar-favorite should add the favorite"
         );
-
-        // When favourited, the heart reflects active state & label.
-        rt.update(|s, _| {
-            s.favorites.insert("t1".into());
-        });
-        rt.frame(0.1);
         let active = fav_btn(&rt).expect("bar-favorite mounted when favourited");
-        assert_eq!(active.label.as_deref(), Some("Favourited"));
+        assert_eq!(active.label.as_deref(), Some("Remove from Favourites"));
 
-        // Library-only uploads (i.*) cannot be favourited via the catalog API.
+        rt.click("bar-favorite");
+        rt.frame(0.1);
+        assert!(
+            !rt.state.is_favorite(rt.state.now.as_ref().unwrap()),
+            "clicking the active heart should remove the favorite"
+        );
+        let idle = fav_btn(&rt).expect("bar-favorite remains mounted");
+        assert_eq!(idle.label.as_deref(), Some("Favourite"));
+
+        // Library-only uploads use the library-songs rating resource and keep the control.
         rt.update(|s, _| {
             if let Some(now) = s.now.as_mut() {
                 now.id = "i.upload123".into();
             }
         });
         rt.frame(0.1);
-        assert!(fav_btn(&rt).is_none());
+        assert!(fav_btn(&rt).is_some());
 
         // Restore a catalog track and verify the quick heart hides cleanly at narrow widths.
         rt.update(|s, _| {
@@ -5803,6 +5806,30 @@ mod tests {
         let mut narrow = Runtime::new(rt.state, crate::ui::view, (640.0, 600.0), Env::default());
         narrow.frame(0.0);
         assert!(narrow.find("bar-favorite").is_none());
+    }
+
+    #[test]
+    fn bar_menu_offers_suggest_less_and_click_runs_it() {
+        let mut s = fullscreen_player();
+        s.fullscreen = false;
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.click("bar-more");
+        rt.frame(0.1);
+        assert!(rt.find("menu-suggest-less").is_some());
+        rt.click("menu-suggest-less");
+        rt.frame(0.1);
+        let now = rt.state.now.clone().expect("current song");
+        assert_eq!(
+            rt.state.favorite_state(&now),
+            lyra_core::FavoriteState::NotFavorite
+        );
+        assert!(
+            rt.state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("fewer"))
+        );
     }
 
     #[test]
@@ -6693,21 +6720,30 @@ mod tests {
 
             assert!(rt.find("bar-favorite").is_none());
             assert!(rt.find("bar-favorite-star").is_none());
+            // A refused request rolls the optimistic mark back and reports an error.
+            rt.update(|s, _| {
+                if let Some(now) = s.now.as_mut() {
+                    now.id = lyra_core::mock::FAIL_FAVORITE_SONG.into();
+                }
+            });
             rt.click("bar-more");
             settle(&mut rt);
             assert!(
                 rt.find("menu-fav").is_some(),
                 "Favourite missing from '...' menu at {w}px"
             );
-            // The synchronous mock backend refuses the request. Verify it reached
-            // the favourite handler and the optimistic mark was rolled back.
             rt.click("menu-fav");
             settle(&mut rt);
-            assert!(rt.state.recommender.artist_affinity_score("Jaze") > 0.0);
             assert!(!rt.state.is_favorite(rt.state.now.as_ref().unwrap()));
             assert!(rt.find("bar-favorite-star").is_none());
+            assert!(rt.state.toast.is_some());
 
-            // Retry with the response pending to observe the optimistic frame.
+            // Keep the response pending to observe the optimistic frame.
+            rt.update(|s, _| {
+                if let Some(now) = s.now.as_mut() {
+                    now.id = "t1".into();
+                }
+            });
             rt.click("bar-more");
             settle(&mut rt);
             rt.state.sync = false;

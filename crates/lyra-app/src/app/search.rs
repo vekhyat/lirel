@@ -1096,6 +1096,12 @@ impl Lyra {
     fn install_ready_results(&mut self, q: String, res: SearchResults) {
         self.record_popular_search(&res);
         self.prefetch_results_art(&res);
+        self.hydrate_song_favorites(res.songs.iter().chain(res.top.iter().filter_map(|item| {
+            match item {
+                lyra_core::Item::Track(track) => Some(track),
+                _ => None,
+            }
+        })));
         self.results = Load::Ready(res);
         self.results_for = q;
     }

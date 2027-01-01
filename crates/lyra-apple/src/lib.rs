@@ -30,8 +30,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lyra_core::net;
 use lyra_core::{
-    Album, Artist, BrowseHome, CancelToken, Catalog, Credentials, Genre, GenreDetail, Item, Lyrics,
-    Playlist, SearchResults, SearchSuggestions, Shelf, StationGenre, Track,
+    Album, Artist, BrowseHome, CancelToken, Catalog, Credentials, FavoriteState, Genre,
+    GenreDetail, Item, Lyrics, Playlist, SearchResults, SearchSuggestions, Shelf, StationGenre,
+    Track,
 };
 use serde::de::DeserializeOwned;
 
@@ -936,10 +937,15 @@ impl AppleMusic {
         self.get_catalog_typed(path, query)
     }
 
-    /// Authenticated POST helper shared by library adds, favorites, playlist writes,
-    /// and station next-tracks. Retries only on pre-send resolve/connect timeouts.
-    pub(crate) fn post_api(
+    /// Authenticated account-mutation helper shared by favorites, library adds, playlist
+    /// writes, and station next-tracks. Any 2xx (including empty 202/204 bodies) succeeds.
+    ///
+    /// Only pre-send resolve/connect timeouts may be retried; an ambiguous response is never
+    /// replayed, and a 401 is replayed once only after confirming Apple refused the request
+    /// before applying it.
+    pub(crate) fn send_api(
         &self,
+        method: ureq::http::Method,
         url: &str,
         body: Option<&serde_json::Value>,
     ) -> lyra_core::Result<Vec<u8>> {
@@ -948,41 +954,75 @@ impl AppleMusic {
             return Err(lyra_core::Error::Other("refused request url".into()));
         }
         let mut auth = self.auth_headers(true)?;
-        let mut answer = self.post_with(&auth, &target, body)?;
+        let mut answer = self.send_with(&method, &auth, &target, body)?;
         if answer.0 == 401
             && let Some(renewed) = self.after_refusal(&auth)?
         {
             auth = renewed;
-            answer = self.post_with(&auth, &target, body)?;
+            answer = self.send_with(&method, &auth, &target, body)?;
         }
         let (status, retry_after, bytes) = answer;
         self.check_status(&auth, status, retry_after)?;
         Ok(bytes)
     }
 
-    /// The status, `Retry-After` and body.
-    fn post_with(
+    /// Authenticated POST helper preserving the original API for existing callers.
+    pub(crate) fn post_api(
         &self,
+        url: &str,
+        body: Option<&serde_json::Value>,
+    ) -> lyra_core::Result<Vec<u8>> {
+        self.send_api(ureq::http::Method::POST, url, body)
+    }
+
+    /// The status, `Retry-After` and body.
+    fn send_with(
+        &self,
+        method: &ureq::http::Method,
         auth: &AuthHeaders,
         target: &str,
         body: Option<&serde_json::Value>,
     ) -> lyra_core::Result<(u16, Option<Duration>, Vec<u8>)> {
         let mut_token = auth.media_user_token.as_deref().unwrap_or("");
+        macro_rules! with_headers {
+            ($request:expr) => {
+                $request
+                    .header("Authorization", auth.authorization.as_ref())
+                    .header("Media-User-Token", mut_token)
+                    .header("Origin", "https://music.apple.com")
+                    .header("Referer", "https://music.apple.com/")
+                    .header("User-Agent", USER_AGENT)
+                    .header("Accept", "application/json")
+            };
+        }
         let mut attempt = 1u32;
         let mut response = loop {
-            let req = self
-                .inner
-                .agent
-                .post(target)
-                .header("Authorization", auth.authorization.as_ref())
-                .header("Media-User-Token", mut_token)
-                .header("Origin", "https://music.apple.com")
-                .header("Referer", "https://music.apple.com/")
-                .header("User-Agent", USER_AGENT)
-                .header("Accept", "application/json");
-            let result = match body {
-                Some(json) => req.send_json(json),
-                None => req.send_empty(),
+            let result = match method.as_str() {
+                "POST" => {
+                    let req = with_headers!(self.inner.agent.post(target));
+                    match body {
+                        Some(json) => req.send_json(json),
+                        None => req.send_empty(),
+                    }
+                }
+                "PUT" => {
+                    let req = with_headers!(self.inner.agent.put(target));
+                    match body {
+                        Some(json) => req.send_json(json),
+                        None => req.send_empty(),
+                    }
+                }
+                "DELETE" if body.is_none() => with_headers!(self.inner.agent.delete(target)).call(),
+                "DELETE" => {
+                    return Err(lyra_core::Error::Other(
+                        "DELETE requests do not accept a body".into(),
+                    ));
+                }
+                _ => {
+                    return Err(lyra_core::Error::Other(
+                        "unsupported account request method".into(),
+                    ));
+                }
             };
             match result {
                 Ok(resp) => break resp,
@@ -1720,6 +1760,7 @@ impl Catalog for AppleMusic {
         let generation = lock(&self.inner.cache).generation;
         let sf = self.storefront()?;
         let id = path_id(id)?;
+        let extend = artist_views::extend(self.is_signed_in());
         let page: ApiPage<RawResource> = self.get_catalog_typed(
             &format!("/v1/catalog/{sf}/artists/{id}"),
             &[
@@ -1733,7 +1774,7 @@ impl Catalog for AppleMusic {
                 ("include[songs]", "library"),
                 ("limit[albums]", "100"),
                 ("views", artist_views::VIEWS),
-                ("extend", artist_views::EXTEND),
+                ("extend", extend),
             ],
         )?;
         let mut resource = page
@@ -1752,7 +1793,8 @@ impl Catalog for AppleMusic {
                 rels.albums.data.extend(extra);
             }
         }
-        let artist = map::into_artist(resource).ok_or(lyra_core::Error::NotFound)?;
+        let mut artist = map::into_artist(resource).ok_or(lyra_core::Error::NotFound)?;
+        reconcile_artist_favorite(&mut artist, self.is_signed_in());
         if !artist.albums.is_empty() || !artist.top_songs.is_empty() {
             let ctx = Arc::new(ArtistContext {
                 albums: artist.albums.clone().into(),
@@ -1773,12 +1815,13 @@ impl Catalog for AppleMusic {
         }
         let sf = self.storefront()?;
         let id = path_id(id)?;
+        let extend = artist_views::extend(self.is_signed_in());
         let page: ApiPage<RawResource> = self.get_catalog_typed(
             &format!("/v1/catalog/{sf}/artists/{id}"),
             &[
                 ("include[songs]", "library"),
                 ("views", artist_views::SUMMARY_VIEWS),
-                ("extend", artist_views::EXTEND),
+                ("extend", extend),
             ],
         )?;
         let resource = page
@@ -1787,6 +1830,7 @@ impl Catalog for AppleMusic {
             .next()
             .ok_or(lyra_core::Error::NotFound)?;
         let mut artist = map::into_artist(resource).ok_or(lyra_core::Error::NotFound)?;
+        reconcile_artist_favorite(&mut artist, self.is_signed_in());
         artist.partial = true;
         Ok(Some(artist))
     }
@@ -2139,6 +2183,26 @@ impl Catalog for AppleMusic {
     }
     fn add_to_library(&self, kind: lyra_core::LibraryAdd, id: &str) -> lyra_core::Result<()> {
         self.add_catalog_to_library(kind, id)
+    }
+
+    fn song_favorites(&self, ids: &[String]) -> lyra_core::Result<Vec<(String, FavoriteState)>> {
+        AppleMusic::song_favorites(self, ids)
+    }
+
+    fn supports_song_favorites(&self) -> bool {
+        true
+    }
+
+    fn set_song_favorite(&self, id: &str, favorite: bool) -> lyra_core::Result<()> {
+        AppleMusic::set_song_favorite(self, id, favorite)
+    }
+
+    fn suggest_less(&self, id: &str) -> lyra_core::Result<()> {
+        AppleMusic::suggest_less(self, id)
+    }
+
+    fn set_artist_favorite(&self, id: &str, favorite: bool) -> lyra_core::Result<()> {
+        AppleMusic::set_artist_favorite(self, id, favorite)
     }
     fn create_library_playlist(
         &self,
@@ -3088,6 +3152,13 @@ fn path_id(id: &str) -> lyra_core::Result<String> {
         Err(lyra_core::Error::NotFound)
     } else {
         Ok(encode_segment(id))
+    }
+}
+
+/// `inFavorites` is only meaningful for a signed-in account request.
+fn reconcile_artist_favorite(artist: &mut Artist, signed_in: bool) {
+    if !signed_in {
+        artist.favorite = FavoriteState::Unknown;
     }
 }
 
@@ -4049,6 +4120,42 @@ mod network_and_cache_tests {
         let album = client.album("697194953").unwrap();
         assert!(album.more_by.iter().any(|a| a.id == "last"));
         assert_eq!(server.total_requests(), 1);
+    }
+
+    #[test]
+    fn artist_favorite_extension_is_requested_only_for_signed_in_accounts() {
+        let mut artist: serde_json::Value =
+            serde_json::from_str(&fixture("artist_views.json")).unwrap();
+        artist["data"][0]["attributes"]["inFavorites"] = serde_json::json!(true);
+        let artist = artist.to_string();
+        let server = FakeAmp::start(move |_, path, _| {
+            Some(if path.starts_with("/v1/storefronts/") {
+                (200, fixture("storefront.json"))
+            } else if path.contains("/artists/5468295") {
+                (200, artist.clone())
+            } else {
+                (404, "{}".into())
+            })
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+        let signed_in = client.artist_summary("5468295").unwrap().unwrap();
+        assert_eq!(signed_in.favorite, FavoriteState::Favorite);
+        let (_, path) = server.paths.lock().unwrap()[0].clone();
+        assert!(path.contains("inFavorites"), "{path}");
+
+        let creds = Credentials {
+            media_user_token: String::new(),
+            ..client.credentials()
+        };
+        client.set_credentials(creds);
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+        let signed_out = client.artist_summary("5468295").unwrap().unwrap();
+        assert_eq!(signed_out.favorite, FavoriteState::Unknown);
+        let (_, path) = server.paths.lock().unwrap()[0].clone();
+        assert!(!path.contains("inFavorites"), "{path}");
     }
 
     #[test]

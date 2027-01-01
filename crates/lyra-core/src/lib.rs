@@ -161,6 +161,40 @@ pub struct AudioTraits {
     pub dolby_audio: bool,
 }
 
+/// Whether an account has marked an artist or song as a favourite.
+///
+/// `Unknown` is distinct from `NotFavorite`: signed-out or failed hydration must not be
+/// presented as an explicit “not favourite” answer.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum FavoriteState {
+    #[default]
+    Unknown,
+    NotFavorite,
+    Favorite,
+}
+
+impl FavoriteState {
+    pub fn from_bool(favorite: bool) -> Self {
+        if favorite {
+            Self::Favorite
+        } else {
+            Self::NotFavorite
+        }
+    }
+
+    pub fn from_option(value: Option<bool>) -> Self {
+        value.map_or(Self::Unknown, Self::from_bool)
+    }
+
+    pub fn is_favorite(self) -> bool {
+        self == Self::Favorite
+    }
+
+    pub fn is_known(self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PlaySource {
     Playlist(String),
@@ -474,6 +508,22 @@ impl Artist {
     pub fn is_catalog(&self, id: &str) -> bool {
         self.id == id || self.catalog_id.as_deref() == Some(id)
     }
+
+    /// The catalog artist ID suitable for account favorites.
+    ///
+    /// Library-scoped `r.*` IDs are never sent: their verified `catalog_id` is used instead.
+    pub fn favorite_catalog_id(&self) -> Option<&str> {
+        if let Some(id) = self
+            .catalog_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && !id.starts_with("r."))
+        {
+            return Some(id);
+        }
+        let own = self.id.trim();
+        (!own.is_empty() && !own.starts_with("r.")).then_some(own)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -482,6 +532,9 @@ pub struct Artist {
     /// Numeric catalog artist ID when `id` is a library-scoped `r.*` ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_id: Option<String>,
+    /// Apple's `inFavorites` account mark, when the signed-in request returned it.
+    #[serde(default)]
+    pub favorite: FavoriteState,
     pub name: String,
     pub genre: Option<String>,
     pub bio: Option<String>,
@@ -1407,6 +1460,43 @@ pub trait Catalog: Send + Sync {
     fn station_for_artist(&self, _id: &str) -> Result<Station> {
         Err(Error::NotFound)
     }
+    /// Actual ratings for catalog and library song IDs.
+    ///
+    /// Implementations return one entry per requested ID they could classify. A response error
+    /// leaves state unknown; an explicit `NotFavorite` means the valid ratings answer had no
+    /// positive rating for that ID.
+    fn song_favorites(&self, _ids: &[String]) -> Result<Vec<(String, FavoriteState)>> {
+        Ok(Vec::new())
+    }
+
+    /// Whether this catalog can hydrate song favorite state from the account.
+    fn supports_song_favorites(&self) -> bool {
+        false
+    }
+
+    /// Marks a catalog or library song as a favourite, or removes its rating.
+    ///
+    /// `id` may be a catalog ID or an `i.*` library-song ID.
+    fn set_song_favorite(&self, _id: &str, _favorite: bool) -> Result<()> {
+        Err(Error::Other(
+            "this catalog cannot update song favorites".into(),
+        ))
+    }
+
+    /// Stores Apple's dislike rating for “Suggest Less like this”.
+    fn suggest_less(&self, _id: &str) -> Result<()> {
+        Err(Error::Other(
+            "this catalog cannot suggest fewer songs".into(),
+        ))
+    }
+
+    /// Marks a catalog artist as a favourite, or removes it from the account's favourites.
+    fn set_artist_favorite(&self, _id: &str, _favorite: bool) -> Result<()> {
+        Err(Error::Other(
+            "this catalog cannot update artist favorites".into(),
+        ))
+    }
+
     /// Create the continuous AutoPlay feed for the tail of the playback queue.
     fn autoplay_station(
         &self,
@@ -2226,6 +2316,40 @@ mod tests {
         assert_eq!(TransitionMode::Gapless.label(), "Gapless");
         assert_eq!(TransitionMode::crossfade(4.0, true).label(), "Crossfade");
         assert_eq!(TransitionMode::AutoMix.label(), "AutoMix");
+    }
+
+    #[test]
+    fn favorite_state_distinguishes_unknown_from_false_and_artist_lookup_prefers_catalog_id() {
+        assert_eq!(FavoriteState::default(), FavoriteState::Unknown);
+        assert!(!FavoriteState::Unknown.is_known());
+        assert!(!FavoriteState::Unknown.is_favorite());
+        assert!(FavoriteState::NotFavorite.is_known());
+        assert!(!FavoriteState::NotFavorite.is_favorite());
+        assert!(FavoriteState::Favorite.is_favorite());
+        assert_eq!(FavoriteState::from_option(None), FavoriteState::Unknown);
+        assert_eq!(
+            FavoriteState::from_option(Some(false)),
+            FavoriteState::NotFavorite
+        );
+        assert_eq!(
+            Artist {
+                id: "r.library".into(),
+                catalog_id: Some("123".into()),
+                ..Artist::default()
+            }
+            .favorite_catalog_id(),
+            Some("123")
+        );
+        assert_eq!(
+            Artist {
+                id: "r.library".into(),
+                ..Artist::default()
+            }
+            .favorite_catalog_id(),
+            None
+        );
+        let old: Artist = serde_json::from_str(r#"{"id":"7","name":"A"}"#).unwrap();
+        assert_eq!(old.favorite, FavoriteState::Unknown);
     }
 
     #[test]

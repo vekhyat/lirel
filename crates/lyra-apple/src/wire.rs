@@ -133,6 +133,12 @@ pub(crate) fn de_bool<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error>
     )
 }
 
+pub(crate) fn de_opt_bool<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    lenient_visit!(d, Option<bool>, None => [null, str, num, seq, map]
+        fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> { Ok(Some(v)) }
+    )
+}
+
 struct OptMap<T>(Option<T>);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for OptMap<T> {
@@ -359,6 +365,7 @@ wire_struct!(
         pub is_live: bool = "de_bool",
         pub is_group: bool = "de_bool",
         pub can_edit: bool = "de_bool",
+        pub in_favorites: Option<bool> = "de_opt_bool",
         #[serde(alias = "popular")]
         pub is_popular: bool = "de_bool",
         pub genre_names: Vec<String> = "de_str_vec",

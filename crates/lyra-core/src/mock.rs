@@ -499,6 +499,7 @@ fn mock_artist(i: usize) -> Artist {
         similar_artists: (1..5)
             .map(|k| simple_artist((i + k) % ALBUMS.len()))
             .collect(),
+        favorite: FavoriteState::NotFavorite,
     }
 }
 
@@ -518,6 +519,12 @@ pub fn playlist(i: usize) -> Playlist {
 
 const FAIL_CREATE: &str = "fail-create";
 const FAIL_TRACK: &str = "fail-track";
+/// Mock song ID whose account favorite/rating mutations fail deterministically.
+pub const FAIL_FAVORITE_SONG: &str = "fail-favorite";
+/// Mock song ID whose Suggest Less mutation fails deterministically.
+pub const FAIL_SUGGEST_LESS: &str = "fail-suggest-less";
+/// Mock artist ID whose account favorite mutation fails deterministically.
+pub const FAIL_ARTIST_FAVORITE: &str = "fail-artist-favorite";
 
 fn library_playlist(i: usize) -> Playlist {
     let mut pl = playlist(i);
@@ -552,6 +559,8 @@ struct LibraryEdits {
     next: u64,
     created: Vec<Playlist>,
     appended: HashMap<String, Vec<Track>>,
+    song_favorites: HashMap<String, FavoriteState>,
+    artist_favorites: HashMap<String, FavoriteState>,
 }
 
 const STATION_PAGE: usize = 8;
@@ -1013,11 +1022,18 @@ impl Catalog for MockCatalog {
     }
 
     fn artist(&self, id: &str) -> Result<Artist> {
-        Ok(mock_artist(
-            id.trim_start_matches("artist-")
-                .parse()
-                .map_err(|_| Error::NotFound)?,
-        ))
+        let i: usize = id
+            .trim_start_matches("artist-")
+            .parse()
+            .map_err(|_| Error::NotFound)?;
+        let mut artist = mock_artist(i);
+        artist.favorite = self
+            .edits()
+            .artist_favorites
+            .get(id.trim())
+            .copied()
+            .unwrap_or(FavoriteState::NotFavorite);
+        Ok(artist)
     }
 
     fn artist_top_songs(&self, id: &str) -> Result<Vec<Track>> {
@@ -1244,12 +1260,21 @@ impl Catalog for MockCatalog {
     }
 
     fn library_artists(&self) -> Result<Vec<Artist>> {
+        let edits = self.edits();
         let mut seen = HashSet::with_capacity(ALBUMS.len());
         Ok(ALBUMS
             .iter()
             .enumerate()
             .filter(|(_, (_, artist, _))| seen.insert(*artist))
-            .map(|(i, _)| simple_artist(i))
+            .map(|(i, _)| {
+                let mut artist = simple_artist(i);
+                artist.favorite = edits
+                    .artist_favorites
+                    .get(&artist.id)
+                    .copied()
+                    .unwrap_or(FavoriteState::NotFavorite);
+                artist
+            })
             .collect())
     }
 
@@ -1270,6 +1295,12 @@ impl Catalog for MockCatalog {
             .chain((0..4).map(|n| album_track(i + 3, n)))
             .collect();
         artist.albums = vec![primary, extra];
+        artist.favorite = self
+            .edits()
+            .artist_favorites
+            .get(id.trim())
+            .copied()
+            .unwrap_or(FavoriteState::NotFavorite);
         Ok(artist)
     }
 
@@ -1323,6 +1354,79 @@ impl Catalog for MockCatalog {
 
     fn song(&self, id: &str) -> Result<Track> {
         mock_track(id).ok_or(Error::NotFound)
+    }
+
+    fn song_favorites(&self, ids: &[String]) -> Result<Vec<(String, FavoriteState)>> {
+        let edits = self.edits();
+        let mut seen = HashSet::new();
+        Ok(ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty() && seen.insert(id.to_string()))
+            .map(|id| {
+                (
+                    id.to_string(),
+                    edits
+                        .song_favorites
+                        .get(id)
+                        .copied()
+                        .unwrap_or(FavoriteState::NotFavorite),
+                )
+            })
+            .collect())
+    }
+
+    fn supports_song_favorites(&self) -> bool {
+        true
+    }
+
+    fn set_song_favorite(&self, id: &str, favorite: bool) -> Result<()> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(Error::NotFound);
+        }
+        if id == FAIL_FAVORITE_SONG {
+            return Err(Error::Other("mock song favorite failed".into()));
+        }
+        self.edits()
+            .song_favorites
+            .insert(id.to_string(), FavoriteState::from_bool(favorite));
+        Ok(())
+    }
+
+    fn suggest_less(&self, id: &str) -> Result<()> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(Error::NotFound);
+        }
+        if id == FAIL_SUGGEST_LESS {
+            return Err(Error::Other("mock suggest less failed".into()));
+        }
+        self.edits()
+            .song_favorites
+            .insert(id.to_string(), FavoriteState::NotFavorite);
+        Ok(())
+    }
+
+    fn set_artist_favorite(&self, id: &str, favorite: bool) -> Result<()> {
+        let id = id.trim();
+        if id.is_empty() || id.starts_with("r.") {
+            return Err(Error::NotFound);
+        }
+        if id == FAIL_ARTIST_FAVORITE {
+            return Err(Error::Other("mock artist favorite failed".into()));
+        }
+        let valid = id
+            .strip_prefix("artist-")
+            .and_then(|n| n.parse::<usize>().ok())
+            .is_some_and(|n| n < ALBUMS.len());
+        if !valid {
+            return Err(Error::NotFound);
+        }
+        self.edits()
+            .artist_favorites
+            .insert(id.to_string(), FavoriteState::from_bool(favorite));
+        Ok(())
     }
 
     fn radio(&self) -> Result<RadioHome> {
@@ -2307,5 +2411,54 @@ mod tests {
         })
         .unwrap();
         assert_eq!(pb.sing_along().vocal_level, 0.0);
+    }
+
+    #[test]
+    fn mock_catalog_tracks_song_and_artist_favorite_state() {
+        let catalog = MockCatalog::default();
+        let ids = vec!["101".to_string(), "i.uploaded".to_string()];
+        assert_eq!(
+            catalog.song_favorites(&ids).unwrap(),
+            [
+                ("101".to_string(), FavoriteState::NotFavorite),
+                ("i.uploaded".to_string(), FavoriteState::NotFavorite),
+            ]
+        );
+        catalog.set_song_favorite("101", true).unwrap();
+        catalog.set_song_favorite("i.uploaded", true).unwrap();
+        assert_eq!(
+            catalog.song_favorites(&ids).unwrap(),
+            [
+                ("101".to_string(), FavoriteState::Favorite),
+                ("i.uploaded".to_string(), FavoriteState::Favorite),
+            ]
+        );
+        catalog.suggest_less("101").unwrap();
+        assert_eq!(
+            catalog.song_favorites(&ids).unwrap()[0].1,
+            FavoriteState::NotFavorite
+        );
+        assert!(catalog.set_song_favorite(FAIL_FAVORITE_SONG, true).is_err());
+        assert!(catalog.suggest_less(FAIL_SUGGEST_LESS).is_err());
+
+        assert_eq!(
+            catalog.artist("artist-1").unwrap().favorite,
+            FavoriteState::NotFavorite
+        );
+        catalog.set_artist_favorite("artist-1", true).unwrap();
+        assert_eq!(
+            catalog.artist("artist-1").unwrap().favorite,
+            FavoriteState::Favorite
+        );
+        assert_eq!(
+            catalog.library_artists().unwrap()[1].favorite,
+            FavoriteState::Favorite
+        );
+        assert!(catalog.set_artist_favorite("r.library", true).is_err());
+        assert!(
+            catalog
+                .set_artist_favorite(FAIL_ARTIST_FAVORITE, true)
+                .is_err()
+        );
     }
 }
