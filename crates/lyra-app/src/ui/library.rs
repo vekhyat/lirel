@@ -3361,7 +3361,7 @@ mod folder_ui_tests {
             rt.state.playlists_filter.text.is_empty(),
             "folder browser precedes the preserved flat list"
         );
-        assert!(rt.find("lib-playlists-list").is_some() || rt.find("lib-playlists-grid").is_some());
+        assert!(rt.find("lib-playlists-list").is_some() || rt.find("lib-playlists").is_some());
 
         rt.click("lib-folder-p.rock");
         rt.frame(0.02);

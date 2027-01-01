@@ -2284,7 +2284,7 @@ mod tests {
     use lyra_core::{Album, Catalog, FavoriteState, Lyrics, Shelf, Track};
 
     use super::*;
-    use crate::app::Saved;
+    use crate::app::{AccountUi, Saved};
     use crate::backend::Backend;
 
     fn player() -> Lyra {
@@ -2715,6 +2715,9 @@ mod tests {
     #[test]
     fn a_list_with_the_mark_leaves_a_playlist_that_is_loading_alone() {
         let mut app = opened_before_the_mark();
+        app.settings.account = AccountUi::SignedIn {
+            storefront: "us".into(),
+        };
         let songs = ["b", "a"].map(|id| song(id, 1000));
         app.playlists.clear();
         app.track_order

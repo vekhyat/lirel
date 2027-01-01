@@ -4553,7 +4553,11 @@ mod network_and_cache_tests {
         let client = test_client(&server.base, "us");
         let folders = client.library_playlist_folders().unwrap();
         let ids: Vec<_> = folders.iter().map(|f| f.id.as_str()).collect();
-        assert!(ids.contains(&"p.rock") && ids.contains(&"p.rock2"));
+        assert!(ids.contains(&"p.rock"));
+        assert!(
+            !ids.contains(&"p.rock2"),
+            "same-named sibling copies collapse onto one canonical folder"
+        );
         assert!(ids.contains(&"p.old") && ids.contains(&"p.deep"));
         assert_eq!(ids.iter().filter(|id| **id == "p.rock").count(), 1);
         let rock = folders.iter().find(|f| f.id == "p.rock").unwrap();
