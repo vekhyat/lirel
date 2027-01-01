@@ -1622,7 +1622,7 @@ impl Lyra {
 
     /// Runs an account mutation with balance against the signed-in library session.
     /// Stale completions are dropped before success handling, rollback, or error reporting.
-    pub(super) fn spawn_account_change<T: Send + 'static>(
+    pub(in crate::app) fn spawn_account_change<T: Send + 'static>(
         &mut self,
         name: &'static str,
         failed: &'static str,

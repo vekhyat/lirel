@@ -4,7 +4,7 @@
 //! optimistic state with rollback only for the latest in-flight operation. Hydration never
 //! turns a failed or malformed response into an explicit “not favourite”.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use lyra_core::{Artist, FavoriteState, Item, Track};
 
@@ -311,11 +311,6 @@ impl Lyra {
                 s.finish_song_favorite_failure(&track_undo, &keys_undo, seq, before);
             },
         );
-    }
-
-    /// Compatibility alias for callers using the older verb; it now toggles both ways.
-    pub fn favorite(&mut self, track: &Track) {
-        self.toggle_favorite(track);
     }
 
     fn pending_favorite_matches(&self, keys: &[String], seq: u64) -> bool {

@@ -2344,7 +2344,7 @@ mod tests {
         };
         lyra.hydrate_song_favorites(std::iter::once(&refused));
         assert_eq!(lyra.favorite_state(&refused), FavoriteState::NotFavorite);
-        lyra.favorite(&refused);
+        lyra.toggle_favorite(&refused);
         assert_eq!(lyra.favorite_state(&refused), FavoriteState::NotFavorite);
         assert!(!lyra.is_favorite(&refused));
         let toast = lyra.toast.take().expect("a failed update says so");
@@ -2782,7 +2782,7 @@ mod tests {
         let mut app = opened_before_the_mark();
         let refused = song(lyra_core::mock::FAIL_FAVORITE_SONG, 1000);
         app.defer_spawns = true;
-        app.favorite(&refused);
+        app.toggle_favorite(&refused);
         let answer = app.deferred_spawns.remove(0);
         let mut mine = app.playlists["p.mine"].ready().unwrap().clone();
         mine.tracks.push(refused.clone());
@@ -2829,14 +2829,14 @@ mod tests {
         let chosen = song("just-chosen", 1000);
         mine.tracks.push(chosen.clone());
         app.defer_spawns = true;
-        app.favorite(&chosen);
+        app.toggle_favorite(&chosen);
         let answer = app.deferred_spawns.remove(0);
         answer(&mut app);
         deliver(&mut app, mine.clone());
         deliver(&mut app, without);
         assert!(!app.is_favorite(&chosen));
         app.clock += FAVORITE_SYNC_SECS + 1.0;
-        app.favorite(&chosen);
+        app.toggle_favorite(&chosen);
         let answer = app.deferred_spawns.remove(0);
         answer(&mut app);
         deliver(&mut app, mine);

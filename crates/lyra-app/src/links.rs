@@ -43,7 +43,7 @@ pub(crate) enum LinkError {
 
 enum Parsed {
     Deep(AppleMusicLink),
-    MusicVideo(String),
+    MusicVideo,
 }
 
 /// Parses a link that should open a page in the app. Music-video links are valid Apple
@@ -51,7 +51,7 @@ enum Parsed {
 pub(crate) fn parse_deep_link(raw: &str) -> Result<AppleMusicLink, LinkError> {
     match parse_raw(raw) {
         Some(Parsed::Deep(link)) => Ok(link),
-        Some(Parsed::MusicVideo(_)) => Err(LinkError::Unsupported),
+        Some(Parsed::MusicVideo) => Err(LinkError::Unsupported),
         None => Err(LinkError::Invalid),
     }
 }
@@ -63,7 +63,7 @@ pub(crate) fn validate_music_video_url(raw: &str) -> Result<&str, &'static str> 
         return Err("only https:// Apple Music music-video links are allowed");
     }
     match parse_raw(raw) {
-        Some(Parsed::MusicVideo(_)) => Ok(raw),
+        Some(Parsed::MusicVideo) => Ok(raw),
         _ => Err("not an Apple Music music-video link"),
     }
 }
@@ -121,7 +121,7 @@ fn parse_raw(raw: &str) -> Option<Parsed> {
     };
 
     let mut linked_song = None;
-    if let Some(query) = url.query() {
+    if url.query().is_some() {
         if kind == "music-video" {
             return None;
         }
@@ -167,7 +167,7 @@ fn parse_raw(raw: &str) -> Option<Parsed> {
         "song" => Some(Parsed::Deep(AppleMusicLink::Song(id))),
         "artist" => Some(Parsed::Deep(AppleMusicLink::Artist(id))),
         "playlist" => Some(Parsed::Deep(AppleMusicLink::Playlist(id))),
-        "music-video" => Some(Parsed::MusicVideo(id)),
+        "music-video" => Some(Parsed::MusicVideo),
         _ => None,
     }
 }
