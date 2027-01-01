@@ -283,6 +283,12 @@ song's own sample rate, also while another app plays on the same device. PipeWir
 if the rate is in `default.clock.allowed-rates`, and resamples otherwise. The standalone
 `lyra-audio` tool supports `--exclusive`, while the Linux desktop app uses PipeWire.
 
+During a shared-output crossfade or AutoMix between tracks with different sample rates,
+Lirel converts the incoming track to the active output rate for the overlap and remainder so
+the output does not switch mid-song. The quality badge still shows the source stream's native
+quality, not the converted output rate. Exclusive output only overlaps matching sample rates;
+bit-perfect output bypasses mixing.
+
 On Windows, shared mode uses the output format selected in Windows sound settings.
 
 To bypass that format on Windows, turn on **Bit-perfect audio** in **Settings → Playback**
