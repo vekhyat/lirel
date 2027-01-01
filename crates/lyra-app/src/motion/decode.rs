@@ -144,8 +144,11 @@ fn sps_dimensions(unit: &[u8]) -> Result<(usize, usize), String> {
         if chroma_format_idc == 3 {
             separate_colour_plane = reader.read_bit()? == 1;
         }
-        let _bit_depth_luma = reader.read_ue()?;
-        let _bit_depth_chroma = reader.read_ue()?;
+        let bit_depth_luma = reader.read_ue()?;
+        let bit_depth_chroma = reader.read_ue()?;
+        if bit_depth_luma != 0 || bit_depth_chroma != 0 {
+            return Err("animated cover is not 8-bit H.264".into());
+        }
         let _bypass = reader.read_bit()?;
         if reader.read_bit()? == 1 {
             let count = if chroma_format_idc != 3 { 8 } else { 12 };
@@ -280,6 +283,11 @@ impl Film {
         }
         let sps = primary_sps.ok_or_else(|| "animated cover has no SPS".to_string())?;
         validate_dimensions((usize::from(avc1.width), usize::from(avc1.height)), sps)?;
+        let initial_sps: Vec<&[u8]> = config
+            .sequence_parameter_sets
+            .iter()
+            .map(|unit| &unit.bytes[..])
+            .collect();
 
         let mut headers = Vec::new();
         for unit in config
@@ -313,6 +321,7 @@ impl Film {
             if sample.is_sync || index == 0 {
                 packet.extend_from_slice(&headers);
             }
+            validate_in_band_sps(bytes, length_size, sps, &initial_sps)?;
             with_start_codes(bytes, length_size, &mut packet)
                 .ok_or_else(|| "animated cover has a damaged picture".to_string())?;
             total = total
@@ -399,6 +408,42 @@ fn with_start_codes(mut bytes: &[u8], length_size: usize, out: &mut Vec<u8>) -> 
         bytes = rest;
     }
     (!out.is_empty()).then_some(())
+}
+
+/// In-band SPS units are validated against the AVC configuration before any decoder is
+/// created. Repeated identical SPS units are allowed; changed parameters are rejected.
+fn validate_in_band_sps(
+    mut bytes: &[u8],
+    length_size: usize,
+    expected: (usize, usize),
+    initial_sps: &[&[u8]],
+) -> Result<(), String> {
+    while !bytes.is_empty() {
+        let (length, rest) = bytes
+            .split_at_checked(length_size)
+            .ok_or_else(|| "animated cover is cut short".to_string())?;
+        let length = length
+            .iter()
+            .fold(0usize, |all, byte| (all << 8) | usize::from(*byte));
+        if length == 0 {
+            return Err("animated cover has a damaged picture".into());
+        }
+        let (unit, rest) = rest
+            .split_at_checked(length)
+            .ok_or_else(|| "animated cover has a damaged picture".to_string())?;
+        if unit.first().is_some_and(|header| header & 0x1f == 7) {
+            let dimensions = sps_dimensions(unit)?;
+            check_dimensions(dimensions.0, dimensions.1)?;
+            if dimensions != expected {
+                return Err("animated cover changes its SPS dimensions".into());
+            }
+            if !initial_sps.iter().any(|known| *known == unit) {
+                return Err("animated cover changes its SPS parameters".into());
+            }
+        }
+        bytes = rest;
+    }
+    Ok(())
 }
 
 /// Play `video` on the current thread until the gate stops it or pauses it.
@@ -733,5 +778,92 @@ mod tests {
     fn probe_accepts_the_synthetic_clip_and_rejects_garbage() {
         assert!(check(SYNTHETIC));
         assert!(!check(b"garbage"));
+    }
+    fn length_prefixed(nal: &[u8]) -> Vec<u8> {
+        let mut out = (nal.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(nal);
+        out
+    }
+
+    struct TestBits {
+        bits: Vec<bool>,
+    }
+
+    impl TestBits {
+        fn new() -> Self {
+            Self { bits: Vec::new() }
+        }
+        fn put_bit(&mut self, bit: bool) {
+            self.bits.push(bit);
+        }
+        fn put_bits(&mut self, value: u32, count: u32) {
+            for shift in (0..count).rev() {
+                self.put_bit((value >> shift) & 1 == 1);
+            }
+        }
+        fn put_ue(&mut self, value: u32) {
+            let code = value + 1;
+            let width = 32 - code.leading_zeros();
+            for _ in 0..width - 1 {
+                self.put_bit(false);
+            }
+            self.put_bits(code, width);
+        }
+        fn bytes(&mut self) -> Vec<u8> {
+            self.put_bit(true);
+            let mut out = vec![0u8; self.bits.len().div_ceil(8)];
+            for (index, bit) in self.bits.iter().enumerate() {
+                if *bit {
+                    out[index / 8] |= 1 << (7 - index % 8);
+                }
+            }
+            out
+        }
+    }
+
+    fn baseline_sps(width_mbs_minus1: u32, height_map_minus1: u32) -> Vec<u8> {
+        let mut bits = TestBits::new();
+        bits.put_bits(66, 8);
+        bits.put_bits(0, 8);
+        bits.put_bits(30, 8);
+        bits.put_ue(0);
+        bits.put_ue(0);
+        bits.put_ue(0);
+        bits.put_ue(0);
+        bits.put_ue(1);
+        bits.put_bit(false);
+        bits.put_ue(width_mbs_minus1);
+        bits.put_ue(height_map_minus1);
+        bits.put_bit(true);
+        bits.put_bit(true);
+        bits.put_bit(false);
+        bits.put_bit(false);
+        let mut sps = vec![0x67];
+        sps.extend(bits.bytes());
+        sps
+    }
+
+    #[test]
+    fn rejects_in_band_sps_changes_and_oversized_in_band_sps() {
+        let sps = baseline_sps(3, 3);
+        assert_eq!(sps_dimensions(&sps), Ok((64, 64)));
+        let prefixed = length_prefixed(&sps);
+        assert!(validate_in_band_sps(&prefixed, 4, (64, 64), &[&sps]).is_ok());
+
+        // Same dimensions, changed SPS parameters (constraints/level/profile) are rejected.
+        let changed = baseline_sps(3, 3);
+        let params_changed = length_prefixed(&SPS_64);
+        assert!(
+            validate_in_band_sps(&params_changed, 4, (64, 64), &[&changed]).is_err(),
+            "an in-band SPS differing from AVC configuration must be rejected"
+        );
+
+        // Changed dimensions are rejected even when they fit the guard limits.
+        let wider = length_prefixed(&baseline_sps(7, 3));
+        assert!(validate_in_band_sps(&wider, 4, (64, 64), &[&SPS_64]).is_err());
+
+        // Oversized in-band SPS is rejected before decoder allocation.
+        let huge = length_prefixed(&baseline_sps(300, 3));
+        assert!(validate_in_band_sps(&huge, 4, (64, 64), &[&SPS_64]).is_err());
     }
 }

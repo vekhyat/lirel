@@ -489,6 +489,10 @@ fn crop(px: &rune::Pixels, width: f32, height: f32, square: bool) -> El {
         .surface_anchor(rune::Align::Center, rune::Align::Start)
 }
 
+pub(crate) fn portrait_surface_id(id: &str) -> String {
+    format!("artist-{id}-portrait")
+}
+
 fn motion_target(artist: &Artist) -> Option<lyra_core::MotionTarget> {
     let id = artist
         .catalog_id
@@ -662,7 +666,8 @@ fn media(s: &Lyra, artist: &Artist, header: Header<'_>, t: Theme) -> El {
         if (square_only || square)
             && let (Some(art), Some(target)) = (artist.artwork.as_ref(), motion_target(artist))
         {
-            photo = photo.child_opt(kit::motion_cover(s, Some(art), &target, 0.0, t));
+            let surface = portrait_surface_id(&artist.id);
+            photo = photo.child_opt(kit::motion_cover(s, Some(art), &target, &surface, 0.0, t));
         }
         image = image.child(photo);
     }

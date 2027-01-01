@@ -1054,6 +1054,7 @@ pub fn crossfade_artwork_surface(
     h: f32,
     radius: f32,
     bordered: bool,
+    surface: &str,
     t: Theme,
 ) -> El {
     let cover = art.zip(s.art.get(art)).map(|(art, a)| {
@@ -1070,12 +1071,16 @@ pub fn crossfade_artwork_surface(
     });
     artwork_surface(s, art, w, h, radius, false, t)
         .child_opt(cover)
-        .child_opt(
-            s.now
-                .as_ref()
-                .filter(|_| w.min(h) >= 128.0)
-                .and_then(|tr| motion_cover(s, art, &MotionTarget::Song(tr.id.clone()), radius, t)),
-        )
+        .child_opt(s.now.as_ref().filter(|_| w.min(h) >= 128.0).and_then(|tr| {
+            motion_cover(
+                s,
+                art,
+                &MotionTarget::Song(tr.id.clone()),
+                surface,
+                radius,
+                t,
+            )
+        }))
         .child_opt(bordered.then(|| artwork_border(radius, t).key("rim")))
 }
 
@@ -1084,6 +1089,7 @@ pub fn motion_cover(
     s: &Lyra,
     art: Option<&Artwork>,
     target: &MotionTarget,
+    surface: &str,
     radius: f32,
     t: Theme,
 ) -> Option<El> {
@@ -1092,54 +1098,44 @@ pub fn motion_cover(
         return None;
     }
     let layer = |name| pin_fill(el().key(format!("{name}-{key}"))).a11y_hidden();
-    let visibility = |layer: El, key: String| {
-        let unmount_key = key.clone();
+    let token = crate::motion::SurfaceToken::new(surface);
+    let key_text = key.to_owned();
+    let with_surfaces = |layer: El| {
+        let (show_key, hide_key, remove_key) =
+            (key_text.clone(), key_text.clone(), key_text.clone());
+        let (show_token, hide_token, remove_token) = (token.clone(), token.clone(), token.clone());
+        let show_target = target.clone();
         layer
             .on_visible(move |s: &mut Lyra, visible, tx| {
-                s.set_film_visible(&key, visible, tx);
+                if visible {
+                    s.show_film_surface(&show_key, &show_token, show_target.clone());
+                } else {
+                    s.hide_film_surface(&hide_key, &hide_token, tx);
+                }
             })
             .on_unmount(move |s: &mut Lyra, tx| {
-                s.set_film_visible(&unmount_key, false, tx);
+                s.remove_film_surface(&remove_key, &remove_token, tx);
             })
     };
     match s.films.get(key) {
         #[cfg(not(all(target_os = "linux", feature = "real")))]
-        Some(Some(crate::motion::FilmRef::Player(player))) => Some(visibility(
+        Some(Some(crate::motion::FilmRef::Player(player))) => Some(with_surfaces(
             layer("film")
                 .radius(radius)
                 .clip_rounded(radius)
                 .video(player, SurfaceFit::Fill)
                 .transition(Transition::opacity()),
-            key.clone(),
         )),
         #[cfg(any(all(target_os = "linux", feature = "real"), test))]
-        Some(Some(crate::motion::FilmRef::Pixels(pixels))) => Some(visibility(
+        Some(Some(crate::motion::FilmRef::Pixels(pixels))) => Some(with_surfaces(
             layer("film")
                 .radius(radius)
                 .clip_rounded(radius)
                 .pixels_fit(pixels, SurfaceFit::Fill)
                 .transition(Transition::opacity()),
-            key.clone(),
         )),
         Some(None) if !s.films.is_loading(key) => None,
-        Some(None) | None => {
-            let request = layer("want-film");
-            let (key, target) = (key.clone(), target.clone());
-            let unmount_key = key.clone();
-            Some(
-                request
-                    .on_visible(move |s: &mut Lyra, seen, _| {
-                        if seen {
-                            s.want_film(key.clone(), target.clone());
-                        } else {
-                            s.cancel_film_loading(&key);
-                        }
-                    })
-                    .on_unmount(move |s: &mut Lyra, _| {
-                        s.cancel_film_loading(&unmount_key);
-                    }),
-            )
-        }
+        Some(None) | None => Some(with_surfaces(layer("want-film"))),
     }
 }
 

@@ -2131,6 +2131,7 @@ fn hero(
         s.note_hero_bottom(TOP + 8.0 + side);
     }
     let mid = hero_matched_id_for(page, hero_match);
+    let surface = format!("hero-{}", page.key());
     let art_base = if h.favorite_art {
         kit::favorite_songs_artwork(side, side, 10.0, true, t)
     } else {
@@ -2138,7 +2139,7 @@ fn hero(
             .child_opt(
                 h.motion
                     .as_ref()
-                    .and_then(|target| kit::motion_cover(s, h.art, target, 10.0, t)),
+                    .and_then(|target| kit::motion_cover(s, h.art, target, &surface, 10.0, t)),
             )
             .child(kit::artwork_border(10.0, t))
     }

@@ -964,7 +964,7 @@ fn bar_cover(s: &Lyra, side: f32, radius: f32, t: Theme) -> El {
     if s.fullscreen {
         return el().key("bar-cover-gap").size(side, side);
     }
-    automix::cover(s, side, side, 0.0, false, t)
+    automix::cover(s, side, side, 0.0, false, "player-bar", t)
         .key("bar-cover")
         .radius(radius)
         .clip_rounded(radius)
@@ -3207,7 +3207,7 @@ fn fs_art(s: &Lyra, side: f32, compact: bool, t: Theme) -> El {
     } else {
         (12.0, 22.0, 60.0, 0.48)
     };
-    automix::cover(s, side, side, 0.0, false, t)
+    automix::cover(s, side, side, 0.0, false, "player-fs-art", t)
         .key("fs-art")
         .radius(radius)
         .clip_rounded(radius)
@@ -3761,7 +3761,7 @@ fn fs_immersive(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> E
 /// window centre and finishes just past it so the perceptual blend lands on the midline.
 /// Put it on the parent so the matched cover blends back into a crisp square as it travels.
 fn fs_sleeve(s: &Lyra, [x, y, w, h]: [f32; 4], right_fade: f32, scale: f32, t: Theme) -> El {
-    let cover = automix::cover(s, w, h, 0.0, false, t)
+    let cover = automix::cover(s, w, h, 0.0, false, "player-fs-sleeve", t)
         .key("fs-art")
         .matched(NP_ART)
         .matched_motion(fs_art_flight(s).completion(FS_LANDED_TOKEN))
