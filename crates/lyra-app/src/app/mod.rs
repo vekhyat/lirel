@@ -2836,6 +2836,8 @@ fn install_panic_capture() {
                 .map(str::to_string)
                 .unwrap_or_else(|| info.to_string());
             LAST_PANIC.with(|slot| *slot.borrow_mut() = Some(msg));
+            // Keep the earlier persistent crash hook (allowlisted metadata only) and the
+            // default diagnostic output in the chain.
             prev(info);
         }));
     });

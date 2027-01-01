@@ -24,6 +24,7 @@ mod app;
 mod art;
 mod automix;
 mod backend;
+mod crash;
 mod custom_fonts;
 mod custom_theme;
 mod discord;
@@ -60,6 +61,9 @@ use backend::Backend;
 use ui::mini::MiniStyle;
 
 fn main() {
+    // Install this before logging, runtime initialization or window setup so an early
+    // panic is still recorded with allowlisted metadata only.
+    crash::install(crash::default_log_path());
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     #[cfg(feature = "real")]
     lyra_player::init_runtime();
