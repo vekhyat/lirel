@@ -621,6 +621,7 @@ impl Lyra {
         self.be.forget_catalog_cache();
         if !self.settings.creds.signed_in() {
             self.hydrate_library_pins();
+            self.hydrate_playlist_folders();
         }
         let play = self.pending_play.take();
         self.refresh_startup_catalog();
@@ -1853,6 +1854,7 @@ impl Lyra {
             },
         );
         self.hydrate_library_pins();
+        self.hydrate_playlist_folders();
     }
 
     pub fn load_recent(&mut self) {
@@ -2197,7 +2199,16 @@ impl Lyra {
 
     /// Takes in the covers that finished loading. True when any of them changes the view.
     pub fn drain_art(&mut self) -> bool {
-        self.art.finish_batch(self.art_queue.drain()) > 0
+        let items: Vec<_> = self
+            .art_queue
+            .drain()
+            .into_iter()
+            .filter(|(template, _, _)| {
+                !crate::art::is_account_avatar_key(template)
+                    || self.account_avatar_keys.contains(template)
+            })
+            .collect();
+        self.art.finish_batch(items) > 0
     }
 
     pub fn want_art(&mut self, art: Option<&lyra_core::Artwork>, px: u32) {
@@ -2212,7 +2223,7 @@ impl Lyra {
         self.request_image(&crate::art::artist_key(art), px, || art.url_for_size(w, h));
     }
 
-    fn request_image(&mut self, key: &str, px: u32, url: impl FnOnce() -> String) {
+    pub(super) fn request_image(&mut self, key: &str, px: u32, url: impl FnOnce() -> String) {
         if (!self.sync && self.handle.is_none()) || !self.art.claim(key, px) {
             return;
         }
@@ -2710,15 +2721,15 @@ mod tests {
         app.startup.force_refresh = false;
         assert_eq!(
             app.deferred_spawns.len(),
-            3,
-            "playlist, list and pin hydration"
+            4,
+            "playlist, list, pin and folder hydration"
         );
         app.deferred_spawns.remove(1)(&mut app);
         assert_eq!(app.marked_favorites(), Some("pl-fav"));
         assert_eq!(
             app.deferred_spawns.len(),
-            2,
-            "playlist and pins remain, not asked twice"
+            3,
+            "playlist, pins and folders remain, not asked twice"
         );
         assert!(matches!(app.playlists["pl-fav"], Load::Loading));
         // Then it comes, in the order that Apple has.

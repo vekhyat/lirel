@@ -246,6 +246,11 @@ stroke!(FORWARD, "forward", "M9 5L16 12L9 19");
 stroke!(DOWNLOAD, "download", "M12 3v12M7 10l5 5 5-5M4 16v4h16v-4");
 stroke!(CHEVRON_DOWN, "chevron-down", "M5 9L12 16L19 9");
 stroke!(CHEVRON_RIGHT, "chevron-right", "M9.5 6L15.5 12L9.5 18");
+stroke!(
+    FOLDER,
+    "folder",
+    "M3 7Q3 5 5 5H9L11 7H19Q21 7 21 9V17Q21 19 19 19H5Q3 19 3 17Z"
+);
 /// The Apple-style bar uses quotes for Lyrics and a list without an add action.
 pub static BAR_LYRICS: Icon = Icon {
     name: "bar-lyrics",

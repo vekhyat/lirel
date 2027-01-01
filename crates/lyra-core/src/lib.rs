@@ -402,6 +402,55 @@ pub struct Playlist {
     pub tracks: Vec<Track>,
 }
 
+/// A folder in the signed-in account's library playlist tree.
+///
+/// Folders are read-only in Lirel: Apple exposes their hierarchy through
+/// `/v1/me/library/playlist-folders/{id}/children`, but no folder writes are made.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistFolder {
+    pub id: String,
+    pub name: String,
+    pub parent: Option<String>,
+    /// Playlist IDs directly inside this folder, in Apple's order.
+    #[serde(default)]
+    pub playlists: Vec<String>,
+}
+
+/// Known account subscription state, preserving a missing/unreadable value separately.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccountSubscription {
+    /// Apple did not report a usable `meta.subscription.active` value.
+    #[default]
+    Unknown,
+    Active,
+    Inactive,
+}
+
+impl AccountSubscription {
+    pub fn is_known(self) -> bool {
+        self != Self::Unknown
+    }
+
+    pub fn is_active(self) -> bool {
+        self == Self::Active
+    }
+}
+
+/// Signed-in account details returned by Apple's account and social profile endpoints.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AccountProfile {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub handle: Option<String>,
+    #[serde(default)]
+    pub subscription: AccountSubscription,
+    #[serde(default)]
+    pub storefront: Option<String>,
+    #[serde(default)]
+    pub avatar: Option<Artwork>,
+}
+
 /// Apple resource type used when replacing a library playlist's complete track list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PlaylistTrackKind {
@@ -1761,6 +1810,28 @@ pub trait Catalog: Send + Sync {
         ))
     }
 
+    /// Whether this catalog can read the signed-in account's profile details.
+    fn supports_account_profile(&self) -> bool {
+        false
+    }
+
+    /// Account photo, display name, handle and subscription state from Apple.
+    fn account_profile(&self) -> Result<AccountProfile> {
+        Err(Error::Other(
+            "this catalog cannot read the account profile".into(),
+        ))
+    }
+
+    /// Whether this catalog can read the account's nested library playlist folders.
+    fn supports_playlist_folders(&self) -> bool {
+        false
+    }
+
+    /// Every readable playlist folder, parent before child, nested at all depths.
+    fn library_playlist_folders(&self) -> Result<Vec<PlaylistFolder>> {
+        Ok(Vec::new())
+    }
+
     /// Whether this catalog can read and change the account's library pins.
     fn supports_library_pins(&self) -> bool {
         false
@@ -2335,10 +2406,10 @@ mod tests {
             &expected,
             &[a.clone(), b.clone(), a.clone(), a.clone()]
         ));
-        assert!(!playlist_rewrite_preserves_contents(
-            &expected,
-            &[a.clone(), a.clone()]
-        ));
+        assert!(
+            playlist_rewrite_preserves_contents(&expected, &[a.clone(), a.clone()]),
+            "removing one existing occurrence is allowed"
+        );
         let mut library_a = a.clone();
         library_a.kind = PlaylistTrackKind::LibrarySong;
         library_a.id = "i.a".into();

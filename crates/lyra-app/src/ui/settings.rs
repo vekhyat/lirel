@@ -1592,6 +1592,9 @@ fn account_card(s: &Lyra, w: f32, t: Theme) -> El {
                 .child(status_row(t.amber, msg, Some(sign_out()), t))
                 .child(sign_in_form(s, tr!("account.sign_in"), w, t));
         };
+        if let Some(profile) = account_profile_block(s, t) {
+            c = c.child(profile);
+        }
         return c.child(status_row(dot, msg, Some(sign_out()), t));
     }
     match &s.settings.account {
@@ -1631,6 +1634,148 @@ fn account_card(s: &Lyra, w: f32, t: Theme) -> El {
         c = c.child(status_row(t.amber, notice.as_str(), None, t));
     }
     c.child(sign_in_form(s, tr!("account.sign_in"), w, t))
+}
+
+fn account_profile_block(s: &Lyra, t: Theme) -> Option<El> {
+    let signed_in =
+        s.settings.creds.signed_in() || matches!(s.settings.account, AccountUi::SignedIn { .. });
+    if !signed_in {
+        return None;
+    }
+    match &s.account_profile {
+        Load::Ready(profile) => Some(account_profile_details(s, profile, t)),
+        Load::Failed(_) => Some(
+            row()
+                .key("account-profile-fallback")
+                .w_full()
+                .flex_wrap()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    kit::label(tr!("account.profile_unavailable"), theme::BODY, t.text2)
+                        .grow(1.0)
+                        .shrink()
+                        .wrap(),
+                )
+                .child(
+                    secondary_btn(
+                        "account-profile-retry",
+                        None,
+                        tr!("action.try_again_button"),
+                        t,
+                    )
+                    .on_press(|s: &mut Lyra| s.load_account_profile()),
+                ),
+        ),
+        Load::Loading => Some(
+            row()
+                .key("account-profile-loading")
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(el().size(20.0, 20.0).radius(10.0).fill(t.control))
+                .child(kit::label(
+                    tr!("account.profile_loading"),
+                    theme::BODY,
+                    t.text3,
+                )),
+        ),
+        Load::Idle => None,
+    }
+}
+
+fn account_initial(profile: &lyra_core::AccountProfile) -> String {
+    profile
+        .display_name
+        .as_deref()
+        .and_then(|name| name.trim().chars().next())
+        .map(|ch| ch.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "♪".to_string())
+}
+
+fn account_avatar_el(s: &Lyra, profile: &lyra_core::AccountProfile, t: Theme) -> El {
+    let side = 48.0;
+    let initial = account_initial(profile);
+    let base = el()
+        .key("account-avatar")
+        .size(side, side)
+        .radius(side / 2.0)
+        .clip_rounded(side / 2.0)
+        .role("img")
+        .label(tr!("account.profile_photo"));
+    if let Some(art) = profile.avatar.as_ref() {
+        if let Some(picture) = s.account_avatar_picture(art) {
+            return base.child(
+                el().size(side, side)
+                    .clip_rounded(side / 2.0)
+                    .pixels_fit(&picture.px, rune::SurfaceFit::Fill),
+            );
+        }
+        let art = art.clone();
+        return base
+            .fill(t.control)
+            .center()
+            .on_visible(move |s: &mut Lyra, visible, _| {
+                if visible {
+                    s.request_account_avatar(&art, crate::art::SMALL);
+                }
+            })
+            .child(text(initial).font(theme::H3).color(t.text2));
+    }
+    base.fill(t.control)
+        .center()
+        .child(text(initial).font(theme::H3).color(t.text2))
+}
+
+fn account_profile_details(s: &Lyra, profile: &lyra_core::AccountProfile, t: Theme) -> El {
+    let mut details = col().grow(1.0).shrink().min_w(0.0).gap(3.0);
+    if let Some(name) = profile.display_name.as_deref() {
+        details =
+            details.child(kit::label_trunc(name, theme::H3, t.text).key("account-display-name"));
+    } else {
+        details = details.child(
+            kit::label_trunc(tr!("account.display_name_missing"), theme::BODY, t.text3)
+                .key("account-display-name"),
+        );
+    }
+    if let Some(handle) = profile.handle.as_deref() {
+        details = details.child(
+            text(format!("@{handle}"))
+                .key("account-handle")
+                .font(theme::SMALL)
+                .color(t.text2)
+                .truncate(),
+        );
+    }
+    let (subscription, color) = match profile.subscription {
+        lyra_core::AccountSubscription::Active => (tr!("account.subscription_active"), t.green),
+        lyra_core::AccountSubscription::Inactive => (tr!("account.subscription_inactive"), t.amber),
+        lyra_core::AccountSubscription::Unknown => (tr!("account.subscription_unknown"), t.text3),
+    };
+    details = details.child(
+        text(subscription)
+            .key("account-subscription")
+            .font(theme::SMALL)
+            .color(color),
+    );
+    if let Some(storefront) = profile.storefront.as_deref() {
+        details = details.child(
+            text(tr!(
+                "account.subscription_storefront",
+                storefront = storefront.to_uppercase()
+            ))
+            .key("account-subscription-storefront")
+            .font(theme::TINY)
+            .color(t.text3),
+        );
+    }
+    row()
+        .key("account-profile")
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(account_avatar_el(s, profile, t))
+        .child(details)
 }
 
 fn setup_block(s: &Lyra, t: Theme) -> El {
@@ -2355,5 +2500,86 @@ mod tests {
             (rm_pill[1] - hires_row[1]).abs() < 1.0,
             "Reduce Motion must skip quality pill flight: rm={rm_pill:?}, dest={hires_row:?}"
         );
+    }
+
+    #[test]
+    fn account_profile_shows_real_details_missing_unknown_and_retry_fallback() {
+        use std::sync::Arc;
+
+        use lyra_core::mock::MockCatalog;
+        use lyra_core::{AccountProfile, AccountSubscription, Artwork};
+
+        let mock = Arc::new(MockCatalog::default());
+        mock.set_account_profile(AccountProfile {
+            display_name: Some("Ada Lovelace".into()),
+            handle: Some("ada".into()),
+            subscription: AccountSubscription::Active,
+            storefront: Some("it".into()),
+            avatar: Some(Artwork {
+                url_template: "https://cdn.example/avatar/{w}x{h}cc.jpg".into(),
+                width: 640,
+                height: 640,
+                ..Artwork::default()
+            }),
+        });
+        let mut be = Backend::mock();
+        be.catalog = mock.clone();
+        let mut app = Lyra::new(be, Saved::default());
+        app.sync = true;
+        app.boot();
+        app.settings.account = AccountUi::SignedIn {
+            storefront: "it".into(),
+        };
+        app.load_account_profile();
+        app.go(Page::Settings);
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 1800.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+        assert!(rt.find("account-profile").is_some());
+        assert!(rt.find("account-avatar").is_some());
+        let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts.iter().any(|text| text == "Ada Lovelace"));
+        assert!(texts.iter().any(|text| text == "@ada"));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("subscription active"))
+        );
+        assert!(texts.iter().any(|text| text.contains("Storefront IT")));
+
+        // Missing display name is honest; explicit inactive differs from missing subscription.
+        rt.update(|s, _| {
+            s.account_profile = Load::Ready(AccountProfile {
+                subscription: AccountSubscription::Inactive,
+                ..AccountProfile::default()
+            });
+        });
+        rt.frame(0.02);
+        let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Display name unavailable"))
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("No active Apple Music subscription"))
+        );
+
+        // Failed profile shows an honest fallback with Retry, then recovers.
+        mock.set_account_profile_failure(true);
+        rt.update(|s, _| {
+            s.account_profile = Load::Idle;
+            s.load_account_profile();
+        });
+        rt.frame(0.02);
+        assert!(rt.find("account-profile-fallback").is_some());
+        assert!(rt.find("account-profile-retry").is_some());
+        mock.set_account_profile_failure(false);
+        rt.click("account-profile-retry");
+        rt.frame(0.02);
+        assert!(rt.find("account-profile").is_some());
+        assert!(rt.find("account-profile-fallback").is_none());
     }
 }

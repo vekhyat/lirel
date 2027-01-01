@@ -280,6 +280,8 @@ impl Lyra {
         self.playlist_write_seq = self.playlist_write_seq.wrapping_add(1);
         self.delete_playlist_prompt = None;
         self.reset_pin_state_for_account();
+        self.reset_playlist_folder_state_for_account();
+        self.reset_account_profile_state_for_account();
         // The duplicate finder owns a snapshot of this account and may be
         // waiting for a save callback that will now be deliberately ignored.
         self.duplicates = None;
@@ -931,6 +933,11 @@ impl Lyra {
                     s.reload_for_account();
                 } else {
                     s.refresh_startup_catalog();
+                    if signed_in {
+                        s.load_account_profile();
+                    } else {
+                        s.reset_account_profile_state_for_account();
+                    }
                 }
                 s.maybe_auto_link();
                 s.finish_apple_link_startup();
@@ -992,6 +999,8 @@ impl Lyra {
         self.playlist_write_seq = self.playlist_write_seq.wrapping_add(1);
         self.delete_playlist_prompt = None;
         self.reset_pin_state_for_account();
+        self.reset_playlist_folder_state_for_account();
+        self.reset_account_profile_state_for_account();
         self.favorites.clear();
         self.favorited_here.clear();
         self.favorited_unsure.clear();
@@ -1022,6 +1031,7 @@ impl Lyra {
         self.searcher.cancel();
         self.load_home();
         self.load_library_playlists();
+        self.load_account_profile();
         let page = self.page.clone();
         self.ensure_page(&page);
         if !self.query.text.trim().is_empty() {
