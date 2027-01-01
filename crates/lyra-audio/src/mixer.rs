@@ -1115,4 +1115,59 @@ pub(crate) mod tests {
         assert_eq!(mixed.samples.len(), frames * 2);
         assert!(mixed.samples.iter().any(|&s| s != 0));
     }
+
+    #[test]
+    fn offline_automix_fallback_renders_bounded_beat_blend_without_analysis() {
+        const RATE: u32 = 44_100;
+        fn clicks(rate: u32, bpm: f64, secs: usize, hz: f64, phase: f64) -> Vec<i32> {
+            let frames = rate as usize * secs;
+            let period = 60.0 / bpm * f64::from(rate);
+            (0..frames)
+                .flat_map(|i| {
+                    let t = i as f64 / f64::from(rate) - phase;
+                    let dt = t.rem_euclid(period) / f64::from(rate);
+                    let env = (-dt / 0.02).exp();
+                    let x = env * (2.0 * std::f64::consts::PI * hz * dt).sin() * 0.4;
+                    let s = (x * 2_143_000_000.0) as i32;
+                    [s, s]
+                })
+                .collect()
+        }
+        let a = clicks(RATE, 120.0, 6, 180.0, 0.0);
+        let b = clicks(RATE, 120.0, 6, 260.0, 0.13);
+        let (a_frames, b_frames) = (a.len() / 2, b.len() / 2);
+        let plan =
+            crate::automix::plan_transition(&a, a_frames, &b, RATE, Some(b_frames), 2, false);
+        assert!(
+            plan.beat_matched,
+            "offline fallback should beat-match: {plan:?}"
+        );
+        let stitched = stitch_decoders(
+            wav_decoder(RATE, &a),
+            wav_decoder(RATE, &b),
+            TransitionMode::AutoMix,
+            false,
+            Some(Duration::from_secs(6)),
+        )
+        .unwrap();
+        assert_eq!(stitched.format_a.rate, RATE);
+        assert!(stitched.segment_b.is_empty());
+        let prefix = plan.a_fade_start_in_tail;
+        let overlap = plan
+            .overlap_frames_a
+            .min(a_frames.saturating_sub(prefix))
+            .min(b_frames.saturating_sub(plan.b_intro_skip_frames));
+        assert!(overlap > 0);
+        let total = stitched.segment_a.len() / 2;
+        assert_eq!(total, prefix + b_frames - plan.b_intro_skip_frames);
+        assert!(stitched.flip_frame_in_a < a_frames);
+        assert_eq!(&stitched.segment_a[..prefix * 2], &a[..prefix * 2]);
+        let mixed_end = prefix + overlap;
+        assert_ne!(
+            &stitched.segment_a[prefix * 2..mixed_end * 2],
+            &a[prefix * 2..mixed_end * 2]
+        );
+        let b_from = plan.b_intro_skip_frames + overlap;
+        assert_eq!(stitched.segment_a[mixed_end * 2..], b[b_from * 2..]);
+    }
 }
