@@ -121,17 +121,20 @@ fn main() {
     i18n::apply(language);
     let launch_mini = !headless && saved.miniplayer;
     let initial_size = if launch_mini {
-        match saved.miniplayer_style {
-            MiniStyle::Square => ui::mini::SQUARE_SIZE,
-            MiniStyle::Strip => ui::mini::STRIP_SIZE,
-        }
+        app::scaled_size(
+            match saved.miniplayer_style {
+                MiniStyle::Square => ui::mini::SQUARE_SIZE,
+                MiniStyle::Strip => ui::mini::STRIP_SIZE,
+            },
+            saved.zoom_percent,
+        )
     } else {
         (1440.0, 900.0)
     };
     let min_size = if launch_mini {
-        saved.miniplayer_style.min_size()
+        app::window_min_size(Some(saved.miniplayer_style), saved.zoom_percent)
     } else {
-        (560.0, 520.0)
+        app::window_min_size(None, saved.zoom_percent)
     };
     let placement = if launch_mini {
         None

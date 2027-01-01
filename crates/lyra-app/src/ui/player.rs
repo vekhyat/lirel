@@ -20,6 +20,7 @@ use crate::ui::kit::{
     self, ChildOpt, Tint, artwork, button_box, flex_col, glass, ic, icon_btn, pin_fill,
 };
 use crate::ui::lyrics_options;
+use crate::ui::marquee::Slot as MarqueeSlot;
 use crate::ui::menu::{self, MenuTarget};
 use crate::ui::{BAR_H, INSET, PANEL_R, TOP};
 
@@ -1040,7 +1041,9 @@ fn tahoe_now_playing(s: &Lyra, art_gap: f32, t: Theme) -> El {
         );
 
     let is_fav = s.is_favorite(tr);
-    let title_row = kit::title_with_explicit(
+    let title_row = kit::title_with_explicit_marquee(
+        s,
+        MarqueeSlot::Bar,
         &tr.title,
         theme::SMALL_STRONG,
         t.text,
@@ -1822,7 +1825,9 @@ fn bar_now(s: &Lyra, show_favorite: bool, t: Theme) -> El {
         .on_press(|s: &mut Lyra| s.open_fullscreen())
         .child(automix::handover(
             s,
-            kit::title_with_explicit(
+            kit::title_with_explicit_marquee(
+                s,
+                MarqueeSlot::Bar,
                 &tr.title,
                 theme::SMALL_STRONG,
                 t.text,
@@ -3227,7 +3232,9 @@ fn fs_meta(s: &Lyra, tr: &Track, width: f32, t: Theme) -> El {
     automix::handover(s, col().key("fs-meta"))
         .min_w(0.0)
         .gap(gap)
-        .child(kit::title_with_explicit(
+        .child(kit::title_with_explicit_marquee(
+            s,
+            MarqueeSlot::Fullscreen,
             &tr.title,
             title,
             Color::WHITE,

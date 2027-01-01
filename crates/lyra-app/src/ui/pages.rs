@@ -3507,7 +3507,7 @@ fn playlist_track_scroller(
 
     let inner = attach_scroll_restore_body(s, inner, is_departing_stage);
 
-    let mut viewport = col()
+    let viewport = col()
         .key("scroll")
         .w_full()
         .h_full()
@@ -3522,13 +3522,6 @@ fn playlist_track_scroller(
                 .child(header_tint(tint, t))
                 .child(inner),
         );
-    if !is_departing_stage && s.can_reorder(playlist_id) {
-        viewport = viewport.scroll_drag_auto_scroll(
-            rune::DragAutoScroll::new(BOTTOM_CLEAR, 720.0)
-                .min_speed(90.0)
-                .on_pointer_drag(true),
-        );
-    }
     attach_scroll_restore_viewport(s, viewport, is_departing_stage)
 }
 
@@ -6066,6 +6059,168 @@ mod tests {
             .position(|t| t.id == "long-000")
             .expect("moved track");
         assert_eq!(pos, drag_to, "track 0 must commit at scrolled target index");
+    }
+
+    #[test]
+    fn playlist_track_drag_gates_edge_scroll_then_holds_at_both_edges_and_cancels_cleanly() {
+        let mut rt = nav_runtime((1280.0, 640.0), false);
+        let tracks: Vec<Track> = (0..200)
+            .map(|i| Track {
+                id: format!("edge-{i:03}"),
+                title: format!("Edge Track {i:03}"),
+                artist: "Neon Tides".into(),
+                album: "Extended Mix".into(),
+                duration_ms: 180_000,
+                ..Track::default()
+            })
+            .collect();
+        let pl = lyra_core::Playlist {
+            id: "p.edge".into(),
+            title: "Edge Playlist".into(),
+            is_library: true,
+            can_edit: true,
+            tracks,
+            ..Default::default()
+        };
+        rt.update(|s, _| {
+            s.playlists.insert("p.edge".into(), Load::Ready(pl));
+            s.go(Page::Playlist("p.edge".into()));
+        });
+        settle_nav(&mut rt);
+
+        let scroll_y = |rt: &rune::Runtime<Lyra>| {
+            rt.scroll_offset_f64("scroll")
+                .expect("playlist scroll viewport")
+                .1
+        };
+        let visible_grip = |rt: &rune::Runtime<Lyra>, min_y: f32, max_y: f32| {
+            rt.elements()
+                .into_iter()
+                .filter(|e| {
+                    !e.exiting
+                        && e.key
+                            .as_deref()
+                            .is_some_and(|k| k.starts_with("grip-p.edge-"))
+                })
+                .filter_map(|e| {
+                    let key = e.key?;
+                    let rect = rt.presented(&key)?.0;
+                    let cy = rect[1] + rect[3] * 0.5;
+                    (cy >= min_y && cy <= max_y).then_some((key, rect))
+                })
+                .next()
+        };
+
+        // Put a row's grip inside the bottom edge zone but clear of the floating play bar so it
+        // can receive the press. A press with drift below the reorder slop must not scroll.
+        rt.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 700.0));
+        rt.frame(0.016);
+        rt.frame(0.016);
+        let (grip_key, grip_rect) = visible_grip(&rt, 100.0, 540.0).expect("visible grip");
+        let current = scroll_y(&rt);
+        let target_y = 540.0;
+        let grip_cy = grip_rect[1] + grip_rect[3] * 0.5;
+        rt.update(|_, tx| {
+            tx.scroll_to_instant_f64(
+                "scroll",
+                0.0,
+                (current + f64::from(target_y - grip_cy)).max(0.0),
+            );
+        });
+        rt.frame(0.016);
+        rt.frame(0.016);
+        let grip = rt.presented(&grip_key).expect("aligned grip").0;
+        let gx = grip[0] + grip[2] * 0.5;
+        let gy = grip[1] + grip[3] * 0.5;
+        assert!(
+            (gy - target_y).abs() < 2.0,
+            "grip must align in edge zone: {gy}"
+        );
+
+        let before = scroll_y(&rt);
+        rt.pointer_down(gx, gy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(gx, gy + 2.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.row_drag.as_ref().is_some_and(|d| !d.armed),
+            "small drift below slop must keep the drag unarmed"
+        );
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            (scroll_y(&rt) - before).abs() < 0.5,
+            "unarmed grip press near an edge must not auto-scroll"
+        );
+        rt.pointer_up(gx, gy + 2.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.row_drag.is_none());
+
+        // Continued hold in the bottom edge zone scrolls down and advances the target.
+        let grip = rt.presented(&grip_key).expect("grip before bottom hold").0;
+        let gx = grip[0] + grip[2] * 0.5;
+        let gy = grip[1] + grip[3] * 0.5;
+        let before = scroll_y(&rt);
+        rt.pointer_down(gx, gy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(gx, 620.0);
+        for _ in 0..45 {
+            rt.frame(1.0 / 60.0);
+        }
+        let bottom_y = scroll_y(&rt);
+        assert!(
+            bottom_y > before + 30.0,
+            "holding armed drag at bottom edge must scroll down: before={before}, now={bottom_y}"
+        );
+        assert!(
+            rt.state.row_drag.as_ref().is_some_and(|d| d.to > d.from),
+            "bottom edge hold must advance the drop target"
+        );
+
+        // Escape cancels the drag and stops auto-scrolling without reordering.
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.row_drag.is_none());
+        assert!(
+            !rt.state.track_order.contains_key("p.edge"),
+            "cancelled drag must not reorder"
+        );
+        let cancelled_y = scroll_y(&rt);
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            (scroll_y(&rt) - cancelled_y).abs() < 0.5,
+            "cancelled drag must stop edge auto-scroll"
+        );
+
+        // Continued hold in the top edge zone scrolls back up.
+        let (top_key, _) = visible_grip(&rt, 80.0, 540.0).expect("visible grip for top hold");
+        let grip = rt.presented(&top_key).expect("top-hold grip").0;
+        let gx = grip[0] + grip[2] * 0.5;
+        let gy = grip[1] + grip[3] * 0.5;
+        let before = scroll_y(&rt);
+        rt.pointer_down(gx, gy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(gx, 8.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let top_y = scroll_y(&rt);
+        assert!(
+            top_y < before - 30.0,
+            "holding armed drag at top edge must scroll up: before={before}, now={top_y}"
+        );
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.row_drag.is_none());
     }
 
     #[test]

@@ -186,7 +186,9 @@ fn split_and_validate(raw: &str) -> Option<(bool, &str)> {
         return None;
     }
     let (scheme, rest) = raw.split_once(':')?;
-    let is_https = match scheme.to_ascii_lowercase().as_str() {
+    // URL schemes are lower-case in the links Apple publishes. Require the exact spelling
+    // rather than case-folding, so mixed-case lookalikes never reach the URL parser.
+    let is_https = match scheme {
         "https" => true,
         "music" | "musics" | "itms" | "itmss" => false,
         _ => return None,
@@ -467,6 +469,44 @@ mod tests {
             "a".repeat(MAX_LINK_LEN)
         );
         assert_eq!(parse_deep_link(&too_long), Err(LinkError::Invalid));
+    }
+
+    #[test]
+    fn mixed_case_schemes_are_rejected_by_both_link_handlers() {
+        for link in [
+            "HTTPS://music.apple.com/us/album/1989/1440935467",
+            "Https://music.apple.com/us/album/1989/1440935467",
+            "hTtPs://music.apple.com/us/song/hello/123",
+            "MUSIC://music.apple.com/us/song/hello/123",
+            "Music://music.apple.com/us/song/hello/123",
+            "MUSICS://music.apple.com/us/album/1989/1440935467",
+            "ITMS://itunes.apple.com/us/artist/name/id456",
+            "ItMs://itunes.apple.com/us/artist/name/id456",
+            "ITMSS://music.apple.com/in/playlist/mix/pl.abc-123_X",
+        ] {
+            assert_eq!(
+                parse_deep_link(link),
+                Err(LinkError::Invalid),
+                "mixed-case scheme must be invalid: {link}"
+            );
+        }
+        for url in [
+            "HTTPS://music.apple.com/us/music-video/shake-it-off/9",
+            "Https://music.apple.com/us/music-video/shake-it-off/9",
+            "hTtPs://music.apple.com/us/music-video/shake-it-off/9",
+        ] {
+            assert!(
+                validate_music_video_url(url).is_err(),
+                "music-video validator must require lower-case https://: {url}"
+            );
+        }
+        let good = "https://music.apple.com/us/music-video/shake-it-off/9";
+        assert_eq!(validate_music_video_url(good), Ok(good));
+        assert_eq!(
+            parse_deep_link(good),
+            Err(LinkError::Unsupported),
+            "lower-case music video remains a valid Apple link"
+        );
     }
 
     #[test]

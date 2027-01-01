@@ -60,6 +60,8 @@ pub struct RowDrag {
     pub dy: f32,
     pub start_scroll_y: f64,
     pub armed: bool,
+    /// App clock of the last edge-scroll step, for frame-timed continuation while held.
+    pub auto_scroll_at: f64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -775,6 +777,25 @@ pub fn popover(s: &Lyra, m: &OpenMenu, t: Theme) -> El {
     kit::menu_popover(list, "menu", None, m.anchor.clone(), t, |s| s.menu = None)
 }
 
+/// Edge-scroll speed for a dragged playlist row, in points per second (negative near the
+/// top edge, positive near the bottom edge, 0 in the middle or outside the viewport). Uses the
+/// same edge zone, ramp curve and minimum speed as the playlist viewport's drag auto-scroll.
+fn row_drag_scroll_speed(pointer: [f32; 2], viewport: (f32, f32)) -> f32 {
+    if !(viewport.0 > 0.0 && viewport.1 > 0.0)
+        || !pointer[0].is_finite()
+        || !pointer[1].is_finite()
+        || pointer[0] < 0.0
+        || pointer[0] > viewport.0
+        || pointer[1] < 0.0
+        || pointer[1] > viewport.1
+    {
+        return 0.0;
+    }
+    rune::DragAutoScroll::new(crate::ui::BOTTOM_CLEAR, 720.0)
+        .min_speed(90.0)
+        .speed(pointer[1], 0.0, viewport.1)
+}
+
 /// The grip that drags playlist row `i` into a new place (`row_h` tall rows).
 pub fn grip(pid: String, track: String, i: usize, row_h: f32, t: Theme) -> El {
     use crate::ui::playlists::REORDER_SLOP;
@@ -805,19 +826,53 @@ pub fn grip(pid: String, track: String, i: usize, row_h: f32, t: Theme) -> El {
                         dy: 0.0,
                         start_scroll_y: s.current_scroll_y(),
                         armed: false,
+                        auto_scroll_at: tx.clock(),
                     });
                 }
                 Phase::Move => {
                     let last = playlist_len(s, &pid).saturating_sub(1) as f32;
+                    let now = tx.clock();
+                    let live = s.live_scroll.get();
+                    let window = s.window_size.get();
+                    let viewport = (window.0, live.viewport_h.max(window.1));
+                    let can_scroll =
+                        s.can_reorder(&pid) && matches!(&s.page, Page::Playlist(id) if id == &pid);
                     let cur_scroll = s.current_scroll_y();
                     let mut target_changed = false;
+                    let mut scroll = 0.0;
+                    let mut keep_scrolling = false;
                     if let Some(r) = &mut s.row_drag {
+                        if r.playlist != pid {
+                            return;
+                        }
                         let origin = r.from as f32;
                         let raw_dy = d.dy + (cur_scroll - r.start_scroll_y) as f32;
                         if !r.armed && raw_dy.abs() >= REORDER_SLOP {
                             r.armed = true;
+                            r.auto_scroll_at = now;
+                        }
+                        if r.armed && can_scroll {
+                            let dt = (now - r.auto_scroll_at).clamp(0.0, 0.05);
+                            r.auto_scroll_at = now;
+                            let speed = row_drag_scroll_speed(d.window, viewport);
+                            let room = if speed > 0.0 {
+                                (live.max_y - cur_scroll).max(0.0)
+                            } else if speed < 0.0 {
+                                cur_scroll.max(0.0)
+                            } else {
+                                0.0
+                            };
+                            if room > 0.0 {
+                                let next = (cur_scroll + f64::from(speed) * dt)
+                                    .clamp(0.0, live.max_y.max(0.0));
+                                scroll = next - cur_scroll;
+                                keep_scrolling = true;
+                            }
+                        } else {
+                            r.auto_scroll_at = now;
                         }
                         if r.armed {
+                            let raw_dy = d.dy + (cur_scroll + scroll - r.start_scroll_y) as f32;
                             let prev_to = r.to;
                             r.dy = raw_dy.clamp(-origin * row_h, (last - origin) * row_h);
                             r.to = (origin + r.dy / row_h).round().clamp(0.0, last) as usize;
@@ -826,6 +881,12 @@ pub fn grip(pid: String, track: String, i: usize, row_h: f32, t: Theme) -> El {
                             r.dy = 0.0;
                             r.to = r.from;
                         }
+                    }
+                    if scroll != 0.0 {
+                        tx.scroll_by_f64("scroll", None, Some(scroll));
+                    }
+                    if keep_scrolling {
+                        tx.drag_repeat_next_frame();
                     }
                     if target_changed {
                         tx.animated();
@@ -887,6 +948,31 @@ mod tests {
                 Line::Sep => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn row_drag_edge_scroll_speed_uses_both_edges_and_stays_still_inside() {
+        let viewport = (1280.0, 640.0);
+        assert_eq!(row_drag_scroll_speed([400.0, 320.0], viewport), 0.0);
+        assert_eq!(row_drag_scroll_speed([-1.0, 632.0], viewport), 0.0);
+        assert_eq!(row_drag_scroll_speed([1281.0, 632.0], viewport), 0.0);
+        assert_eq!(row_drag_scroll_speed([400.0, -1.0], viewport), 0.0);
+        assert_eq!(row_drag_scroll_speed([400.0, 641.0], viewport), 0.0);
+        assert_eq!(row_drag_scroll_speed([400.0, 320.0], (0.0, 640.0)), 0.0);
+        let top = row_drag_scroll_speed([400.0, 8.0], viewport);
+        let bottom = row_drag_scroll_speed([400.0, 632.0], viewport);
+        assert!(
+            top <= -90.0,
+            "top edge scrolls up at >= min speed, got {top}"
+        );
+        assert!(
+            bottom >= 90.0,
+            "bottom edge scrolls down at >= min speed, got {bottom}"
+        );
+        assert!(
+            row_drag_scroll_speed([400.0, 530.0], viewport) > 0.0,
+            "bottom edge zone begins before the very edge"
+        );
     }
 
     #[test]

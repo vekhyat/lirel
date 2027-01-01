@@ -886,12 +886,56 @@ pub fn title_with_explicit(
     light_badge: bool,
     t: Theme,
 ) -> El {
+    title_row(None, title, font, color, gap, explicit, light_badge, t)
+}
+
+/// [`Self::title_with_explicit`] for now-playing titles that can marquee only when they
+/// overflow their measured viewport while playback and the visibility/motion gates allow it.
+#[allow(clippy::too_many_arguments)]
+pub fn title_with_explicit_marquee(
+    s: &Lyra,
+    slot: crate::ui::marquee::Slot,
+    title: &str,
+    font: TextStyle,
+    color: Color,
+    gap: f32,
+    explicit: bool,
+    light_badge: bool,
+    t: Theme,
+) -> El {
+    title_row(
+        Some((s, slot)),
+        title,
+        font,
+        color,
+        gap,
+        explicit,
+        light_badge,
+        t,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn title_row(
+    marquee: Option<(&Lyra, crate::ui::marquee::Slot)>,
+    title: &str,
+    font: TextStyle,
+    color: Color,
+    gap: f32,
+    explicit: bool,
+    light_badge: bool,
+    t: Theme,
+) -> El {
+    let title_el = match marquee {
+        Some((s, slot)) => crate::ui::marquee::title(s, title, font, color, slot),
+        None => label(title, font, color).shrink().min_w(0.0).truncate(),
+    };
     row()
         .w_full()
         .min_w(0.0)
         .gap(gap)
         .center_y()
-        .child(label(title, font, color).shrink().min_w(0.0).truncate())
+        .child(title_el)
         .child_opt(explicit.then(|| {
             if light_badge {
                 explicit_mark_light()

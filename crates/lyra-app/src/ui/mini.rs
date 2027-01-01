@@ -1,7 +1,8 @@
 //! Apple Music MiniPlayer: a small window (360×375) whose cover fades into the light behind its
 //! controls, or (360×690) lyrics or the queue on that light; plus a compact strip mode (340×84).
 
-use rune::{Color, El, Transition, col, el, row};
+use lyra_core::Track;
+use rune::{Color, El, Transition, col, el, row, text};
 use serde::{Deserialize, Serialize};
 
 use crate::app::gestures::Surface;
@@ -10,6 +11,7 @@ use crate::icons;
 use crate::queue::Repeat;
 use crate::theme::{self, Theme};
 use crate::ui::kit::{self, ChildOpt, Tint, button_box, flex_col, glass, ic, icon_btn, pin_fill};
+use crate::ui::marquee::Slot as MarqueeSlot;
 use crate::ui::menu::{self, MenuTarget};
 use crate::ui::player::{
     PANEL_SWITCH_SLIDE, PANEL_TITLE_SLIDE, backdrop_over, bar_favorite_btn_sized, clock_label,
@@ -684,17 +686,14 @@ fn strip_meta_block(s: &Lyra, t: Theme) -> El {
                 t.text3,
             ));
     };
-    let sub = if !tr.artist.is_empty() {
-        tr.artist.as_str()
-    } else {
-        tr.album.as_str()
-    };
     flex_col()
         .key("mini-meta")
         .gap(2.0)
         .child(automix::handover(
             s,
-            kit::title_with_explicit(
+            kit::title_with_explicit_marquee(
+                s,
+                MarqueeSlot::MiniStrip,
                 &tr.title,
                 theme::BODY_STRONG,
                 t.text,
@@ -706,7 +705,7 @@ fn strip_meta_block(s: &Lyra, t: Theme) -> El {
         ))
         .child(automix::subtitle(
             s,
-            kit::label_trunc(sub, theme::SMALL, t.text2),
+            credit_links(s, tr, t),
             theme::SMALL,
             t.text2,
         ))
@@ -749,6 +748,64 @@ fn full_bleed_artwork(s: &Lyra, w: f32, h: f32, t: Theme) -> El {
     automix::cover(s, w, h, 0.0, false, t).key("mini-art")
 }
 
+fn credit_links(s: &Lyra, tr: &Track, t: Theme) -> El {
+    let link = |key: &str, label: &str, enabled: bool, want_artist: bool| {
+        let txt = text(label)
+            .font(theme::SMALL)
+            .color(t.text2)
+            .shrink()
+            .min_w(0.0)
+            .truncate();
+        if enabled {
+            let track = tr.clone();
+            row()
+                .key(key)
+                .shrink()
+                .min_w(0.0)
+                .role("link")
+                .label(label)
+                .focusable(true)
+                .cursor(rune::Cursor::Pointer)
+                .hover_group()
+                .on_press(move |s: &mut Lyra, tx: &mut rune::Tx| {
+                    // The destination page belongs to the main window, not the MiniPlayer.
+                    if s.mini.active {
+                        s.set_miniplayer(false, tx);
+                    }
+                    if want_artist {
+                        s.open_track_artist(&track);
+                    } else {
+                        s.open_track_album(&track);
+                    }
+                })
+                .child(txt.group_color(t.text))
+        } else {
+            txt
+        }
+    };
+    let mut row = row().w_full().min_w(0.0).gap(5.0).center_y();
+    if !tr.artist.is_empty() {
+        row = row.child(link(
+            "mini-artist-link",
+            &tr.artist,
+            s.can_open_track_artist(tr),
+            true,
+        ));
+    }
+    if !tr.artist.is_empty() && !tr.album.is_empty() {
+        row = row.child(text("·").font(theme::SMALL).color(t.text3).shrink());
+    }
+    if !tr.album.is_empty() {
+        row = row.child(link(
+            "mini-album-link",
+            &tr.album,
+            s.can_open_track_album(tr),
+            false,
+        ));
+    }
+    row
+}
+
 fn track_meta_block(s: &Lyra, t: Theme) -> El {
     let Some(tr) = s.now.as_ref() else {
         return col()
@@ -766,13 +823,6 @@ fn track_meta_block(s: &Lyra, t: Theme) -> El {
                 t.text3,
             ));
     };
-    let subtitle = if tr.album.is_empty() {
-        tr.artist.clone()
-    } else if tr.artist.is_empty() {
-        tr.album.clone()
-    } else {
-        format!("{} · {}", tr.artist, tr.album)
-    };
     col()
         .key("mini-meta")
         .w_full()
@@ -780,7 +830,9 @@ fn track_meta_block(s: &Lyra, t: Theme) -> El {
         .gap(2.0)
         .child(automix::handover(
             s,
-            kit::title_with_explicit(
+            kit::title_with_explicit_marquee(
+                s,
+                MarqueeSlot::MiniSquare,
                 &tr.title,
                 theme::BODY_STRONG,
                 t.text,
@@ -792,7 +844,7 @@ fn track_meta_block(s: &Lyra, t: Theme) -> El {
         ))
         .child(automix::subtitle(
             s,
-            kit::label_trunc(subtitle, theme::SMALL, t.text2),
+            credit_links(s, tr, t),
             theme::SMALL,
             t.text2,
         ))
@@ -932,6 +984,92 @@ mod tests {
         assert_eq!(st.target_size(), STRIP_DRAWER_SIZE);
         st.panel = Panel::None;
         assert_eq!(st.target_size(), STRIP_SIZE);
+    }
+
+    #[test]
+    fn mini_artist_and_album_links_navigate_including_multi_artist_and_missing_ids() {
+        use crate::app::{Lyra, Page, Saved};
+        use crate::backend::Backend;
+        use lyra_core::Track;
+        use rune::{Env, Runtime};
+
+        let track = Track {
+            id: "170000000000".into(),
+            title: "Signal".into(),
+            artist: "Neon Tides & Polaris".into(),
+            album: "Midnight Arcade".into(),
+            artist_id: None,
+            album_id: None,
+            duration_ms: 180_000,
+            ..Default::default()
+        };
+        let make = |style: MiniStyle| {
+            let mut app = Lyra::new(
+                Backend::mock(),
+                Saved {
+                    miniplayer: true,
+                    miniplayer_style: style,
+                    ..Saved::default()
+                },
+            );
+            app.sync = true;
+            app.now = Some(track.clone());
+            app
+        };
+
+        for (style, size) in [
+            (MiniStyle::Square, SQUARE_SIZE),
+            (MiniStyle::Strip, STRIP_SIZE),
+        ] {
+            let mut rt = Runtime::new(make(style), crate::ui::view, size, Env::default());
+            rt.frame(0.0);
+            rt.frame(0.1);
+            let artist = rt
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some("mini-artist-link"))
+                .unwrap_or_else(|| panic!("{style:?}: missing mini-artist-link"));
+            assert_eq!(artist.role.as_deref(), Some("link"));
+            assert_eq!(artist.label.as_deref(), Some("Neon Tides & Polaris"));
+            assert!(
+                rt.find("mini-album-link").is_some(),
+                "{style:?}: album link missing"
+            );
+            rt.click("mini-artist-link");
+            rt.frame(0.1);
+            assert!(!rt.state.mini.active, "{style:?}: link leaves MiniPlayer");
+            assert_eq!(rt.state.page, Page::Artist("artist-0".into()));
+            assert_eq!(
+                rt.state.now.as_ref().and_then(|t| t.artist_id.as_deref()),
+                Some("artist-0"),
+                "missing catalog artist id resolves on click"
+            );
+
+            let mut rt = Runtime::new(make(style), crate::ui::view, size, Env::default());
+            rt.frame(0.0);
+            rt.frame(0.1);
+            rt.click("mini-album-link");
+            rt.frame(0.1);
+            assert!(
+                !rt.state.mini.active,
+                "{style:?}: album link leaves MiniPlayer"
+            );
+            assert_eq!(rt.state.page, Page::Album("album-0".into()));
+            assert_eq!(
+                rt.state.now.as_ref().and_then(|t| t.album_id.as_deref()),
+                Some("album-0"),
+                "missing catalog album id resolves on click"
+            );
+        }
+
+        // Non-catalog uploads without IDs stay plain text, not dead links.
+        let mut app = make(MiniStyle::Square);
+        app.now.as_mut().unwrap().id = "i.upload".into();
+        let mut rt = Runtime::new(app, crate::ui::view, SQUARE_SIZE, Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+        assert!(rt.find("mini-artist-link").is_none());
+        assert!(rt.find("mini-album-link").is_none());
     }
 
     #[test]

@@ -59,6 +59,7 @@ mod startup;
 mod station;
 pub mod support;
 mod updates;
+mod zoom;
 
 pub use account::{AccountUi, DrmUi, SettingsState};
 pub(crate) use catalog::has_audio_traits;
@@ -72,6 +73,10 @@ pub use scrobble::{LastFmState, LastFmStatus};
 pub use smart_playlists::{RulePicker, SmartPlaylistEditor, SmartRuleDraft};
 pub use sound::TrackInfoSheet;
 pub use updates::UpdateUi;
+pub(crate) use zoom::{
+    DEFAULT_ZOOM_PERCENT, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, clamp_zoom_percent, scaled_size,
+    window_min_size, zoom_scale,
+};
 
 // ── Navigation ───────────────────────────────────────────────────────────────
 
@@ -652,6 +657,8 @@ pub struct Lyra {
     /// Drawer / MiniPlayer lyric viewport width & height, in logical points, from its layout.
     drawer_lyric_w: f32,
     drawer_lyric_h: f32,
+    /// Last laid-out marquee title viewport widths, indexed by [`crate::ui::marquee::Slot`].
+    pub(crate) marquee_widths: [f32; 4],
     pub lyric_hand: crate::ui::lyrics::HandScroll,
     pub art: ArtCache,
     pub(super) art_loader: ArtLoader,
@@ -782,6 +789,8 @@ pub struct Lyra {
     pub window_focused: bool,
     /// Whether the host reports the window visible (not minimized, hidden or fully covered).
     pub window_visible: bool,
+    /// Interface zoom percentage, 80–200 (100 default), persisted in saved preferences.
+    pub zoom_percent: u16,
     /// Compact MiniPlayer state (square artwork or strip, always-on-top, drawer).
     pub mini: MiniState,
     /// Desktop track-change notifications toggle (off by default).
@@ -1106,6 +1115,7 @@ impl Lyra {
             lyrics_prep: std::cell::Cell::new(false),
             drawer_lyric_w: 0.0,
             drawer_lyric_h: 0.0,
+            marquee_widths: [0.0; 4],
             lyric_hand: crate::ui::lyrics::HandScroll::new(),
             art: ArtCache::default(),
             art_loader: ArtLoader::new(saved.offline_mode),
@@ -1207,6 +1217,7 @@ impl Lyra {
             window_handle: None,
             window_focused: true,
             window_visible: true,
+            zoom_percent: clamp_zoom_percent(saved.zoom_percent),
             notifier: Notifier::default(),
             last_notified_track: None,
             last_window_title: "Lirel".into(),

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::sort::LibrarySort;
 use crate::ui::mini::MiniStyle;
 
-use super::{Lyra, Page};
+use super::{DEFAULT_ZOOM_PERCENT, Lyra, Page, clamp_zoom_percent};
 
 const PREFS_ID: &str = "lyra";
 const PREFS_DEBOUNCE_SECS: f64 = 0.6;
@@ -159,6 +159,9 @@ pub struct Saved {
     pub limit_ambient_fps: bool,
     /// Opaque chrome instead of Liquid Glass (also follows the system setting).
     pub reduce_transparency: bool,
+    /// Interface zoom percentage, clamped to 80–200.
+    #[serde(default = "default_zoom_percent")]
+    pub zoom_percent: u16,
     pub appearance: Appearance,
     /// Active custom theme ID (`None` = standard System / Light / Dark appearance).
     #[serde(default)]
@@ -236,6 +239,10 @@ pub struct Saved {
     pub window_frame: WindowFrame,
 }
 
+fn default_zoom_percent() -> u16 {
+    DEFAULT_ZOOM_PERCENT
+}
+
 impl Default for Saved {
     fn default() -> Self {
         Saved {
@@ -256,6 +263,7 @@ impl Default for Saved {
             reduce_motion: false,
             limit_ambient_fps: false,
             reduce_transparency: false,
+            zoom_percent: DEFAULT_ZOOM_PERCENT,
             appearance: Appearance::Dark,
             custom_theme: None,
             accent: Default::default(),
@@ -336,6 +344,7 @@ impl Lyra {
             reduce_motion: self.reduce_motion,
             limit_ambient_fps: self.limit_ambient_fps,
             reduce_transparency: self.reduce_transparency,
+            zoom_percent: self.zoom_percent,
             appearance: self.appearance,
             custom_theme: self.custom_theme.clone(),
             accent: self.accent,
@@ -473,6 +482,7 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         reduce_motion: field!(reduce_motion),
         limit_ambient_fps: field!(limit_ambient_fps),
         reduce_transparency: field!(reduce_transparency),
+        zoom_percent: clamp_zoom_percent(field!(zoom_percent)),
         appearance: field!(appearance),
         custom_theme: field!(custom_theme).filter(|id| !id.trim().is_empty()),
         accent: field!(accent),
@@ -582,6 +592,38 @@ mod tests {
             restored.ambient_fps(),
             if cfg!(target_os = "linux") { 60.0 } else { 0.0 }
         );
+    }
+
+    #[test]
+    fn zoom_percent_defaults_clamps_and_survives_a_save() {
+        assert_eq!(saved_from_value(&serde_json::json!({})).zoom_percent, 100);
+        assert_eq!(
+            saved_from_value(&serde_json::json!({"zoom_percent": 50})).zoom_percent,
+            80
+        );
+        assert_eq!(
+            saved_from_value(&serde_json::json!({"zoom_percent": 250})).zoom_percent,
+            200
+        );
+        assert_eq!(
+            saved_from_value(&serde_json::json!({"zoom_percent": 150})).zoom_percent,
+            150
+        );
+        assert_eq!(
+            saved_from_value(&serde_json::json!({"zoom_percent": "150"})).zoom_percent,
+            100
+        );
+
+        let saved = Saved {
+            zoom_percent: 175,
+            ..Saved::default()
+        };
+        let app = Lyra::new(crate::backend::Backend::mock(), saved);
+        let json = serde_json::to_value(app.snapshot_saved()).unwrap();
+        let restored = saved_from_value(&json);
+        assert_eq!(restored.zoom_percent, 175);
+        assert_eq!(app.zoom_percent, 175);
+        assert_eq!(app.zoom_scale(), 1.75);
     }
 
     #[test]
