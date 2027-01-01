@@ -3159,7 +3159,13 @@ mod tests {
             // left channel, then verify Track B's untouched interleaved PCM.
             let played = hear(&controls, reader, gain_rx, |_| {});
             let a_left: Vec<i32> = a_pcm.iter().step_by(2).copied().collect();
-            assert!(a_pcm.chunks_exact(2).all(|frame| frame[0] == -frame[1]));
+            assert!(
+                a_pcm
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .all(|frame| frame[0] == -frame[1])
+            );
             assert_eq!(played.len(), a_left.len());
             assert_eq!(played, a_left);
             let mut remaining = Vec::new();
