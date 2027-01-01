@@ -137,24 +137,37 @@ fn add(be: &Backend, epoch: &AccountEpoch, mut list: Unfinished) -> Missing {
     None
 }
 
-/// Adds the songs that the playlist doesn't show. Call it `SETTLE` after the failure.
+/// Adds the songs that the playlist doesn't show. Call it `SETTLE` after an ambiguous write.
+///
+/// The fresh complete snapshot is authoritative: existing requested copies are preserved,
+/// missing copies are appended, and unexpected changes make the snapshot conflict instead of
+/// triggering a blind append. A playlist whose initial append failed may still be empty; an
+/// explicit Add Rest can recover it because it has no previously confirmed batch to wait for.
 fn finish(be: &Backend, epoch: &AccountEpoch, mut list: Unfinished) -> Missing {
-    let shown = match epoch.request(|| be.catalog.playlist(&list.id)) {
-        Ok(playlist) => playlist.tracks,
+    let shown = match epoch.request(|| be.catalog.playlist_for_update(&list.id)) {
+        Ok((playlist, _)) => playlist.tracks,
         Err(err) => return Some((list, err)),
     };
-    if shown.is_empty() {
+    if !list.confirmed.is_empty() && shown.is_empty() {
         let err = Error::Other(tr!("playlist.still_saving").into());
         return Some((list, err));
     }
     let mut arrived = Copies::of(&shown);
-    // A song can be in the list twice: the confirmed copy is one of those shown.
+    // A song can be in the list twice: each confirmed copy must still be present in the fresh
+    // snapshot; a missing one is stale/conflicting, not something to append around.
     for track in &list.confirmed {
-        arrived.take(track);
+        if !arrived.take(track) {
+            return Some((list, Error::Conflict));
+        }
     }
-    let (arrived, left) = list.left.into_iter().partition(|t| arrived.take(t));
+    let (arrived_tracks, left) = list.left.into_iter().partition(|t| arrived.take(t));
+    // Any remaining server track is outside the requested/confirmed copies. Do not append
+    // blindly over a list that changed elsewhere.
+    if arrived.remaining() > 0 {
+        return Some((list, Error::Conflict));
+    }
     list.left = left;
-    list.confirmed.extend::<Vec<Track>>(arrived);
+    list.confirmed.extend::<Vec<Track>>(arrived_tracks);
     add(be, epoch, list)
 }
 
@@ -189,6 +202,11 @@ impl<'a> Copies<'a> {
             self.free[at] = false;
         }
         found.is_some()
+    }
+
+    /// Copies from the snapshot not claimed by any expected or requested track.
+    fn remaining(&self) -> usize {
+        self.free.iter().filter(|&&free| free).count()
     }
 }
 
@@ -359,7 +377,13 @@ impl Lyra {
                 }
                 s.append_tracks(&id, &added);
                 match missing {
-                    Some((list, err)) => s.offer_rest(list, &err),
+                    Some((list, err)) => {
+                        if matches!(err, Error::Conflict) && !s.offline_mode {
+                            s.playlists.remove(&id);
+                            s.load_playlist(&id);
+                        }
+                        s.offer_rest(list, &err);
+                    }
                     None => s.show_toast(tr!("playlist.added_rest", title = title)),
                 }
                 true
@@ -450,6 +474,128 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    fn named(id: &str) -> Track {
+        Track {
+            id: id.into(),
+            title: id.into(),
+            ..Track::default()
+        }
+    }
+
+    fn created_incomplete(be: &Backend, tracks: &[Track]) -> Unfinished {
+        let outcome = create(
+            be,
+            &AccountEpoch::default(),
+            lyra_core::mock::CREATE_TRACKS_INCOMPLETE,
+            None,
+            tracks,
+        )
+        .unwrap();
+        let SaveOutcome::Created(_, Some((list, _))) = outcome else {
+            panic!("expected an incomplete created playlist");
+        };
+        list
+    }
+
+    fn track_ids(tracks: &[Track]) -> Vec<&str> {
+        tracks.iter().map(|track| track.id.as_str()).collect()
+    }
+
+    #[test]
+    fn created_incomplete_explicit_add_rest_recovers_empty_snapshot() {
+        let be = Backend::mock();
+        let wanted = songs(0..3);
+        let list = created_incomplete(&be, &wanted);
+        let id = list.id.clone();
+        assert!(be.catalog.playlist(&id).unwrap().tracks.is_empty());
+        // No automatic retry happened during creation; finishing explicitly appends all.
+        assert!(finish(&be, &AccountEpoch::default(), list).is_none());
+        assert_eq!(be.catalog.playlist(&id).unwrap().tracks, wanted);
+    }
+
+    #[test]
+    fn created_incomplete_partial_snapshot_preserves_copies_and_adds_missing() {
+        let be = Backend::mock();
+        let wanted = vec![named("a"), named("a"), named("b")];
+        let list = created_incomplete(&be, &wanted);
+        let id = list.id.clone();
+        be.catalog
+            .add_playlist_tracks(&id, &[named("b"), named("a")])
+            .unwrap();
+        assert!(finish(&be, &AccountEpoch::default(), list).is_none());
+        assert_eq!(
+            track_ids(&be.catalog.playlist(&id).unwrap().tracks),
+            ["b", "a", "a"]
+        );
+
+        // Already-complete duplicates are preserved without appending extra copies.
+        let be = Backend::mock();
+        let list = created_incomplete(&be, &wanted);
+        let id = list.id.clone();
+        be.catalog.add_playlist_tracks(&id, &wanted).unwrap();
+        assert!(finish(&be, &AccountEpoch::default(), list).is_none());
+        assert_eq!(
+            track_ids(&be.catalog.playlist(&id).unwrap().tracks),
+            ["a", "a", "b"]
+        );
+    }
+
+    #[test]
+    fn created_incomplete_conflicting_snapshots_are_not_appended() {
+        // An unexpected server track means the playlist changed elsewhere.
+        let be = Backend::mock();
+        let wanted = songs(0..2);
+        let list = created_incomplete(&be, &wanted);
+        let id = list.id.clone();
+        be.catalog
+            .add_playlist_tracks(&id, &[named("extra")])
+            .unwrap();
+        let (list, err) = finish(&be, &AccountEpoch::default(), list).expect("still unfinished");
+        assert!(matches!(err, Error::Conflict));
+        assert_eq!(list.left.len(), 2);
+        assert_eq!(
+            track_ids(&be.catalog.playlist(&id).unwrap().tracks),
+            ["extra"]
+        );
+
+        // More copies on the server than we requested is also a conflict.
+        let be = Backend::mock();
+        let wanted = vec![named("a")];
+        let list = created_incomplete(&be, &wanted);
+        let id = list.id.clone();
+        be.catalog
+            .add_playlist_tracks(&id, &[named("a"), named("a")])
+            .unwrap();
+        let (list, err) = finish(&be, &AccountEpoch::default(), list).expect("still unfinished");
+        assert!(matches!(err, Error::Conflict));
+        assert_eq!(list.left.len(), 1);
+        assert_eq!(
+            track_ids(&be.catalog.playlist(&id).unwrap().tracks),
+            ["a", "a"]
+        );
+    }
+
+    #[test]
+    fn stale_or_missing_snapshots_do_not_append_rest() {
+        let be = Backend::mock();
+        let wanted = songs(0..2);
+        let list = created_incomplete(&be, &wanted);
+        let id = list.id.clone();
+        be.catalog.delete_library_playlist(&id).unwrap();
+        let (list, err) = finish(&be, &AccountEpoch::default(), list).expect("still unfinished");
+        assert!(matches!(err, Error::NotFound));
+        assert_eq!(list.left.len(), 2);
+
+        // A batch whose confirmed tracks vanished from the fresh snapshot is conflicting too.
+        let be = Backend::mock();
+        let list = cut_off(&be, songs(0..100), 99);
+        let id = list.id.clone();
+        let (list, err) = finish(&be, &AccountEpoch::default(), list).expect("still unfinished");
+        assert!(matches!(err, Error::Conflict));
+        assert!(list.left.is_empty());
+        assert_eq!(be.catalog.playlist(&id).unwrap().tracks.len(), 99);
     }
 
     #[test]
