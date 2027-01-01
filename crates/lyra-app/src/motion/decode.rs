@@ -5,6 +5,7 @@
 //! time, frames are paced by their presentation timestamps, and every input
 //! boundary is capped before allocating.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -26,6 +27,8 @@ pub(super) const MAX_DURATION: Duration = Duration::from_secs(120);
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 const MAX_HEADER_BYTES: usize = 1024 * 1024;
 const MIN_LOOP_LENGTH: Duration = Duration::from_millis(10);
+const MAX_CODED_DIMENSION: u64 = 4096;
+const MAX_CODED_PIXELS: u64 = 8 * 1024 * 1024;
 
 pub(super) struct Frame {
     pub width: u32,
@@ -39,6 +42,210 @@ pub(super) struct Film {
     /// Presentation time of each decoded picture, from the first picture, in order.
     times: Vec<Duration>,
     length: Duration,
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit: 0 }
+    }
+
+    fn read_bit(&mut self) -> Result<u32, String> {
+        let byte = self
+            .data
+            .get(self.bit / 8)
+            .ok_or_else(|| "animated cover has a truncated SPS".to_string())?;
+        let value = u32::from((*byte >> (7 - (self.bit % 8))) & 1);
+        self.bit += 1;
+        Ok(value)
+    }
+
+    fn read_bits(&mut self, count: u32) -> Result<u32, String> {
+        if count > 32 {
+            return Err("animated cover has an invalid SPS field".into());
+        }
+        let mut value = 0u32;
+        for _ in 0..count {
+            value = (value << 1) | self.read_bit()?;
+        }
+        Ok(value)
+    }
+
+    fn read_ue(&mut self) -> Result<u32, String> {
+        let mut zeros = 0u32;
+        while self.read_bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return Err("animated cover has an invalid SPS value".into());
+            }
+        }
+        if zeros == 0 {
+            return Ok(0);
+        }
+        let rest = self.read_bits(zeros)?;
+        Ok((((1u64 << zeros) - 1) + u64::from(rest)) as u32)
+    }
+
+    fn read_se(&mut self) -> Result<i32, String> {
+        let value = self.read_ue()?;
+        if value == 0 {
+            return Ok(0);
+        }
+        let magnitude = i64::from((value + 1) / 2);
+        Ok((if value % 2 == 0 {
+            -magnitude
+        } else {
+            magnitude
+        }) as i32)
+    }
+}
+
+/// Reads display dimensions from a baseline/high-profile 4:2:0 H.264 SPS without involving
+/// the decoder, so oversized pictures are rejected before OpenH264 allocates anything.
+fn sps_dimensions(unit: &[u8]) -> Result<(usize, usize), String> {
+    if unit.is_empty() || unit[0] & 0x1f != 7 {
+        return Err("animated cover has an invalid SPS".into());
+    }
+    let mut rbsp = Vec::with_capacity(unit.len());
+    let mut zeros = 0usize;
+    for &byte in &unit[1..] {
+        if zeros >= 2 && byte == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        rbsp.push(byte);
+        if byte == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    let mut reader = BitReader::new(&rbsp);
+    let profile = reader.read_bits(8)?;
+    let _constraints = reader.read_bits(8)?;
+    let _level = reader.read_bits(8)?;
+    if reader.read_ue()? > 31 {
+        return Err("animated cover has an invalid SPS id".into());
+    }
+    let mut chroma_format_idc = 1u32;
+    let mut separate_colour_plane = false;
+    if matches!(
+        profile,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        chroma_format_idc = reader.read_ue()?;
+        if chroma_format_idc > 3 {
+            return Err("animated cover has an invalid chroma format".into());
+        }
+        if chroma_format_idc == 3 {
+            separate_colour_plane = reader.read_bit()? == 1;
+        }
+        let _bit_depth_luma = reader.read_ue()?;
+        let _bit_depth_chroma = reader.read_ue()?;
+        let _bypass = reader.read_bit()?;
+        if reader.read_bit()? == 1 {
+            let count = if chroma_format_idc != 3 { 8 } else { 12 };
+            for index in 0..count {
+                if reader.read_bit()? == 1 {
+                    let size = if index < 6 { 16 } else { 64 };
+                    let mut last = 8i32;
+                    let mut next = 8i32;
+                    for _ in 0..size {
+                        if next != 0 {
+                            let delta = reader.read_se()?;
+                            next = (last + delta).rem_euclid(256);
+                        }
+                        last = if next == 0 { last } else { next };
+                    }
+                }
+            }
+        }
+    }
+    if chroma_format_idc != 1 || separate_colour_plane {
+        return Err("animated cover is not 4:2:0 H.264".into());
+    }
+    if reader.read_ue()? > 12 {
+        return Err("animated cover has an invalid frame number width".into());
+    }
+    let poc_type = reader.read_ue()?;
+    if poc_type == 0 {
+        let _ = reader.read_ue()?;
+    } else if poc_type == 1 {
+        let _ = reader.read_bit()?;
+        let _ = reader.read_se()?;
+        let _ = reader.read_se()?;
+        let cycle = reader.read_ue()?;
+        if cycle > 255 {
+            return Err("animated cover has an invalid SPS order count".into());
+        }
+        for _ in 0..cycle {
+            let _ = reader.read_se()?;
+        }
+    } else if poc_type > 2 {
+        return Err("animated cover has an invalid SPS order type".into());
+    }
+    let _max_ref_frames = reader.read_ue()?;
+    let _gaps = reader.read_bit()?;
+    let width_mbs = reader
+        .read_ue()?
+        .checked_add(1)
+        .ok_or("SPS width overflow")?;
+    let height_map_units = reader
+        .read_ue()?
+        .checked_add(1)
+        .ok_or("SPS height overflow")?;
+    let frame_mbs_only = reader.read_bit()?;
+    if frame_mbs_only == 0 {
+        let _mbaff = reader.read_bit()?;
+    }
+    let _direct = reader.read_bit()?;
+    let crop = reader.read_bit()? == 1;
+    let mut crops = [0u32; 4];
+    if crop {
+        for value in &mut crops {
+            *value = reader.read_ue()?;
+        }
+    }
+    let coded_width = u64::from(width_mbs) * 16;
+    let coded_height = u64::from(height_map_units) * 16 * u64::from(2 - frame_mbs_only);
+    if coded_width > MAX_CODED_DIMENSION
+        || coded_height > MAX_CODED_DIMENSION
+        || coded_width.saturating_mul(coded_height) > MAX_CODED_PIXELS
+    {
+        return Err("animated cover SPS dimensions are too large".into());
+    }
+    let crop_unit_x = 2usize;
+    let crop_unit_y = 2usize * (2 - frame_mbs_only as usize);
+    let crop_x = (crops[0] as usize + crops[1] as usize)
+        .checked_mul(crop_unit_x)
+        .ok_or("SPS crop overflow")?;
+    let crop_y = (crops[2] as usize + crops[3] as usize)
+        .checked_mul(crop_unit_y)
+        .ok_or("SPS crop overflow")?;
+    let width = (coded_width as usize)
+        .checked_sub(crop_x)
+        .filter(|width| *width > 0)
+        .ok_or("animated cover has invalid SPS crop")?;
+    let height = (coded_height as usize)
+        .checked_sub(crop_y)
+        .filter(|height| *height > 0)
+        .ok_or("animated cover has invalid SPS crop")?;
+    Ok((width, height))
+}
+
+fn validate_dimensions(entry: (usize, usize), sps: (usize, usize)) -> Result<(), String> {
+    check_dimensions(sps.0, sps.1)?;
+    if entry != (0, 0) {
+        check_dimensions(entry.0, entry.1)?;
+        if entry != sps {
+            return Err("animated cover dimensions do not match its SPS".into());
+        }
+    }
+    Ok(())
 }
 
 impl Film {
@@ -63,6 +270,16 @@ impl Film {
         if !matches!(length_size, 1 | 2 | 4) {
             return Err("animated cover has an invalid NAL length size".into());
         }
+        let mut primary_sps = None;
+        for unit in &config.sequence_parameter_sets {
+            let dimensions = sps_dimensions(&unit.bytes)?;
+            check_dimensions(dimensions.0, dimensions.1)?;
+            if primary_sps.is_none() {
+                primary_sps = Some(dimensions);
+            }
+        }
+        let sps = primary_sps.ok_or_else(|| "animated cover has no SPS".to_string())?;
+        validate_dimensions((usize::from(avc1.width), usize::from(avc1.height)), sps)?;
 
         let mut headers = Vec::new();
         for unit in config
@@ -189,13 +406,25 @@ fn with_start_codes(mut bytes: &[u8], length_size: usize, out: &mut Vec<u8>) -> 
 pub(super) fn run(video: Vec<u8>, gate: Arc<Gate>, publish: impl Fn(Frame)) -> Result<(), String> {
     let film = Film::parse(&video)?;
     drop(video);
+    play_film(&film, gate, publish)
+}
+
+fn play_film(film: &Film, gate: Arc<Gate>, publish: impl Fn(Frame)) -> Result<(), String> {
     loop {
         if !gate.wait_active() {
             return Ok(());
         }
         let start = Instant::now();
-        if !decode_pass(&film, &gate, start, &publish)? {
+        let produced = Cell::new(0usize);
+        let count = |frame: Frame| {
+            produced.set(produced.get() + 1);
+            publish(frame);
+        };
+        if !decode_pass(film, &gate, start, &count)? {
             continue;
+        }
+        if produced.get() == 0 {
+            return Err("animated cover decoded no frames".into());
         }
         let _ = gate.wait_until(start + film.length);
     }
@@ -346,6 +575,11 @@ mod tests {
     use super::*;
 
     const SYNTHETIC: &[u8] = include_bytes!("../../tests/fixtures/motion_synthetic.mp4");
+    const PROBE: &[u8] = include_bytes!("probe.mp4");
+    const SPS_64: &[u8] = &[
+        0x67, 0x42, 0xc0, 0x1e, 0xa6, 0x11, 0x10, 0x9b, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,
+        0x00, 0x00, 0x03, 0x00, 0x80, 0xf1, 0x62, 0xe1, 0x18,
+    ];
 
     #[test]
     fn parses_and_decodes_a_synthetic_h264_mp4() {
@@ -377,21 +611,61 @@ mod tests {
     }
 
     #[test]
+    fn parses_and_decodes_the_fragmented_probe_with_re_mp4() {
+        let mp4 = Mp4::read_bytes(PROBE).expect("re_mp4 parses probe.mp4");
+        assert!(!mp4.moofs.is_empty());
+        let track = mp4
+            .tracks()
+            .values()
+            .find(|track| track.kind == Some(TrackKind::Video))
+            .expect("probe video track");
+        assert_eq!(track.samples.len(), 2);
+        let film = Film::parse(PROBE).expect("fragmented probe.mp4");
+        assert!(film.packets.len() >= 2);
+        assert_eq!(film.times.first().copied(), Some(Duration::ZERO));
+        let frames = film.decode_all().expect("decode fragmented probe");
+        assert_eq!(frames.len(), 2);
+        assert!(
+            frames
+                .iter()
+                .all(|frame| (frame.width, frame.height) == (64, 64))
+        );
+        assert!(check(PROBE));
+    }
+
+    #[test]
+    fn validates_avc1_and_sps_dimensions_before_decoding() {
+        assert_eq!(sps_dimensions(SPS_64), Ok((64, 64)));
+        assert!(validate_dimensions((64, 64), (64, 64)).is_ok());
+        assert!(validate_dimensions((0, 0), (64, 64)).is_ok());
+        assert!(validate_dimensions((4096, 64), (64, 64)).is_err());
+        assert!(validate_dimensions((64, 64), (4096, 64)).is_err());
+        assert!(validate_dimensions((64, 64), (128, 64)).is_err());
+        assert!(validate_dimensions((0, 0), (MAX_WIDTH + 1, 64)).is_err());
+        assert!(sps_dimensions(&[0x68, 0, 0]).is_err());
+    }
+
+    #[test]
     fn paced_run_loops_and_publishes_the_fixture() {
         let gate = Arc::new(Gate::new(true));
         let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
         let out = frames.clone();
         let stop = gate.clone();
+        let (done, wait) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
-            run(SYNTHETIC.to_vec(), gate, move |frame| {
+            let result = run(SYNTHETIC.to_vec(), gate, move |frame| {
                 let mut frames = out.lock().unwrap();
                 frames.push((frame.width, frame.height, frame.rgba.len()));
                 if frames.len() >= 2 {
                     stop.stop();
                 }
-            })
+            });
+            let _ = done.send(result);
         });
-        thread.join().unwrap().expect("run fixture");
+        wait.recv_timeout(Duration::from_secs(5))
+            .expect("decoder loop timed out")
+            .expect("run fixture");
+        drop(thread);
         let frames = frames.lock().unwrap();
         assert!(frames.len() >= 2);
         assert!(
@@ -399,6 +673,18 @@ mod tests {
                 .iter()
                 .all(|&(width, height, len)| { (width, height, len) == (64, 64, 64 * 64 * 4) })
         );
+    }
+
+    #[test]
+    fn zero_picture_films_fail_instead_of_spinning() {
+        let film = Film {
+            packets: Vec::new(),
+            times: Vec::new(),
+            length: Duration::from_millis(10),
+        };
+        let gate = Arc::new(Gate::new(true));
+        let error = play_film(&film, gate, |_| panic!("no frame expected")).unwrap_err();
+        assert!(error.contains("no frames"));
     }
 
     #[test]

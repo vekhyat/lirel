@@ -932,16 +932,45 @@ pub(crate) fn fetch_http_bytes(
     limit: u64,
     allow: impl Fn(&str) -> bool,
 ) -> Option<Vec<u8>> {
+    fetch_http_inner(agent, start_url, limit, allow, None)
+}
+
+/// Fetches `length` bytes starting at `start` with a bounded HTTP Range request. Servers that
+/// ignore Range are accepted only if their complete response is bounded by `max_end`.
+#[cfg(feature = "real")]
+pub(crate) fn fetch_http_range(
+    agent: &ureq::Agent,
+    start_url: &str,
+    start: u64,
+    length: u64,
+    max_end: u64,
+    allow: impl Fn(&str) -> bool,
+) -> Option<Vec<u8>> {
+    if length == 0 || start.checked_add(length)? > max_end {
+        return None;
+    }
+    fetch_http_inner(agent, start_url, max_end, allow, Some((start, length)))
+}
+
+fn fetch_http_inner(
+    agent: &ureq::Agent,
+    start_url: &str,
+    limit: u64,
+    allow: impl Fn(&str) -> bool,
+    range: Option<(u64, u64)>,
+) -> Option<Vec<u8>> {
     if !allow(start_url) {
         return None;
     }
     let mut url = start_url.to_string();
     for _ in 0..=MAX_REDIRECTS {
-        let mut response = agent
-            .get(&url)
-            .header("User-Agent", ART_USER_AGENT)
-            .call()
-            .ok()?;
+        let mut request = agent.get(&url).header("User-Agent", ART_USER_AGENT);
+        if let Some((start, length)) = range {
+            let end = start.checked_add(length)?.checked_sub(1)?;
+            let header = format!("bytes={start}-{end}");
+            request = request.header("Range", header.as_str());
+        }
+        let mut response = request.call().ok()?;
         let status = response.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let location = response
@@ -969,6 +998,28 @@ pub(crate) fn fetch_http_bytes(
                 .limit(16 * 1024)
                 .read_to_vec();
             return None;
+        }
+        if let Some((start, length)) = range {
+            let end = start.checked_add(length)?;
+            if status == 206 {
+                let bytes = response
+                    .body_mut()
+                    .with_config()
+                    .limit(length.saturating_add(1))
+                    .read_to_vec()
+                    .ok()?;
+                return (bytes.len() as u64 == length).then_some(bytes);
+            }
+            let bytes = response
+                .body_mut()
+                .with_config()
+                .limit(end.saturating_add(1))
+                .read_to_vec()
+                .ok()?;
+            if bytes.len() as u64 != end {
+                return None;
+            }
+            return Some(bytes[start as usize..end as usize].to_vec());
         }
         return response
             .body_mut()

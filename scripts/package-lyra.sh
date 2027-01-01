@@ -33,7 +33,7 @@ die() {
 }
 
 usage() {
-    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -356,7 +356,4 @@ if [ -n "$TAR_OUT" ]; then
 fi
 if [ -n "$APPIMAGE_OUT" ]; then
     ls -lh "$APPIMAGE_OUT"
-fi
-if [ -n "$COVER_CODECS_OUT" ]; then
-    ls -lh "$COVER_CODECS_OUT"
 fi

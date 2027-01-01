@@ -156,6 +156,8 @@ jobs:
           done
           exit "$failed"
       - run: cargo test --workspace --doc
+      - name: Animated-cover decoder smoke
+        run: cargo run --quiet -p lyra-app -- --check-animated-cover-decoder
       - name: MPRIS over D-Bus
         run: dbus-run-session -- cargo test --workspace --test dbus -- --include-ignored
 
