@@ -696,16 +696,17 @@ mod tests {
         app.be.mock = false;
         app.animated_artwork_px = 486;
         app.media_cache_gib = 1;
-        assert!(app.can_animate("123"));
+        let target = lyra_core::MotionTarget::Song("123".into());
+        assert!(app.can_animate(&target));
         app.set_window_visible(false, &mut Tx::default());
-        assert!(!app.can_animate("123"));
-        app.want_film("cover".into(), "123".into());
+        assert!(!app.can_animate(&target));
+        app.want_film("cover".into(), target.clone());
         assert!(
             app.films.get("cover").is_none(),
             "hidden window must not load an animated-cover decoder"
         );
         app.set_window_visible(true, &mut Tx::default());
-        assert!(app.can_animate("123"));
+        assert!(app.can_animate(&target));
     }
 
     #[test]

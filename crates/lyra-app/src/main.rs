@@ -437,7 +437,8 @@ mod tests {
         assert!(!rt.state.window_visible);
         assert!(!rt.state.render_active());
         assert!(
-            !rt.state.can_animate("123"),
+            !rt.state
+                .can_animate(&lyra_core::MotionTarget::Song("123".into())),
             "hidden startup must not request animated-cover decoders"
         );
         assert!(
@@ -452,7 +453,10 @@ mod tests {
         rt.set_live_visible(true);
         assert!(rt.poll_hidden(), "showing requests a restoring visual poll");
         assert!(rt.state.window_visible && rt.state.render_active());
-        assert!(rt.state.can_animate("123"));
+        assert!(
+            rt.state
+                .can_animate(&lyra_core::MotionTarget::Song("123".into()))
+        );
     }
 
     #[test]
