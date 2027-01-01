@@ -2,8 +2,9 @@
 #![cfg_attr(windows, allow(dead_code, unused_imports))]
 
 use crate::{
-    Controls, Decoder, EqFilter, Equalizer, Error, GainNormalizer, InFlight, Join, LoudnessMeter,
-    Output, Overlap, QueuedTrack, Result, SingAlongSettings, TrackBoundary, VocalReducer,
+    Controls, Decoder, EqFilter, Error, GainNormalizer, InFlight, Join, LoudnessMeter, Output,
+    Overlap, PreparedEqualizer, QueuedTrack, Result, SingAlongSettings, TrackBoundary,
+    VocalReducer,
     automix::{self, plan::MixPlan},
     lock, mixer,
 };
@@ -1237,7 +1238,7 @@ struct RtState {
     sing_rx: Consumer<SingAlongSettings>,
     vocal_reducer: Option<VocalReducer>,
     sing_along_bypassed: Arc<AtomicBool>,
-    eq_rx: Consumer<Option<Equalizer>>,
+    eq_rx: Consumer<Option<PreparedEqualizer>>,
     eq: Option<EqFilter>,
     shared: Arc<RenderState>,
 }
@@ -1548,8 +1549,8 @@ fn render_stream(
     let (mut sing_tx, sing_rx) = RingBuffer::<SingAlongSettings>::new(16);
 
     let mut eq_seen = controls.equalizer_version.load(Ordering::Acquire);
-    eq.set(controls.equalizer().as_ref());
-    let (mut eq_tx, eq_rx) = RingBuffer::<Option<Equalizer>>::new(16);
+    eq.set_prepared(controls.prepared_equalizer().as_ref());
+    let (mut eq_tx, eq_rx) = RingBuffer::<Option<PreparedEqualizer>>::new(16);
 
     let shared = Arc::new(RenderState::new(sync, controls));
 
@@ -1665,7 +1666,7 @@ fn render_stream(
             }
             let eq = rt.eq.as_mut().expect("equalizer lives until disconnect");
             if let Some(next_eq) = latest_eq {
-                eq.set(next_eq.as_ref());
+                eq.set_prepared(next_eq.as_ref());
             }
             if s.hold.load(Ordering::Acquire) || s.request.is_superseded() {
                 // Pausing: PipeWire drops the buffers still queued when the
@@ -1834,7 +1835,7 @@ fn render_stream(
             sing_seen = sing_ver;
         }
         let version = controls.equalizer_version.load(Ordering::Acquire);
-        if version != eq_seen && eq_tx.push(controls.equalizer()).is_ok() {
+        if version != eq_seen && eq_tx.push(controls.prepared_equalizer()).is_ok() {
             eq_seen = version;
         }
         let prefilled = shared.sync.prefill_ready.load(Ordering::Acquire)
@@ -2198,7 +2199,7 @@ fn format_pod(rate: u32, channels: u8, surround_rear_51: bool) -> Result<Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Mix, TransitionMode};
+    use crate::{Equalizer, Mix, TransitionMode};
 
     #[test]
     fn bit_perfect_device_failures_are_output_errors() {
@@ -2312,6 +2313,8 @@ mod tests {
             preamp_db: -3.0,
             auto_preamp: false,
             bands_db: [6.0; 10],
+
+            parametric: Default::default(),
         };
         for active in [false, true] {
             let (mut writer, mut reader) = RingBuffer::new(5 * 2);
@@ -2365,6 +2368,8 @@ mod tests {
             preamp_db: -2.0,
             auto_preamp: false,
             bands_db: [4.0; 10],
+
+            parametric: Default::default(),
         };
         for active in [false, true] {
             let (mut writer, mut reader) = RingBuffer::new(4 * CH);
@@ -2422,6 +2427,8 @@ mod tests {
                 preamp_db: -6.0,
                 auto_preamp: false,
                 bands_db: [3.0; 10],
+
+                parametric: Default::default(),
             };
             let mut eq = EqFilter::with_settings(192_000, active.then_some(&settings));
             let cpu_ns = || {
@@ -3787,6 +3794,8 @@ mod tests {
             preamp_db: 0.0,
             auto_preamp: false,
             bands_db: [7.0; 10],
+
+            parametric: Default::default(),
         };
         for channels in [2usize, 6, 8] {
             let source: Vec<i32> = (0..48_000 * channels as i64)
@@ -3857,6 +3866,8 @@ mod tests {
             preamp_db: 0.0,
             auto_preamp: true,
             bands_db: lyra_core::EqualizerPreset::Dance.bands(),
+
+            parametric: Default::default(),
         };
         // A 60 Hz stereo tone wider than mono so Sing-Along stays on.
         // At +12 dB Sound Check boost, a track has headroom (compute_gain_db caps boost to

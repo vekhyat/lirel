@@ -22,10 +22,12 @@ pub mod files;
 pub mod mock;
 mod mock_art;
 pub mod net;
+mod parametric_eq;
 pub mod play;
 pub mod proxy;
 mod song_analysis;
 
+pub use parametric_eq::*;
 pub use song_analysis::{LOUDNESS_STEP, MusicalKey, SongAnalysis};
 
 /// Gives a finished file its name, in place of any file that has it.
@@ -1808,6 +1810,8 @@ pub const EQ_BANDS_HZ: [f64; 10] = [
 /// all ten at +12 dB bounds the automatic headroom for every valid slider setting.
 /// That curve needs less than 24 dB, leaving room for manual takeover.
 pub const EQ_PREAMP_MIN_DB: f32 = -24.0;
+/// Highest manual preamp, in dB.
+pub const EQ_PREAMP_MAX_DB: f32 = 12.0;
 /// Q of every equalizer band: one octave wide at the -3 dB points of the boost.
 pub const EQ_BAND_Q: f64 = std::f64::consts::SQRT_2;
 
@@ -1932,6 +1936,10 @@ pub struct EqualizerSettings {
     pub preamp: f32,
     /// 10 band gains in dB (`[-12.0, +12.0]`).
     pub bands: [f32; 10],
+    /// Active equalizer editor: the classic 10-band curve or the parametric filters.
+    pub mode: EqualizerMode,
+    /// Up to 24 parametric filters, saved alongside the 10-band curve.
+    pub parametric: ParamEq,
 }
 
 impl Default for EqualizerSettings {
@@ -1942,6 +1950,8 @@ impl Default for EqualizerSettings {
             auto_preamp: true,
             preamp: 0.0,
             bands: [0.0; 10],
+            mode: EqualizerMode::Graphic,
+            parametric: ParamEq::default(),
         }
     }
 }
@@ -1956,6 +1966,8 @@ struct SavedEqualizer {
     auto_preamp: Option<bool>,
     preamp: f32,
     bands: [f32; 10],
+    mode: EqualizerMode,
+    parametric: ParamEq,
 }
 
 impl From<SavedEqualizer> for EqualizerSettings {
@@ -1967,6 +1979,8 @@ impl From<SavedEqualizer> for EqualizerSettings {
             auto_preamp: saved.auto_preamp.unwrap_or(saved.preamp == 0.0),
             preamp: saved.preamp,
             bands: saved.bands,
+            mode: saved.mode,
+            parametric: saved.parametric,
         }
     }
 }
@@ -1975,7 +1989,10 @@ impl EqualizerSettings {
     /// The preamp that applies when no stream sample rate is active, in dB.
     pub fn preamp_db(&self) -> f32 {
         if self.auto_preamp {
-            auto_preamp_db(&self.bands)
+            match self.mode {
+                EqualizerMode::Graphic => auto_preamp_db(&self.bands),
+                EqualizerMode::Parametric => parametric_auto_preamp_db(&self.parametric),
+            }
         } else {
             self.preamp
         }
@@ -1984,7 +2001,12 @@ impl EqualizerSettings {
     /// The preamp that applies to a stream at `rate` Hz, in dB.
     pub fn preamp_db_for_rate(&self, rate: u32) -> f32 {
         if self.auto_preamp {
-            auto_preamp_db_for_rate(&self.bands, rate)
+            match self.mode {
+                EqualizerMode::Graphic => auto_preamp_db_for_rate(&self.bands, rate),
+                EqualizerMode::Parametric => {
+                    parametric_auto_preamp_db_for_rate(&self.parametric, rate)
+                }
+            }
         } else {
             self.preamp
         }
@@ -2003,7 +2025,7 @@ impl EqualizerSettings {
                 Some(rate) => self.preamp_db_for_rate(rate),
                 None => self.preamp_db(),
             };
-            self.preamp = current.clamp(EQ_PREAMP_MIN_DB, 12.0);
+            self.preamp = current.clamp(EQ_PREAMP_MIN_DB, EQ_PREAMP_MAX_DB);
         }
         self.auto_preamp = auto;
     }
@@ -2027,7 +2049,7 @@ fn sanitize_eq_gain(gain: f32) -> f64 {
 
 /// Converts a positive curve peak in dB into a non-positive preamp rounded up to the 0.1 dB slider
 /// resolution so steady-state boosts stay at or below 0 dB.
-fn preamp_for_peak_db(peak: f64) -> f32 {
+pub(crate) fn preamp_for_peak_db(peak: f64) -> f32 {
     if peak <= 0.0 {
         return 0.0;
     }

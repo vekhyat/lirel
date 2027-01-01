@@ -23,10 +23,10 @@ use lyra_audio::{
     PlayerState as AudioState, QueueHandle,
 };
 use lyra_core::{
-    AudioOutputDevice, Blend, Credentials, DrmAccount, DrmAuthStep, EqualizerSettings, Error,
-    Failure, LosslessStatus, LoudnessSettings, OutputKind, Playback, PlaybackPref, PlayerState,
-    PlayerStatus, QualityPref, Result, SingAlongSettings, SpatialMode, StreamQuality, Track,
-    TransitionMode,
+    AudioOutputDevice, Blend, Credentials, DrmAccount, DrmAuthStep, EqualizerMode,
+    EqualizerSettings, Error, Failure, LosslessStatus, LoudnessSettings, OutputKind, Playback,
+    PlaybackPref, PlayerState, PlayerStatus, QualityPref, Result, SingAlongSettings, SpatialMode,
+    StreamQuality, Track, TransitionMode,
 };
 use lyra_fairplay::{Account, Decryptor, FairPlay, Paths};
 use lyra_stream::{
@@ -2193,10 +2193,18 @@ fn volume_of(volume: u8) -> f32 {
 }
 
 fn equalizer_of(eq: &EqualizerSettings) -> Option<Equalizer> {
-    eq.enabled.then_some(Equalizer {
+    if !eq.enabled {
+        return None;
+    }
+    let (bands_db, parametric) = match eq.mode {
+        EqualizerMode::Graphic => (eq.bands, Default::default()),
+        EqualizerMode::Parametric => ([0.0; 10], eq.parametric),
+    };
+    Some(Equalizer {
         preamp_db: eq.preamp,
         auto_preamp: eq.auto_preamp,
-        bands_db: eq.bands,
+        bands_db,
+        parametric,
     })
 }
 
@@ -3593,6 +3601,8 @@ mod tests {
             preamp_db: 3.0,
             auto_preamp: false,
             bands_db: [2.0; 10],
+
+            parametric: Default::default(),
         };
         assert_eq!(equalizer_of(&eq), Some(want_eq));
         eq.auto_preamp = true;
@@ -3602,6 +3612,28 @@ mod tests {
                 preamp_db: 3.0,
                 auto_preamp: true,
                 bands_db: [2.0; 10],
+
+                parametric: Default::default(),
+            })
+        );
+
+        // In parametric mode only the parametric filters reach the player; the 10-band
+        // curve stays saved without affecting the output.
+        eq.mode = EqualizerMode::Parametric;
+        assert!(eq.parametric.push(lyra_core::ParamFilter {
+            kind: lyra_core::ParamFilterKind::Peak,
+            frequency: 1_500.0,
+            gain: 4.0,
+            q: 2.0,
+            ..lyra_core::ParamFilter::default()
+        }));
+        assert_eq!(
+            equalizer_of(&eq),
+            Some(Equalizer {
+                preamp_db: 3.0,
+                auto_preamp: true,
+                bands_db: [0.0; 10],
+                parametric: eq.parametric,
             })
         );
     }
