@@ -990,7 +990,7 @@ fn playlist_folder_browser(s: &Lyra, t: Theme) -> El {
     list
 }
 
-fn library_folder_row(s: &Lyra, folder: &PlaylistFolder, depth: usize, open: bool, t: Theme) -> El {
+fn library_folder_row(folder: &PlaylistFolder, depth: usize, open: bool, t: Theme) -> El {
     let name = folder_display_name(folder);
     let label = if open {
         tr!("folder.collapse", folder = name.clone())
@@ -1111,7 +1111,7 @@ fn library_folder_rows(
             continue;
         }
         let open = s.is_playlist_folder_open(&folder.id);
-        out.push(library_folder_row(s, folder, depth, open, t));
+        out.push(library_folder_row(folder, depth, open, t));
         if !open {
             continue;
         }
@@ -3280,7 +3280,7 @@ mod folder_ui_tests {
     use std::sync::Arc;
 
     use lyra_core::mock::MockCatalog;
-    use lyra_core::{Catalog, PlaylistFolder};
+    use lyra_core::PlaylistFolder;
     use rune::{Env, Runtime};
 
     use crate::app::{AccountUi, Lyra, Page, Saved};

@@ -1647,7 +1647,7 @@ mod tests {
 
     use super::{
         ArtCache, ArtDeliveryQueue, CAP, Decoded, DiskArtCache, FULLSCREEN, LARGE, SMALL, SizeTier,
-        Slot, THUMB, art_side,
+        Slot, THUMB, account_avatar_key, art_side, is_account_avatar_key,
     };
     use crate::theme::Palette;
 

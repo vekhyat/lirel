@@ -75,7 +75,7 @@ pub use sound::TrackInfoSheet;
 pub use updates::UpdateUi;
 pub(crate) use zoom::{
     DEFAULT_ZOOM_PERCENT, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, clamp_zoom_percent, scaled_size,
-    window_min_size, zoom_scale,
+    window_min_size,
 };
 
 // ── Navigation ───────────────────────────────────────────────────────────────
@@ -1212,12 +1212,12 @@ impl Lyra {
             caption_hover: None,
             scroll_shade: rune::Live::new(0.0),
             artist_scroll: Default::default(),
+            zoom_percent: clamp_zoom_percent(saved.zoom_percent),
             saved,
             prefs_save_at: None,
             window_handle: None,
             window_focused: true,
             window_visible: true,
-            zoom_percent: clamp_zoom_percent(saved.zoom_percent),
             notifier: Notifier::default(),
             last_notified_track: None,
             last_window_title: "Lirel".into(),

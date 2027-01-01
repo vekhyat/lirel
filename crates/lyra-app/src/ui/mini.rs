@@ -1029,7 +1029,7 @@ mod tests {
                 .into_iter()
                 .find(|e| !e.exiting && e.key.as_deref() == Some("mini-artist-link"))
                 .unwrap_or_else(|| panic!("{style:?}: missing mini-artist-link"));
-            assert_eq!(artist.role.as_deref(), Some("link"));
+            assert_eq!(artist.role, "link");
             assert_eq!(artist.label.as_deref(), Some("Neon Tides & Polaris"));
             assert!(
                 rt.find("mini-album-link").is_some(),

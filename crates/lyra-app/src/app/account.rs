@@ -239,6 +239,10 @@ impl SettingsState {
         }
     }
 
+    pub(super) fn avatar_epoch(&self) -> u64 {
+        self.account_epoch
+    }
+
     /// What to tell the user once Apple no longer accepts the saved session.
     pub fn expired_notice(&self) -> Option<&str> {
         self.lossless

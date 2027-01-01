@@ -50,7 +50,7 @@ impl Lyra {
         }
         match result {
             Ok(profile) => {
-                self.account_avatar_epoch = self.settings.account_epoch;
+                self.account_avatar_epoch = self.settings.avatar_epoch();
                 self.account_profile = Load::Ready(profile);
                 self.bump_account_profile_revision();
                 true
@@ -88,10 +88,6 @@ impl Lyra {
         let key = self.account_avatar_key(art);
         self.account_avatar_keys.insert(key.clone());
         self.request_image(&key, px, || art.url(px));
-    }
-
-    pub fn account_profile_revision(&self) -> u64 {
-        self.account_profile_revision
     }
 
     pub(super) fn reset_account_profile_state_for_account(&mut self) {
@@ -230,7 +226,7 @@ mod tests {
         assert!(matches!(app.account_profile, Load::Idle));
         assert!(app.account_avatar_keys.is_empty());
         assert_eq!(app.account_avatar_epoch, 0);
-        assert!(app.deferred_spawns.remove(0)(&mut app) || true);
+        app.deferred_spawns.remove(0)(&mut app);
         stale(&mut app);
         assert!(matches!(app.account_profile, Load::Idle));
         assert!(app.account_avatar_keys.is_empty());

@@ -75,7 +75,7 @@ fn folder_children(client: &AppleMusic, folder: &str) -> lyra_core::Result<Vec<C
     );
     let query = [("limit", CHILDREN_LIMIT)];
     let mut children = Vec::new();
-    let mut next = None;
+    let mut next: Option<String> = None;
     let mut seen_urls = HashSet::new();
     let mut pages = 0usize;
     loop {

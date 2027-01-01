@@ -165,7 +165,7 @@ mod tests {
     use std::sync::Arc;
 
     use lyra_core::mock::MockCatalog;
-    use lyra_core::{Catalog, PlaylistFolder};
+    use lyra_core::PlaylistFolder;
 
     use crate::app::{Load, Lyra, Saved};
     use crate::backend::Backend;
@@ -306,7 +306,7 @@ mod tests {
         app.sign_out();
         assert!(matches!(app.playlist_folders, Load::Idle));
         assert!(app.open_playlist_folders.is_empty());
-        assert!(app.deferred_spawns.remove(0)(&mut app) || true);
+        app.deferred_spawns.remove(0)(&mut app);
         stale(&mut app);
         assert!(matches!(app.playlist_folders, Load::Idle));
         assert!(app.open_playlist_folders.is_empty());

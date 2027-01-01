@@ -1364,13 +1364,13 @@ mod tests {
         let mut rt = Runtime::new(
             mini,
             view,
-            crate::app::scaled_size(ui::mini::SQUARE_SIZE, 200),
+            crate::app::scaled_size(crate::ui::mini::SQUARE_SIZE, 200),
             Env::default(),
         );
         rt.frame(0.0);
         rt.frame(0.0);
         assert_eq!(rt.zoom(), 2.0);
-        assert_eq!(rt.viewport(), ui::mini::SQUARE_SIZE);
+        assert_eq!(rt.viewport(), crate::ui::mini::SQUARE_SIZE);
         assert!(rt.find("mini-square").is_some());
     }
 
