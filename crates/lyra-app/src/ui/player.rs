@@ -4557,6 +4557,8 @@ mod tests {
                             Appearance::Dark
                         };
                         app.panel = Panel::Lyrics;
+                        // Preview Rune's round controls regardless of the host desktop.
+                        app.frame_launch.kde = false;
                         app.frame_preview = Some(41.0);
                         let size = match sidebar_mode {
                             Sidebar::Overlaid => (700.0, 800.0),
