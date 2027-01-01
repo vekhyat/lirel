@@ -169,8 +169,6 @@ impl Lyra {
         if !offline {
             self.art.clear_missing();
             self.show_info_toast(tr!("toast.offline_off"));
-            #[cfg(all(target_os = "linux", feature = "real"))]
-            self.ensure_cover_codecs();
             if !self.be.mock
                 && !self.settings.creds.signed_in()
                 && self.settings.creds.developer_token.is_empty()

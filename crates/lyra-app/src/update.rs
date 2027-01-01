@@ -456,39 +456,6 @@ pub fn apply(release: &Release, install: &Install, progress: &Progress) -> Resul
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "real"))]
-pub(crate) fn fetch_cover_codecs(work: &Path, unpack: &Path) -> Result<(), String> {
-    let release = format!("https://github.com/{REPO}/releases/download/v{CURRENT}");
-    let arch = std::env::consts::ARCH;
-    let name = format!("Lirel-{CURRENT}-{arch}-cover-codecs.tar.gz");
-    let sums = fetch_small(&format!("{release}/SHA256SUMS"))?;
-    let expected = expected_hash(&sums, &name).ok_or(tr!("update.not_listed"))?;
-    let mut archive =
-        File::create(work.join(&name)).map_err(|_| tr!("update.cant_save").to_string())?;
-    download(
-        &format!("{release}/{name}"),
-        &mut archive,
-        &expected,
-        32 << 20,
-        &Progress::default(),
-    )?;
-    drop(archive);
-    let reader = File::open(work.join(name)).map_err(|_| tr!("update.unpack"))?;
-    extract_tar_gz_reader(
-        reader,
-        unpack,
-        ExtractLimits {
-            max_total_bytes: 64 << 20,
-            max_entry_bytes: 16 << 20,
-            max_entries: 128,
-        },
-    )
-    .map_err(|why| {
-        log::warn!("cover codecs: rejected archive: {why}");
-        tr!("update.unpack").to_string()
-    })
-}
-
 // ── Hardened pure-Rust `.tar.gz` extraction ──────────────────────────────────
 
 struct BoundedReader<R> {

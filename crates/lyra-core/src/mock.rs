@@ -7,6 +7,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+/// Some mock artists and playlist covers advertise an animated loop in their metadata.
+fn mock_motion(kind: &str, index: usize) -> Option<MotionCover> {
+    index.is_multiple_of(2).then(|| MotionCover {
+        master: format!("mock://motion/{kind}/{index}"),
+    })
+}
+
 fn art(i: usize) -> Option<Artwork> {
     let (bg, fg, ink) = mock_art::palette_hex(i);
     Some(Artwork {
@@ -1158,6 +1165,20 @@ impl Catalog for MockCatalog {
                 })
                 .collect(),
         })
+    }
+
+    fn motion_cover(&self, target: &MotionTarget) -> Result<Option<MotionCover>> {
+        match target {
+            MotionTarget::Song(_) => Ok(None),
+            MotionTarget::Artist(id) => Ok(id
+                .strip_prefix("artist-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|i| mock_motion("artist", i))),
+            MotionTarget::Playlist(id) => Ok(id
+                .strip_prefix("pl-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|i| mock_motion("playlist", i))),
+        }
     }
 
     fn library_playlists(&self) -> Result<Vec<Playlist>> {
@@ -2962,6 +2983,51 @@ mod tests {
             catalog
                 .set_artist_favorite(FAIL_ARTIST_FAVORITE, true)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn mock_motion_metadata_is_typed_and_deterministic() {
+        let catalog = MockCatalog::default();
+        assert_eq!(
+            catalog
+                .motion_cover(&MotionTarget::Song("170000000000".into()))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            catalog
+                .motion_cover(&MotionTarget::Artist("artist-0".into()))
+                .unwrap(),
+            Some(MotionCover {
+                master: "mock://motion/artist/0".into()
+            })
+        );
+        assert_eq!(
+            catalog
+                .motion_cover(&MotionTarget::Artist("artist-1".into()))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            catalog
+                .motion_cover(&MotionTarget::Playlist("pl-0".into()))
+                .unwrap(),
+            Some(MotionCover {
+                master: "mock://motion/playlist/0".into()
+            })
+        );
+        assert_eq!(
+            catalog
+                .motion_cover(&MotionTarget::Playlist("pl-fav".into()))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            catalog
+                .motion_cover(&MotionTarget::Artist("r.1".into()))
+                .unwrap(),
+            None
         );
     }
 }

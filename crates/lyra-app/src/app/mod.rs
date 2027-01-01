@@ -803,10 +803,6 @@ pub struct Lyra {
     tray: Option<TrayController>,
     /// Software Update: the latest release and any install in progress.
     pub update: updates::UpdateState,
-    #[cfg(all(target_os = "linux", feature = "real"))]
-    pub cover_codec_setup: crate::motion::CodecSetup,
-    #[cfg(all(target_os = "linux", feature = "real"))]
-    pub cover_codecs_checked_at_startup: bool,
     /// Check GitHub for a newer Lyra at launch and twice a day.
     pub auto_update_check: bool,
     /// Settings choice: who draws the window frame (next launch).
@@ -1223,10 +1219,6 @@ impl Lyra {
             last_window_title: "Lirel".into(),
             tray: None,
             update: updates::UpdateState::default(),
-            #[cfg(all(target_os = "linux", feature = "real"))]
-            cover_codec_setup: crate::motion::CodecSetup::default(),
-            #[cfg(all(target_os = "linux", feature = "real"))]
-            cover_codecs_checked_at_startup: false,
         }
     }
 
@@ -1726,10 +1718,6 @@ impl Lyra {
     /// slot it might have left `Loading` as `Failed` so the page can be retried.
     fn fail_inflight(&mut self, msg: &str) {
         self.films.reset();
-        #[cfg(all(target_os = "linux", feature = "real"))]
-        if matches!(self.cover_codec_setup, crate::motion::CodecSetup::Preparing) {
-            self.cover_codec_setup = crate::motion::CodecSetup::Failed(msg.to_string());
-        }
         fail_slot(&mut self.home, msg);
         fail_slot(&mut self.browse, msg);
         fail_slot(&mut self.genres, msg);

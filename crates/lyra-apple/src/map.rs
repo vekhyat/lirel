@@ -8,7 +8,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use lyra_core::{
-    Album, Artist, Artwork, AudioTraits, Availability, Item, Playlist, SearchResults, Shelf, Track,
+    Album, Artist, Artwork, AudioTraits, Availability, Item, MotionCover, Playlist, SearchResults,
+    Shelf, Track,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -18,8 +19,8 @@ use crate::text::{
     strip_html,
 };
 use crate::wire::{
-    RawArtwork, RawAttrs, RawChartsEnvelope, RawNotes, RawRef, RawRelationships, RawResource,
-    RawSearchEnvelope, RawSearchSections,
+    RawArtwork, RawAttrs, RawChartsEnvelope, RawEditorialVideo, RawNotes, RawRef, RawRelationships,
+    RawResource, RawSearchEnvelope, RawSearchSections,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -920,6 +921,23 @@ pub(crate) fn banner_artwork(entries: &[(String, RawArtwork)]) -> Option<Artwork
         }
     }
     None
+}
+
+/// The square editorial loop from `editorialVideo`, in Apple's preferred order.
+pub(crate) fn editorial_video_motion(video: Option<&RawEditorialVideo>) -> Option<MotionCover> {
+    let video = video?;
+    let master = [
+        video.motion_detail_square.as_ref(),
+        video.motion_square_video1x1.as_ref(),
+        video.motion_artist_square1x1.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|entry| entry.video.as_deref().map(str::trim))
+    .filter(|url| !url.is_empty())?;
+    Some(MotionCover {
+        master: master.to_string(),
+    })
 }
 
 fn artwork_from_attrs(attrs: &mut RawAttrs) -> Option<Artwork> {
@@ -2665,5 +2683,59 @@ mod tests {
         assert!(album2.traits.lossless);
         assert!(album2.traits.hi_res_lossless);
         assert!(album2.traits.atmos);
+    }
+    #[test]
+    fn editorial_video_metadata_prefers_square_loops_and_ignores_malformed_values() {
+        let resource: RawResource = from_value(&serde_json::json!({
+            "id": "pl.1",
+            "type": "playlists",
+            "attributes": {
+                "name": "Mix",
+                "editorialVideo": {
+                    "motionDetailSquare": {"video": "  https://mvod.itunes.apple.com/detail.m3u8  "},
+                    "motionSquareVideo1x1": {"video": "https://mvod.itunes.apple.com/square.m3u8"},
+                    "motionArtistSquare1x1": {"video": "https://mvod.itunes.apple.com/artist.m3u8"}
+                }
+            }
+        }))
+        .unwrap();
+        let attrs = resource.attributes.as_deref().unwrap();
+        let cover = editorial_video_motion(attrs.editorial_video.as_ref()).unwrap();
+        assert_eq!(cover.master, "https://mvod.itunes.apple.com/detail.m3u8");
+
+        let artist: RawResource = from_value(&serde_json::json!({
+            "id": "5",
+            "type": "artists",
+            "attributes": {
+                "name": "Artist",
+                "editorialVideo": {
+                    "motionArtistSquare1x1": {"video": "https://mvod.itunes.apple.com/artist.m3u8"}
+                }
+            }
+        }))
+        .unwrap();
+        let attrs = artist.attributes.as_deref().unwrap();
+        assert_eq!(
+            editorial_video_motion(attrs.editorial_video.as_ref())
+                .unwrap()
+                .master,
+            "https://mvod.itunes.apple.com/artist.m3u8"
+        );
+
+        for editorial_video in [
+            serde_json::json!({"motionDetailSquare": {"video": "   "}}),
+            serde_json::json!({"motionDetailSquare": "not an object", "motionArtistSquare1x1": {"video": 9}}),
+            serde_json::json!("wrong type"),
+            serde_json::Value::Null,
+        ] {
+            let resource: RawResource = from_value(&serde_json::json!({
+                "id": "1",
+                "type": "playlists",
+                "attributes": {"name": "Mix", "editorialVideo": editorial_video}
+            }))
+            .unwrap();
+            let attrs = resource.attributes.as_deref().unwrap();
+            assert!(editorial_video_motion(attrs.editorial_video.as_ref()).is_none());
+        }
     }
 }

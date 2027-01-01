@@ -72,7 +72,7 @@ fn main() {
         .nth(1)
         .is_some_and(|arg| arg == "--check-animated-cover-decoder")
     {
-        if motion::check_linux_video() {
+        if motion::check_animated_decoder() {
             std::process::exit(0);
         }
         eprintln!("Lirel could not decode the animated-cover test clip.");
@@ -89,14 +89,7 @@ fn main() {
     let mock =
         extra.iter().any(|a| a == "--mock") || (headless && !extra.iter().any(|a| a == "--real"));
     #[cfg(all(target_os = "linux", feature = "real"))]
-    {
-        update::record_restart_program();
-        // Configure GStreamer before single_instance can start threads. This
-        // read only decides whether to load codecs.
-        if !headless && !mock && app::load_saved().animated_artwork_px != 0 {
-            motion::init_linux_video();
-        }
-    }
+    update::record_restart_program();
     #[cfg(windows)]
     if !headless {
         notify::register();
@@ -288,11 +281,6 @@ fn setup(s: &mut Lyra, waker: rune::Waker) {
 
 fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {
     let shown = s.shown();
-    #[cfg(all(target_os = "linux", feature = "real"))]
-    if !s.cover_codecs_checked_at_startup && rune::media::video::playback_enabled() {
-        s.cover_codecs_checked_at_startup = true;
-        s.ensure_cover_codecs();
-    }
     let mut changed = std::mem::take(&mut s.dirty);
     if !s.custom_fonts_loaded && !s.sync && !s.be.mock {
         s.load_custom_fonts(tx, false);

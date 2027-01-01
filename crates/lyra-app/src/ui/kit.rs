@@ -7,7 +7,8 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use lyra_core::{
-    Album, Artist, Artwork, AudioTraits, Item, Playlist, Station, StreamQuality, Track,
+    Album, Artist, Artwork, AudioTraits, Item, MotionTarget, Playlist, Station, StreamQuality,
+    Track,
 };
 use rune::tok::TextStyle;
 use rune::{
@@ -1072,38 +1073,55 @@ pub fn crossfade_artwork_surface(
             s.now
                 .as_ref()
                 .filter(|_| w.min(h) >= 128.0)
-                .and_then(|tr| motion_cover(s, art, &tr.id, radius, t)),
+                .and_then(|tr| motion_cover(s, art, &MotionTarget::Song(tr.id.clone()), radius, t)),
         )
         .child_opt(bordered.then(|| artwork_border(radius, t).key("rim")))
 }
 
-/// Overlay a catalog album's loop on its still artwork.
+/// Overlay a resource's loop on its still artwork.
 pub fn motion_cover(
     s: &Lyra,
     art: Option<&Artwork>,
-    song: &str,
+    target: &MotionTarget,
     radius: f32,
     t: Theme,
 ) -> Option<El> {
     let key = &art?.url_template;
-    if t.reduced_motion || key.is_empty() || !s.can_animate(song) {
+    if t.reduced_motion || key.is_empty() || !s.can_animate(target) {
         return None;
     }
     let layer = |name| pin_fill(el().key(format!("{name}-{key}"))).a11y_hidden();
+    let visibility = |layer: El, key: String| {
+        layer.on_visible(move |s: &mut Lyra, visible, tx| {
+            s.set_film_visible(&key, visible, tx);
+        })
+    };
     match s.films.get(key) {
-        Some(player) => Some(
+        #[cfg(not(all(target_os = "linux", feature = "real")))]
+        Some(Some(crate::motion::FilmRef::Player(player))) => Some(visibility(
             layer("film")
                 .radius(radius)
                 .clip_rounded(radius)
-                .video(player?, SurfaceFit::Fill)
+                .video(player, SurfaceFit::Fill)
                 .transition(Transition::opacity()),
-        ),
+            key.clone(),
+        )),
+        #[cfg(any(all(target_os = "linux", feature = "real"), test))]
+        Some(Some(crate::motion::FilmRef::Pixels(pixels))) => Some(visibility(
+            layer("film")
+                .radius(radius)
+                .clip_rounded(radius)
+                .pixels_fit(pixels, SurfaceFit::Fill)
+                .transition(Transition::opacity()),
+            key.clone(),
+        )),
+        Some(None) => None,
         None => {
             let request = layer("want-film");
-            let (key, song) = (key.clone(), song.to_owned());
+            let (key, target) = (key.clone(), target.clone());
             Some(request.on_visible(move |s: &mut Lyra, seen, _| {
                 if seen {
-                    s.want_film(key.clone(), song.clone());
+                    s.want_film(key.clone(), target.clone());
                 }
             }))
         }
