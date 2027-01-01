@@ -183,6 +183,7 @@ fn main() {
         .on_placement(on_placement)
         .on_frame_landed(on_frame_landed)
         .on_focus(on_focus)
+        .on_visibility(on_visibility)
         .on_open_url(app::on_open_url)
         // A second launch. Rune shows a hidden window; one that is only covered needs this.
         .on_reopen(|s, _, tx| {
@@ -300,7 +301,8 @@ fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {
     changed |= s.tick(t, tx);
     changed |= s.tick_gestures(t, tx);
     changed |= s.tick_downloads(tx);
-    changed |= s.films.tick(tx);
+    let rendering = s.render_active() && tx.window_visible();
+    changed |= s.films.tick(tx, rendering);
     changed |= s.tick_updates(tx);
     s.tick_station(tx);
     if let Some(url) = s.open_link.take() {
@@ -314,12 +316,11 @@ fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_focus(s: &mut Lyra, focused: bool, tx: &mut Tx) {
-    s.window_focused = focused;
-    if !focused {
-        s.cancel_gestures(tx);
-    }
-    s.films.focus(focused);
-    s.sync_lyrics_display_awake(tx);
+    s.set_window_focused(focused, tx);
+}
+
+fn on_visibility(s: &mut Lyra, visible: bool, tx: &mut Tx) {
+    s.set_window_visible(visible, tx);
 }
 
 fn on_frame_landed(s: &mut Lyra, landed: rune::FrameLanded, tx: &mut Tx) {
@@ -391,6 +392,36 @@ mod tests {
         assert_eq!(saved.miniplayer_style, MiniStyle::Square);
         assert!(!saved.miniplayer_on_top);
         assert!(!saved.notifications);
+    }
+
+    #[test]
+    fn visibility_and_focus_hooks_update_render_and_motion_gates() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        let mut tx = Tx::default();
+        assert!(app.window_visible && app.window_focused);
+        assert!(app.render_active() && app.motion_allowed());
+
+        on_visibility(&mut app, false, &mut tx);
+        assert!(!app.window_visible);
+        assert!(!app.render_active());
+        assert!(!app.motion_allowed());
+
+        on_focus(&mut app, false, &mut tx);
+        on_focus(&mut app, true, &mut tx);
+        assert!(!app.motion_allowed(), "focus while hidden stays paused");
+
+        on_visibility(&mut app, true, &mut tx);
+        assert!(app.window_visible && app.render_active());
+        assert!(
+            app.motion_allowed(),
+            "showing a focused window resumes visual motion"
+        );
+        assert!(app.dirty, "showing marks the view for a restoring poll");
+
+        on_focus(&mut app, false, &mut tx);
+        assert!(app.render_active(), "unfocused windows still render");
+        assert!(!app.motion_allowed(), "but pause continuous motion");
     }
 
     #[test]

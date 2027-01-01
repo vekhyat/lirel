@@ -733,6 +733,8 @@ pub struct Lyra {
     pub window_handle: Option<WindowHandle>,
     /// Whether Lyra's window currently has focus (suppresses track-change notifications).
     pub window_focused: bool,
+    /// Whether the host reports the window visible (not minimized, hidden or fully covered).
+    pub window_visible: bool,
     /// Compact MiniPlayer state (square artwork or strip, always-on-top, drawer).
     pub mini: MiniState,
     /// Desktop track-change notifications toggle (off by default).
@@ -1127,6 +1129,7 @@ impl Lyra {
             prefs_save_at: None,
             window_handle: None,
             window_focused: true,
+            window_visible: true,
             notifier: Notifier::default(),
             last_notified_track: None,
             last_window_title: "Lirel".into(),
@@ -1689,6 +1692,11 @@ impl Lyra {
     /// song starting on its own, a message coming or going, an async navigation, or the donation
     /// request. During an overlap the covers are already moving (`ui::automix`).
     pub fn animate_since(&self, before: Shown, tx: &mut rune::Tx) {
+        // Hidden windows skip entrance/exit animations so the first visible frame
+        // shows the settled state instead of replaying stale motion.
+        if !self.render_active() || !tx.window_visible() {
+            return;
+        }
         let now = self.shown();
         let next_song = before.song.is_some() && now.song != before.song && self.mix.is_none();
         if next_song
