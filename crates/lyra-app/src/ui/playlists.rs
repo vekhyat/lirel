@@ -77,17 +77,11 @@ fn menu_lines(pinned: bool, index: usize, len: usize, can_delete: bool) -> Vec<L
 
 fn section_place(s: &Lyra, id: &str) -> (usize, usize) {
     let want_pinned = s.is_playlist_pinned(id);
-    let mut index = None;
-    let mut count = 0usize;
-    for p in s.ordered_playlists() {
-        if s.is_playlist_pinned(&p.id) == want_pinned {
-            if p.id == id {
-                index = Some(count);
-            }
-            count += 1;
-        }
+    let ids = s.playlist_section_ids(want_pinned);
+    match ids.iter().position(|p| p == id) {
+        Some(i) => (i, ids.len()),
+        None => (0, 1),
     }
-    index.map_or((0, 1), |i| (i, count))
 }
 
 fn apply_menu(s: &mut Lyra, id: &str, action: &str) {
@@ -1041,6 +1035,67 @@ mod tests {
         } else {
             rt.click(&format!("pl-menu-{action}"));
         }
+    }
+
+    #[test]
+    fn unfiled_playlist_drag_and_menu_skip_hidden_folder_slots() {
+        use crate::app::{Load, Saved};
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.lib_playlists = Load::Ready(
+            [("a", "Alpha"), ("f", "Filed"), ("b", "Beta")]
+                .map(|(id, title)| Playlist {
+                    id: id.into(),
+                    title: title.into(),
+                    is_library: true,
+                    ..Playlist::default()
+                })
+                .to_vec(),
+        );
+        app.playlist_folders = Load::Ready(vec![PlaylistFolder {
+            id: "folder".into(),
+            name: "Folder".into(),
+            parent: None,
+            playlists: vec!["f".into()],
+        }]);
+        assert_eq!(section_place(&app, "b"), (1, 2));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+        let start_a = rt.presented("nav-pl-a").expect("alpha").0;
+        let start_b = rt.presented("nav-pl-b").expect("beta").0;
+        let (cx, cy) = (start_b[0] + 40.0, start_b[1] + start_b[3] * 0.5);
+        rt.pointer_down(cx, cy);
+        rt.frame(0.016);
+        rt.pointer_move(cx, cy - STRIDE - 4.0);
+        rt.frame(0.016);
+        // The dragged row moves above A without using the hidden filed slot.
+        let dragged_b = rt.presented("nav-pl-b").expect("dragged beta").0;
+        let dragged_a = rt.presented("nav-pl-a").expect("dragged alpha").0;
+        assert!(dragged_b[1] < dragged_a[1]);
+        rt.pointer_up(cx, cy - STRIDE - 4.0);
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+        assert_eq!(rt.state.playlist_section_ids(false), ["b", "a"]);
+        assert_eq!(
+            rt.state
+                .ordered_playlists()
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "f", "a"],
+            "hidden filed playlist keeps its slot"
+        );
+        let dropped_b = rt.presented("nav-pl-b").expect("beta").0;
+        assert!(dropped_b[1] < start_b[1] && (dropped_b[1] - start_a[1]).abs() < 2.0);
     }
 
     #[test]
