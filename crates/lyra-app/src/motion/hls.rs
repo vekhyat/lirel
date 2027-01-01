@@ -101,7 +101,7 @@ fn single_file(media: &Media) -> Option<&str> {
     Some(uri)
 }
 
-fn quoted_attr(attrs: &str, key: &str) -> Option<&str> {
+fn quoted_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
     let marker = format!("{key}=\"");
     let start = attrs.find(&marker)? + marker.len();
     let end = attrs[start..].find('"')? + start;
@@ -449,7 +449,7 @@ mod tests {
                 &time.to_be_bytes()[..],
             ]
             .concat();
-            [&(tfdt.len() as u32 + 8).to_be_bytes(), b"moof", &tfdt].concat()
+            [&(tfdt.len() as u32 + 8).to_be_bytes()[..], b"moof", &tfdt].concat()
         };
         let mut film = [moof_with_tfdt0(1200), moof_with_tfdt0(1385)].concat();
         let mut start = None;

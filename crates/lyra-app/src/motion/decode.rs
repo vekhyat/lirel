@@ -95,7 +95,7 @@ impl<'a> BitReader<'a> {
         if value == 0 {
             return Ok(0);
         }
-        let magnitude = i64::from((value + 1) / 2);
+        let magnitude = i64::from(value.div_ceil(2));
         Ok((if value % 2 == 0 {
             -magnitude
         } else {
