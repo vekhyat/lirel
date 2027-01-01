@@ -4046,7 +4046,11 @@ mod tests {
         assert!(played[..start] == a[..start], "before the blend");
         let b_from = 16 * rate * 2;
         assert_eq!(played.len(), end + resampled_b.len() - b_from);
-        assert_eq!(played[end..], resampled_b[b_from..], "remainder of resampled B");
+        assert_eq!(
+            played[end..],
+            resampled_b[b_from..],
+            "remainder of resampled B"
+        );
         assert!(played[start..end] != a[start..end]);
         controls
             .in_flight
