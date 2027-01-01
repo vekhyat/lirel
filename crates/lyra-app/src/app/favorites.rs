@@ -693,8 +693,7 @@ impl Lyra {
                     &name_done,
                     seq,
                     desired,
-                    true,
-                    false,
+                    None,
                 );
             },
             move |s, err| {
@@ -704,8 +703,7 @@ impl Lyra {
                     &name_undo,
                     seq,
                     before,
-                    false,
-                    ambiguous_write_failure(err),
+                    Some(err),
                 );
             },
         );
@@ -718,14 +716,13 @@ impl Lyra {
         name: &str,
         seq: u64,
         state: FavoriteState,
-        success: bool,
-        ambiguous: bool,
+        error: Option<&lyra_core::Error>,
     ) {
         if self.artist_favorite_pending.get(catalog_id).copied() != Some(seq) {
             return;
         }
         self.artist_favorite_pending.remove(catalog_id);
-        if success {
+        if error.is_none() {
             self.artist_favorite_overrides
                 .insert(catalog_id.to_string(), (state, self.clock));
             self.apply_artist_favorite_state(catalog_id, page_id, state);
@@ -736,7 +733,7 @@ impl Lyra {
             }
         } else {
             self.artist_favorite_overrides.remove(catalog_id);
-            let state = if ambiguous {
+            let state = if error.is_some_and(ambiguous_write_failure) {
                 FavoriteState::Unknown
             } else {
                 state
@@ -1181,10 +1178,11 @@ mod tests {
     fn ambiguous_favorite_failure_clears_cached_state_for_rehydration() {
         let mut app = app();
         let song = track("901");
-        app.be.catalog.set_song_favorite("901", true).unwrap();
         app.hydrate_song_favorites(std::iter::once(&song));
         assert_eq!(app.favorite_state(&song), FavoriteState::NotFavorite);
 
+        // The server accepts the write, but its response never reaches the client.
+        app.be.catalog.set_song_favorite("901", true).unwrap();
         let keys = song_keys(&song);
         app.favorites_catalog_complete = true;
         app.favorite_pending
