@@ -648,24 +648,23 @@ fn media(s: &Lyra, artist: &Artist, header: Header<'_>, t: Theme) -> El {
         } else {
             (0.0, 0.0)
         };
-        image = image.child(
-            moving(
-                el().key("artist-photo")
-                    .size(stage, photo_h)
-                    .frame_motion(theme::GLIDE),
-            )
-            .mask_fade_x(left_feather, right_feather)
-            .child(
-                crop(&a.px, stage, photo_h, square_only)
-                    .key("artist-crop")
-                    .frame_motion(theme::GLIDE),
-            ),
+        let mut photo = moving(
+            el().key("artist-photo")
+                .size(stage, photo_h)
+                .frame_motion(theme::GLIDE),
+        )
+        .mask_fade_x(left_feather, right_feather)
+        .child(
+            crop(&a.px, stage, photo_h, square_only)
+                .key("artist-crop")
+                .frame_motion(theme::GLIDE),
         );
         if (square_only || square)
             && let (Some(art), Some(target)) = (artist.artwork.as_ref(), motion_target(artist))
         {
-            image = image.child_opt(kit::motion_cover(s, Some(art), &target, 0.0, t));
+            photo = photo.child_opt(kit::motion_cover(s, Some(art), &target, 0.0, t));
         }
+        image = image.child(photo);
     }
     if !artist.id.is_empty() {
         let mid = s

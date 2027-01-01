@@ -293,7 +293,7 @@ impl Decoder {
             #[cfg(not(all(target_os = "linux", feature = "real")))]
             Decoder::Player(player) => matches!(player.state(), rune::PlayerState::Failed(_)),
             #[cfg(test)]
-            Decoder::Fake(_) => false,
+            Decoder::Fake(fake) => fake.failed.load(std::sync::atomic::Ordering::SeqCst),
         }
     }
 
@@ -314,6 +314,7 @@ impl Decoder {
 struct FakeDecoder {
     calls: Mutex<Vec<&'static str>>,
     playing: std::sync::atomic::AtomicBool,
+    failed: std::sync::atomic::AtomicBool,
     pixels: Option<rune::Pixels>,
 }
 
@@ -335,6 +336,10 @@ impl FakeDecoder {
     fn playing(&self) -> bool {
         self.playing.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    fn fail(&self) {
+        self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 enum State {
@@ -349,6 +354,8 @@ struct Entry {
     state: State,
     visible: bool,
     hidden_since: Option<Instant>,
+    /// On-disk file behind a ready/failed loop, evicted if decoding fails.
+    cache_path: Option<PathBuf>,
 }
 
 pub struct Films {
@@ -404,9 +411,31 @@ impl Films {
         }
     }
 
-    /// Tracks whether the layer showing this loop is on screen. Offscreen decoders pause and
-    /// are released after a short linger.
+    pub fn is_loading(&self, key: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.key == key && matches!(entry.state, State::Loading(_)))
+    }
+
+    /// Cancels an in-flight request without touching a ready loop.
+    pub fn cancel_loading(&mut self, key: &str) -> bool {
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.key == key && matches!(entry.state, State::Loading(_)))
+        else {
+            return false;
+        };
+        self.entries.remove(index);
+        true
+    }
+
+    /// Tracks whether the layer showing this loop is on screen. Offscreen loading requests are
+    /// cancelled immediately; ready decoders pause and are released after a short linger.
     pub fn set_visible(&mut self, key: &str, visible: bool) {
+        if !visible && self.cancel_loading(key) {
+            return;
+        }
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.key == key) {
             if entry.visible == visible {
                 return;
@@ -434,6 +463,9 @@ impl Films {
                 && decoder.failed()
             {
                 failed = true;
+                if let Some(path) = entry.cache_path.take() {
+                    let _ = std::fs::remove_file(path);
+                }
                 entry.state = State::Failed(now + RETRY_DELAY);
             }
             if let State::Failed(at) = &entry.state {
@@ -486,6 +518,7 @@ impl Lyra {
             state: State::Loading(token),
             visible: true,
             hidden_since: None,
+            cache_path: None,
         });
         let side = self.animated_artwork_px;
         let offline = self.offline_mode;
@@ -503,14 +536,16 @@ impl Lyra {
                     return false;
                 };
                 let visible = s.films.entries[index].visible;
-                let state = match result {
+                let (state, cache_path) = match result {
                     Ok(Some(path)) => {
-                        State::Ready(Decoder::open(path, motion && visible))
+                        let state = State::Ready(Decoder::open(path.clone(), motion && visible));
+                        (state, Some(path))
                     }
-                    Ok(None) => State::Absent,
-                    Err(()) => State::Failed(Instant::now() + RETRY_DELAY),
+                    Ok(None) => (State::Absent, None),
+                    Err(()) => (State::Failed(Instant::now() + RETRY_DELAY), None),
                 };
                 s.films.entries[index].state = state;
+                s.films.entries[index].cache_path = cache_path;
                 s.films.set_active(motion);
                 true
             },
@@ -530,6 +565,12 @@ impl Lyra {
             tx.wake_after(HIDDEN_LINGER + Duration::from_millis(50));
         }
     }
+
+    /// Called when a request-only layer scrolls off or unmounts. It cancels a still-loading
+    /// request but never pauses a loop that has already become ready.
+    pub fn cancel_film_loading(&mut self, key: &str) {
+        self.films.cancel_loading(key);
+    }
 }
 
 /// A successful miss (no editorial video or an offline miss) lasts until the slot
@@ -548,7 +589,20 @@ fn load(
         return Ok(None);
     }
     let cached = cache.read(hls::MAX_FILM);
-    if (cached.is_none() && offline) || !decoder_available().ok_or(())? || !active() {
+    #[cfg(all(target_os = "linux", feature = "real"))]
+    let cached = cached.and_then(|path| {
+        let valid = std::fs::read(&path).is_ok_and(|bytes| decode::check(&bytes));
+        if valid {
+            Some(path)
+        } else {
+            cache.forget(&path);
+            None
+        }
+    });
+    if cached.is_none() && offline {
+        return Ok(None);
+    }
+    if !decoder_available().ok_or(())? || !active() {
         return Ok(None);
     }
     if cached.is_some() {
@@ -561,7 +615,9 @@ fn load(
         return Ok(None);
     };
     #[cfg(all(target_os = "linux", feature = "real"))]
-    decode::Film::parse(&bytes).map_err(|_| ())?;
+    if !decode::check(&bytes) {
+        return Ok(None);
+    }
     if !active() {
         return Ok(None);
     }
@@ -583,6 +639,7 @@ fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::Load;
     use std::sync::mpsc;
 
     fn ready_fake(fake: &Arc<FakeDecoder>, visible: bool) -> Entry {
@@ -591,6 +648,7 @@ mod tests {
             state: State::Ready(Decoder::Fake(fake.clone())),
             visible,
             hidden_since: None,
+            cache_path: None,
         }
     }
 
@@ -605,24 +663,28 @@ mod tests {
                     state: State::Loading(token),
                     visible: true,
                     hidden_since: None,
+                    cache_path: None,
                 },
                 Entry {
                     key: "missing".into(),
                     state: State::Absent,
                     visible: true,
                     hidden_since: None,
+                    cache_path: None,
                 },
                 Entry {
                     key: "retry".into(),
                     state: State::Failed(Instant::now()),
                     visible: true,
                     hidden_since: None,
+                    cache_path: None,
                 },
                 Entry {
                     key: "later".into(),
                     state: State::Failed(Instant::now() + RETRY_DELAY),
                     visible: true,
                     hidden_since: None,
+                    cache_path: None,
                 },
             ],
             active: true,
@@ -743,6 +805,7 @@ mod tests {
             state: State::Failed(Instant::now() + RETRY_DELAY),
             visible: true,
             hidden_since: None,
+            cache_path: None,
         });
         app.set_window_visible(false, &mut Tx::default());
         let mut rt = Runtime::new(app, |_, _| el(), (400.0, 300.0), Env::default());
@@ -768,6 +831,7 @@ mod tests {
             state: State::Absent,
             visible: true,
             hidden_since: None,
+            cache_path: None,
         });
         app.toggle_offline_mode();
         assert!(app.films.get("offline").is_none());
@@ -820,6 +884,7 @@ mod tests {
                 state: State::Absent,
                 visible: false,
                 hidden_since: Some(Instant::now() - HIDDEN_LINGER * 2),
+                cache_path: None,
             }],
             active: true,
         };
@@ -836,13 +901,14 @@ mod tests {
         let (started, start_rx) = mpsc::channel();
         let (paused, pause_rx) = mpsc::channel();
         let (resumed, resume_rx) = mpsc::channel();
+        let (done, stopped_rx) = mpsc::channel();
         let worker = gate.clone();
         let thread = std::thread::spawn(move || {
             started.send(()).unwrap();
             let due = Instant::now() + Duration::from_secs(30);
             paused.send(worker.wait_until(due)).unwrap();
             resumed.send(worker.wait_active()).unwrap();
-            worker.wait_until(Instant::now() + Duration::from_secs(30))
+            let _ = done.send(worker.wait_until(Instant::now() + Duration::from_secs(30)));
         });
         start_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         std::thread::sleep(Duration::from_millis(20));
@@ -851,7 +917,12 @@ mod tests {
         gate.set_active(true);
         assert!(resume_rx.recv_timeout(Duration::from_secs(2)).unwrap());
         gate.stop();
-        assert!(!thread.join().unwrap());
+        assert!(
+            !stopped_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("gate wait did not stop in time")
+        );
+        drop(thread);
     }
 
     #[cfg(all(target_os = "linux", feature = "real"))]
@@ -911,5 +982,283 @@ mod tests {
         assert!(matches!(state("motion-test-a1"), Some(State::Absent)));
         assert!(matches!(state("motion-test-p0"), Some(State::Failed(_))));
         assert!(matches!(state("motion-test-p1"), Some(State::Absent)));
+    }
+    #[test]
+    fn loading_requests_cancel_offscreen_and_unmounted_without_touching_ready_films() {
+        let token = Arc::new(());
+        let weak = Arc::downgrade(&token);
+        let mut films = Films {
+            entries: vec![Entry {
+                key: "loading".into(),
+                state: State::Loading(token),
+                visible: true,
+                hidden_since: None,
+                cache_path: None,
+            }],
+            active: true,
+        };
+        films.set_visible("loading", false);
+        assert!(films.get("loading").is_none());
+        assert!(
+            weak.upgrade().is_none(),
+            "stale load completion is invalidated"
+        );
+
+        let fake = Arc::new(FakeDecoder::default());
+        fake.set(true);
+        let mut app = Lyra::new(Backend::mock(), Default::default());
+        app.films.entries.push(ready_fake(&fake, true));
+        app.cancel_film_loading("cover");
+        assert!(app.films.get("cover").is_some());
+        assert!(
+            fake.playing(),
+            "a ready film is not paused by request cleanup"
+        );
+    }
+
+    #[test]
+    fn failed_decoder_evicts_cached_film_and_arms_retry() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let path = temp.path().to_path_buf();
+        let fake = Arc::new(FakeDecoder::default());
+        fake.fail();
+        let mut films = Films {
+            entries: vec![Entry {
+                key: "cover".into(),
+                state: State::Ready(Decoder::Fake(fake.clone())),
+                visible: true,
+                hidden_since: None,
+                cache_path: Some(path.clone()),
+            }],
+            active: true,
+        };
+        let mut tx = Tx::default();
+        assert!(films.tick(&mut tx, true));
+        assert!(!path.exists(), "corrupt cached film was evicted");
+        assert!(matches!(
+            films.entries.first().map(|entry| &entry.state),
+            Some(State::Failed(_))
+        ));
+        assert!(films.tick(&mut tx, true));
+        assert!(matches!(
+            films.entries.first().map(|entry| &entry.state),
+            Some(State::Failed(_))
+        ));
+    }
+
+    fn fixture_pixels() -> rune::Pixels {
+        rune::Pixels::from_rgba(
+            2,
+            2,
+            vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ],
+        )
+    }
+
+    fn fixture_app() -> Lyra {
+        let mut app = Lyra::new(Backend::mock(), Default::default());
+        app.sync = true;
+        app.boot();
+        app.be.mock = false;
+        app.animated_artwork_px = 486;
+        app.media_cache_gib = 1;
+        app.reduce_motion = false;
+        app.window_visible = true;
+        app.window_focused = true;
+        app
+    }
+
+    fn seed_ready_film(app: &mut Lyra, key: &str) -> Arc<FakeDecoder> {
+        let fake = Arc::new(FakeDecoder {
+            pixels: Some(fixture_pixels()),
+            ..Default::default()
+        });
+        app.films.entries.push(Entry {
+            key: key.into(),
+            state: State::Ready(Decoder::Fake(fake.clone())),
+            visible: true,
+            hidden_since: None,
+            cache_path: None,
+        });
+        fake
+    }
+
+    fn fixture_artwork(index: usize) -> lyra_core::Artwork {
+        lyra_core::Artwork {
+            url_template: format!("fixture-art-{index}"),
+            width: 600,
+            height: 600,
+            ..Default::default()
+        }
+    }
+
+    fn decode_fixture_art(app: &mut Lyra, index: usize, art: &lyra_core::Artwork) {
+        let mock = Backend::mock();
+        let url = format!("mock://art/{index}/600x600");
+        let decoded = crate::art::fetch(
+            &mock,
+            &art.url_template,
+            &url,
+            crate::art::LARGE,
+            false,
+            false,
+        )
+        .expect("deterministic mock artwork");
+        app.art
+            .finish(art.url_template.clone(), crate::art::LARGE, Some(decoded));
+    }
+
+    fn fixture_artist_page() -> (Lyra, lyra_core::Artwork, Arc<FakeDecoder>) {
+        let mut app = fixture_app();
+        let art = fixture_artwork(0);
+        decode_fixture_art(&mut app, 0, &art);
+        let fake = seed_ready_film(&mut app, &art.url_template);
+        app.artists.insert(
+            "5468295".into(),
+            Load::Ready(lyra_core::Artist {
+                id: "5468295".into(),
+                name: "Fixture Artist".into(),
+                artwork: Some(art.clone()),
+                banner: None,
+                ..lyra_core::Artist::default()
+            }),
+        );
+        app.page = crate::app::Page::Artist("5468295".into());
+        (app, art, fake)
+    }
+
+    #[test]
+    fn ready_artist_portrait_renders_the_animated_layer_in_the_real_ui() {
+        let (app, art, _) = fixture_artist_page();
+        let mut rt =
+            rune::Runtime::new(app, crate::ui::view, (1440.0, 900.0), rune::Env::default());
+        rt.frame(0.0);
+        for _ in 0..4 {
+            rt.frame(0.02);
+        }
+        let key = format!("film-{}", art.url_template);
+        assert!(
+            rt.find(&key).is_some(),
+            "ready artist portrait film layer must render"
+        );
+        let (rect, _) = rt.presented(&key).expect("presented artist film layer");
+        assert!(rect[2] > 0.0 && rect[3] > 0.0);
+        assert!(
+            rt.find(&format!("want-film-{}", art.url_template))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ready_catalog_playlist_cover_renders_the_animated_layer_in_the_real_ui() {
+        let mut app = fixture_app();
+        let art = fixture_artwork(10);
+        decode_fixture_art(&mut app, 10, &art);
+        let _ = seed_ready_film(&mut app, &art.url_template);
+        app.playlists.insert(
+            "pl.fixture".into(),
+            Load::Ready(lyra_core::Playlist {
+                id: "pl.fixture".into(),
+                title: "Fixture Mix".into(),
+                curator: "Editorial".into(),
+                artwork: Some(art.clone()),
+                is_library: false,
+                in_library: false,
+                ..lyra_core::Playlist::default()
+            }),
+        );
+        app.page = crate::app::Page::Playlist("pl.fixture".into());
+        let mut rt =
+            rune::Runtime::new(app, crate::ui::view, (1440.0, 900.0), rune::Env::default());
+        rt.frame(0.0);
+        for _ in 0..4 {
+            rt.frame(0.02);
+        }
+        let key = format!("film-{}", art.url_template);
+        assert!(
+            rt.find(&key).is_some(),
+            "ready catalog playlist film layer must render"
+        );
+        let (rect, _) = rt.presented(&key).expect("presented playlist film layer");
+        assert!(rect[2] > 0.0 && rect[3] > 0.0);
+    }
+
+    #[test]
+    fn navigating_away_unmounts_and_pauses_then_releases_a_ready_film() {
+        let (app, art, fake) = fixture_artist_page();
+        fake.set(true);
+        let mut rt =
+            rune::Runtime::new(app, crate::ui::view, (1440.0, 900.0), rune::Env::default());
+        rt.frame(0.0);
+        assert!(fake.playing());
+        rt.update(|s, _| s.go(crate::app::Page::Settings));
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        assert!(
+            !fake.playing(),
+            "on_unmount must pause a ready film after real navigation"
+        );
+        assert!(
+            rt.state
+                .films
+                .entries
+                .iter()
+                .find(|entry| entry.key == art.url_template)
+                .is_some_and(|entry| entry.hidden_since.is_some())
+        );
+        rt.update(|s, tx| {
+            if let Some(entry) = s
+                .films
+                .entries
+                .iter_mut()
+                .find(|entry| entry.key == art.url_template)
+            {
+                entry.hidden_since = Some(Instant::now() - HIDDEN_LINGER * 2);
+            }
+            let _ = s.films.tick(tx, true);
+        });
+        assert!(
+            rt.state.films.get(&art.url_template).is_none(),
+            "offscreen film is released after its linger"
+        );
+    }
+    #[test]
+    fn unmounting_a_loading_request_layer_cancels_stale_loading() {
+        let (mut app, art, _) = fixture_artist_page();
+        app.films.entries.clear();
+        app.sync = false;
+        let mut rt =
+            rune::Runtime::new(app, crate::ui::view, (1440.0, 900.0), rune::Env::default());
+        rt.frame(0.0);
+        rt.update(|s, _| s.films.entries.clear());
+        rt.frame(0.02);
+        let request_key = format!("want-film-{}", art.url_template);
+        assert!(rt.find(&request_key).is_some());
+
+        let token = Arc::new(());
+        let weak = Arc::downgrade(&token);
+        let key = art.url_template.clone();
+        rt.update(move |s, _| {
+            s.films.entries.push(Entry {
+                key: key.clone(),
+                state: State::Loading(token),
+                visible: true,
+                hidden_since: None,
+                cache_path: None,
+            });
+        });
+        rt.frame(0.02);
+        assert!(
+            rt.state.films.is_loading(&art.url_template),
+            "a loading layer stays mounted across unrelated rebuilds"
+        );
+        rt.update(|s, _| s.go(crate::app::Page::Settings));
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        assert!(rt.state.films.get(&art.url_template).is_none());
+        assert!(weak.upgrade().is_none());
     }
 }

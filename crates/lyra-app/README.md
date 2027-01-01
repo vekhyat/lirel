@@ -54,7 +54,7 @@ the window, sample another 30 s, then restore and focus it:
 pid=$(pgrep -n lyra)
 pidstat -p "$pid" 1 30                    # process CPU
 pidstat -p "$pid" -w 1 30                 # context switches / wake churn
-ps -L -p "$pid" -o tid,pcpu,comm         # decoder/GStreamer threads should go idle
+ps -L -p "$pid" -o tid,pcpu,comm         # animated-cover decoder threads should go idle
 ```
 
 If available, sample GPU engines with `intel_gpu_top` or `nvidia-smi dmon` alongside, confirm

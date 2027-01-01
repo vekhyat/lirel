@@ -1093,9 +1093,14 @@ pub fn motion_cover(
     }
     let layer = |name| pin_fill(el().key(format!("{name}-{key}"))).a11y_hidden();
     let visibility = |layer: El, key: String| {
-        layer.on_visible(move |s: &mut Lyra, visible, tx| {
-            s.set_film_visible(&key, visible, tx);
-        })
+        let unmount_key = key.clone();
+        layer
+            .on_visible(move |s: &mut Lyra, visible, tx| {
+                s.set_film_visible(&key, visible, tx);
+            })
+            .on_unmount(move |s: &mut Lyra, tx| {
+                s.set_film_visible(&unmount_key, false, tx);
+            })
     };
     match s.films.get(key) {
         #[cfg(not(all(target_os = "linux", feature = "real")))]
@@ -1116,15 +1121,24 @@ pub fn motion_cover(
                 .transition(Transition::opacity()),
             key.clone(),
         )),
-        Some(None) => None,
-        None => {
+        Some(None) if !s.films.is_loading(key) => None,
+        Some(None) | None => {
             let request = layer("want-film");
             let (key, target) = (key.clone(), target.clone());
-            Some(request.on_visible(move |s: &mut Lyra, seen, _| {
-                if seen {
-                    s.want_film(key.clone(), target.clone());
-                }
-            }))
+            let unmount_key = key.clone();
+            Some(
+                request
+                    .on_visible(move |s: &mut Lyra, seen, _| {
+                        if seen {
+                            s.want_film(key.clone(), target.clone());
+                        } else {
+                            s.cancel_film_loading(&key);
+                        }
+                    })
+                    .on_unmount(move |s: &mut Lyra, _| {
+                        s.cancel_film_loading(&unmount_key);
+                    }),
+            )
         }
     }
 }
