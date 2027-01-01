@@ -164,8 +164,8 @@ fn collect_level<'a>(
 mod tests {
     use std::sync::Arc;
 
-    use lyra_core::mock::MockCatalog;
     use lyra_core::PlaylistFolder;
+    use lyra_core::mock::MockCatalog;
 
     use crate::app::{Load, Lyra, Saved};
     use crate::backend::Backend;

@@ -3309,8 +3309,8 @@ mod tests {
 mod folder_ui_tests {
     use std::sync::Arc;
 
-    use lyra_core::mock::MockCatalog;
     use lyra_core::PlaylistFolder;
+    use lyra_core::mock::MockCatalog;
     use rune::{Env, Runtime};
 
     use crate::app::{AccountUi, Lyra, Page, Saved};
