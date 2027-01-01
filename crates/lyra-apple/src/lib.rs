@@ -518,6 +518,34 @@ impl AppleMusic {
         }
     }
 
+    /// Fetches a catalog artist page, retrying once with the public extensions if a signed-in
+    /// account-only extension (`inFavorites`) is rejected.
+    pub(crate) fn artist_page(
+        &self,
+        path: &str,
+        mut query: Vec<(&str, &str)>,
+        signed_in: bool,
+    ) -> lyra_core::Result<(ApiPage<RawResource>, bool)> {
+        query.push(("extend", artist_views::extend(signed_in)));
+        match self.get_catalog_typed::<ApiPage<RawResource>>(path, &query) {
+            Ok(page) => Ok((page, false)),
+            Err(err)
+                if signed_in
+                    && matches!(
+                        &err,
+                        lyra_core::Error::Network(message) if message == "HTTP 400"
+                    ) =>
+            {
+                if let Some(extend) = query.last_mut() {
+                    *extend = ("extend", artist_views::EXTEND);
+                }
+                let page = self.get_catalog_typed(path, &query)?;
+                Ok((page, true))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     pub(crate) fn storefront(&self) -> lyra_core::Result<String> {
         let check = || {
             let state = lock(&self.inner.creds);
@@ -1763,10 +1791,11 @@ impl Catalog for AppleMusic {
         let generation = lock(&self.inner.cache).generation;
         let sf = self.storefront()?;
         let id = path_id(id)?;
-        let extend = artist_views::extend(self.is_signed_in());
-        let page: ApiPage<RawResource> = self.get_catalog_typed(
-            &format!("/v1/catalog/{sf}/artists/{id}"),
-            &[
+        let signed_in = self.is_signed_in();
+        let path = format!("/v1/catalog/{sf}/artists/{id}");
+        let (page, public_fallback) = self.artist_page(
+            &path,
+            vec![
                 // `views=full-albums` is a short newest-first slice and, for composers,
                 // other people's recordings. The albums relationship is the discography.
                 // The other view names are Artists.Views on Get a Catalog Artist.
@@ -1777,8 +1806,8 @@ impl Catalog for AppleMusic {
                 ("include[songs]", "library"),
                 ("limit[albums]", "100"),
                 ("views", artist_views::VIEWS),
-                ("extend", extend),
             ],
+            signed_in,
         )?;
         let mut resource = page
             .data
@@ -1797,7 +1826,7 @@ impl Catalog for AppleMusic {
             }
         }
         let mut artist = map::into_artist(resource).ok_or(lyra_core::Error::NotFound)?;
-        reconcile_artist_favorite(&mut artist, self.is_signed_in());
+        reconcile_artist_favorite(&mut artist, signed_in && !public_fallback);
         if !artist.albums.is_empty() || !artist.top_songs.is_empty() {
             let ctx = Arc::new(ArtistContext {
                 albums: artist.albums.clone().into(),
@@ -1818,14 +1847,15 @@ impl Catalog for AppleMusic {
         }
         let sf = self.storefront()?;
         let id = path_id(id)?;
-        let extend = artist_views::extend(self.is_signed_in());
-        let page: ApiPage<RawResource> = self.get_catalog_typed(
-            &format!("/v1/catalog/{sf}/artists/{id}"),
-            &[
+        let signed_in = self.is_signed_in();
+        let path = format!("/v1/catalog/{sf}/artists/{id}");
+        let (page, public_fallback) = self.artist_page(
+            &path,
+            vec![
                 ("include[songs]", "library"),
                 ("views", artist_views::SUMMARY_VIEWS),
-                ("extend", extend),
             ],
+            signed_in,
         )?;
         let resource = page
             .data
@@ -1833,7 +1863,7 @@ impl Catalog for AppleMusic {
             .next()
             .ok_or(lyra_core::Error::NotFound)?;
         let mut artist = map::into_artist(resource).ok_or(lyra_core::Error::NotFound)?;
-        reconcile_artist_favorite(&mut artist, self.is_signed_in());
+        reconcile_artist_favorite(&mut artist, signed_in && !public_fallback);
         artist.partial = true;
         Ok(Some(artist))
     }
@@ -4552,7 +4582,11 @@ mod network_and_cache_tests {
         let client = test_client(&server.base, "us");
         let folders = client.library_playlist_folders().unwrap();
         let ids: Vec<_> = folders.iter().map(|f| f.id.as_str()).collect();
-        assert!(ids.contains(&"p.rock") && ids.contains(&"p.rock2"));
+        assert!(ids.contains(&"p.rock"));
+        assert!(
+            !ids.contains(&"p.rock2"),
+            "same-named sibling copies collapse onto one canonical folder"
+        );
         assert!(ids.contains(&"p.old") && ids.contains(&"p.deep"));
         assert_eq!(ids.iter().filter(|id| **id == "p.rock").count(), 1);
         let rock = folders.iter().find(|f| f.id == "p.rock").unwrap();
@@ -5110,6 +5144,31 @@ mod network_and_cache_tests {
         let album = client.album("697194953").unwrap();
         assert!(album.more_by.iter().any(|a| a.id == "last"));
         assert_eq!(server.total_requests(), 1);
+    }
+
+    #[test]
+    fn full_artist_page_also_falls_back_without_in_favorites() {
+        let artist = fixture("artist_views.json");
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, fixture("storefront.json")))
+            } else if path.contains("/artists/5468295") {
+                if path.contains("inFavorites") {
+                    Some((400, "{}".into()))
+                } else {
+                    Some((200, artist.clone()))
+                }
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+
+        let artist = client.artist("5468295").unwrap();
+        assert_eq!(artist.favorite, FavoriteState::Unknown);
+        assert_eq!(server.count_matching("/artists/5468295"), 2);
     }
 
     #[test]

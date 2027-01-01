@@ -342,7 +342,7 @@ fn square_controls(s: &Lyra, w: f32, t: Theme) -> El {
         .child_opt(
             s.now
                 .as_ref()
-                .filter(|tr| s.can_favorite(tr))
+                .filter(|tr| s.favorite_action_available(tr))
                 .map(|tr| bar_favorite_btn_sized(s, tr, 28.0, 15.0, t)),
         )
         .child_opt(s.now.is_some().then(|| {

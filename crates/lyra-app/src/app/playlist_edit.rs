@@ -1139,6 +1139,7 @@ mod tests {
         assert_eq!(ids(&lyra, &id), ["b", "a"]);
 
         // A completion from before an account switch must not touch the new session.
+        lyra.go(Page::Home);
         lyra.defer_spawns = true;
         lyra.move_playlist_track(&id, 0, 1);
         let stale = lyra.deferred_spawns.remove(0);

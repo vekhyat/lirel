@@ -725,6 +725,10 @@ pub struct Lyra {
     favorite_pending: HashMap<String, (u64, FavoriteState)>,
     favorite_seq: u64,
     favorite_hydrate_seq: u64,
+    /// Latest hydration request token for each individual song ID.
+    favorite_hydrate_ids: HashMap<String, u64>,
+    /// Invalidates every in-flight hydration on account changes or refreshes.
+    favorite_hydrate_epoch: u64,
     /// A complete Favorite Songs playlist makes all remaining unmarked songs explicitly false.
     favorites_catalog_complete: bool,
     /// Recent local un-favourites, like `favorited_here`, so a lagging playlist cannot restore them.
@@ -1146,6 +1150,8 @@ impl Lyra {
             favorite_pending: HashMap::new(),
             favorite_seq: 0,
             favorite_hydrate_seq: 0,
+            favorite_hydrate_ids: HashMap::new(),
+            favorite_hydrate_epoch: 0,
             favorites_catalog_complete: false,
             unfavorited_here: HashMap::new(),
             suggest_less_pending: HashSet::new(),
@@ -2524,10 +2530,21 @@ impl Lyra {
 
     /// The catalog id of an artist, whose own id is another one if they are from the library.
     pub(crate) fn catalog_artist_id(&self, artist: &lyra_core::Artist) -> Option<String> {
-        let own = artist.catalog_id.as_deref().unwrap_or(&artist.id);
-        match self.resolve_library_artist_catalog_id(own) {
+        if let Some(id) = artist
+            .catalog_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| is_catalog_artist_id(id))
+        {
+            return Some(id.to_string());
+        }
+        if is_catalog_artist_id(&artist.id) {
+            return Some(artist.id.trim().to_string());
+        }
+        match self.resolve_library_artist_catalog_id(artist.id.trim()) {
             ArtistCatalogResolution::Resolved(id) => Some(id),
-            _ => None,
+            ArtistCatalogResolution::Ambiguous => None,
+            ArtistCatalogResolution::Missing => artist.favorite_catalog_id().map(str::to_string),
         }
     }
 

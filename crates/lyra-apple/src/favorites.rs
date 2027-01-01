@@ -218,13 +218,15 @@ fn parse_ratings_page(
             Some(_) => RatingEntry::Known(FavoriteState::NotFavorite),
             None => RatingEntry::Malformed,
         };
-        match seen.get(id) {
-            Some(RatingEntry::Known(previous)) if matches!(entry, RatingEntry::Known(next) if next != *previous) =>
-            {
+        match (seen.get(id).copied(), entry) {
+            (None, entry) => {
+                seen.insert(id, entry);
+            }
+            (Some(RatingEntry::Malformed), _) | (_, RatingEntry::Malformed) => {
                 seen.insert(id, RatingEntry::Malformed);
             }
-            None => {
-                seen.insert(id, entry);
+            (Some(RatingEntry::Known(previous)), RatingEntry::Known(next)) if previous != next => {
+                seen.insert(id, RatingEntry::Malformed);
             }
             _ => {}
         }

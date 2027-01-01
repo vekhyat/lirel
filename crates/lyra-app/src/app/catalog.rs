@@ -613,6 +613,8 @@ impl Lyra {
         self.favorites_catalog_complete = false;
         self.favorite_states.clear();
         self.favorite_hydrate_seq = self.favorite_hydrate_seq.wrapping_add(1);
+        self.favorite_hydrate_ids.clear();
+        self.favorite_hydrate_epoch = self.favorite_hydrate_epoch.wrapping_add(1);
         if self.marked_favorites().is_none() {
             let open = self.playlists.values().filter_map(Load::ready);
             let open = open.filter(|p| p.is_library).map(|p| p.id.clone());
@@ -1073,11 +1075,14 @@ impl Lyra {
             }
         }
         if self.favorites_from.iter().any(|from| *from != id) {
+            // A title-matched fallback is no longer complete; only the marked list may claim that.
             self.favorites.clear();
             self.favorites_from.clear();
             self.favorite_states.clear();
+            self.favorites_catalog_complete = false;
             if let Some(Load::Ready(opened)) = self.playlists.get(&id).cloned() {
                 self.seed_favorites_from_playlist(&opened);
+                self.favorites_catalog_complete = true;
             }
         }
         let recent_favorites: Vec<String> = self
@@ -2279,7 +2284,7 @@ mod tests {
     use lyra_core::{Album, Catalog, FavoriteState, Lyrics, Shelf, Track};
 
     use super::*;
-    use crate::app::Saved;
+    use crate::app::{AccountUi, Saved};
     use crate::backend::Backend;
 
     fn player() -> Lyra {
@@ -2710,6 +2715,9 @@ mod tests {
     #[test]
     fn a_list_with_the_mark_leaves_a_playlist_that_is_loading_alone() {
         let mut app = opened_before_the_mark();
+        app.settings.account = AccountUi::SignedIn {
+            storefront: "us".into(),
+        };
         let songs = ["b", "a"].map(|id| song(id, 1000));
         app.playlists.clear();
         app.track_order
