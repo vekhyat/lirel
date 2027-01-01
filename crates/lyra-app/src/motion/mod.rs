@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use lyra_core::MotionTarget;
 use rune::Tx;
 
 use crate::app::Lyra;
@@ -454,18 +455,21 @@ impl Films {
 }
 
 impl Lyra {
-    pub fn can_animate(&self, song: &str) -> bool {
+    pub fn can_animate(&self, target: &MotionTarget) -> bool {
         matches!(self.animated_artwork_px, 486 | 768 | 1080)
             && self.media_cache_gib != 0
             && !self.reduce_motion
             && !self.be.mock
             && !self.films.decoder_missing()
-            && !song.is_empty()
-            && !lyra_core::is_library_song_id(song)
+            && match target {
+                MotionTarget::Song(id) => !id.is_empty() && !lyra_core::is_library_song_id(id),
+                MotionTarget::Artist(id) => !id.is_empty() && !id.starts_with("r."),
+                MotionTarget::Playlist(id) => !id.is_empty() && !id.starts_with("p."),
+            }
     }
 
-    pub fn want_film(&mut self, key: String, song: String) {
-        if !self.can_animate(&song) || self.films.get(&key).is_some() {
+    pub fn want_film(&mut self, key: String, target: MotionTarget) {
+        if !self.can_animate(&target) || self.films.get(&key).is_some() {
             return;
         }
         if self.films.entries.len() >= MAX_FILMS {
@@ -486,7 +490,7 @@ impl Lyra {
         let offline = self.offline_mode;
         self.spawn(
             "animated cover",
-            move |be| load(be, &key, &song, side, offline, || job.strong_count() != 0),
+            move |be| load(be, &key, &target, side, offline, || job.strong_count() != 0),
             move |s, result| {
                 let Some(token) = completion.upgrade() else {
                     return false;
@@ -533,7 +537,7 @@ impl Lyra {
 fn load(
     be: &Backend,
     key: &str,
-    song: &str,
+    target: &MotionTarget,
     side: u32,
     offline: bool,
     active: impl Fn() -> bool,
@@ -549,10 +553,10 @@ fn load(
     if cached.is_some() {
         return Ok(cached);
     }
-    let Some(master) = be.catalog.motion_cover(song).map_err(|_| ())? else {
+    let Some(cover) = be.catalog.motion_cover(target).map_err(|_| ())? else {
         return Ok(None);
     };
-    let Some(bytes) = hls::download(&master, side, &active)? else {
+    let Some(bytes) = hls::download(&cover.master, side, &active)? else {
         return Ok(None);
     };
     #[cfg(all(target_os = "linux", feature = "real"))]
@@ -567,7 +571,7 @@ fn load(
 fn load(
     _: &Backend,
     _: &str,
-    _: &str,
+    _: &MotionTarget,
     _: u32,
     _: bool,
     _: impl Fn() -> bool,
@@ -578,7 +582,6 @@ fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::Ordering;
     use std::sync::mpsc;
 
     fn ready_fake(fake: &Arc<FakeDecoder>, visible: bool) -> Entry {
@@ -676,13 +679,13 @@ mod tests {
         // Reduce motion blocks the shared motion gate even when visible and focused.
         app.be.mock = false;
         app.animated_artwork_px = 486;
-        assert!(app.can_animate("123"));
+        assert!(app.can_animate(&MotionTarget::Song("123".into())));
         app.reduce_motion = true;
         assert!(!app.motion_allowed());
-        assert!(!app.can_animate("123"));
+        assert!(!app.can_animate(&MotionTarget::Song("123".into())));
         app.reduce_motion = false;
         assert!(app.motion_allowed());
-        assert!(app.can_animate("123"));
+        assert!(app.can_animate(&MotionTarget::Song("123".into())));
     }
 
     #[test]
@@ -753,15 +756,19 @@ mod tests {
     fn policy_blocks_requests_before_the_probe() {
         let mut app = Lyra::new(Backend::mock(), Default::default());
         app.be.mock = false;
-        assert!(!app.can_animate("123"));
+        assert!(!app.can_animate(&MotionTarget::Song("123".into())));
         app.animated_artwork_px = 486;
-        assert!(app.can_animate("123"));
-        assert!(!app.can_animate("i.local"));
+        assert!(app.can_animate(&MotionTarget::Song("123".into())));
+        assert!(!app.can_animate(&MotionTarget::Song("i.local".into())));
+        assert!(app.can_animate(&MotionTarget::Artist("5468295".into())));
+        assert!(!app.can_animate(&MotionTarget::Artist("r.123".into())));
+        assert!(app.can_animate(&MotionTarget::Playlist("pl.abc".into())));
+        assert!(!app.can_animate(&MotionTarget::Playlist("p.123".into())));
         app.reduce_motion = true;
-        assert!(!app.can_animate("123"));
+        assert!(!app.can_animate(&MotionTarget::Song("123".into())));
         app.reduce_motion = false;
         app.media_cache_gib = 0;
-        assert!(!app.can_animate("123"));
+        assert!(!app.can_animate(&MotionTarget::Song("123".into())));
     }
 
     #[test]
@@ -826,6 +833,7 @@ mod tests {
         assert!(!thread.join().unwrap());
     }
 
+    #[cfg(all(target_os = "linux", feature = "real"))]
     #[test]
     fn at_most_four_films_are_kept() {
         let mut app = Lyra::new(Backend::mock(), Default::default());
@@ -833,7 +841,10 @@ mod tests {
         app.be.mock = false;
         app.animated_artwork_px = 486;
         for i in 0..6 {
-            app.want_film(format!("art-{i}"), format!("{}", 1000 + i));
+            app.want_film(
+                format!("art-{i}"),
+                MotionTarget::Song(format!("{}", 1000 + i)),
+            );
         }
         assert_eq!(app.films.entries.len(), MAX_FILMS);
         assert!(app.films.get("art-0").is_none());
@@ -841,5 +852,43 @@ mod tests {
         for i in 2..6 {
             assert!(app.films.get(&format!("art-{i}")).is_some());
         }
+    }
+    #[cfg(all(target_os = "linux", feature = "real"))]
+    #[test]
+    fn film_loader_uses_typed_mock_metadata_for_artists_and_playlists() {
+        let mut app = Lyra::new(Backend::mock(), Default::default());
+        app.sync = true;
+        app.be.mock = false;
+        app.animated_artwork_px = 486;
+        app.want_film(
+            "motion-test-a0".into(),
+            MotionTarget::Artist("artist-0".into()),
+        );
+        app.want_film(
+            "motion-test-a1".into(),
+            MotionTarget::Artist("artist-1".into()),
+        );
+        app.want_film(
+            "motion-test-p0".into(),
+            MotionTarget::Playlist("pl-0".into()),
+        );
+        app.want_film(
+            "motion-test-p1".into(),
+            MotionTarget::Playlist("pl-1".into()),
+        );
+        let state = |key: &str| {
+            app.films
+                .entries
+                .iter()
+                .find(|entry| entry.key == key)
+                .map(|entry| &entry.state)
+        };
+        assert!(
+            matches!(state("motion-test-a0"), Some(State::Failed(_))),
+            "animated mock artist reaches the HLS loader"
+        );
+        assert!(matches!(state("motion-test-a1"), Some(State::Absent)));
+        assert!(matches!(state("motion-test-p0"), Some(State::Failed(_))));
+        assert!(matches!(state("motion-test-p1"), Some(State::Absent)));
     }
 }

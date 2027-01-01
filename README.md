@@ -159,9 +159,9 @@ To set the right sample rate for your DAC, follow the lossless audio guide for
 #### Animated covers
 
 Animated covers are off by default. Choose a resolution in **Settings → Appearance**
-to enable them on supported albums. Offline Mode plays cached loops only. Reduce
-motion or disabling the media cache keeps covers still. Use **Clear cache** to
-remove loops along with cached audio.
+to enable them on supported albums, artist portraits and playlist covers.
+Offline Mode plays cached loops only. Reduce motion or disabling the media cache
+keeps covers still. Use **Clear cache** to remove loops along with cached audio.
 
 Linux builds decode loops with a built-in H.264 decoder and need no extra codec
 packages, downloads or restarts. Windows uses Media Foundation.

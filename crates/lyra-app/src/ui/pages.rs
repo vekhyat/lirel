@@ -2027,7 +2027,7 @@ struct Hero<'a> {
     notes: Option<&'a str>,
     art: Option<&'a lyra_core::Artwork>,
     favorite_art: bool,
-    song: Option<&'a str>,
+    motion: Option<lyra_core::MotionTarget>,
     traits: lyra_core::AudioTraits,
     menu: MenuTarget,
     explicit: bool,
@@ -2067,8 +2067,9 @@ fn hero(
     } else {
         kit::artwork_surface(s, h.art, side, side, 10.0, false, t)
             .child_opt(
-                h.song
-                    .and_then(|id| kit::motion_cover(s, h.art, id, 10.0, t)),
+                h.motion
+                    .as_ref()
+                    .and_then(|target| kit::motion_cover(s, h.art, target, 10.0, t)),
             )
             .child(kit::artwork_border(10.0, t))
     }
@@ -3056,11 +3057,11 @@ fn album_page(
                     notes: a.editorial_notes.as_deref(),
                     art: a.artwork.as_ref(),
                     favorite_art: false,
-                    song: a
+                    motion: a
                         .tracks
                         .iter()
                         .find(|tr| !lyra_core::is_library_song_id(&tr.id))
-                        .map(|tr| tr.id.as_str()),
+                        .map(|tr| lyra_core::MotionTarget::Song(tr.id.clone())),
                     traits: a.traits,
                     menu: MenuTarget::Album(a.id.clone()),
                     explicit: a.explicit,
@@ -3140,6 +3141,8 @@ fn playlist_page(
             let favorite_art = kit::is_favorite_playlist_art(p)
                 && p.artwork.as_ref().is_none_or(|a| a.url_template.is_empty())
                 && s.art.get(p.artwork.as_ref()).is_none();
+            let motion = (!favorite_art && !p.is_library && !p.id.starts_with("p."))
+                .then(|| lyra_core::MotionTarget::Playlist(p.id.clone()));
             let h = hero(
                 s,
                 target_page,
@@ -3154,7 +3157,7 @@ fn playlist_page(
                     notes: p.description.as_deref(),
                     art: p.artwork.as_ref(),
                     favorite_art,
-                    song: None,
+                    motion,
                     traits,
                     menu: MenuTarget::Playlist(p.id.clone()),
                     explicit: false,

@@ -31,7 +31,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lyra_core::net;
 use lyra_core::{
     Album, Artist, BrowseHome, CancelToken, Catalog, Credentials, Genre, GenreDetail, Item, Lyrics,
-    Playlist, SearchResults, SearchSuggestions, Shelf, StationGenre, Track,
+    MotionCover, MotionTarget, Playlist, SearchResults, SearchSuggestions, Shelf, StationGenre,
+    Track,
 };
 use serde::de::DeserializeOwned;
 
@@ -1872,18 +1873,38 @@ impl Catalog for AppleMusic {
         Ok(out)
     }
 
-    fn motion_cover(&self, song_id: &str) -> lyra_core::Result<Option<String>> {
+    fn motion_cover(&self, target: &MotionTarget) -> lyra_core::Result<Option<MotionCover>> {
         let sf = self.storefront()?;
-        let id = path_id(song_id)?;
-        let albums = self.get_catalog(
-            &format!("/v1/catalog/{sf}/songs/{id}/albums"),
-            &[("extend", "editorialVideo")],
-        )?;
-        let films = &albums["data"][0]["attributes"]["editorialVideo"];
-        Ok(["motionDetailSquare", "motionSquareVideo1x1"]
-            .iter()
-            .find_map(|kind| films[*kind]["video"].as_str())
-            .map(str::to_owned))
+        let page: ApiPage<RawResource> = match target {
+            MotionTarget::Song(song_id) => {
+                let id = path_id(song_id)?;
+                self.get_catalog_typed::<ApiPage<RawResource>>(
+                    &format!("/v1/catalog/{sf}/songs/{id}/albums"),
+                    &[("extend", "editorialVideo")],
+                )?
+            }
+            MotionTarget::Artist(id) => {
+                if id.is_empty() || id.starts_with("r.") {
+                    return Ok(None);
+                }
+                let id = path_id(id)?;
+                self.get_catalog_typed::<ApiPage<RawResource>>(
+                    &format!("/v1/catalog/{sf}/artists/{id}"),
+                    &[("extend", "editorialVideo")],
+                )?
+            }
+            MotionTarget::Playlist(id) => {
+                if id.is_empty() || id.starts_with("p.") {
+                    return Ok(None);
+                }
+                let id = path_id(id)?;
+                self.get_catalog_typed::<ApiPage<RawResource>>(
+                    &format!("/v1/catalog/{sf}/playlists/{id}"),
+                    &[("extend", "editorialVideo")],
+                )?
+            }
+        };
+        Ok(motion_of_page(page))
     }
 
     fn lyrics(&self, track_id: &str) -> lyra_core::Result<Lyrics> {
@@ -3083,6 +3104,11 @@ fn absolute_api(url_or_path: &str) -> String {
     }
 }
 
+fn motion_of_page(page: ApiPage<RawResource>) -> Option<MotionCover> {
+    let attrs = page.data.into_iter().next()?.attributes?;
+    map::editorial_video_motion(attrs.editorial_video.as_ref())
+}
+
 fn path_id(id: &str) -> lyra_core::Result<String> {
     if id.is_empty() {
         Err(lyra_core::Error::NotFound)
@@ -3953,7 +3979,7 @@ mod network_and_cache_tests {
     }
 
     #[test]
-    fn motion_cover_requests_square_editorial_video_and_accepts_missing_art() {
+    fn motion_cover_requests_square_editorial_video_for_songs_and_accepts_missing_art() {
         let server = FakeAmp::start(|_, path, _| {
             if path.starts_with("/v1/storefronts/") {
                 return Some((200, fixture("storefront.json")));
@@ -3968,11 +3994,72 @@ mod network_and_cache_tests {
             Some((200, body.into()))
         });
         let client = test_client(&server.base, "us");
+        let cover = client
+            .motion_cover(&MotionTarget::Song("123".into()))
+            .unwrap()
+            .expect("motion cover");
+        assert_eq!(cover.master, "https://mvod.itunes.apple.com/cover.m3u8");
         assert_eq!(
-            client.motion_cover("123").unwrap().as_deref(),
-            Some("https://mvod.itunes.apple.com/cover.m3u8")
+            client
+                .motion_cover(&MotionTarget::Song("456".into()))
+                .unwrap(),
+            None
         );
-        assert_eq!(client.motion_cover("456").unwrap(), None);
+    }
+
+    #[test]
+    fn motion_cover_reads_artist_and_playlist_editorial_video_metadata() {
+        let server = FakeAmp::start(|_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                return Some((200, fixture("storefront.json")));
+            }
+            assert!(
+                path.contains("extend=editorialVideo"),
+                "missing editorialVideo extension: {path}"
+            );
+            let body = if path.starts_with("/v1/catalog/us/artists/5468295?") {
+                r#"{"data":[{"id":"5468295","type":"artists","attributes":{"name":"Artist","editorialVideo":{"motionArtistSquare1x1":{"video":"https://mvod.itunes.apple.com/artist.m3u8"}}}}]}"#
+            } else if path.starts_with("/v1/catalog/us/playlists/pl.abc?") {
+                r#"{"data":[{"id":"pl.abc","type":"playlists","attributes":{"name":"Mix","editorialVideo":{"motionDetailSquare":{"video":"https://mvod.itunes.apple.com/playlist.m3u8"}}}}]}"#
+            } else {
+                r#"{"data":[{"id":"0","type":"artists","attributes":{"name":"Still"}}]}"#
+            };
+            Some((200, body.into()))
+        });
+        let client = test_client(&server.base, "us");
+        assert_eq!(
+            client
+                .motion_cover(&MotionTarget::Artist("5468295".into()))
+                .unwrap()
+                .map(|cover| cover.master),
+            Some("https://mvod.itunes.apple.com/artist.m3u8".into())
+        );
+        assert_eq!(
+            client
+                .motion_cover(&MotionTarget::Playlist("pl.abc".into()))
+                .unwrap()
+                .map(|cover| cover.master),
+            Some("https://mvod.itunes.apple.com/playlist.m3u8".into())
+        );
+        assert_eq!(
+            client
+                .motion_cover(&MotionTarget::Artist("77".into()))
+                .unwrap(),
+            None
+        );
+        // Library-scoped IDs never make a catalog motion request.
+        assert_eq!(
+            client
+                .motion_cover(&MotionTarget::Artist("r.123".into()))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            client
+                .motion_cover(&MotionTarget::Playlist("p.123".into()))
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

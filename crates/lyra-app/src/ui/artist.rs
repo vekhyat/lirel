@@ -489,6 +489,16 @@ fn crop(px: &rune::Pixels, width: f32, height: f32, square: bool) -> El {
         .surface_anchor(rune::Align::Center, rune::Align::Start)
 }
 
+fn motion_target(artist: &Artist) -> Option<lyra_core::MotionTarget> {
+    let id = artist
+        .catalog_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .unwrap_or(artist.id.as_str());
+    (!id.is_empty() && !id.starts_with("r."))
+        .then(|| lyra_core::MotionTarget::Artist(id.to_string()))
+}
+
 fn media(s: &Lyra, artist: &Artist, header: Header<'_>, t: Theme) -> El {
     let Header {
         width,
@@ -651,6 +661,11 @@ fn media(s: &Lyra, artist: &Artist, header: Header<'_>, t: Theme) -> El {
                     .frame_motion(theme::GLIDE),
             ),
         );
+        if (square_only || square)
+            && let (Some(art), Some(target)) = (artist.artwork.as_ref(), motion_target(artist))
+        {
+            image = image.child_opt(kit::motion_cover(s, Some(art), &target, 0.0, t));
+        }
     }
     if !artist.id.is_empty() {
         let mid = s
@@ -1406,6 +1421,31 @@ fn loading(s: &Lyra, id: &str, pad: f32, trail: f32, w: f32, t: Theme) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn motion_target_prefers_catalog_id_and_skips_library_only_ids() {
+        let library = Artist {
+            id: "r.42".into(),
+            catalog_id: Some("5468295".into()),
+            ..Artist::default()
+        };
+        assert_eq!(
+            motion_target(&library),
+            Some(lyra_core::MotionTarget::Artist("5468295".into()))
+        );
+        let catalog = Artist {
+            id: "5468295".into(),
+            ..Artist::default()
+        };
+        assert_eq!(
+            motion_target(&catalog),
+            Some(lyra_core::MotionTarget::Artist("5468295".into()))
+        );
+        let library_only = Artist {
+            id: "r.42".into(),
+            ..Artist::default()
+        };
+        assert_eq!(motion_target(&library_only), None);
+    }
 
     fn sample_artist() -> Lyra {
         let mut app = Lyra::new(

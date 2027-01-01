@@ -100,6 +100,28 @@ pub struct Artwork {
     pub text_color2: Option<String>,
 }
 
+/// A resource whose silent animated cover loop can be requested from [`Catalog`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MotionTarget {
+    Song(String),
+    Artist(String),
+    Playlist(String),
+}
+
+impl MotionTarget {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Song(id) | Self::Artist(id) | Self::Playlist(id) => id,
+        }
+    }
+}
+
+/// The HLS master playlist of a resource's animated cover loop.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MotionCover {
+    pub master: String,
+}
+
 impl Artwork {
     /// Concrete URL for a square `px`-sized image.
     pub fn url(&self, px: u32) -> String {
@@ -1327,8 +1349,10 @@ pub trait Catalog: Send + Sync {
         Ok(Vec::new())
     }
     fn lyrics(&self, track_id: &str) -> Result<Lyrics>;
-    /// The HLS list of the moving cover of the album a catalog song is on.
-    fn motion_cover(&self, _song_id: &str) -> Result<Option<String>> {
+    /// The HLS master playlist of a resource's moving cover, when Apple publishes one.
+    /// Songs use their album's editorial video; artists and catalog playlists request
+    /// `editorialVideo` from their catalog resource.
+    fn motion_cover(&self, _target: &MotionTarget) -> Result<Option<MotionCover>> {
         Ok(None)
     }
     fn library_playlists(&self) -> Result<Vec<Playlist>>;
