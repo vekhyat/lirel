@@ -34,8 +34,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lyra_core::net;
 use lyra_core::{
     Album, Artist, BrowseHome, CancelToken, Catalog, Credentials, FavoriteState, Genre,
-    GenreDetail, Item, Lyrics, MotionCover, MotionTarget, Playlist, SearchResults, SearchSuggestions,
-    Shelf, StationGenre, Track,
+    GenreDetail, Item, Lyrics, MotionCover, MotionTarget, Playlist, SearchResults,
+    SearchSuggestions, Shelf, StationGenre, Track,
 };
 use serde::de::DeserializeOwned;
 

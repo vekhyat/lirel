@@ -88,8 +88,6 @@ fn main() {
     let extra = rune::extra_args();
     let mock =
         extra.iter().any(|a| a == "--mock") || (headless && !extra.iter().any(|a| a == "--real"));
-    #[cfg(all(target_os = "linux", feature = "real"))]
-    update::record_restart_program();
     #[cfg(windows)]
     if !headless {
         notify::register();

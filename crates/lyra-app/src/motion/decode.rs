@@ -217,10 +217,10 @@ fn decode_pass(
         if gate.is_stopped() || !gate.is_active() {
             return Ok(false);
         }
-        if let Some(picture) = decoder.decode(packet).map_err(|error| error.to_string())? {
-            if !show(&picture, &mut times, gate, start, publish)? {
-                return Ok(false);
-            }
+        if let Some(picture) = decoder.decode(packet).map_err(|error| error.to_string())?
+            && !show(&picture, &mut times, gate, start, publish)?
+        {
+            return Ok(false);
         }
     }
     for picture in decoder
@@ -361,7 +361,14 @@ mod tests {
         for frame in &frames {
             assert_eq!((frame.width, frame.height), (64, 64));
             assert_eq!(frame.rgba.len(), 64 * 64 * 4);
-            assert!(frame.rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
+            assert!(
+                frame
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| pixel[3] == 255)
+            );
         }
         assert!(
             frames.first().unwrap().rgba != frames.last().unwrap().rgba,

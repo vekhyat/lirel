@@ -1011,28 +1011,6 @@ pub fn start_updated(install: &Install) -> Result<(), String> {
     start_replacement(&program)
 }
 
-#[cfg(all(target_os = "linux", feature = "real"))]
-static RESTART_PROGRAM: OnceLock<Option<PathBuf>> = OnceLock::new();
-
-#[cfg(all(target_os = "linux", feature = "real"))]
-pub(crate) fn record_restart_program() {
-    RESTART_PROGRAM.get_or_init(|| {
-        std::env::var_os("APPIMAGE")
-            .map(PathBuf::from)
-            .filter(|path| path.is_file())
-            .or_else(|| std::env::current_exe().ok())
-    });
-}
-
-#[cfg(all(target_os = "linux", feature = "real"))]
-pub(crate) fn restart_current() -> Result<(), String> {
-    let program = RESTART_PROGRAM
-        .get()
-        .and_then(Option::as_deref)
-        .ok_or(tr!("update.restart_failed"))?;
-    start_replacement(program)
-}
-
 fn start_replacement(program: &Path) -> Result<(), String> {
     let mut cmd = Command::new(program);
     cmd.args(std::env::args_os().skip(1))
