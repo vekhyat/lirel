@@ -196,7 +196,8 @@ impl Lyra {
         }
     }
 
-    pub fn is_playlist_pin_pending(&self, id: &str) -> bool {
+    #[cfg(test)]
+    fn is_playlist_pin_pending(&self, id: &str) -> bool {
         self.playlist_pin_pending
             .as_ref()
             .is_some_and(|pending| pending.id == id)
@@ -552,7 +553,6 @@ mod tests {
     use super::*;
     use crate::app::{Saved, ToastKind};
     use crate::backend::Backend;
-    use lyra_core::Catalog;
 
     fn app() -> Lyra {
         let mut app = Lyra::new(Backend::mock(), Saved::default());
@@ -615,7 +615,7 @@ mod tests {
         let id = made.id.clone();
         app.toggle_playlist_pin(&id);
         assert!(app.is_playlist_pinned(&id));
-        assert_eq!(app.pinned_playlists, [id.clone()]);
+        assert_eq!(app.pinned_playlists, std::slice::from_ref(&id));
         assert!(!app.is_playlist_pin_pending(&id));
         assert!(
             app.toast
@@ -862,7 +862,7 @@ mod tests {
         assert_eq!(app.toast, toast);
         assert!(!app.is_song_pin_pending(&library));
 
-        let mut app = app();
+        let mut app = self::app();
         app.offline_mode = true;
         assert!(!app.can_toggle_song_pin(&library));
         app.toggle_song_pin(&library);

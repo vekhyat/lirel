@@ -537,14 +537,14 @@ impl LibraryPin {
         }
     }
 
-    pub fn playlist_ids<'a>(pins: &'a [Self]) -> Vec<&'a str> {
+    pub fn playlist_ids(pins: &[Self]) -> Vec<&str> {
         pins.iter()
             .filter(|pin| pin.kind == LibraryPinKind::Playlist)
             .map(|pin| pin.id.as_str())
             .collect()
     }
 
-    pub fn song_ids<'a>(pins: &'a [Self]) -> Vec<&'a str> {
+    pub fn song_ids(pins: &[Self]) -> Vec<&str> {
         pins.iter()
             .filter(|pin| pin.kind == LibraryPinKind::Song)
             .map(|pin| pin.id.as_str())

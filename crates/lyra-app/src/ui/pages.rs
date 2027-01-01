@@ -5779,7 +5779,7 @@ mod tests {
         assert!(!rt.frame(0.02), "Top Results return must settle idle");
 
         // Reduce Motion: pill and card snap immediately without mid-motion travel.
-        let (mut reduced, rid) = setup(true);
+        let mut reduced = setup(true);
         reduced.click("search-filter-albums");
         reduced.frame(0.02);
         let reduced_pill = pill_rect(&reduced, "search-filter-albums");

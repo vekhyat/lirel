@@ -1127,7 +1127,7 @@ impl Lyra {
 
     /// Apple owns the order of Favorite Songs. Discard any previous locally saved order
     /// only with its mark or ID; a title match alone could be a user-named playlist.
-    fn apply_saved_playlist_order(&mut self, id: &str, playlist: &mut Playlist) {
+    pub(super) fn apply_saved_playlist_order(&mut self, id: &str, playlist: &mut Playlist) {
         if playlist.is_library
             && (playlist.is_favorites || playlist.id == "p.favorites" || playlist.can_edit)
         {

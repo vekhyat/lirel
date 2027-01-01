@@ -632,7 +632,7 @@ mod tests {
             assert_eq!(ids, ["pin", "up", "down", "delete"]);
             assert_eq!(deletable[3].title, "Delete Playlist…");
             assert!(deletable[3].enabled);
-            assert!(!ids.iter().any(|id| *id == "rename"));
+            assert!(!ids.contains(&"rename"));
         }
     }
 

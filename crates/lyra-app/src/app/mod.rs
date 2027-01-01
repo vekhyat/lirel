@@ -431,7 +431,7 @@ pub struct Lyra {
     pub pinned_playlists: Vec<String>,
     /// `positionUUID` for each pinned playlist, used to move pins on the account.
     pub(super) playlist_pin_positions: HashMap<String, String>,
-    pub(super) playlist_pin_pending: Option<pins::PendingPlaylistPin>,
+    playlist_pin_pending: Option<pins::PendingPlaylistPin>,
     playlist_pin_seq: u64,
     pin_hydrate_seq: u64,
     /// Resolved `i.*` library IDs pinned on the signed-in account.

@@ -84,7 +84,7 @@ impl Lyra {
         if let Some(Load::Ready(playlist)) = self.playlists.get_mut(id) {
             playlist.tracks = tracks.clone();
         }
-        if let Some(Load::Ready(list)) = &mut self.lib_playlists
+        if let Load::Ready(list) = &mut self.lib_playlists
             && let Some(playlist) = list.iter_mut().find(|playlist| playlist.id == id)
         {
             playlist.tracks = tracks.clone();
@@ -296,7 +296,7 @@ impl Lyra {
         };
         let id = prompt.id.clone();
         let id_done = id.clone();
-        let id_undo = id;
+        let id_undo = prompt.id;
         let title = prompt.title;
         self.spawn_account_change(
             "delete playlist",

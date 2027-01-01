@@ -2562,7 +2562,7 @@ mod tests {
         assert_eq!(tracks[1].id, "42");
 
         // Adding an occurrence or changing its identity is rejected.
-        let mut extra = removed.clone();
+        let mut extra = removed.to_vec();
         extra.push(PlaylistTrackRef {
             id: "43".into(),
             kind: PlaylistTrackKind::Song,

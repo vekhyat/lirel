@@ -38,7 +38,7 @@ pub fn sheet(_s: &Lyra, prompt: &DeletePlaylistPrompt, win_w: f32, win_h: f32, t
             )
             .on_press(|s: &mut Lyra| s.cancel_delete_playlist()),
         );
-    let danger = Color::srgb(0xE5, 0x3E, 0x3E);
+    let danger = t.red;
     let delete = kit::pill_btn(
         "delete-playlist-confirm",
         None,

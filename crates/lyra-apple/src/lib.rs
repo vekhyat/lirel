@@ -4112,7 +4112,7 @@ mod network_and_cache_tests {
                 body["data"][0]["attributes"]["tags"] = serde_json::json!(["favorited"]);
             }
             let readonly = body.to_string();
-            let server = FakeAmp::start(move |method, path, _| {
+            let server = FakeAmp::start(move |method, _, _| {
                 if method == "GET" {
                     Some((200, readonly.clone()))
                 } else {
@@ -4121,7 +4121,11 @@ mod network_and_cache_tests {
             });
             let client = test_client(&server.base, "us");
             assert!(matches!(
-                client.edit_library_playlist_tracks("p.mine", &[ref_a.clone()], &[ref_a.clone()]),
+                client.edit_library_playlist_tracks(
+                    "p.mine",
+                    std::slice::from_ref(&ref_a),
+                    std::slice::from_ref(&ref_a)
+                ),
                 Err(lyra_core::Error::ReadOnly)
             ));
             assert_eq!(server.count_method("PUT"), 0);
