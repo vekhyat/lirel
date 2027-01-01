@@ -462,6 +462,21 @@ impl Lyra {
         self.follow_lyrics(tx);
     }
 
+    /// Marks only the mounted lyric column dirty for an isolated retained-region splice.
+    /// Returns false when no lyric column is mounted, so the caller falls back to a view commit.
+    pub(super) fn invalidate_lyric_region(&self, tx: &mut rune::Tx) -> bool {
+        let region = if self.large_lyrics() {
+            &self.lyric_big_region
+        } else {
+            &self.lyric_drawer_region
+        };
+        let Some(token) = region.mount_token() else {
+            return false;
+        };
+        tx.invalidate_region(token);
+        true
+    }
+
     /// How lit line `i` is, from 0 to 1.
     pub fn lyric_light(&self, i: usize) -> Light {
         match (self.lyric_fill_ms, self.current_lyrics()) {
@@ -522,6 +537,17 @@ impl Lyra {
     }
 
     pub fn open_fullscreen(&mut self) {
+        if !self.fullscreen {
+            self.fullscreen_covered = false;
+            self.fullscreen_landed = false;
+            self.fullscreen_departed = false;
+            self.fullscreen_session = self.fullscreen_session.wrapping_add(1).max(1);
+            self.fullscreen_fallback_at = self.clock + 0.5;
+            if !self.reduce_motion {
+                self.catch_up_clock();
+                self.fullscreen_detail_at = Some(self.clock + 0.42);
+            }
+        }
         self.fullscreen = true;
         if self.fs_panel == Panel::Lyrics {
             self.lyric_hand.clear();
@@ -681,6 +707,7 @@ impl Lyra {
                 n,
                 self.lyrics_type(),
                 self.fullscreen_lyrics_layout(),
+                self.ui_scale.get(),
             )
         }))
     }
@@ -704,7 +731,14 @@ impl Lyra {
         };
         let w = (drawer_w - 2.0 * ly::DRAWER_PAD_X).max(120.0);
         let y = self.lyric_target(i, |n| {
-            ly::drawer_scroll_y(lyrics, w, self.drawer_lyric_h, n, self.lyrics_type())
+            ly::drawer_scroll_y(
+                lyrics,
+                w,
+                self.drawer_lyric_h,
+                n,
+                self.lyrics_type(),
+                self.ui_scale.get(),
+            )
         });
         self.scroll_lyrics(tx, "drawer-scroll", y);
         true

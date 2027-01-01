@@ -130,9 +130,12 @@ fn lru_get<const N: usize, T: Clone>(
     pred: impl Fn(&T) -> bool,
 ) -> Option<T> {
     slot.with(|m| {
-        m.borrow()
-            .iter()
-            .find_map(|s| s.as_ref().filter(|v| pred(v)).cloned())
+        let mut m = m.borrow_mut();
+        let idx = m.iter().position(|s| s.as_ref().is_some_and(&pred))?;
+        let hit = m[idx].take()?;
+        m[..=idx].rotate_right(1);
+        m[0] = Some(hit.clone());
+        Some(hit)
     })
 }
 
@@ -167,55 +170,85 @@ fn style_hash(style: rune::TextStyle) -> u64 {
     h.finish()
 }
 
-fn column_layout(
-    ly: &Lyrics,
+fn column_key(
     fp: u64,
     ty: theme::LyricsType,
     style: rune::TextStyle,
     w: f32,
     gap: f32,
     blank_h: f32,
-) -> Column {
-    let key = [
+    scale: f32,
+) -> u64 {
+    [
         fp,
         w.to_bits() as u64,
         blank_h.to_bits() as u64,
         style_hash(style),
         gap.to_bits() as u64,
         u64::from(ty.pronunciation) << 1 | u64::from(ty.translation),
+        scale.to_bits() as u64,
+        crate::i18n::revision(),
     ]
     .into_iter()
-    .fold(0u64, mix_u64);
+    .fold(0u64, mix_u64)
+}
+
+fn measured_height(text: &str, style: rune::TextStyle, w: f32) -> f32 {
+    let measured = rune::text::measure(text, &[], style, Some(w));
+    measured.1.max(style.line_height)
+}
+
+fn line_measure(
+    l: &LyricLine,
+    ty: theme::LyricsType,
+    style: rune::TextStyle,
+    w: f32,
+    blank_h: f32,
+) -> (f32, f32) {
+    if l.text.trim().is_empty() {
+        return (blank_h, w);
+    }
+    let (line, style) = (shown(l, ty), line_style(l, style));
+    let notes = line.notes.into_iter().flatten();
+    // `balanced` keeps the number of rows, so the full width measures the same.
+    let height = measured_height(line.text, style, w)
+        + notes
+            .map(|note| NOTE_GAP + measured_height(note, scaled(style, NOTE_SCALE), w))
+            .sum::<f32>();
+    let wrap = balanced(shown(l, ty).text, style, w);
+    (height, wrap)
+}
+
+#[derive(Clone, Copy)]
+struct ColumnBox {
+    w: f32,
+    gap: f32,
+    blank_h: f32,
+    scale: f32,
+}
+
+fn column_layout(
+    ly: &Lyrics,
+    fp: u64,
+    ty: theme::LyricsType,
+    style: rune::TextStyle,
+    b: ColumnBox,
+) -> Column {
+    let key = column_key(fp, ty, style, b.w, b.gap, b.blank_h, b.scale);
     if let Some(hit) = lru_get(&COLUMN_MEMO, |c| c.key == key) {
         return hit.column;
     }
-    let height = |text: &str, style: rune::TextStyle| {
-        let measured = rune::text::measure(text, &[], style, Some(w));
-        measured.1.max(style.line_height)
-    };
-    let heights: Arc<[f32]> = ly
-        .lines
-        .iter()
-        .map(|l| {
-            if l.text.trim().is_empty() {
-                return blank_h;
-            }
-            let (line, style) = (shown(l, ty), line_style(l, style));
-            let notes = line.notes.into_iter().flatten();
-            // `balanced` keeps the number of rows, so the full width measures the same.
-            height(line.text, style)
-                + notes
-                    .map(|note| NOTE_GAP + height(note, scaled(style, NOTE_SCALE)))
-                    .sum::<f32>()
-        })
-        .collect::<Vec<_>>()
-        .into();
+    let mut heights = Vec::with_capacity(ly.lines.len());
+    let mut wraps = Vec::with_capacity(ly.lines.len());
+    for l in &ly.lines {
+        let (height, wrap) = line_measure(l, ty, style, b.w, b.blank_h);
+        heights.push(height);
+        wraps.push(wrap);
+    }
     let column = Column {
-        tops: column_tops(&ly.lines, &heights, gap).into(),
-        heights,
-        wraps: (ly.lines.iter())
-            .map(|l| balanced(shown(l, ty).text, line_style(l, style), w))
-            .collect(),
+        tops: column_tops(&ly.lines, &heights, b.gap).into(),
+        heights: heights.into(),
+        wraps: wraps.into(),
     };
     lru_put(
         &COLUMN_MEMO,
@@ -225,6 +258,86 @@ fn column_layout(
         },
     );
     column
+}
+
+/// Progress of measuring the large lyrics layout across idle frames, line by line.
+struct ColumnPrep {
+    key: u64,
+    index: usize,
+    heights: Vec<f32>,
+    wraps: Vec<f32>,
+}
+
+thread_local! {
+    static COLUMN_PREP: RefCell<Option<ColumnPrep>> = const { RefCell::new(None) };
+}
+
+/// Measures a slice of the full-screen lyrics layout, storing it in the column cache when done.
+/// Returns true when nothing is left to prepare.
+pub(crate) fn prepare_big(s: &Lyra, budget: std::time::Duration) -> bool {
+    let Some(ly) = s.current_lyrics() else {
+        COLUMN_PREP.with(|p| *p.borrow_mut() = None);
+        return true;
+    };
+    let (win_w, win_h) = s.window_size.get();
+    if win_w < 1.0 || win_h < 1.0 {
+        COLUMN_PREP.with(|p| *p.borrow_mut() = None);
+        return true;
+    }
+    let (w, h) = super::player::fs_panel_box(s, win_w, win_h);
+    if w < 1.0 || h < 1.0 {
+        COLUMN_PREP.with(|p| *p.borrow_mut() = None);
+        return true;
+    }
+    let ty = s.lyrics_type();
+    let layout = s.fullscreen_lyrics_layout();
+    let (style, gap, _) = fs_metrics(w, h, ty, layout);
+    let blank_h = big_blank_h();
+    let fp = lyrics_fingerprint(ly);
+    let key = column_key(fp, ty, style, w, gap, blank_h, s.ui_scale.get());
+    if COLUMN_MEMO.with(|m| {
+        m.borrow()
+            .iter()
+            .any(|c| c.as_ref().is_some_and(|c| c.key == key))
+    }) {
+        COLUMN_PREP.with(|p| *p.borrow_mut() = None);
+        return true;
+    }
+    let start = std::time::Instant::now();
+    let mut prep = COLUMN_PREP.with(|p| p.borrow_mut().take());
+    if !prep.as_ref().is_some_and(|p| p.key == key) {
+        prep = Some(ColumnPrep {
+            key,
+            index: 0,
+            heights: Vec::with_capacity(ly.lines.len()),
+            wraps: Vec::with_capacity(ly.lines.len()),
+        });
+    }
+    let mut prep = prep.unwrap();
+    while prep.index < ly.lines.len() {
+        if prep.index > 0 && start.elapsed() >= budget {
+            break;
+        }
+        let (height, wrap) = line_measure(&ly.lines[prep.index], ty, style, w, blank_h);
+        prep.heights.push(height);
+        prep.wraps.push(wrap);
+        prep.index += 1;
+    }
+    if prep.index >= ly.lines.len() {
+        let heights: Arc<[f32]> = prep.heights.into();
+        let wraps: Arc<[f32]> = prep.wraps.into();
+        let column = Column {
+            tops: column_tops(&ly.lines, &heights, gap).into(),
+            heights,
+            wraps,
+        };
+        lru_put(&COLUMN_MEMO, ColumnMemo { key, column });
+        COLUMN_PREP.with(|p| *p.borrow_mut() = None);
+        true
+    } else {
+        COLUMN_PREP.with(|p| *p.borrow_mut() = Some(prep));
+        false
+    }
 }
 
 /// The narrowest `text` can be in as few rows as it takes in `width`, so that they come out about
@@ -362,23 +475,45 @@ pub fn fs_scroll_y(
     i: usize,
     ty: theme::LyricsType,
     layout: FullscreenLayout,
+    scale: f32,
 ) -> f32 {
     let (style, gap, anchor) = fs_metrics(w, h, ty, layout);
     let fp = lyrics_fingerprint(ly);
-    let column = column_layout(ly, fp, ty, style, w, gap, big_blank_h());
+    let column = column_layout(
+        ly,
+        fp,
+        ty,
+        style,
+        ColumnBox {
+            w,
+            gap,
+            blank_h: big_blank_h(),
+            scale,
+        },
+    );
     centered_scroll(&column.tops, &column.heights, i, h * anchor)
 }
 
-pub fn drawer_scroll_y(ly: &Lyrics, w: f32, h: f32, i: usize, ty: theme::LyricsType) -> f32 {
+pub fn drawer_scroll_y(
+    ly: &Lyrics,
+    w: f32,
+    h: f32,
+    i: usize,
+    ty: theme::LyricsType,
+    scale: f32,
+) -> f32 {
     let fp = lyrics_fingerprint(ly);
     let tops = column_layout(
         ly,
         fp,
         ty,
         ty.drawer_style(),
-        w,
-        DRAWER_GAP,
-        drawer_blank_h(),
+        ColumnBox {
+            w,
+            gap: DRAWER_GAP,
+            blank_h: drawer_blank_h(),
+            scale,
+        },
     )
     .tops;
     let anchor = if h >= 1.0 {
@@ -442,6 +577,9 @@ fn unlit(cur: Option<usize>, i: usize, reduced: bool) -> (f32, f32) {
     (opacity, blur)
 }
 
+// Keep the settled values and round intermediate blur to avoid changing the raster every tick.
+const BLUR_STEP: f32 = 0.275;
+
 /// The opacity and blur of line `i`, and the opacity of its notes.
 fn moving_focus(s: &Lyra, i: usize, light: Light, reduced: bool) -> (f32, f32, f32) {
     let (a, b) = match s.lyric_transition() {
@@ -455,7 +593,7 @@ fn moving_focus(s: &Lyra, i: usize, light: Light, reduced: bool) -> (f32, f32, f
     let opacity = |light: f32| a + (1.0 - a) * light;
     (
         opacity(light.text),
-        b * (1.0 - light.rest),
+        ((b * (1.0 - light.rest)) / BLUR_STEP).round() * BLUR_STEP,
         opacity(light.rest),
     )
 }
@@ -827,17 +965,42 @@ pub fn drawer(s: &Lyra, w: f32, t: Theme) -> El {
             t,
         );
     };
-    let ty = s.lyrics_type();
-    let style = ty.drawer_style();
-    let fp = lyrics_fingerprint(ly);
-    let wraps = column_layout(ly, fp, ty, style, w, DRAWER_GAP, drawer_blank_h()).wraps;
-    let ends_right = ends_right(&ly.lines);
-    let mut c = col()
+    let base = col()
         .key("lyrics-compact")
         .w_full()
         .px(DRAWER_PAD_X)
         .pt(DRAWER_PAD_Y)
         .pb(DRAWER_PAD_Y + 16.0);
+    if !ly.synced {
+        return base.child(drawer_lines(s, w, t));
+    }
+    base.retained(&s.lyric_drawer_region, move |s: &Lyra, _| {
+        drawer_lines(s, w, t)
+    })
+}
+
+fn drawer_lines(s: &Lyra, w: f32, t: Theme) -> El {
+    let Some(ly) = s.current_lyrics() else {
+        return col().key("lyric-rows").w_full();
+    };
+    let ty = s.lyrics_type();
+    let style = ty.drawer_style();
+    let fp = lyrics_fingerprint(ly);
+    let wraps = column_layout(
+        ly,
+        fp,
+        ty,
+        style,
+        ColumnBox {
+            w,
+            gap: DRAWER_GAP,
+            blank_h: drawer_blank_h(),
+            scale: s.ui_scale.get(),
+        },
+    )
+    .wraps;
+    let ends_right = ends_right(&ly.lines);
+    let mut c = col().key("lyric-rows").w_full();
     for (i, l) in ly.lines.iter().enumerate() {
         c = c.child(el().h(gap_above(&ly.lines, i, DRAWER_GAP)));
         let light = s.lyric_light(i);
@@ -930,20 +1093,31 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
     let layout = s.fullscreen_lyrics_layout();
     let (style, big_gap, anchor_frac) = fs_metrics(w, h, ty, layout);
     let fp = lyrics_fingerprint(ly);
-    let Column { heights, wraps, .. } = column_layout(ly, fp, ty, style, w, big_gap, big_blank_h());
-    let ends_right = ends_right(&ly.lines);
-    let ink = |i: usize, l: &LyricLine, lit, note, opacity, line_light| Ink {
-        lit,
-        dim: Color::WHITE.alpha(0.58),
-        note,
-        opacity,
-        line_light,
-        style: line_style(l, style),
-        width: w,
-        wrap: wraps[i],
-        end: ends_right.get(i) == Some(&true),
-    };
+    let Column { heights, wraps, .. } = column_layout(
+        ly,
+        fp,
+        ty,
+        style,
+        ColumnBox {
+            w,
+            gap: big_gap,
+            blank_h: big_blank_h(),
+            scale: s.ui_scale.get(),
+        },
+    );
     if !ly.synced {
+        let ends_right = ends_right(&ly.lines);
+        let ink = |i: usize, l: &LyricLine, lit, note, opacity, line_light| Ink {
+            lit,
+            dim: Color::WHITE.alpha(0.58),
+            note,
+            opacity,
+            line_light,
+            style: line_style(l, style),
+            width: w,
+            wrap: wraps[i],
+            end: ends_right.get(i) == Some(&true),
+        };
         let mut c = col().key("lyric-col").w(w).gap(big_gap).py(h * 0.12);
         for (i, l) in ly.lines.iter().enumerate() {
             c = c.child(memo(
@@ -966,12 +1140,69 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
     }
 
     let anchor = h * anchor_frac;
-    let sharp = reduced || s.lyric_hand.held(s.clock);
-    let mut c = col()
+    let host = col()
         .key("lyric-col")
         .w(w)
         .pt(lead_pad(&heights, anchor))
-        .pb((h - anchor).max(0.0));
+        .pb((h - anchor).max(0.0))
+        .retained(&s.lyric_big_region, move |s: &Lyra, _| {
+            big_lines(s, w, h, reduced)
+        });
+    let hand = s.lyric_hand.clone();
+    let scroll = col()
+        .key(FS_SCROLL)
+        .absolute(-GLOW_ROOM, 0.0)
+        .w(w + 2.0 * GLOW_ROOM)
+        .px(GLOW_ROOM)
+        .h(h)
+        .min_h(0.0)
+        .clip_rounded(0.0)
+        .clip_fade(0.0, h * 0.16, 0.0, h * 0.22)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        })
+        .on_scroll_offset(move |pos| note_scroll(&hand, pos))
+        .on_layout_tx(|app: &mut Lyra, rect, tx| {
+            app.note_fs_lyric_box(rect[2] - 2.0 * GLOW_ROOM, rect[3], tx)
+        })
+        .child(host);
+    el().w(w).h(h).child(scroll)
+}
+
+fn big_lines(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
+    let Some(ly) = s.current_lyrics() else {
+        return col().key("lyric-rows").w_full();
+    };
+    let ty = s.lyrics_type();
+    let layout = s.fullscreen_lyrics_layout();
+    let (style, big_gap, _) = fs_metrics(w, h, ty, layout);
+    let fp = lyrics_fingerprint(ly);
+    let Column { wraps, .. } = column_layout(
+        ly,
+        fp,
+        ty,
+        style,
+        ColumnBox {
+            w,
+            gap: big_gap,
+            blank_h: big_blank_h(),
+            scale: s.ui_scale.get(),
+        },
+    );
+    let ends_right = ends_right(&ly.lines);
+    let ink = |i: usize, l: &LyricLine, lit, note, opacity, line_light| Ink {
+        lit,
+        dim: Color::WHITE.alpha(0.58),
+        note,
+        opacity,
+        line_light,
+        style: line_style(l, style),
+        width: w,
+        wrap: wraps[i],
+        end: ends_right.get(i) == Some(&true),
+    };
+    let sharp = reduced || s.lyric_hand.held(s.clock);
+    let mut c = col().key("lyric-rows").w_full();
     for (i, l) in ly.lines.iter().enumerate() {
         c = c.child(el().h(gap_above(&ly.lines, i, big_gap)));
         let light = s.lyric_light(i);
@@ -1017,25 +1248,7 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
             },
         ));
     }
-    let hand = s.lyric_hand.clone();
-    let scroll = col()
-        .key(FS_SCROLL)
-        .absolute(-GLOW_ROOM, 0.0)
-        .w(w + 2.0 * GLOW_ROOM)
-        .px(GLOW_ROOM)
-        .h(h)
-        .min_h(0.0)
-        .clip_rounded(0.0)
-        .mask_fade_y(0.16, 0.22)
-        .scroll(rune::ScrollSpec {
-            stick_bottom: false,
-        })
-        .on_scroll_offset(move |pos| note_scroll(&hand, pos))
-        .on_layout_tx(|app: &mut Lyra, rect, tx| {
-            app.note_fs_lyric_box(rect[2] - 2.0 * GLOW_ROOM, rect[3], tx)
-        })
-        .child(c);
-    el().w(w).h(h).child(scroll)
+    c
 }
 
 static BREATH: [Beat; 3] = [
@@ -1596,7 +1809,21 @@ mod tests {
         };
         let ty = theme::LyricsType::default();
         let (fp, style) = (lyrics_fingerprint(&ly), ty.fullscreen_style(false));
-        let heights = |w| column_layout(&ly, fp, ty, style, w, BIG_GAP, 24.0).heights;
+        let heights = |w| {
+            column_layout(
+                &ly,
+                fp,
+                ty,
+                style,
+                ColumnBox {
+                    w,
+                    gap: BIG_GAP,
+                    blank_h: 24.0,
+                    scale: 1.0,
+                },
+            )
+            .heights
+        };
         let first = heights(420.0);
         for _ in 0..30 {
             let cached = heights(420.0);
@@ -1908,12 +2135,84 @@ mod tests {
             lines,
             ..Default::default()
         };
-        let tall = drawer_scroll_y(&ly, 260.0, 500.0, 4, Default::default());
-        let short = drawer_scroll_y(&ly, 260.0, 180.0, 4, Default::default());
+        let tall = drawer_scroll_y(&ly, 260.0, 500.0, 4, Default::default(), 1.0);
+        let short = drawer_scroll_y(&ly, 260.0, 180.0, 4, Default::default(), 1.0);
         // With height=180 (0.35*180=63 < 96), active line anchors higher so scroll_y is larger.
         assert!(
             short > tall + 25.0,
             "expected short drawer scroll_y ({short}) > tall ({tall}) due to capped anchor"
+        );
+    }
+
+    #[test]
+    fn lyric_glide_blur_preserves_settled_tiers_and_keeps_lit_lines_sharp() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+
+        assert_eq!(unlit(Some(4), 4, false).1, 0.0);
+        assert_eq!(unlit(Some(4), 3, false).1, 0.0);
+        assert_eq!(unlit(Some(4), 2, false).1, 2.0 * BLUR_STEP);
+        assert_eq!(unlit(Some(4), 7, false).1, 4.0 * BLUR_STEP);
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.lyric_line = Some(4);
+        assert_eq!(
+            moving_focus(&s, 2, Light::default(), false).1,
+            2.0 * BLUR_STEP
+        );
+        assert_eq!(
+            moving_focus(
+                &s,
+                2,
+                Light {
+                    text: 1.0,
+                    rest: 1.0
+                },
+                false
+            )
+            .1,
+            0.0
+        );
+        assert_eq!(moving_focus(&s, 2, Light::default(), true).1, 0.0);
+    }
+
+    #[test]
+    fn fullscreen_lyrics_scroll_has_no_linear_mask_layer() {
+        use crate::app::{Load, Panel, Saved};
+        use crate::backend::Backend;
+        use rune::{Cx, Env, Runtime};
+
+        fn big_only(s: &Lyra, _: &mut Cx<Lyra>) -> El {
+            big(s, 900.0, 600.0, false)
+        }
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        s.fullscreen = true;
+        s.fs_panel = Panel::Lyrics;
+        let track = lyra_core::Track {
+            id: "t1".into(),
+            title: "Song".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        };
+        s.play_tracks(vec![track], Start::Track(0));
+        s.lyrics.insert(
+            "t1".into(),
+            Load::Ready(Lyrics {
+                synced: true,
+                lines: vec![line()],
+                ..Default::default()
+            }),
+        );
+        s.lyric_line = Some(0);
+        let mut rt = Runtime::new(s, big_only, (900.0, 600.0), Env::default());
+        rt.frame(0.0);
+        assert!(
+            rt.presented(FS_SCROLL).is_some(),
+            "fullscreen lyric scroll must render"
+        );
+        assert!(
+            rt.layer_masks().is_empty(),
+            "fs-lyric-scroll must fade inline without a linear mask layer"
         );
     }
 }

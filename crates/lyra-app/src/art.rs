@@ -146,6 +146,8 @@ fn tier_for(px: u32) -> SizeTier {
 
 pub struct Art {
     pub px: Pixels,
+    /// The fullscreen wash, built alongside the cover on the decode worker.
+    pub blurred: Option<Pixels>,
     pub palette: Palette,
     palette_computed: bool,
     bytes: usize,
@@ -161,6 +163,7 @@ impl Art {
 /// A decoded image built on a worker thread.
 pub struct Decoded {
     px: Pixels,
+    blurred: Option<Pixels>,
     palette: Option<Palette>,
     bytes: usize,
 }
@@ -372,6 +375,7 @@ impl ArtCache {
             };
             Slot::Ready(Box::new(Art {
                 px: d.px,
+                blurred: d.blurred,
                 palette,
                 palette_computed,
                 bytes: d.bytes,
@@ -1464,6 +1468,7 @@ pub fn decode_artist(bytes: &[u8], side: u32) -> Option<Decoded> {
         bytes: rgba.len(),
         palette: Some(dominant(&rgba)),
         px: Pixels::from_rgba(w, h, rgba),
+        blurred: None,
     })
 }
 
@@ -1484,13 +1489,52 @@ fn decode_with_options(bytes: &[u8], side: u32, compute_palette: bool) -> Option
     let rgba = rune::image::raster_rgba_cover(bytes, side, limits).ok()?;
     let byte_len = rgba.len();
     let palette = compute_palette.then(|| dominant(&rgba));
+    let blurred = (side >= SMALL).then(|| blurred_pixels(side as usize, &rgba));
     Some(Decoded {
         // Rune drops covers from the graphics card at any time, even visible ones. It can only
         // put them back in the same frame if the pixels are still here.
         px: Pixels::from_rgba(side, side, rgba),
+        blurred,
         palette,
-        bytes: byte_len,
+        bytes: byte_len + usize::from(side >= SMALL) * BLUR_SIDE * BLUR_SIDE * 4,
     })
+}
+
+const BLUR_SIDE: usize = 64;
+
+/// Sample a small cover and approximate a Gaussian with three separable box filters.
+fn blurred_pixels(side: usize, rgba: &[u8]) -> Pixels {
+    let mut pixels = vec![0; BLUR_SIDE * BLUR_SIDE * 4];
+    for (i, dst) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let center = |p| (2 * p + 1) * side / (2 * BLUR_SIDE);
+        let x = center(i % BLUR_SIDE);
+        let y = center(i / BLUR_SIDE);
+        dst.copy_from_slice(&rgba[(y * side + x) * 4..][..4]);
+    }
+    let mut scratch = pixels.clone();
+    for _ in 0..3 {
+        blur_axis(&pixels, &mut scratch, 1);
+        blur_axis(&scratch, &mut pixels, BLUR_SIDE);
+    }
+    Pixels::from_rgba(BLUR_SIDE as u32, BLUR_SIDE as u32, pixels)
+}
+
+fn blur_axis(src: &[u8], dst: &mut [u8], stride: usize) {
+    for (i, pixel) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let coordinate = i / stride % BLUR_SIDE;
+        let origin = i - coordinate * stride;
+        let mut sum = [0u16; 4];
+        for offset in -2..=2 {
+            let sample = (coordinate as isize + offset).clamp(0, BLUR_SIDE as isize - 1) as usize;
+            let start = (origin + sample * stride) * 4;
+            for (total, channel) in sum.iter_mut().zip(&src[start..][..4]) {
+                *total += u16::from(*channel);
+            }
+        }
+        for (channel, total) in pixel.iter_mut().zip(sum) {
+            *channel = (total / 5) as u8;
+        }
+    }
 }
 
 /// Dominant colours: the mean colour (background) and the strongest hue bucket weighted by
@@ -1618,6 +1662,7 @@ mod tests {
         let bytes = rgba.len();
         let large = side >= LARGE;
         Some(Decoded {
+            blurred: None,
             px: Pixels::from_rgba(side, side, rgba),
             palette: large.then(Palette::default),
             bytes,
@@ -2053,6 +2098,28 @@ mod tests {
             assert_eq!(hero.image.unwrap().px.size(), (best, best));
             assert!(hero.request.is_none());
         }
+    }
+
+    #[test]
+    fn artwork_carries_a_small_preblurred_copy_off_thread() {
+        let png = test_png([200, 80, 40], 180, 180);
+        let decoded = super::decode_with_options(&png, SMALL, false).unwrap();
+        assert_eq!(decoded.px.size(), (SMALL, SMALL));
+        let blurred = decoded.blurred.as_ref().unwrap();
+        let (bw, bh) = blurred.size();
+        assert!(
+            bw > 0 && bh > 0 && bw <= 64 && bh <= 64,
+            "blurred size {bw}x{bh}"
+        );
+        assert_eq!(blurred.rgba().len(), (bw * bh * 4) as usize);
+        let mut cache = ArtCache::default();
+        let art = Artwork {
+            url_template: "cover".into(),
+            ..Default::default()
+        };
+        cache.finish("cover".into(), SMALL, Some(decoded));
+        let cached = cache.get(Some(&art)).unwrap();
+        assert_eq!(cached.blurred.as_ref().unwrap().size(), (bw, bh));
     }
 
     fn test_png_1x1(rgb: [u8; 3]) -> Vec<u8> {

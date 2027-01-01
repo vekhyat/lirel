@@ -2049,6 +2049,7 @@ impl Lyra {
 
     fn store_lyrics(&mut self, id: String, load: Load<Lyrics>) {
         self.lyrics.insert(id.clone(), load);
+        self.lyrics_prep.set(true);
         self.touch_lyrics(&id);
     }
 

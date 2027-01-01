@@ -292,7 +292,9 @@ pub const fn bar_clear_bottom(style: PlaybarStyle) -> f32 {
 
 /// Bottom playback bar, dispatched between Lyra's full-width Liquid Glass capsule and the
 /// centered floating macOS 26 Tahoe Apple Music Liquid Glass pill.
-pub fn bar(s: &Lyra, lead: f32, trail: f32, width: f32, t: Theme) -> El {
+pub fn bar(s: &Lyra, lead: f32, trail: f32, width: f32, mut t: Theme) -> El {
+    // The bar floats over page content, so it keeps its frosted backdrop through the flight.
+    t.glass_plain = false;
     match s.playbar_style {
         PlaybarStyle::Floating => bar_floating(s, lead, width, t),
         PlaybarStyle::MacOs => bar_macos(s, lead, trail, width, t),
@@ -956,12 +958,17 @@ fn macos_scrubber(s: &Lyra, clock_in_slot: bool, t: Theme) -> El {
 // The matched frame animates its own corners. A rim inside it would grow from a
 // hairline to a thick outline when a fullscreen cover returns to the player.
 fn bar_cover(s: &Lyra, side: f32, radius: f32, t: Theme) -> El {
+    // Keep the play bar's spot while the full-screen cover is open, so the matched flight
+    // has no source node and the shell can stay drawn under the opening wash.
+    if s.fullscreen {
+        return el().key("bar-cover-gap").size(side, side);
+    }
     automix::cover(s, side, side, 0.0, false, t)
         .key("bar-cover")
         .radius(radius)
         .clip_rounded(radius)
         .matched(NP_ART)
-        .matched_motion(fs_flight(s))
+        .matched_motion(fs_cover_flight(s))
 }
 
 fn tahoe_now_playing(s: &Lyra, art_gap: f32, t: Theme) -> El {
@@ -2983,6 +2990,11 @@ static FS_ART_DRIFT: [Beat; 3] = [
     Beat::new(44.0),
 ];
 
+/// Marks the opening wash's fade so the page unmounts only after it is covered.
+const FS_COVERED_TOKEN: u64 = 0x4653_434f_5645_5231;
+/// Marks the opening cover flight so glass blurs only after the cover has landed.
+const FS_LANDED_TOKEN: u64 = 0x4653_4c41_4e44_3031;
+
 fn fullscreen_backdrop(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
     let album = |tr: Option<&Track>| -> String {
         tr.and_then(|t| t.album_id.as_deref())
@@ -3005,7 +3017,8 @@ fn fullscreen_backdrop(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
                 .map(|_| s.art.palette(artwork))
                 .unwrap_or_default()
                 .fs_base();
-            (album(tr), artwork, s.art.get(artwork), base)
+            let blurred = s.art.get(artwork).and_then(|a| a.blurred.as_ref());
+            (album(tr), artwork, blurred, base)
         })
     });
     let playing = s.is_playing();
@@ -3015,7 +3028,7 @@ fn fullscreen_backdrop(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
                 (
                     key.clone(),
                     artwork.map(|a| a.url_template.as_str()),
-                    art.map(|a| a.px.size()),
+                    art.map(rune::Pixels::signature),
                     kit::color_bits(*base),
                 )
             })
@@ -3025,43 +3038,81 @@ fn fullscreen_backdrop(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
         h.to_bits(),
         reduced,
         playing,
+        s.fullscreen_covered,
+        s.fullscreen_session,
     );
     memo("fs-backdrop", ver, || {
-        let mut washes = layers.into_iter().flatten().map(|(key, _, art, base)| {
-            let mut wash = pin_fill(el().key(format!("fs-wash-{key}")))
-                .fill(base)
-                .transition(Transition::opacity())
-                .transition_motion(theme::WASH, theme::WASH);
-            if let Some(a) = art {
-                let mut art_bg = el()
-                    .key("fs-art-blur")
-                    .absolute(-w * 0.18, -h * 0.18)
-                    .size(w * 1.36, h * 1.36)
-                    .pixels_fit(&a.px, SurfaceFit::Fill)
-                    .blur(72.0)
-                    .opacity(0.72);
+        let mut backdrop = fs_backdrop_host();
+        for (index, (key, _, art, base)) in layers.into_iter().flatten().enumerate() {
+            let incoming = mix.filter(|_| index == 1);
+            let fade: rune::Anim = if s.fullscreen_covered {
+                FS_BACKDROP_IN.into()
+            } else {
+                FS_BACKDROP_IN.completion(FS_COVERED_TOKEN)
+            };
+            let out: rune::Anim = FS_BACKDROP_OUT
+                .completion(crate::app::FS_DEPARTED_TOKEN.wrapping_add(s.fullscreen_session));
+            let wash = fs_backdrop_fade(pin_fill(el().key(format!("fs-wash-{key}"))).fill(base))
+                .transition_motion(fade, out)
+                .on_anim_complete(|s: &mut Lyra, token, finished, tx| {
+                    if finished
+                        && token == FS_COVERED_TOKEN
+                        && s.fullscreen
+                        && !s.fullscreen_covered
+                    {
+                        s.fullscreen_covered = true;
+                        tx.instant();
+                    }
+                });
+            backdrop = backdrop.child(if incoming.is_some() {
+                automix::arrive(s, wash)
+            } else {
+                wash
+            });
+            if let Some(art) = art {
+                let mut image = fs_backdrop_fade(
+                    el().key(format!("fs-art-blur-{key}"))
+                        .absolute(-w * 0.18, -h * 0.18)
+                        .size(w * 1.36, h * 1.36)
+                        .pixels_fit(art, SurfaceFit::Fill)
+                        .opacity(0.72),
+                );
                 if !reduced && playing {
-                    art_bg = art_bg
-                        .looping(LoopSpec::sequence(Sequence::new(&FS_ART_DRIFT).repeating()));
+                    image = image.looping(
+                        LoopSpec::sequence(Sequence::new(&FS_ART_DRIFT).repeating()).fps(24.0),
+                    );
                 }
-                wash = wash.child(art_bg);
+                backdrop = backdrop.child(if let Some(mix) = incoming {
+                    mix.fade(image, 0.0, 0.72, s.clock)
+                } else {
+                    image
+                });
             }
-            wash
-        });
-        pin_fill(el())
-            .clip_rounded(0.0)
-            .a11y_hidden()
-            .child_opt(washes.next())
-            .child_opt(washes.next().map(|wash| automix::arrive(s, wash)))
-            .child(pin_fill(el().key("fs-scrim")).linear_gradient(
+        }
+        backdrop.child(fs_backdrop_fade(
+            pin_fill(el().key("fs-scrim")).linear_gradient(
                 PI,
                 [
                     (0.0, Color::BLACK.alpha(0.46)),
                     (0.5, Color::BLACK.alpha(0.55)),
                     (1.0, Color::BLACK.alpha(0.68)),
                 ],
-            ))
+            ),
+        ))
     })
+}
+
+fn fs_backdrop_host() -> El {
+    pin_fill(el().key("fs-backdrop"))
+        .clip_soft(0.0)
+        .transition(Transition::none())
+        .a11y_hidden()
+}
+
+// Fade individual quads so Rune can draw the wash directly into the window.
+fn fs_backdrop_fade(leaf: El) -> El {
+    leaf.transition(Transition::opacity())
+        .transition_motion(FS_BACKDROP_IN, FS_BACKDROP_OUT)
 }
 
 /// The backdrop from `from` on, coming in over what is under it within `fade` points. Fading the
@@ -3110,6 +3161,11 @@ fn fs_live(s: &Lyra, station: &lyra_core::Station, w: f32, h: f32, t: Theme) -> 
 /// Let the regular cover arrive first. The optional larger request can then fail or be
 /// cancelled without leaving a placeholder. Both sleeves remain visible during AutoMix.
 fn fs_detail(s: &Lyra, mut cover: El, display_px: f32) -> El {
+    // A large detail decode lands as a 10 MiB upload; wait until the open flight settles so
+    // it never arrives mid-animation.
+    if s.fullscreen_detail_at.is_some() {
+        return cover;
+    }
     fn template(tr: &Track) -> Option<&str> {
         tr.artwork.as_ref().map(|a| a.url_template.as_str())
     }
@@ -3132,6 +3188,12 @@ fn fs_detail(s: &Lyra, mut cover: El, display_px: f32) -> El {
     cover
 }
 
+fn note_cover_landed(s: &mut Lyra, token: u64, finished: bool, _: &mut rune::Tx) {
+    if token == FS_LANDED_TOKEN && finished && s.fullscreen {
+        s.fullscreen_landed = true;
+    }
+}
+
 fn fs_art(s: &Lyra, side: f32, compact: bool, t: Theme) -> El {
     let (radius, sy, sb, sa) = if compact {
         (10.0, 10.0, 28.0, 0.45)
@@ -3143,7 +3205,8 @@ fn fs_art(s: &Lyra, side: f32, compact: bool, t: Theme) -> El {
         .radius(radius)
         .clip_rounded(radius)
         .matched(NP_ART)
-        .matched_motion(fs_flight(s))
+        .matched_motion(fs_art_flight(s).completion(FS_LANDED_TOKEN))
+        .on_anim_complete(note_cover_landed)
         .shadow(sy, sb, Color::BLACK.alpha(sa))
         .border(1.0, Color::WHITE.alpha(0.12))
         .scale(if s.is_playing() { 1.0 } else { 0.94 })
@@ -3311,6 +3374,36 @@ fn fs_halves(w: f32, h: f32) -> bool {
     w >= 900.0 && w >= h * 1.2
 }
 
+/// The panel area the large lyrics get when a full-screen panel is open.
+pub(crate) fn fs_panel_box(s: &Lyra, w: f32, h: f32) -> (f32, f32) {
+    match s.fullscreen_layout {
+        FullscreenLayout::Immersive if fs_halves(w, h) => {
+            let half = (w * 0.5).min(h * 1.2);
+            let overhang = (half * FS_DISSOLVE_OVERHANG).round();
+            (
+                (half - 2.0 * overhang).min(1024.0).floor(),
+                h - FS_BAR_H - (h * 0.035).clamp(16.0, 48.0),
+            )
+        }
+        FullscreenLayout::Classic if w >= FS_COLUMN_W => {
+            let stage_w = w.min(h * 2.0).min(2240.0);
+            let space = (h * 0.02).clamp(10.0, 22.0).round();
+            ((stage_w * 0.43).floor(), h - FS_BAR_H - space * 2.0)
+        }
+        _ => {
+            let gap = (h * 0.02).clamp(10.0, 18.0).round();
+            let control_gap = gap * 0.75;
+            let controls_h = fs_controls_height(s, control_gap);
+            let content_w = (w * 0.88).min(720.0).floor();
+            let thumb = (h * 0.105).clamp(60.0, 96.0).round();
+            let header_y = FS_BAR_H + gap * 0.5;
+            let panel_y = header_y + thumb + gap;
+            let control_y = h - gap * 1.5 - controls_h;
+            (content_w, control_y - gap - panel_y)
+        }
+    }
+}
+
 pub fn fullscreen(
     s: &Lyra,
     w: f32,
@@ -3320,26 +3413,70 @@ pub fn fullscreen(
     scale: f32,
     t: Theme,
 ) -> El {
-    // The wash stays in place as the sleeve moves between the centre and the edge.
-    let root = pin_fill(el().key("fullscreen"))
-        .transition(Transition::opacity())
-        .transition_motion(theme::GLIDE, theme::GLIDE_EXIT)
-        .child(fullscreen_backdrop(s, w, h, t.reduced_motion));
+    // The fullscreen host stays mounted so a departing backdrop, top bar and stage children
+    // can finish their own exit transitions. The root itself never fades, so it never opens a
+    // full-window isolated `Kind::Layer` around `BackdropBlur` children.
+    // Keep the wash in normal paint order so the matched cover can fly above it.
+    let root = pin_fill(el().key("fullscreen")).transition(Transition::none());
+    if !s.fullscreen {
+        return root
+            .child(fs_backdrop_host())
+            .child(fs_stage_host(s, w, h))
+            .inert()
+            .a11y_hidden();
+    }
     let top = fs_top_bar(s, chrome_lead, chrome_trail, t);
+    let scrim = el()
+        .key("fs-top-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), None)
+        .h(FS_BAR_H * 2.0)
+        .linear_gradient(
+            PI,
+            [(0.0, Color::BLACK.alpha(0.34)), (1.0, Color::TRANSPARENT)],
+        )
+        .transition(Transition::opacity())
+        .transition_motion(FS_CHROME_IN, FS_CHROME_OUT)
+        .raise()
+        .inert()
+        .a11y_hidden();
+    let root = root.child(fullscreen_backdrop(s, w, h, t.reduced_motion));
     let Some(tr) = s.now.as_ref() else {
         let station = s
             .queue
             .station()
             .filter(|session| session.station.is_stream())
             .map(|session| fs_live(s, &session.station, w, h, t));
-        return root.child_opt(station).child(top);
+        return root
+            .child(fs_stage_host(s, w, h))
+            .child_opt(station)
+            .child(scrim)
+            .child(top);
     };
     let stage = match s.fullscreen_layout {
         FullscreenLayout::Immersive if fs_halves(w, h) => fs_immersive(s, tr, w, h, scale, t),
         FullscreenLayout::Classic if w >= FS_COLUMN_W => fs_classic(s, tr, w, h, scale, t),
         _ => fs_stack(s, tr, w, h, scale, t),
     };
-    root.child(stage).child(top.raise())
+    root.child(stage).child(scrim).child(top)
+}
+
+/// The empty counterpart of the active stage wrapper, kept mounted while fullscreen is closed
+/// so its departing children animate instead of being cut off with their parent.
+fn fs_stage_host(s: &Lyra, w: f32, h: f32) -> El {
+    match s.fullscreen_layout {
+        FullscreenLayout::Immersive if fs_halves(w, h) => {
+            pin_fill(el().key("fs-immersive")).transition(Transition::none())
+        }
+        FullscreenLayout::Classic if w >= FS_COLUMN_W => {
+            let space = (h * 0.02).clamp(10.0, 22.0).round();
+            row()
+                .key("fs-square")
+                .pin(Some(0.0), Some(FS_BAR_H), Some(0.0), Some(space))
+                .center()
+                .transition(Transition::none())
+        }
+        _ => pin_fill(el().key("fs-stack")).transition(Transition::none()),
+    }
 }
 
 /// In a narrow window the square shrinks into a header and makes room for the panel.
@@ -3387,6 +3524,7 @@ fn fs_stack(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> El {
         (art, meta, width, y + FS_META_H + gap)
     };
     pin_fill(el().key("fs-stack"))
+        .transition(Transition::none())
         .child(art)
         .child(
             meta.transition(Transition::opacity())
@@ -3398,7 +3536,7 @@ fn fs_stack(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> El {
                 .absolute(left, panel_y)
                 .size(content_w, height)
                 .transition(Transition::opacity())
-                .transition_motion(fs_fade_in(), FS_FADE)
+                .transition_motion(fs_panel_fade_in(s), FS_FADE)
                 .child(fs_panel_view(s, content_w, height, t))
         }))
         .child(
@@ -3450,6 +3588,7 @@ fn fs_classic(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> El 
         .key("fs-square")
         .pin(Some(0.0), Some(FS_BAR_H), Some(0.0), Some(space))
         .center()
+        .transition(Transition::none())
         .child(player);
     if !panel {
         return stage;
@@ -3466,14 +3605,38 @@ fn fs_classic(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> El 
 const FS_HALF_TIME: f32 = 0.18;
 const FS_SLIDE: rune::Anim = Curve::tween_proportional(2.0 * FS_HALF_TIME, Easing::EASE_IN_OUT);
 const FS_FADE: Curve = Curve::tween(FS_HALF_TIME, Easing::EASE_IN_OUT);
-
+/// Backdrop fade-in/out curves synced to the cover flight. The exit stays opaque well past
+/// 200 ms so the dark wash remains behind the returning sleeve all the way home.
+const FS_BACKDROP_IN: rune::Curve = rune::Curve::tween(0.30, rune::Easing::EASE_OUT);
+const FS_BACKDROP_OUT: rune::Spring = rune::Spring::new(0.56, 0.0);
+const FS_CHROME_IN: rune::Spring = rune::Spring::new(0.30, 0.0);
+const FS_CHROME_OUT: rune::Spring = rune::Spring::new(0.22, 0.0);
+const FS_OPEN_SPRING: rune::Spring = rune::Spring::new(0.42, 0.05);
 fn fs_fade_in() -> rune::Anim {
     FS_FADE.delay(FS_HALF_TIME)
 }
 
-fn fs_flight(s: &Lyra) -> rune::Anim {
+fn fs_panel_fade_in(s: &Lyra) -> rune::Anim {
+    if s.fullscreen_detail_at.is_some() {
+        FS_FADE.delay(0.06)
+    } else {
+        fs_fade_in()
+    }
+}
+
+/// Open/close flight uses a fluid spring; panel toggles inside an open fullscreen keep the
+/// exact reversible half-time tween.
+fn fs_cover_flight(s: &Lyra) -> rune::Anim {
     match s.fullscreen_layout {
         FullscreenLayout::Classic => theme::FLIGHT.into(),
+        FullscreenLayout::Immersive => FS_OPEN_SPRING.into(),
+    }
+}
+
+fn fs_art_flight(s: &Lyra) -> rune::Anim {
+    match s.fullscreen_layout {
+        FullscreenLayout::Classic => theme::FLIGHT.into(),
+        FullscreenLayout::Immersive if s.fullscreen_detail_at.is_some() => FS_OPEN_SPRING.into(),
         FullscreenLayout::Immersive => FS_SLIDE,
     }
 }
@@ -3484,8 +3647,15 @@ fn fs_centred_cover(s: &Lyra, mid: f32, top: f32, side: f32, scale: f32, t: Them
         .size(side, side)
         // The moving fade follows the square's edges on the way to the full sleeve.
         .clip_soft(0.0)
+        .transition(Transition::none())
         .child(fs_detail(s, fs_art(s, side, false, t), side * scale))
 }
+
+/// Right-edge dissolve fractions of `half` for the fullscreen Immersive split.
+/// The ramp starts and ends equally far from the window centre so its middle lands on the
+/// midline, and the panel starts where the dissolve ends with a mirrored right margin.
+const FS_DISSOLVE_LEAD: f32 = 0.08;
+const FS_DISSOLVE_OVERHANG: f32 = 0.08;
 
 fn fs_immersive(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> El {
     let open = s.fs_panel != Panel::None;
@@ -3493,8 +3663,10 @@ fn fs_immersive(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> E
     // Keep the two halves equally far from the middle, even when an ultrawide display
     // leaves more room than a square sleeve can fill.
     let half = mid.min(h * 1.2);
-    let feather = (half * 0.08).round();
-    let sleeve_w = (half + feather).min(h * 1.08);
+    let lead = (half * FS_DISSOLVE_LEAD).round();
+    let overhang = (half * FS_DISSOLVE_OVERHANG).round();
+    let fade_w = lead + overhang;
+    let sleeve_w = (half + overhang).min(h * 1.08);
     let sleeve_y = (FS_BAR_H - h.min(sleeve_w) * 0.085).max(0.0).round();
     let sleeve_h = (h - sleeve_y).min(sleeve_w * 1.08).floor();
 
@@ -3511,8 +3683,8 @@ fn fs_immersive(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> E
     let side = inner.min(h - FS_BAR_H - card_h - 16.0).floor();
     let top = ((h - side - card_h) * 0.5).max(FS_BAR_H).round();
     let (art, cx, cy) = if open {
-        let x = mid + feather - sleeve_w;
-        let sleeve = fs_sleeve(s, [x, sleeve_y, sleeve_w, sleeve_h], feather, scale, t);
+        let x = mid + overhang - sleeve_w;
+        let sleeve = fs_sleeve(s, [x, sleeve_y, sleeve_w, sleeve_h], fade_w, scale, t);
         let bottom = (h * 0.055)
             .clamp(22.0, 80.0)
             .max((h - sleeve_h - sleeve_y) * 0.5);
@@ -3556,50 +3728,41 @@ fn fs_immersive(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> E
         .child(fs_controls(s, inner, 8.0));
 
     let panel = open.then(|| {
-        let panel_w = (half - 2.0 * feather).min(1024.0).floor();
+        let panel_w = (half - 2.0 * overhang).min(1024.0).floor();
         let panel_h = h - FS_BAR_H - (h * 0.035).clamp(16.0, 48.0);
         let x = mid + (half - panel_w) * 0.5;
         el().key("fs-panel-area")
             .absolute(x, FS_BAR_H)
             .size(panel_w, panel_h)
-            .transition(Transition::offset(feather, 0.0).combined(Transition::opacity()))
+            .transition(Transition::offset(overhang, 0.0).combined(Transition::opacity()))
             .transition_motion(FS_SLIDE, FS_SLIDE)
-            .transition_opacity_motion(fs_fade_in(), FS_FADE)
+            .transition_opacity_motion(fs_panel_fade_in(s), FS_FADE)
             .child(fs_panel_view(s, panel_w, panel_h, t))
             .raise()
     });
 
     pin_fill(el().key("fs-immersive"))
+        .transition(Transition::none())
         .child(art)
         .child(controls.raise())
         .child_opt(panel)
 }
 
-/// The feather starts and ends the same distance from the window centre. Put it on the
-/// parent so the matched cover blends back into a crisp square as it travels.
-fn fs_sleeve(s: &Lyra, [x, y, w, h]: [f32; 4], feather: f32, scale: f32, t: Theme) -> El {
+/// Soft-clip the sleeve into the backdrop. The right-edge dissolve starts ahead of the
+/// window centre and finishes just past it so the perceptual blend lands on the midline.
+/// Put it on the parent so the matched cover blends back into a crisp square as it travels.
+fn fs_sleeve(s: &Lyra, [x, y, w, h]: [f32; 4], right_fade: f32, scale: f32, t: Theme) -> El {
     let cover = automix::cover(s, w, h, 0.0, false, t)
         .key("fs-art")
         .matched(NP_ART)
-        .matched_motion(FS_SLIDE);
+        .matched_motion(fs_art_flight(s).completion(FS_LANDED_TOKEN))
+        .on_anim_complete(note_cover_landed);
     el().key("fs-sleeve")
         .absolute(x, y)
         .size(w, h)
-        .clip_fade((x * 2.0).min(w * 0.14), y * 2.0, feather * 2.0, h * 0.26)
+        .transition(Transition::none())
+        .clip_fade((x * 2.0).min(w * 0.14), y * 2.0, right_fade, h * 0.26)
         .child(fs_detail(s, cover, w.max(h) * scale))
-        .child(
-            // Keep the close button legible on a light sleeve.
-            el().absolute(0.0, 0.0)
-                .size(w, FS_BAR_H * 2.0)
-                .linear_gradient(
-                    PI,
-                    [
-                        (0.0, Color::BLACK.alpha(0.34)),
-                        (1.0, Color::BLACK.alpha(0.0)),
-                    ],
-                )
-                .a11y_hidden(),
-        )
 }
 
 fn fs_panel_view(s: &Lyra, panel_w: f32, panel_h: f32, t: Theme) -> El {
@@ -3639,6 +3802,7 @@ fn fs_top_bar(s: &Lyra, chrome_lead: f32, chrome_trail: f32, t: Theme) -> El {
         s.accent,
         t.hair.to_bits(),
         t.glass.solid,
+        t.glass_plain,
         s.now.as_ref().map(|tr| {
             (
                 tr.id.as_str(),
@@ -3656,6 +3820,11 @@ fn fs_top_bar(s: &Lyra, chrome_lead: f32, chrome_trail: f32, t: Theme) -> El {
         row()
             .pin(Some(0.0), Some(0.0), Some(0.0), None)
             .h(FS_BAR_H)
+            .transition(Transition::opacity())
+            .transition_motion(FS_CHROME_IN, FS_CHROME_OUT)
+            // Keep the controls above the scrim while both retire.
+            .raise()
+            .paint_order(1)
             .pl((chrome_lead + 12.0).max(22.0))
             .pr((chrome_trail + 12.0).max(22.0))
             .center_y()
@@ -3882,6 +4051,108 @@ mod tests {
         s
     }
 
+    fn wash_coverage(rt: &Runtime<Lyra>) -> f32 {
+        rt.elements()
+            .iter()
+            .filter_map(|e| e.key.as_deref())
+            .filter(|key| key.starts_with("fs-wash-"))
+            .filter_map(|key| rt.presented(key).map(|(_, opacity)| opacity))
+            .fold(0.0, f32::max)
+    }
+
+    fn tap_key(rt: &mut Runtime<Lyra>, key: &str) {
+        let [x, y, w, h] = rt
+            .presented(key)
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .0;
+        rt.pointer_move(x + w * 0.5, y + h * 0.5);
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.pointer_up(x + w * 0.5, y + h * 0.5);
+    }
+
+    /// How much of a shell region shows outside the wash, its opacity, whether this frame's
+    /// wash is painted above it, and the wash opacity. A region under an opaque wash is fully
+    /// the finished full screen, so its leak is zero.
+    fn region_leak(rt: &Runtime<Lyra>, key: &str, w: f32, h: f32) -> (f32, f32, bool, f32) {
+        let wash = wash_coverage(rt);
+        let Some(([x, y, rw, rh], opacity)) = rt.presented(key) else {
+            return (0.0, 0.0, false, wash);
+        };
+        if opacity <= 0.01 || x >= w || y >= h || x + rw <= 0.0 || y + rh <= 0.0 {
+            return (0.0, 0.0, false, wash);
+        }
+        let under = wash > 0.001
+            && rt.drawn_above(key).into_iter().any(|o| {
+                o.color.is_some()
+                    && o.rect[0] <= 0.5
+                    && o.rect[1] <= 0.5
+                    && o.rect[2] >= w - 0.5
+                    && o.rect[3] >= h - 0.5
+                    && (o.alpha - wash).abs() <= 0.03
+            });
+        let cover = if under { wash } else { 0.0 };
+        (opacity * (1.0 - cover), opacity, under, wash)
+    }
+
+    fn wash_present(rt: &Runtime<Lyra>) -> bool {
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("fs-wash-")))
+    }
+
+    fn glass_blur(rt: &Runtime<Lyra>, key: &str) -> f32 {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .map_or(0.0, |e| e.backdrop_blur)
+    }
+
+    fn sample_regions(
+        rt: &Runtime<Lyra>,
+        expected: &[&str],
+        (w, h): (f32, f32),
+        last: &mut [f32],
+        label: &str,
+        step: &str,
+        frame: usize,
+    ) -> f32 {
+        let wash = wash_coverage(rt);
+        if label.contains("Overlaid") && rt.presented("sidebar").is_some() {
+            assert!(
+                glass_blur(rt, "sidebar") > 0.0,
+                "{label}: overlay sidebar lost its frosted glass at {step} frame {frame}"
+            );
+        }
+        if rt.presented("player").is_some() {
+            assert!(
+                glass_blur(rt, "player") > 0.0,
+                "{label}: play bar lost its frosted glass at {step} frame {frame}"
+            );
+        }
+        for (i, key) in expected.iter().enumerate() {
+            let (leak, opacity, under, _) = region_leak(rt, key, w, h);
+            if opacity > 0.05 && wash > 0.01 {
+                assert!(
+                    under,
+                    "{label}: {key} outside wash at {step} frame {frame}: wash {wash}"
+                );
+            }
+            assert!(
+                (leak - last[i]).abs() <= 0.28,
+                "{label}: {key} jumped at {step} frame {frame}: {} to {leak}",
+                last[i]
+            );
+            if wash >= 0.99 {
+                assert!(
+                    leak <= 0.02,
+                    "{label}: {key} visible over opaque wash at {step} frame {frame}: leak {leak}"
+                );
+            }
+            last[i] = leak;
+        }
+        wash
+    }
+
     #[test]
     fn immersive_sleeve_flies_both_ways_and_can_reverse_midway() {
         for bar in [PlaybarStyle::Floating, PlaybarStyle::MacOs] {
@@ -3911,7 +4182,38 @@ mod tests {
             advance(&mut rt, 50);
             assert!((width(&rt, "bar-cover") - small).abs() < 0.5);
             rt.click("bar-meta");
-            advance(&mut rt, 50);
+            let mut previous_width = small;
+            let mut saw_scrim_overlap = false;
+            for _ in 0..50 {
+                rt.frame(1.0 / 60.0);
+                let (Some((art, _)), Some((scrim, opacity))) =
+                    (rt.presented("fs-art"), rt.presented("fs-top-scrim"))
+                else {
+                    continue;
+                };
+                let flying = (art[2] - previous_width).abs() > 0.5;
+                previous_width = art[2];
+                if flying && opacity > 0.05 && art[1] < scrim[1] + scrim[3] {
+                    saw_scrim_overlap = true;
+                    assert!(
+                        rt.drawn_above("fs-art")
+                            .iter()
+                            .any(|surface| surface.rect == scrim && surface.color.is_none()),
+                        "{bar:?}: top scrim did not cover the flying sleeve"
+                    );
+                    let close = rt.presented("fs-close").expect("close control").0;
+                    assert!(
+                        rt.drawn_above("fs-top-scrim")
+                            .iter()
+                            .any(|surface| surface.rect == close),
+                        "{bar:?}: top scrim covered the close control"
+                    );
+                }
+            }
+            assert!(
+                saw_scrim_overlap,
+                "{bar:?}: sleeve did not fly under the scrim"
+            );
             let big = width(&rt, "fs-art");
             assert!(big > 700.0);
             rt.click("fs-tab-queue");
@@ -3927,6 +4229,68 @@ mod tests {
             advance(&mut rt, 50);
             assert!((width(&rt, "bar-cover") - small).abs() < 0.5);
             assert!(rt.presented("fs-art").is_none());
+        }
+    }
+
+    #[test]
+    fn fullscreen_scrim_keeps_its_paint_order_on_repeated_closes() {
+        let mut app = fullscreen_player();
+        app.fullscreen = false;
+        app.fullscreen_layout = FullscreenLayout::Immersive;
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.poll = Some(|s, t, tx| s.tick(t, tx));
+        rt.frame(0.0);
+
+        let rect_matches =
+            |a: [f32; 4], b: [f32; 4]| a.into_iter().zip(b).all(|(a, b)| (a - b).abs() < 1.0);
+        for page in [Page::Home, Page::Settings, Page::Home] {
+            rt.update(|s, _| s.go(page));
+            rt.frame(1.0 / 60.0);
+            rt.click("np-art-btn");
+            for _ in 0..60 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(rt.state.fullscreen);
+
+            tap_key(&mut rt, "fs-close");
+            let mut saw_cover_under_scrim = false;
+            for _ in 0..12 {
+                rt.frame(1.0 / 60.0);
+                assert!(!rt.state.fullscreen);
+                let (Some((scrim, scrim_opacity)), Some((close, close_opacity))) =
+                    (rt.presented("fs-top-scrim"), rt.presented("fs-close"))
+                else {
+                    continue;
+                };
+                if scrim_opacity <= 0.05 || close_opacity <= 0.05 {
+                    continue;
+                }
+                assert!(
+                    rt.drawn_above("fs-top-scrim")
+                        .iter()
+                        .any(|surface| rect_matches(surface.rect, close)),
+                    "{:?}: closing scrim covered the close control",
+                    rt.state.page
+                );
+                if let Some((art, opacity)) = rt.presented("bar-cover")
+                    && opacity > 0.05
+                    && art[1] < scrim[1] + scrim[3]
+                {
+                    assert!(
+                        rt.drawn_above("bar-cover").iter().any(|surface| {
+                            surface.color.is_none() && rect_matches(surface.rect, scrim)
+                        }),
+                        "{:?}: the returning cover painted over the closing scrim",
+                        rt.state.page
+                    );
+                    saw_cover_under_scrim = true;
+                }
+            }
+            assert!(saw_cover_under_scrim, "no overlap during the close");
+            for _ in 12..80 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(rt.presented("fs-top-scrim").is_none());
         }
     }
 
@@ -3998,6 +4362,743 @@ mod tests {
         assert_eq!(pose(&rt), spread);
         assert!(rt.find("fs-panel-Lyrics").is_some());
         assert!(rt.presented("fs-panel-Queue").is_none());
+    }
+
+    #[test]
+    fn immersive_split_optically_centres_dissolve_and_balances_both_halves() {
+        let smoothstep = |t: f32| {
+            let t = t.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        for (w, h, uncapped_panel) in [
+            (1440.0, 900.0, true),
+            (1920.0, 1080.0, true),
+            (2560.0, 1080.0, false),
+        ] {
+            for panel in [Panel::Lyrics, Panel::Queue] {
+                let mut s = fullscreen_player();
+                s.fs_panel = panel;
+                let mut rt = Runtime::new(s, crate::ui::view, (w, h), Env::default());
+                rt.frame(0.0);
+
+                let mid = w * 0.5;
+                let half = mid.min(h * 1.2);
+                let sleeve = rt.presented("fs-sleeve").expect("fs-sleeve").0;
+                let sleeve_right = sleeve[0] + sleeve[2];
+                let panel_rect = rt.presented("fs-panel-area").expect("fs-panel-area").0;
+                let controls = rt.presented("fs-left").expect("fs-left").0;
+                let play = rt.presented("play-pause").expect("play-pause").0;
+
+                let right_fade = rt
+                    .instances()
+                    .iter()
+                    .filter(|i| {
+                        (i.clip[0] - sleeve[0]).abs() < 0.5
+                            && (i.clip[1] - sleeve[1]).abs() < 0.5
+                            && (i.clip[2] - sleeve_right).abs() < 0.5
+                            && (i.clip[3] - (sleeve[1] + sleeve[3])).abs() < 0.5
+                    })
+                    .map(|i| rune::render::unpack_fade(i.fade).0[2])
+                    .find(|&fw| fw > 0.0)
+                    .expect("fs-sleeve right-edge dissolve instance");
+
+                let fade_start = sleeve_right - right_fade;
+                let lead = mid - fade_start;
+                let overhang = sleeve_right - mid;
+                let alpha_mid = smoothstep(overhang / right_fade);
+                let at = format!("{panel:?} at {w}x{h}");
+
+                // Dissolve is centred on the midline, and ends symmetrically past it.
+                let fade_mid = (fade_start + sleeve_right) * 0.5;
+                assert!(
+                    (lead - overhang).abs() <= 1.0,
+                    "{at}: lead ({lead}) and overhang ({overhang}) must match"
+                );
+                assert!(
+                    (fade_mid - mid).abs() < 1.0,
+                    "{at}: fade middle ({fade_mid}) must lie on the screen middle ({mid})"
+                );
+                assert!(
+                    overhang > 0.0 && overhang <= half * 0.09,
+                    "{at}: overhang ({overhang}) should finish just past mid"
+                );
+                assert!(
+                    right_fade > half * 0.14,
+                    "{at}: dissolve ({right_fade}) should be at least 14% of half"
+                );
+                assert!(
+                    (0.45..=0.55).contains(&alpha_mid),
+                    "{at}: alpha at mid ({alpha_mid:.4}) should be halfway through the fade"
+                );
+
+                // Controls and lyrics/queue centres remain symmetric at 25% and 75%.
+                assert!(
+                    ((controls[0] + controls[2] * 0.5) - w * 0.25).abs() < 1.0,
+                    "{at}: controls centre"
+                );
+                assert!(
+                    ((play[0] + play[2] * 0.5) - w * 0.25).abs() < 1.0,
+                    "{at}: play button centre"
+                );
+                assert!(
+                    ((panel_rect[0] + panel_rect[2] * 0.5) - w * 0.75).abs() < 1.0,
+                    "{at}: panel centre"
+                );
+
+                if uncapped_panel {
+                    // Panel starts right where the dissolve hits 0% alpha and mirrors the margin.
+                    assert!(
+                        (panel_rect[0] - sleeve_right).abs() < 1.0,
+                        "{at}: panel start {} != dissolve end {sleeve_right}",
+                        panel_rect[0]
+                    );
+                    assert!(
+                        ((w - (panel_rect[0] + panel_rect[2])) - overhang).abs() < 1.0,
+                        "{at}: right panel margin mirrors overhang"
+                    );
+                    assert!(
+                        panel_rect[2] > w * 0.41,
+                        "{at}: panel width ({}) should reclaim symmetric space (~42%)",
+                        panel_rect[2]
+                    );
+                } else {
+                    assert!(
+                        sleeve[0] > 0.0,
+                        "{at}: ultrawide sleeve stays inset from left"
+                    );
+                    assert!(
+                        panel_rect[0] >= sleeve_right - 0.5,
+                        "{at}: ultrawide panel clears dissolve end"
+                    );
+                    assert!(
+                        (panel_rect[2] - 1024.0).abs() < 0.5,
+                        "{at}: ultrawide panel caps cleanly at 1024"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fullscreen_search_shortcuts_restore_glass_when_the_wash_leaves() {
+        use rune::{Key, KeyEvent, Mods};
+
+        for key in [
+            KeyEvent {
+                key: Key::Text("/".into()),
+                mods: Mods::default(),
+            },
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            },
+        ] {
+            let mut app = fullscreen_player();
+            app.fullscreen = false;
+            app.sidebar_open = true;
+            let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+            rt.on_key = Some(crate::keys::on_key);
+            rt.poll = Some(|s, t, tx| s.tick(t, tx));
+            rt.frame(0.0);
+            rt.key(KeyEvent {
+                key: Key::Text("f".into()),
+                mods: Mods::default(),
+            });
+            for _ in 0..48 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(rt.state.fullscreen);
+            assert!(wash_present(&rt));
+
+            rt.key(key);
+            for _ in 0..60 {
+                rt.frame(1.0 / 60.0);
+                if !wash_present(&rt) {
+                    break;
+                }
+            }
+            assert!(!wash_present(&rt), "the closing wash stayed mounted");
+            assert!(!rt.state.fullscreen);
+            assert_eq!(rt.state.page, Page::Search);
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                glass_blur(&rt, "sidebar") > 0.0,
+                "the sidebar stayed flat after the wash left"
+            );
+        }
+    }
+
+    #[test]
+    fn fullscreen_whole_window_and_timers_are_consistent() {
+        use crate::app::Appearance;
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Sidebar {
+            Docked,
+            Overlaid,
+            Closed,
+        }
+        for style in [PlaybarStyle::Floating, PlaybarStyle::MacOs] {
+            for layout in [FullscreenLayout::Immersive, FullscreenLayout::Classic] {
+                for light in [false, true] {
+                    for sidebar_mode in [Sidebar::Docked, Sidebar::Overlaid, Sidebar::Closed] {
+                        let mut app = fullscreen_player();
+                        app.sync = true;
+                        app.status.state = lyra_core::PlayerState::Playing;
+                        app.fullscreen = false;
+                        app.playbar_style = style;
+                        app.fullscreen_layout = layout;
+                        app.appearance = if light {
+                            Appearance::Light
+                        } else {
+                            Appearance::Dark
+                        };
+                        app.panel = Panel::Lyrics;
+                        // Preview Rune's round controls regardless of the host desktop.
+                        app.frame_launch.kde = false;
+                        app.frame_preview = Some(41.0);
+                        let size = match sidebar_mode {
+                            Sidebar::Overlaid => (700.0, 800.0),
+                            _ => (1440.0, 900.0),
+                        };
+                        match sidebar_mode {
+                            Sidebar::Docked => {
+                                app.sidebar_open = true;
+                                app.sidebar_overlay = false;
+                            }
+                            Sidebar::Overlaid => {
+                                app.sidebar_open = false;
+                                app.sidebar_overlay = true;
+                            }
+                            Sidebar::Closed => {
+                                app.sidebar_open = false;
+                                app.sidebar_overlay = false;
+                            }
+                        }
+                        let label = format!("{style:?} {layout:?} light={light} {sidebar_mode:?}");
+                        let (w, h) = size;
+                        let mut rt = Runtime::new(app, crate::ui::view, size, Env::default());
+                        rt.poll = Some(|s, t, tx| s.tick(t, tx));
+                        rt.frame(0.0);
+                        rt.update(|s, tx| {
+                            s.scroll_shade.snap(1.0);
+                            tx.live_only();
+                        });
+                        for _ in 0..6 {
+                            rt.frame(1.0 / 60.0);
+                        }
+                        let expected: Vec<&str> = match sidebar_mode {
+                            Sidebar::Docked => vec![
+                                "sidebar-head",
+                                "sidebar-search-wrap",
+                                "sidebar-body",
+                                "nav-settings",
+                                "sidebar",
+                                "player",
+                                "top-controls",
+                                "inspector",
+                            ],
+                            Sidebar::Overlaid => vec![
+                                "sidebar-head",
+                                "sidebar-search-wrap",
+                                "sidebar-body",
+                                "nav-settings",
+                                "sidebar",
+                                "sidebar-scrim-fill",
+                                "player",
+                                "top-controls",
+                                #[cfg(target_os = "linux")]
+                                "caption-backdrop",
+                            ],
+                            Sidebar::Closed => vec!["player", "top-controls", "inspector"],
+                        };
+                        for key in &expected {
+                            assert!(
+                                rt.presented(key).is_some(),
+                                "{label}: {key} missing before open"
+                            );
+                        }
+                        let mut last: Vec<f32> = expected
+                            .iter()
+                            .map(|key| region_leak(&rt, key, w, h).0)
+                            .collect();
+                        assert!(last.iter().all(|&v| v > 0.5), "{label}: shell not visible");
+
+                        // First opening, with poll wired so timers really run.
+                        tap_key(&mut rt, "np-art-btn");
+                        let mut opaque_at = None;
+                        let mut unmounted_at = None;
+                        for frame in 0..80 {
+                            rt.frame(1.0 / 60.0);
+                            let wash = sample_regions(
+                                &rt,
+                                &expected,
+                                (w, h),
+                                &mut last,
+                                &label,
+                                "open",
+                                frame,
+                            );
+                            if sidebar_mode == Sidebar::Overlaid && rt.state.fullscreen {
+                                for key in [
+                                    "sidebar-scrim",
+                                    "sidebar-scrim-top",
+                                    "sidebar-scrim-left",
+                                    "sidebar-scrim-bottom",
+                                    "sidebar-scrim-fill",
+                                ] {
+                                    if let Some(e) = rt
+                                        .elements()
+                                        .into_iter()
+                                        .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                                    {
+                                        assert!(
+                                            e.inert,
+                                            "{label}: {key} not inert under fullscreen"
+                                        );
+                                    }
+                                }
+                            }
+                            if wash >= 0.999 && opaque_at.is_none() {
+                                opaque_at = Some(frame);
+                            }
+                            if wash >= 0.999 && expected.iter().all(|k| rt.presented(k).is_none()) {
+                                unmounted_at = Some(frame);
+                                break;
+                            }
+                        }
+                        let opaque_at = opaque_at.expect("wash never became opaque");
+                        let unmounted_at = unmounted_at.expect("shell never unmounted");
+                        assert!(opaque_at <= 25, "{label}: opaque at {opaque_at}");
+                        assert!(
+                            unmounted_at <= opaque_at + 2,
+                            "{label}: opaque {opaque_at}, unmounted {unmounted_at}"
+                        );
+                        for frame in 0..80 {
+                            rt.frame(1.0 / 60.0);
+                            if glass_blur(&rt, "fs-close") > 0.0 {
+                                break;
+                            }
+                            assert!(frame < 79, "{label}: fullscreen glass stayed plain");
+                        }
+                        assert!(
+                            glass_blur(&rt, "fs-close") > 0.0,
+                            "{label}: fs-top glass did not blur after landing"
+                        );
+
+                        // Closing: sampled until at least 1 s after the click, timers ended.
+                        let mut last: Vec<f32> = vec![0.0; expected.len()];
+                        tap_key(&mut rt, "fs-close");
+                        let mut wash_gone_at = None;
+                        let mut blur_back_at = None;
+                        for frame in 0..78 {
+                            rt.frame(1.0 / 60.0);
+                            let wash = wash_coverage(&rt);
+                            if wash > 0.01 {
+                                sample_regions(
+                                    &rt,
+                                    &expected,
+                                    (w, h),
+                                    &mut last,
+                                    &label,
+                                    "close",
+                                    frame,
+                                );
+                            }
+                            if !wash_present(&rt) && wash_gone_at.is_none() {
+                                wash_gone_at = Some(frame);
+                            }
+                            if wash_gone_at.is_some()
+                                && blur_back_at.is_none()
+                                && glass_blur(&rt, "player") > 0.0
+                                && (sidebar_mode == Sidebar::Closed
+                                    || glass_blur(&rt, "sidebar") > 0.0)
+                            {
+                                blur_back_at = Some(frame);
+                            }
+                        }
+                        let wash_gone_at = wash_gone_at.expect("closing wash never went away");
+                        let blur_back_at =
+                            blur_back_at.expect("glass never blurred after the wash went");
+                        assert!(
+                            blur_back_at <= wash_gone_at + 2,
+                            "{label}: wash gone at {wash_gone_at}, glass blurred at {blur_back_at}"
+                        );
+                        assert!(!rt.state.fullscreen, "{label}: close did not end");
+                        for key in &expected {
+                            assert!(
+                                rt.presented(key).is_some(),
+                                "{label}: {key} missing after close"
+                            );
+                        }
+                        if sidebar_mode != Sidebar::Closed {
+                            assert!(
+                                glass_blur(&rt, "sidebar") > 0.0,
+                                "{label}: sidebar glass stayed plain after close"
+                            );
+                        }
+                        assert!(
+                            glass_blur(&rt, "player") > 0.0,
+                            "{label}: play bar glass stayed plain after close"
+                        );
+                        if sidebar_mode != Sidebar::Overlaid {
+                            assert!(
+                                glass_blur(&rt, "inspector") > 0.0,
+                                "{label}: inspector glass stayed plain after close"
+                            );
+                        }
+
+                        // Reversing halfway never drops or raises a region under the wash.
+                        let mut last: Vec<f32> = expected
+                            .iter()
+                            .map(|key| region_leak(&rt, key, w, h).0)
+                            .collect();
+                        tap_key(&mut rt, "np-art-btn");
+                        for frame in 0..8 {
+                            rt.frame(1.0 / 60.0);
+                            sample_regions(
+                                &rt,
+                                &expected,
+                                (w, h),
+                                &mut last,
+                                &label,
+                                "reverse open",
+                                frame,
+                            );
+                        }
+                        assert!(
+                            wash_coverage(&rt) < 0.95,
+                            "{label}: reversal began after the wash covered"
+                        );
+                        tap_key(&mut rt, "fs-close");
+                        for frame in 0..78 {
+                            rt.frame(1.0 / 60.0);
+                            let wash = wash_coverage(&rt);
+                            if wash > 0.01 {
+                                sample_regions(
+                                    &rt,
+                                    &expected,
+                                    (w, h),
+                                    &mut last,
+                                    &label,
+                                    "reverse close",
+                                    frame,
+                                );
+                            }
+                        }
+                        assert!(!rt.state.fullscreen, "{label}: reversal did not end");
+
+                        // A second full opening must cover and unmount the shell again.
+                        let mut last: Vec<f32> = expected
+                            .iter()
+                            .map(|key| region_leak(&rt, key, w, h).0)
+                            .collect();
+                        tap_key(&mut rt, "np-art-btn");
+                        let mut second_covered = false;
+                        for frame in 0..80 {
+                            rt.frame(1.0 / 60.0);
+                            let wash = sample_regions(
+                                &rt,
+                                &expected,
+                                (w, h),
+                                &mut last,
+                                &label,
+                                "second open",
+                                frame,
+                            );
+                            if wash >= 0.999 && expected.iter().all(|k| rt.presented(k).is_none()) {
+                                second_covered = true;
+                                break;
+                            }
+                        }
+                        assert!(second_covered, "{label}: second open stayed mounted");
+                        for frame in 0..80 {
+                            rt.frame(1.0 / 60.0);
+                            if glass_blur(&rt, "fs-close") > 0.0 {
+                                break;
+                            }
+                            assert!(frame < 79, "{label}: second open glass stayed plain");
+                        }
+                        assert!(glass_blur(&rt, "fs-close") > 0.0);
+                    }
+                }
+            }
+        }
+
+        // Finding 1: closing before the opening flight timer expires still blurs the
+        // sidebar once it is closed.
+        {
+            let mut app = fullscreen_player();
+            app.sync = true;
+            app.status.state = lyra_core::PlayerState::Playing;
+            app.fullscreen = false;
+            app.sidebar_overlay = true;
+            let mut rt = Runtime::new(app, crate::ui::view, (700.0, 800.0), Env::default());
+            rt.poll = Some(|s, t, tx| s.tick(t, tx));
+            rt.frame(0.0);
+            for _ in 0..4 {
+                rt.frame(1.0 / 60.0);
+            }
+            tap_key(&mut rt, "np-art-btn");
+            for _ in 0..4 {
+                rt.frame(1.0 / 60.0);
+            }
+            rt.update(|s, _| s.search_focused = true);
+            for _ in 0..18 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(rt.find("content").is_none(), "finding 1 open did not cover");
+            tap_key(&mut rt, "fs-close");
+            for _ in 0..90 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(!rt.state.fullscreen);
+            assert!(
+                glass_blur(&rt, "sidebar") > 0.0,
+                "sidebar glass stayed plain after an early close"
+            );
+        }
+
+        // Finding 4a: a song without artwork, open, pause, close, open again.
+        {
+            let mut app = fullscreen_player();
+            app.sync = true;
+            app.status.state = lyra_core::PlayerState::Playing;
+            app.fullscreen = false;
+            let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+            rt.poll = Some(|s, t, tx| s.tick(t, tx));
+            rt.frame(0.0);
+            for _ in 0..6 {
+                rt.frame(1.0 / 60.0);
+            }
+            tap_key(&mut rt, "np-art-btn");
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
+            rt.update(|s, _| s.status.state = lyra_core::PlayerState::Paused);
+            for _ in 0..4 {
+                rt.frame(1.0 / 60.0);
+            }
+            tap_key(&mut rt, "fs-close");
+            for _ in 0..60 {
+                rt.frame(1.0 / 60.0);
+            }
+            tap_key(&mut rt, "np-art-btn");
+            for _ in 0..60 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(
+                rt.state.fullscreen_covered,
+                "paused re-open stayed uncovered"
+            );
+            assert!(
+                rt.find("content").is_none(),
+                "paused re-open kept the page mounted"
+            );
+        }
+
+        // Finding 4a: the square MiniPlayer cached the same backdrop memo.
+        {
+            let mut app = fullscreen_player();
+            app.sync = true;
+            app.status.state = lyra_core::PlayerState::Playing;
+            app.fullscreen = false;
+            app.mini.active = true;
+            app.mini.style = crate::ui::mini::MiniStyle::Square;
+            let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+            rt.poll = Some(|s, t, tx| s.tick(t, tx));
+            rt.frame(0.0);
+            for _ in 0..6 {
+                rt.frame(1.0 / 60.0);
+            }
+            rt.update(|s, tx| {
+                s.set_miniplayer(false, tx);
+                s.open_fullscreen();
+            });
+            for _ in 0..60 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(
+                rt.state.fullscreen_covered,
+                "MiniPlayer re-open stayed uncovered"
+            );
+            assert!(
+                rt.find("content").is_none(),
+                "MiniPlayer re-open kept the page mounted"
+            );
+        }
+
+        // Finding 4b: hiding the window during the opening flight cancels the completion.
+        {
+            let mut app = fullscreen_player();
+            app.sync = true;
+            app.status.state = lyra_core::PlayerState::Playing;
+            app.fullscreen = false;
+            let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+            rt.poll = Some(|s, t, tx| s.tick(t, tx));
+            rt.frame(0.0);
+            for _ in 0..6 {
+                rt.frame(1.0 / 60.0);
+            }
+            tap_key(&mut rt, "np-art-btn");
+            rt.frame(1.0 / 60.0);
+            rt.set_live_visible(false);
+            rt.settle_all();
+            rt.frame(1.0 / 60.0);
+            rt.set_live_visible(true);
+            for _ in 0..40 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(
+                rt.find("content").is_none(),
+                "hidden open kept the page mounted"
+            );
+        }
+
+        // Reduced motion and a reversal before the wash covers still restore shell and glass.
+        {
+            let mut app = fullscreen_player();
+            app.sync = true;
+            app.status.state = lyra_core::PlayerState::Playing;
+            app.fullscreen = false;
+            app.reduce_motion = true;
+            let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+            rt.poll = Some(|s, t, tx| s.tick(t, tx));
+            rt.frame(0.0);
+            for _ in 0..6 {
+                rt.frame(1.0 / 60.0);
+            }
+            tap_key(&mut rt, "np-art-btn");
+            for _ in 0..45 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(
+                rt.find("content").is_none(),
+                "reduced motion kept the page mounted"
+            );
+            assert!(
+                glass_blur(&rt, "fs-close") > 0.0,
+                "reduced glass stayed plain"
+            );
+            tap_key(&mut rt, "fs-close");
+            let mut wash_gone_at = None;
+            let mut blur_back_at = None;
+            for frame in 0..75 {
+                rt.frame(1.0 / 60.0);
+                if !wash_present(&rt) && wash_gone_at.is_none() {
+                    wash_gone_at = Some(frame);
+                }
+                if wash_gone_at.is_some()
+                    && blur_back_at.is_none()
+                    && glass_blur(&rt, "sidebar") > 0.0
+                {
+                    blur_back_at = Some(frame);
+                }
+            }
+            let wash_gone_at = wash_gone_at.expect("reduced wash never went away");
+            let blur_back_at = blur_back_at.expect("reduced glass never blurred");
+            assert!(
+                blur_back_at <= wash_gone_at + 2,
+                "reduced wash gone at {wash_gone_at}, glass blurred at {blur_back_at}"
+            );
+            assert!(!rt.state.fullscreen, "reduced close did not end");
+            assert!(rt.find("content").is_some(), "reduced close lost the page");
+            assert!(
+                glass_blur(&rt, "sidebar") > 0.0,
+                "reduced sidebar glass stayed plain"
+            );
+        }
+        {
+            let mut app = fullscreen_player();
+            app.sync = true;
+            app.status.state = lyra_core::PlayerState::Playing;
+            app.fullscreen = false;
+            let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+            rt.poll = Some(|s, t, tx| s.tick(t, tx));
+            rt.frame(0.0);
+            for _ in 0..6 {
+                rt.frame(1.0 / 60.0);
+            }
+            tap_key(&mut rt, "np-art-btn");
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            tap_key(&mut rt, "fs-close");
+            let mut wash_gone_at = None;
+            let mut blur_back_at = None;
+            for frame in 0..90 {
+                rt.frame(1.0 / 60.0);
+                if !wash_present(&rt) && wash_gone_at.is_none() {
+                    wash_gone_at = Some(frame);
+                }
+                if wash_gone_at.is_some()
+                    && blur_back_at.is_none()
+                    && glass_blur(&rt, "sidebar") > 0.0
+                {
+                    blur_back_at = Some(frame);
+                }
+            }
+            let wash_gone_at = wash_gone_at.expect("fast reversal wash never went away");
+            let blur_back_at = blur_back_at.expect("fast reversal glass never blurred");
+            assert!(
+                blur_back_at <= wash_gone_at + 2,
+                "fast reversal wash gone at {wash_gone_at}, glass blurred at {blur_back_at}"
+            );
+            assert!(!rt.state.fullscreen, "fast reversal stayed fullscreen");
+            assert!(rt.find("content").is_some(), "fast reversal lost the page");
+            assert!(
+                glass_blur(&rt, "sidebar") > 0.0,
+                "fast reversal sidebar stayed plain"
+            );
+        }
+    }
+
+    #[test]
+    fn fullscreen_defers_detail_until_open_flight_settles() {
+        use crate::art::LARGE;
+        let mut app = fullscreen_player();
+        app.fullscreen = false;
+        let art = lyra_core::Artwork {
+            url_template: "mock://art/0/{w}x{h}".into(),
+            width: 1000,
+            height: 1000,
+            ..Default::default()
+        };
+        app.now.as_mut().unwrap().artwork = Some(art.clone());
+        app.want_art(Some(&art), LARGE);
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert_eq!(
+            rt.state.art.get(Some(&art)).unwrap().px.size(),
+            (LARGE, LARGE)
+        );
+        rt.click("bar-meta");
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.fullscreen);
+        assert_eq!(
+            rt.state.art.get(Some(&art)).unwrap().px.size().0,
+            LARGE,
+            "fullscreen detail must wait for the open flight to settle"
+        );
+        for frame in 0..50 {
+            let t = 0.083 + f64::from(frame) * 0.02;
+            rt.update(|s, tx| {
+                if !s.tick(t, tx) {
+                    tx.live_only();
+                }
+            });
+            rt.frame(0.02);
+        }
+        assert_eq!(
+            rt.state.art.get(Some(&art)).unwrap().px.size().0,
+            1000,
+            "fullscreen detail should load once settled"
+        );
     }
 
     #[test]
