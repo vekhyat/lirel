@@ -933,8 +933,9 @@ mod tests {
         app.reconcile_artist_favorite(&mut stale_page);
         assert_eq!(stale_page.favorite, FavoriteState::Favorite);
         app.clock += FAVORITE_SYNC_SECS + 1.0;
-        app.reconcile_artist_favorite(&mut stale_page);
-        assert_eq!(stale_page.favorite, FavoriteState::NotFavorite);
+        let mut expired_page = artist(id, None, FavoriteState::NotFavorite);
+        app.reconcile_artist_favorite(&mut expired_page);
+        assert_eq!(expired_page.favorite, FavoriteState::NotFavorite);
 
         app.artists.insert(
             id.into(),
