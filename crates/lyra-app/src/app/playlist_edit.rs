@@ -894,10 +894,33 @@ mod tests {
             .filter(|playlist| playlist.title == lyra_core::mock::CREATE_TRACKS_INCOMPLETE)
             .collect();
         assert_eq!(created_on_server.len(), 1);
-        // Add Rest waits for the server state and refuses a blind append while it is empty.
+        // Explicit Add Rest reconciles with the real snapshot and recovers an empty playlist
+        // without retrying automatically before the user asks.
         lyra.add_rest_of_last_playlist();
-        assert!(lyra.can_add_rest(&id));
-        assert!(lyra.be.catalog.playlist(&id).unwrap().tracks.is_empty());
+        assert!(!lyra.can_add_rest(&id));
+        let server_tracks = lyra.be.catalog.playlist(&id).unwrap().tracks;
+        assert_eq!(
+            server_tracks
+                .iter()
+                .map(|track| track.id.as_str())
+                .collect::<Vec<_>>(),
+            ["42", "43"]
+        );
+        assert_eq!(
+            lyra.playlists[&id]
+                .ready()
+                .unwrap()
+                .tracks
+                .iter()
+                .map(|track| track.id.as_str())
+                .collect::<Vec<_>>(),
+            ["42", "43"]
+        );
+        assert!(
+            lyra.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("Added the rest"))
+        );
     }
 
     #[test]
