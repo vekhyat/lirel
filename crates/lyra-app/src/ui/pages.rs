@@ -2865,8 +2865,7 @@ fn track_scroller(
     );
     let discs: Rc<[Option<u32>]> = disc_starts(tracks).into();
     let starts = Rc::clone(&discs);
-    let is_album = matches!(target_page, Page::Album(_));
-    let mut list = col()
+    let list = col()
         .key("tracks")
         .w_full()
         .growth(GrowthSpec::default())
@@ -2914,15 +2913,6 @@ fn track_scroller(
         .virtual_rows_version((crate::i18n::revision(), version))
         .virtual_overscan(1.0, 0.5)
         .virtual_fill(VirtualFill::Lazy);
-    if is_album {
-        // Album links can target a row far outside the mounted virtual window. Wait for the
-        // list to be laid out in the current view before scrolling to and focusing that row.
-        list = list.on_layout_tx(|s: &mut Lyra, _rect: [f32; 4], tx: &mut rune::Tx| {
-            if !s.follow_linked_album_song(tx) {
-                tx.live_only();
-            }
-        });
-    }
 
     let inner = col()
         .key("scroll-body")
@@ -3985,7 +3975,7 @@ mod tests {
         let row = rt
             .elements()
             .into_iter()
-            .find(|e| e.key.as_deref() == Some("row-late-100-100") && !e.exiting)
+            .find(|e| e.key.as_deref() == Some("late-100-100") && !e.exiting)
             .expect("late linked row");
         assert!(row.focused, "linked track row receives keyboard focus");
         assert_eq!(
@@ -3998,7 +3988,7 @@ mod tests {
             "the reveal runs once after the album loads"
         );
         let rect = rt
-            .presented("row-late-100-100")
+            .presented("late-100-100")
             .expect("presented linked row")
             .0;
         assert!(
@@ -4013,6 +4003,50 @@ mod tests {
                     && text.contains("Late Track 100")
                     && text.contains("Long Album")),
             "revealed row announces song and album politely: {announcements:?}"
+        );
+
+        // The same album is already ready and laid out. A second `?i=` link must still reveal
+        // and focus its own row even though the track list's layout rect never changes.
+        rt.update(|s, _| {
+            s.open_linked_album("alb-long".into(), Some("late-110".into()));
+        });
+        for _ in 0..8 {
+            rt.frame(0.02);
+        }
+        assert!(
+            rt.find("row-linked-late-110").is_some(),
+            "second link moves the linked highlight"
+        );
+        let row = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("late-110-110") && !e.exiting)
+            .expect("second late linked row");
+        assert!(
+            row.focused,
+            "second linked track row receives keyboard focus"
+        );
+        assert_eq!(
+            row.description.as_deref(),
+            Some(tr!("collection.linked_song"))
+        );
+        assert!(!rt.state.linked_album_reveal);
+        let rect = rt
+            .presented("late-110-110")
+            .expect("presented second linked row")
+            .0;
+        assert!(
+            rect[1] >= 0.0 && rect[1] + rect[3] <= 800.5,
+            "second revealed row must be on screen: {rect:?}"
+        );
+        let announcements = rt.take_announcements();
+        assert!(
+            announcements
+                .iter()
+                .any(|(text, kind)| *kind == rune::LiveRegion::Polite
+                    && text.contains("Late Track 110")
+                    && text.contains("Long Album")),
+            "second revealed row announces song and album politely: {announcements:?}"
         );
     }
 

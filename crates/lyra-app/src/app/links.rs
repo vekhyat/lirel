@@ -24,9 +24,7 @@ impl Lyra {
                 self.accept_apple_link(link, tx);
             }
             Err(LinkError::Unsupported) => {
-                if self.links_ready {
-                    self.bring_window_forward(tx);
-                }
+                self.bring_window_forward(tx);
                 self.show_error_toast(tr!("toast.link_unsupported"));
             }
             Err(LinkError::Invalid) => {
@@ -407,6 +405,35 @@ mod tests {
         assert_eq!(app.page, Page::Home);
         assert_eq!(app.open_link, None);
         assert_eq!(app.link_window_restores, restores + 1);
+        let toast = app.toast.as_ref().expect("unsupported toast");
+        assert_eq!(toast.kind, ToastKind::Error);
+        assert_eq!(toast.text, tr!("toast.link_unsupported"));
+    }
+
+    #[test]
+    fn cold_unsupported_link_restores_miniplayer_for_its_error_toast() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.mini.active = true;
+        assert!(!app.links_ready);
+        let restores = app.link_window_restores;
+        let mut tx = Tx::default();
+
+        app.receive_external_url(
+            "https://music.apple.com/us/music-video/shake-it-off/9",
+            &mut tx,
+        );
+
+        assert_eq!(
+            app.link_window_restores,
+            restores + 1,
+            "an unsupported cold link still restores and focuses the window"
+        );
+        assert!(
+            app.mini.active,
+            "the unsupported link leaves MiniPlayer as-is"
+        );
+        assert_eq!(app.page, Page::Home);
         let toast = app.toast.as_ref().expect("unsupported toast");
         assert_eq!(toast.kind, ToastKind::Error);
         assert_eq!(toast.text, tr!("toast.link_unsupported"));

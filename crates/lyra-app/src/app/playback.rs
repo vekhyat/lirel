@@ -1117,7 +1117,6 @@ impl Lyra {
                 .map(|(index, track)| {
                     (
                         format!("{}-{}", track.id, index),
-                        format!("row-{}-{}", track.id, index),
                         track.title.clone(),
                         album.title.clone(),
                     )
@@ -1125,16 +1124,18 @@ impl Lyra {
             Some(Load::Failed(_)) => None,
             _ => return false,
         };
-        let Some((row_key, focus_key, song_title, album_title)) = target else {
+        let Some((row_key, song_title, album_title)) = target else {
             self.linked_album_reveal = false;
             return false;
         };
         if self.motion_reduced() {
-            tx.scroll_center_in_instant("scroll", row_key);
+            tx.scroll_center_in_instant("scroll", row_key.clone());
         } else {
-            tx.scroll_center_in("scroll", row_key);
+            tx.scroll_center_in("scroll", row_key.clone());
         }
-        tx.focus_when_shown_in("scroll", focus_key, true);
+        // The virtual list owns the row element's key (the inner row key is replaced by the
+        // virtual row key), so focus that same revealed key rather than a `row-...` key.
+        tx.focus_when_shown_in("scroll", row_key, true);
         tx.announce(
             tr!(
                 "toast.link_song_revealed",
@@ -1351,19 +1352,7 @@ impl Lyra {
         }
         let mut changed = false;
         if rendering {
-            if self.linked_album_reveal {
-                let stale = match &self.page {
-                    Page::Album(id) => {
-                        self.linked_album_song.is_none()
-                            || matches!(self.albums.get(id), Some(Load::Failed(_)))
-                    }
-                    _ => true,
-                };
-                if stale {
-                    self.linked_album_reveal = false;
-                    changed = true;
-                }
-            }
+            changed |= self.follow_linked_album_song(tx);
             changed |= self.follow_current_row(tx);
         }
         if rendering && self.fullscreen_fallback_at > 0.0 {
