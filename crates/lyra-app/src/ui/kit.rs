@@ -1319,7 +1319,7 @@ impl<'a> ItemRef<'a> {
 enum CardAction {
     Album(String),
     Playlist(String),
-    Artist(Artist),
+    Artist(Box<Artist>),
     Station(Box<Station>),
     Track(Box<Track>),
 }
@@ -1329,7 +1329,7 @@ impl CardAction {
         match item {
             ItemRef::Album(a) => Self::Album(a.id.clone()),
             ItemRef::Playlist(p) => Self::Playlist(p.id.clone()),
-            ItemRef::Artist(a) => Self::Artist((*a).clone()),
+            ItemRef::Artist(a) => Self::Artist(Box::new((*a).clone())),
             ItemRef::Station(st) => Self::Station(Box::new(st.clone())),
             ItemRef::Track(t) => Self::Track(Box::new(t.clone())),
         }
@@ -1349,7 +1349,7 @@ impl CardAction {
                     s.go_from(Page::Playlist(id.to_string()), matched);
                 }
             }
-            Self::Artist(artist) => s.open_item(&Item::Artist(artist.clone()), matched),
+            Self::Artist(artist) => s.open_item(&Item::Artist((**artist).clone()), matched),
             Self::Station(st) => s.open_station((**st).clone()),
             Self::Track(t) if t.is_music_video => s.open_video(t),
             Self::Track(t) => s.play_tracks(vec![(**t).clone()], Start::Track(0)),
@@ -1374,7 +1374,7 @@ impl CardAction {
         match self {
             Self::Album(id) => s.play_album(id, Start::Play),
             Self::Playlist(id) => s.play_playlist(id, Start::Play),
-            Self::Artist(artist) => s.open_item(&Item::Artist(artist.clone()), String::new()),
+            Self::Artist(artist) => s.open_item(&Item::Artist((**artist).clone()), String::new()),
             Self::Station(st) => s.open_station((**st).clone()),
             Self::Track(t) if t.is_music_video => s.open_video(t),
             Self::Track(t) => s.play_tracks(vec![(**t).clone()], Start::Track(0)),
