@@ -707,9 +707,9 @@ fn feed(
             let lookahead_frames = match &join {
                 Join::Gapless => 0,
                 Join::Tail(frames) => *frames,
-                Join::Planned(plan) | Join::Apart(plan) => mixer::planned_tail_frames(plan, rate),
+                Join::Planned(plan) => mixer::planned_tail_frames(plan, rate),
             };
-            if let Join::Planned(plan) | Join::Apart(plan) = &join {
+            if let Join::Planned(plan) = &join {
                 let stop = ((plan.last().from - start) * f64::from(rate)).round() as i64;
                 let past = track_frames_so_far as i64 - stop;
                 if past >= 0 {
@@ -836,9 +836,27 @@ fn feed(
             return Ok(Fed::End);
         }
 
-        let next_fmt = next.decoder.format();
+        let mut next_fmt = next.decoder.format();
         let next_gen = decode_track_gen + 1;
         let need_overlap = plan.is_some() || join.is_some_and(|join| join != Join::Gapless);
+
+        // Match an incoming track at another sample rate to the active output
+        // for a processed transition. Same-rate tracks are untouched, channel
+        // layouts are never remapped, and gapless/exclusive/bit-perfect outputs
+        // stay on the boundary-switch path.
+        if need_overlap
+            && controls.can_process()
+            && next_fmt.channels == channels
+            && next_fmt.rate != rate
+        {
+            match next.decoder.matched_rate(rate) {
+                Ok(()) => next_fmt = next.decoder.format(),
+                Err(e) => log::warn!(
+                    "lyra-audio: cannot match next track {} Hz to active output {rate} Hz: {e}",
+                    next_fmt.rate
+                ),
+            }
+        }
 
         let same_format = next_fmt.rate == rate
             && next_fmt.channels == channels
@@ -915,7 +933,8 @@ fn feed(
             });
         }
 
-        // Crossfade or AutoMix transition using buffered Track A tail + Track B head (same rate & channels).
+        // Crossfade or AutoMix transition using buffered Track A tail + Track B head
+        // (Track B is already matched to the active rate; channels are unchanged).
         let (_, ov_gain_a) = controls.effective_loudness();
         let ov_gain_b = controls.gain_of(next.loudness);
         let mut meter_b = LoudnessMeter::new(next_fmt.rate, next_fmt.channels);
@@ -3069,6 +3088,202 @@ mod tests {
                 "blend did not start at planned 24.0 s after {from_rate} -> {to_rate} Hz switch"
             );
         }
+    }
+
+    #[test]
+    fn bit_perfect_and_exclusive_bypass_rate_matched_transitions() {
+        const RATE_A: u32 = 44_100;
+        const RATE_B: u32 = 96_000;
+        let pcm = |frames: usize| -> Vec<i32> {
+            (0..frames)
+                .flat_map(|i| {
+                    let s = ((i as i64 * 97) % 100_000) as i32 - 50_000;
+                    [s, -s]
+                })
+                .collect()
+        };
+        let a_pcm = pcm(RATE_A as usize / 2);
+        let b_pcm = pcm(RATE_B as usize);
+        let decoder = |rate: u32, pcm: &[i32]| {
+            Decoder::media(
+                Box::new(std::io::Cursor::new(crate::mixer::tests::wav_32bit_stereo(
+                    rate, pcm,
+                ))),
+                Duration::ZERO,
+                false,
+            )
+            .unwrap()
+        };
+        let outputs = [
+            Output {
+                bit_perfect: true,
+                ..Output::default()
+            }
+            .without_processing(),
+            Output {
+                exclusive: true,
+                ..Output::default()
+            },
+        ];
+        for output in outputs {
+            let controls = Controls::new(
+                &output,
+                decoder(RATE_A, &a_pcm).format(),
+                Some("a".into()),
+                None,
+            );
+            controls.queue_next(QueuedTrack {
+                track_id: "b".into(),
+                decoder: decoder(RATE_B, &b_pcm),
+                mode: TransitionMode::crossfade(0.25, false),
+                same_album: false,
+                duration: Some(Duration::from_secs(1)),
+                loudness: None,
+                analyses: None,
+            });
+            let (fed, reader, gain_rx) = feed_short(decoder(RATE_A, &a_pcm), &controls);
+            let Fed::NextTrackFormat {
+                mut next,
+                carry,
+                b_offset,
+                ..
+            } = fed
+            else {
+                panic!("expected a native-format boundary handoff");
+            };
+            assert!(carry.is_empty());
+            assert!(b_offset.is_zero());
+            assert_eq!(next.decoder.format().rate, RATE_B);
+            assert_eq!(next.decoder.format().channels, 2);
+            let played = hear(&controls, reader, gain_rx, |_| {});
+            assert_eq!(played, a_pcm);
+            let mut remaining = Vec::new();
+            while let Some(block) = next.decoder.next_pcm().unwrap() {
+                remaining.extend_from_slice(block.samples);
+            }
+            assert_eq!(remaining, b_pcm);
+        }
+    }
+
+    #[test]
+    fn differing_rate_crossfades_stay_on_active_output_for_a_subsequent_track() {
+        const RATE_A: u32 = 44_100;
+        const RATE_B: u32 = 96_000;
+        const RATE_C: u32 = 48_000;
+        let song = |rate: u32, frames: usize, hz: f64| -> Vec<i32> {
+            (0..frames)
+                .flat_map(|i| {
+                    let t = i as f64 / f64::from(rate);
+                    let x = (std::f64::consts::TAU * hz * t).sin() * 0.3;
+                    let s = (x * 2_147_483_648.0) as i32;
+                    [s, s]
+                })
+                .collect()
+        };
+        let a_pcm = song(RATE_A, RATE_A as usize * 3, 300.0);
+        let b_pcm = song(RATE_B, RATE_B as usize * 6, 440.0);
+        let c_pcm = song(RATE_C, RATE_C as usize * 2, 550.0);
+        let decoder = |rate: u32, pcm: &[i32]| {
+            Decoder::media(
+                Box::new(std::io::Cursor::new(crate::mixer::tests::wav_32bit_stereo(
+                    rate, pcm,
+                ))),
+                Duration::ZERO,
+                false,
+            )
+            .unwrap()
+        };
+        let controls = Controls::new(
+            &Output::default(),
+            decoder(RATE_A, &a_pcm).format(),
+            Some("a".into()),
+            Some(Duration::from_secs(3)),
+        );
+        controls.queue_next(QueuedTrack {
+            track_id: "b".into(),
+            decoder: decoder(RATE_B, &b_pcm),
+            mode: TransitionMode::crossfade(1.0, false),
+            same_album: false,
+            duration: Some(Duration::from_secs(6)),
+            loudness: None,
+            analyses: None,
+        });
+        let (writer, mut reader) = RingBuffer::new(BUFFER_SECONDS * RATE_A as usize * 2);
+        let (gains, _gain_rx) = RingBuffer::new(32);
+        let sync = FeedSync::new(false);
+        let mut played = Vec::new();
+        let mut queued_c = false;
+        thread::scope(|scope| {
+            let feeder = scope.spawn(|| {
+                feed(
+                    decoder(RATE_A, &a_pcm),
+                    writer,
+                    gains,
+                    &controls,
+                    Vec::new(),
+                    true,
+                    0,
+                    Some("a".into()),
+                    0,
+                    Duration::ZERO,
+                    Some(Duration::from_secs(3)),
+                    None,
+                    RATE_A,
+                    2,
+                    &sync,
+                )
+            });
+            while !feeder.is_finished() || reader.slots() > 0 {
+                if !queued_c && !controls.has_next.load(Ordering::Acquire) {
+                    controls.queue_next(QueuedTrack {
+                        track_id: "c".into(),
+                        decoder: decoder(RATE_C, &c_pcm),
+                        mode: TransitionMode::crossfade(1.0, false),
+                        same_album: false,
+                        duration: Some(Duration::from_secs(2)),
+                        loudness: None,
+                        analyses: None,
+                    });
+                    queued_c = true;
+                }
+                if feeder.is_finished() || reader.slots() > 3 * RATE_A as usize * 2 {
+                    let chunk = reader.read_chunk(reader.slots()).unwrap();
+                    let keep = if feeder.is_finished() {
+                        chunk.len()
+                    } else {
+                        let half = chunk.len() / 2;
+                        half - half % 2
+                    };
+                    let (x, y) = chunk.as_slices();
+                    played.extend(x.iter().chain(y).take(keep));
+                    chunk.commit(keep);
+                    feeder.thread().unpark();
+                } else {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            assert!(queued_c, "the second queued track was never installed");
+            assert!(matches!(feeder.join().unwrap(), Ok(Fed::End)));
+        });
+        let expected = RATE_A as usize * 9;
+        assert!(
+            (played.len() / 2).abs_diff(expected) <= 4,
+            "got {} frames, expected about {expected}",
+            played.len() / 2
+        );
+        // Track A's opening is unmodified and the output never reopened at B or C.
+        let intro = RATE_A as usize * 2;
+        assert_eq!(&played[..intro], &a_pcm[..intro]);
+        assert_eq!(controls.rate.load(Ordering::Acquire), RATE_A);
+        let frames = (played.len() / 2) as u64;
+        controls
+            .in_flight
+            .submitted
+            .store(frames, Ordering::Release);
+        controls.advance_boundaries(frames);
+        assert_eq!(controls.active_track_id().as_deref(), Some("c"));
+        assert_eq!(controls.transition_seq(), 2);
+        assert_eq!(lock(&controls.clock).format.rate, RATE_A);
     }
 
     #[test]

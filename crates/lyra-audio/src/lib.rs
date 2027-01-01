@@ -16,6 +16,7 @@ mod output;
 mod overlap;
 #[cfg(unix)]
 mod rates;
+mod resample;
 pub mod sing_along;
 mod volume;
 
@@ -382,9 +383,6 @@ pub(crate) enum Join {
     Tail(usize),
     /// Where Apple's analysis of both songs says.
     Planned(MixPlan),
-    /// As the plan's ending dies away, without overlap: the output has to stop for a moment to
-    /// change to this track's sample rate.
-    Apart(MixPlan),
 }
 
 /// A queued track, and how it joins once that is decided.
@@ -406,11 +404,7 @@ impl Queued {
             channels,
             format.channels,
         );
-        let apart = format.rate != rate
-            && format.channels == channels
-            && track.mode == TransitionMode::AutoMix
-            && !track.same_album;
-        if secs == 0.0 && !apart {
+        if secs == 0.0 {
             return Join::Gapless;
         }
         if track.mode == TransitionMode::AutoMix
@@ -418,16 +412,12 @@ impl Queued {
         {
             let decision = self
                 .planned
-                .get_or_insert_with(|| automix::plan::decide(from, to, position, apart));
+                .get_or_insert_with(|| automix::plan::decide(from, to, position, false));
             match decision {
                 Decision::LeaveWhole => return Join::Gapless,
-                Decision::Mix(plan) if apart => return Join::Apart(plan.clone()),
                 Decision::Mix(plan) => return Join::Planned(plan.clone()),
                 Decision::Unknown => {}
             }
-        }
-        if apart {
-            return Join::Gapless;
         }
         Join::Tail((secs * f64::from(rate)).round() as usize)
     }
@@ -506,6 +496,9 @@ impl TrackClock {
 /// Locks for settings, track transitions, and disconnects are only taken off the realtime thread.
 struct Controls {
     bit_perfect: bool,
+    /// Whether transitions may process samples. Exclusive and bit-perfect
+    /// outputs stay on the untouched gapless path.
+    processed: bool,
     request: Request,
     paused: AtomicBool,
     disconnected: Mutex<Option<String>>,
@@ -678,6 +671,7 @@ impl Controls {
     ) -> Self {
         Self {
             bit_perfect: output.bit_perfect,
+            processed: !output.bit_perfect && !output.exclusive,
             request: output.request.clone(),
             paused: AtomicBool::new(false),
             disconnected: Mutex::new(None),
@@ -730,6 +724,10 @@ impl Controls {
 
     fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire) || self.request.hold.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn can_process(&self) -> bool {
+        self.processed
     }
 
     pub(crate) fn wake(&self) {
@@ -982,8 +980,10 @@ impl Controls {
     }
 
     pub(crate) fn queue_next(&self, mut next: QueuedTrack) {
-        next.mode = if self.bit_perfect {
-            next.decoder.preserve_pcm();
+        next.mode = if !self.processed {
+            if self.bit_perfect {
+                next.decoder.preserve_pcm();
+            }
             TransitionMode::Gapless
         } else {
             next.mode.normalized()
@@ -1006,7 +1006,7 @@ impl Controls {
     }
 
     pub(crate) fn set_transition_mode(&self, mode: TransitionMode) {
-        if self.bit_perfect {
+        if !self.processed {
             return;
         }
         let mode = mode.normalized();
