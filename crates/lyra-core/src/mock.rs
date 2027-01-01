@@ -548,6 +548,8 @@ pub const FAIL_PLAYLIST_CONFLICT: &str = "fail-conflict";
 pub const FAIL_PLAYLIST_PIN: &str = "fail-pin";
 /// Mock playlist title whose pin write is accepted (202) but never appears on refresh.
 pub const FAIL_PLAYLIST_PIN_PENDING: &str = "fail-pin-pending";
+/// Mock playlist title whose catalog link fails deterministically.
+pub const FAIL_PLAYLIST_LINK: &str = "fail-link";
 /// Mock library song ID whose pin write fails deterministically.
 pub const FAIL_SONG_PIN: &str = "i.fail-pin";
 /// Mock library song ID whose pin write is accepted (202) but never appears on refresh.
@@ -594,6 +596,10 @@ struct LibraryEdits {
     fail_profile: bool,
     pins: Vec<LibraryPin>,
     next_pin_position: u64,
+    /// Accepted pin mutations that only become visible after `pending_pin_reads_left`
+    /// `library_pins` reads, for exercising asynchronous 202 confirmation.
+    pending_pins: Vec<(LibraryPinKind, String, bool)>,
+    pending_pin_reads_left: usize,
     song_favorites: HashMap<String, FavoriteState>,
     artist_favorites: HashMap<String, FavoriteState>,
 }
@@ -792,6 +798,12 @@ pub struct MockCatalog {
     library: Mutex<LibraryEdits>,
     art_cache: Mutex<HashMap<(usize, u32, u32), Vec<u8>>>,
     pin_reads: std::sync::atomic::AtomicUsize,
+    playlist_pin_writes: std::sync::atomic::AtomicUsize,
+    playlist_pin_moves: std::sync::atomic::AtomicUsize,
+    song_pin_writes: std::sync::atomic::AtomicUsize,
+    catalog_link_calls: std::sync::atomic::AtomicUsize,
+    local_only_pins: std::sync::atomic::AtomicBool,
+    pin_confirmation_delay: std::sync::atomic::AtomicUsize,
 }
 
 impl MockCatalog {
@@ -832,8 +844,43 @@ impl MockCatalog {
         self.pin_reads.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn set_pin(&self, kind: LibraryPinKind, id: &str, pinned: bool) -> Result<()> {
-        let mut edits = self.edits();
+    /// How many playlist pin writes were attempted through this mock catalog.
+    pub fn playlist_pin_writes(&self) -> usize {
+        self.playlist_pin_writes
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// How many playlist pin moves were attempted through this mock catalog.
+    pub fn playlist_pin_moves(&self) -> usize {
+        self.playlist_pin_moves
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// How many song pin writes were attempted through this mock catalog.
+    pub fn song_pin_writes(&self) -> usize {
+        self.song_pin_writes
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// How many catalog-link requests this mock catalog received.
+    pub fn catalog_link_calls(&self) -> usize {
+        self.catalog_link_calls
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Makes the mock report whether its catalog has server-backed library pins.
+    pub fn set_library_pins_supported(&self, supported: bool) {
+        self.local_only_pins
+            .store(!supported, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Makes accepted pin writes stay invisible for `reads` `library_pins` reads.
+    pub fn set_pin_confirmation_delay(&self, reads: usize) {
+        self.pin_confirmation_delay
+            .store(reads, std::sync::atomic::Ordering::Release);
+    }
+
+    fn apply_pin(edits: &mut LibraryEdits, kind: LibraryPinKind, id: &str, pinned: bool) {
         let existing = edits
             .pins
             .iter()
@@ -847,6 +894,19 @@ impl MockCatalog {
         } else if let Some(index) = existing {
             edits.pins.remove(index);
         }
+    }
+
+    fn set_pin(&self, kind: LibraryPinKind, id: &str, pinned: bool) -> Result<()> {
+        let delay = self
+            .pin_confirmation_delay
+            .load(std::sync::atomic::Ordering::Acquire);
+        let mut edits = self.edits();
+        if delay > 0 {
+            edits.pending_pins.push((kind, id.to_string(), pinned));
+            edits.pending_pin_reads_left = delay;
+            return Ok(());
+        }
+        Self::apply_pin(&mut edits, kind, id, pinned);
         Ok(())
     }
 
@@ -1263,6 +1323,7 @@ impl Catalog for MockCatalog {
             can_edit: true,
             date_added: Some(format!("2026-12-14T18:{:02}:00Z", seq.min(59))),
             is_favorites: false,
+            has_catalog: Some(false),
             tracks: tracks.to_vec(),
         };
         edits.created.insert(0, pl.clone());
@@ -1437,16 +1498,29 @@ impl Catalog for MockCatalog {
     }
 
     fn supports_library_pins(&self) -> bool {
-        true
+        !self
+            .local_only_pins
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn library_pins(&self) -> Result<Vec<LibraryPin>> {
         self.pin_reads
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Ok(self.edits().pins.clone())
+        let mut edits = self.edits();
+        if edits.pending_pin_reads_left > 0 {
+            edits.pending_pin_reads_left -= 1;
+        } else if !edits.pending_pins.is_empty() {
+            let pending = std::mem::take(&mut edits.pending_pins);
+            for (kind, id, pinned) in pending {
+                Self::apply_pin(&mut edits, kind, &id, pinned);
+            }
+        }
+        Ok(edits.pins.clone())
     }
 
     fn set_playlist_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        self.playlist_pin_writes
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let id = id.trim();
         if id.is_empty() || id.starts_with("i.") || self.edits().deleted_playlists.contains(id) {
             return Err(Error::NotFound);
@@ -1463,6 +1537,8 @@ impl Catalog for MockCatalog {
     }
 
     fn move_playlist_pin(&self, id: &str, after: &str) -> Result<()> {
+        self.playlist_pin_moves
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let id = id.trim();
         let after = after.trim();
         if id.is_empty() || after.is_empty() {
@@ -1497,6 +1573,8 @@ impl Catalog for MockCatalog {
     }
 
     fn set_song_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        self.song_pin_writes
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let id = id.trim();
         if !id.starts_with("i.") || id.len() <= 2 {
             return Err(Error::NotFound);
@@ -1508,6 +1586,26 @@ impl Catalog for MockCatalog {
             return Ok(());
         }
         self.set_pin(LibraryPinKind::Song, id, pinned)
+    }
+
+    fn link_library_playlist_catalog(&self, id: &str) -> Result<()> {
+        self.catalog_link_calls
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(Error::NotFound);
+        }
+        let mut edits = self.edits();
+        if edits.deleted_playlists.contains(id) {
+            return Err(Error::NotFound);
+        }
+        if let Some(playlist) = edits.created.iter_mut().find(|playlist| playlist.id == id) {
+            if playlist.title == FAIL_PLAYLIST_LINK {
+                return Err(Error::Other("mock playlist catalog link failed".into()));
+            }
+            playlist.has_catalog = Some(true);
+        }
+        Ok(())
     }
 
     fn library_albums(&self) -> Result<Vec<Album>> {

@@ -50,7 +50,9 @@ impl Lyra {
         }
         match result {
             Ok(profile) => {
-                self.account_avatar_epoch = self.settings.avatar_epoch();
+                // A fresh monotonic avatar generation ensures an in-flight completion from a
+                // previous session or profile can never match this account's cache key.
+                self.account_avatar_epoch = self.account_avatar_epoch.wrapping_add(1);
                 self.account_profile = Load::Ready(profile);
                 self.bump_account_profile_revision();
                 true
@@ -93,9 +95,12 @@ impl Lyra {
     pub(super) fn reset_account_profile_state_for_account(&mut self) {
         self.account_profile = Load::Idle;
         self.account_profile_seq = self.account_profile_seq.wrapping_add(1);
-        self.account_avatar_epoch = 0;
+        self.account_avatar_epoch = self.account_avatar_epoch.wrapping_add(1);
+        self.cancel_all_queued_art();
         for key in self.account_avatar_keys.drain() {
             self.art.forget_key(&key);
+            // No account avatar is written to the disk cache; remove any legacy entry keyed
+            // with the current hashed key just in case an older build created one.
             crate::art::forget_disk_art(&key);
         }
         self.art_queue
@@ -225,7 +230,9 @@ mod tests {
         app.sign_out();
         assert!(matches!(app.account_profile, Load::Idle));
         assert!(app.account_avatar_keys.is_empty());
-        assert_eq!(app.account_avatar_epoch, 0);
+        assert!(app.account_avatar_epoch > 0);
+        let younger = app.account_avatar_key(&avatar);
+        assert_ne!(younger, key_before);
         app.deferred_spawns.remove(0)(&mut app);
         stale(&mut app);
         assert!(matches!(app.account_profile, Load::Idle));
@@ -243,6 +250,42 @@ mod tests {
         app.reload_for_account();
         assert!(!matches!(app.account_profile, Load::Ready(_)));
         assert!(app.account_avatar_keys.is_empty());
+    }
+
+    #[test]
+    fn stale_avatar_completion_cannot_restore_profile_or_cache_after_signout() {
+        let (mock, be) = mock_backend();
+        mock.set_account_profile(profile());
+        let mut app = signed_in(Lyra::new(be, Saved::default()));
+        app.load_account_profile();
+        let avatar = app.account_profile.ready().unwrap().avatar.clone().unwrap();
+        let old_key = app.account_avatar_key(&avatar);
+        assert!(app.art.claim(&old_key, crate::art::SMALL));
+        app.account_avatar_keys.insert(old_key.clone());
+        // Simulate a completion already queued and another still in flight when sign-out runs.
+        app.art_queue.push(old_key.clone(), crate::art::SMALL, None);
+        app.sign_out();
+        assert!(app.account_avatar_keys.is_empty());
+        assert!(app.art.get_key(&old_key).is_none());
+        assert!(
+            !app.push_art_completion(old_key.clone(), crate::art::SMALL, None),
+            "late account-avatar worker result is rejected after sign-out"
+        );
+        assert!(!app.drain_art());
+        assert!(app.art.get_key(&old_key).is_none());
+
+        // The next account/profile load gets a fresh monotonic avatar generation even when the
+        // URL is identical, so a stale completion can never alias the new account's avatar.
+        app.settings.account = AccountUi::SignedIn {
+            storefront: "us".into(),
+        };
+        app.load_account_profile();
+        let new_key = app.account_avatar_key(&avatar);
+        assert_ne!(old_key, new_key);
+        app.account_avatar_keys.insert(new_key.clone());
+        assert!(!app.push_art_completion(old_key, crate::art::SMALL, None));
+        assert!(app.push_art_completion(new_key, crate::art::SMALL, None));
+        assert!(app.drain_art());
     }
 
     #[test]

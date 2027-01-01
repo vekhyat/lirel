@@ -421,6 +421,10 @@ pub struct Playlist {
     /// and its ID differs per account. Missing on data saved before this field existed.
     #[serde(default)]
     pub is_favorites: bool,
+    /// Apple's `hasCatalog`: false means a library playlist has no catalog counterpart yet, so
+    /// clients link it before pinning it. Missing when Apple did not report the field.
+    #[serde(default)]
+    pub has_catalog: Option<bool>,
     pub tracks: Vec<Track>,
 }
 
@@ -1862,6 +1866,11 @@ pub trait Catalog: Send + Sync {
         Err(Error::Other(
             "this catalog cannot add tracks to a library playlist".into(),
         ))
+    }
+    /// Links a newly created library playlist to its catalog counterpart so official Apple
+    /// clients show its pins: `POST /v1/me/library/playlists/{id}/catalog`.
+    fn link_library_playlist_catalog(&self, _id: &str) -> Result<()> {
+        Ok(())
     }
 
     /// Fresh complete playlist plus the exact server occurrence identities in order.

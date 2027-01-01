@@ -1,16 +1,65 @@
 //! Account library pins: ordered playlists and library songs on Apple's servers.
 //!
-//! Writes answer 202 Accepted and apply asynchronously. Every mutation therefore refreshes
-//! the full pins list immediately and only commits when the fresh snapshot confirms it;
-//! otherwise the optimistic sidebar/menu state is rolled back and the failure is exposed.
-//! Local playlist ordering, Smart Playlists and download pins stay on this computer.
+//! Writes answer 202 Accepted and apply asynchronously. Every mutation keeps its pending state
+//! while refreshing the full pins list with bounded backoff until a fresh snapshot confirms it;
+//! otherwise the optimistic sidebar/menu state is rolled back and the failure is exposed. The
+//! accepted write itself is never replayed. Local playlist ordering, Smart Playlists and
+//! download pins stay on this computer.
 
 use std::collections::{HashMap, HashSet};
+use std::thread;
+use std::time::Duration;
 
 use lyra_core::{Error, LibraryPin, LibraryPinKind, Track};
 
+use super::account::AccountEpoch;
 use super::{Load, Lyra};
 use crate::backend::Backend;
+
+/// Number of full pin-list reads used to confirm an accepted asynchronous write.
+const PIN_CONFIRM_ATTEMPTS: usize = 6;
+
+fn pin_confirm_delay(attempt: usize) -> Duration {
+    if cfg!(test) {
+        return Duration::ZERO;
+    }
+    match attempt {
+        1 => Duration::from_millis(120),
+        2 => Duration::from_millis(260),
+        3 => Duration::from_millis(520),
+        4 => Duration::from_millis(1_000),
+        _ => Duration::from_millis(1_800),
+    }
+}
+
+/// Refreshes pins after an accepted write until `confirm` sees the server state or the bounded
+/// retry window expires. It never repeats the mutation itself.
+fn confirm_pin_write(
+    be: &Backend,
+    epoch: &AccountEpoch,
+    mut confirm: impl FnMut(&[LibraryPin]) -> bool,
+) -> lyra_core::Result<Vec<LibraryPin>> {
+    for attempt in 0..PIN_CONFIRM_ATTEMPTS {
+        if attempt > 0 {
+            let delay = pin_confirm_delay(attempt);
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+        }
+        if !epoch.current() {
+            return Err(Error::Unauthorized);
+        }
+        match epoch.request(|| be.catalog.library_pins()) {
+            Ok(pins) if confirm(&pins) => return Ok(pins),
+            Ok(_) => {}
+            Err(err) if matches!(err, Error::Unauthorized | Error::SessionExpired) => {
+                return Err(err);
+            }
+            Err(_) => {}
+        }
+    }
+    Err(Error::NotConfirmed)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PlaylistPinAction {
@@ -227,23 +276,70 @@ impl Lyra {
     fn spawn_playlist_pin_write<W, C>(&mut self, token: u64, write: W, confirm: C)
     where
         W: FnOnce(&Backend) -> lyra_core::Result<()> + Send + 'static,
-        C: FnOnce(&[LibraryPin]) -> bool + Send + 'static,
+        C: FnMut(&[LibraryPin]) -> bool + Send + 'static,
     {
         self.spawn_account_change(
             "pin playlist",
             tr!("toast.playlist_pin_failed"),
             move |be, epoch| {
                 epoch.request(move || write(be))?;
-                let pins = epoch.request(|| be.catalog.library_pins())?;
-                if confirm(&pins) {
-                    Ok(pins)
-                } else {
-                    Err(Error::NotConfirmed)
-                }
+                confirm_pin_write(be, epoch, confirm)
             },
             move |s, pins| s.finish_playlist_pin_success(token, pins),
             move |s, _| s.finish_playlist_pin_failure(token),
         );
+    }
+
+    fn playlist_needs_catalog_link(&self, id: &str) -> bool {
+        if self.catalog_linked_playlists.contains(id) {
+            return false;
+        }
+        let metadata = self
+            .playlists
+            .get(id)
+            .and_then(Load::ready)
+            .or_else(|| {
+                self.lib_playlists
+                    .ready()
+                    .and_then(|list| list.iter().find(|playlist| playlist.id == id))
+            })
+            .or_else(|| {
+                self.session_playlists
+                    .iter()
+                    .find(|playlist| playlist.id == id)
+            });
+        match metadata {
+            Some(playlist) => {
+                playlist.is_library
+                    && !playlist.is_favorite_songs()
+                    && playlist.has_catalog == Some(false)
+            }
+            // The playlist metadata may not have landed yet (for example immediately after
+            // creation); conservatively link before the explicit pin write.
+            None => true,
+        }
+    }
+
+    fn mark_playlist_catalog_linked(&mut self, id: &str) {
+        self.catalog_linked_playlists.insert(id.to_string());
+        let mark = |playlist: &mut lyra_core::Playlist| {
+            if playlist.id == id {
+                playlist.has_catalog = Some(true);
+            }
+        };
+        for load in self.playlists.values_mut() {
+            if let Load::Ready(playlist) = load {
+                mark(playlist);
+            }
+        }
+        if let Load::Ready(list) = &mut self.lib_playlists {
+            for playlist in list {
+                mark(playlist);
+            }
+        }
+        for playlist in &mut self.session_playlists {
+            mark(playlist);
+        }
     }
 
     pub(super) fn toggle_server_playlist_pin(&mut self, id: &str) {
@@ -274,9 +370,15 @@ impl Lyra {
         self.bump_pin_revision();
         let target = id.to_string();
         let confirm_id = id.to_string();
+        let link_catalog = pinned && self.playlist_needs_catalog_link(id);
         self.spawn_playlist_pin_write(
             token,
-            move |be| be.catalog.set_playlist_pinned(&target, pinned),
+            move |be| {
+                if link_catalog {
+                    be.catalog.link_library_playlist_catalog(&target)?;
+                }
+                be.catalog.set_playlist_pinned(&target, pinned)
+            },
             move |pins| {
                 let present = pins
                     .iter()
@@ -349,6 +451,9 @@ impl Lyra {
         let Some(pending) = self.playlist_pin_pending.take() else {
             return;
         };
+        if pending.action == PlaylistPinAction::Pin {
+            self.mark_playlist_catalog_linked(&pending.id);
+        }
         self.apply_library_pins(pins);
         let title = pending.title;
         match pending.action {
@@ -409,7 +514,7 @@ impl Lyra {
     }
 
     pub fn song_pin_available(&self, track: &Track) -> bool {
-        self.be.catalog.supports_library_pins() && self.song_pin_id(track).is_some()
+        self.uses_server_pins() && self.song_pin_id(track).is_some()
     }
 
     pub fn is_song_pinned(&self, track: &Track) -> bool {
@@ -423,7 +528,7 @@ impl Lyra {
     }
 
     pub fn can_toggle_song_pin(&self, track: &Track) -> bool {
-        self.song_pin_available(track) && !self.offline_mode && !self.is_song_pin_pending(track)
+        self.song_pin_available(track) && !self.is_song_pin_pending(track)
     }
 
     pub fn toggle_song_pin(&mut self, track: &Track) {
@@ -435,6 +540,9 @@ impl Lyra {
         }
         if self.offline_mode {
             self.show_info_toast(tr!("toast.pins_offline"));
+            return;
+        }
+        if !self.uses_server_pins() {
             return;
         }
         if !self.can_spawn() || self.song_pin_pending.contains_key(&id) {
@@ -458,12 +566,9 @@ impl Lyra {
             tr!("toast.song_pin_failed"),
             move |be, epoch| {
                 epoch.request(|| be.catalog.set_song_pinned(&target, desired))?;
-                let pins = epoch.request(|| be.catalog.library_pins())?;
-                if has_song_pin(&pins, &confirm_id) == desired {
-                    Ok(pins)
-                } else {
-                    Err(Error::NotConfirmed)
-                }
+                confirm_pin_write(be, epoch, move |pins| {
+                    has_song_pin(pins, &confirm_id) == desired
+                })
             },
             {
                 let id = id.clone();
@@ -531,19 +636,33 @@ impl Lyra {
     }
 
     /// Clears account-bound pin writes and optimistic state when the account changes.
+    ///
+    /// Server-backed playlist pins, their order and position UUIDs are account state and are
+    /// dropped immediately; catalogs without server pins keep their local-only pins. Download
+    /// collections and local playlist ordering live elsewhere and are preserved.
     pub(super) fn reset_pin_state_for_account(&mut self) {
-        if let Some(pending) = self.playlist_pin_pending.take() {
-            self.pinned_playlists = pending.before_pins;
-            self.playlist_pin_positions = pending.before_positions;
-        } else {
-            self.playlist_pin_positions.clear();
+        let server_backed = self.be.catalog.supports_library_pins();
+        let cleared_pins = server_backed && !self.pinned_playlists.is_empty();
+        if server_backed {
+            self.pinned_playlists.clear();
         }
+        let had_server_state = cleared_pins
+            || !self.playlist_pin_positions.is_empty()
+            || self.playlist_pin_pending.is_some()
+            || !self.song_pins.is_empty()
+            || !self.song_pin_pending.is_empty();
+        self.playlist_pin_pending = None;
+        self.playlist_pin_positions.clear();
         self.playlist_pin_seq = self.playlist_pin_seq.wrapping_add(1);
         self.song_pins.clear();
         self.song_pin_pending.clear();
         self.song_pin_seq = self.song_pin_seq.wrapping_add(1);
         self.pin_hydrate_seq = self.pin_hydrate_seq.wrapping_add(1);
+        self.catalog_linked_playlists.clear();
         self.playlist_order_cache.get_mut().clear();
+        if had_server_state {
+            self.save_soon();
+        }
         self.bump_pin_revision();
     }
 }
@@ -553,12 +672,23 @@ mod tests {
     use super::*;
     use crate::app::{Saved, ToastKind};
     use crate::backend::Backend;
+    use lyra_core::Catalog;
 
     fn app() -> Lyra {
         let mut app = Lyra::new(Backend::mock(), Saved::default());
         app.sync = true;
         app.boot();
         app
+    }
+
+    fn app_with_mock() -> (Lyra, std::sync::Arc<lyra_core::mock::MockCatalog>) {
+        let mock = std::sync::Arc::new(lyra_core::mock::MockCatalog::default());
+        let mut be = Backend::mock();
+        be.catalog = mock.clone();
+        let mut app = Lyra::new(be, Saved::default());
+        app.sync = true;
+        app.boot();
+        (app, mock)
     }
 
     fn track(id: &str, title: &str) -> Track {
@@ -632,7 +762,8 @@ mod tests {
                 .is_some_and(|t| t.text.contains("Unpinned"))
         );
 
-        // Accepted 202 that a fresh pins read does not show rolls back and exposes failure.
+        // Accepted 202 that a fresh pins read does not show keeps retrying briefly, then
+        // rolls back and exposes failure.
         let pending = app
             .be
             .catalog
@@ -757,7 +888,11 @@ mod tests {
         let stale = app.deferred_spawns.remove(0);
         app.sign_out();
         assert!(app.playlist_pin_pending.is_none());
-        assert!(app.pinned_playlists.is_empty() || app.pinned_playlists == ["pl-0"]);
+        assert!(
+            app.pinned_playlists.is_empty(),
+            "server-backed playlist pins clear promptly on sign-out"
+        );
+        assert!(app.playlist_pin_positions.is_empty());
         app.deferred_spawns.remove(0)(&mut app);
         let pins_before = app.pinned_playlists.clone();
         let toast_before = app.toast.clone();
@@ -871,6 +1006,232 @@ mod tests {
             app.toast
                 .as_ref()
                 .is_some_and(|t| t.text.contains("Offline Mode"))
+        );
+    }
+
+    #[test]
+    fn bounded_202_confirmation_polls_without_rewriting_and_keeps_pending_until_settled() {
+        let (mut app, mock) = app_with_mock();
+        let made = mock.create_library_playlist("Delayed", None, &[]).unwrap();
+        app.lib_playlists = Load::Ready(mock.library_playlists().unwrap());
+        // The first full pins read after the accepted write is still stale; the second
+        // contains the applied pin.
+        mock.set_pin_confirmation_delay(1);
+        let reads = mock.library_pin_reads();
+        let writes = mock.playlist_pin_writes();
+        app.defer_spawns = true;
+        app.toggle_playlist_pin(&made.id);
+        // The worker completed its bounded confirmation, but the UI callback is still queued,
+        // so the write remains pending and concurrent pin actions are refused.
+        assert!(app.is_playlist_pin_pending(&made.id));
+        assert_eq!(mock.playlist_pin_writes(), writes + 1);
+        assert_eq!(mock.library_pin_reads(), reads + 2);
+        assert_eq!(app.deferred_spawns.len(), 1);
+        let queued = app.deferred_spawns.len();
+        app.toggle_playlist_pin("pl-1");
+        assert_eq!(app.deferred_spawns.len(), queued);
+        app.deferred_spawns.remove(0)(&mut app);
+        app.defer_spawns = false;
+        assert!(!app.is_playlist_pin_pending(&made.id));
+        assert!(app.is_playlist_pinned(&made.id));
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.kind == ToastKind::Success)
+        );
+        assert_eq!(mock.playlist_pin_writes(), writes + 1);
+
+        // A 202 that never becomes visible exhausts the bounded confirmation reads, shows the
+        // not-confirmed timeout, rolls back, and still does not rewrite the pin.
+        let pending = mock
+            .create_library_playlist(lyra_core::mock::FAIL_PLAYLIST_PIN_PENDING, None, &[])
+            .unwrap();
+        app.lib_playlists = Load::Ready(mock.library_playlists().unwrap());
+        let reads = mock.library_pin_reads();
+        let writes = mock.playlist_pin_writes();
+        app.toggle_playlist_pin(&pending.id);
+        assert_eq!(
+            mock.library_pin_reads() - reads,
+            PIN_CONFIRM_ATTEMPTS,
+            "confirmation polling must be bounded"
+        );
+        assert_eq!(
+            mock.playlist_pin_writes(),
+            writes + 1,
+            "timeout must not replay the write"
+        );
+        assert!(!app.is_playlist_pin_pending(&pending.id));
+        assert!(!app.is_playlist_pinned(&pending.id));
+        let toast = app.toast.as_ref().expect("timeout toast");
+        assert_eq!(toast.kind, ToastKind::Error);
+        assert!(toast.text.contains("confirmed this change"));
+
+        // Song pins use the same bounded confirmation and never repeat the write.
+        let song = track("i.delayed", "Delayed Song");
+        mock.set_pin_confirmation_delay(2);
+        let reads = mock.library_pin_reads();
+        let writes = mock.song_pin_writes();
+        app.toggle_song_pin(&song);
+        assert_eq!(mock.song_pin_writes(), writes + 1);
+        assert_eq!(mock.library_pin_reads(), reads + 3);
+        assert!(app.is_song_pinned(&song));
+        assert!(!app.is_song_pin_pending(&song));
+    }
+
+    #[test]
+    fn newly_created_playlist_links_catalog_before_pinning_and_link_failure_blocks_pin() {
+        let (mut app, mock) = app_with_mock();
+        let made = mock.create_library_playlist("New Mix", None, &[]).unwrap();
+        assert_eq!(made.has_catalog, Some(false));
+        app.lib_playlists = Load::Ready(mock.library_playlists().unwrap());
+        app.playlists
+            .insert(made.id.clone(), Load::Ready(made.clone()));
+        let links = mock.catalog_link_calls();
+        let writes = mock.playlist_pin_writes();
+        app.toggle_playlist_pin(&made.id);
+        assert_eq!(mock.catalog_link_calls(), links + 1);
+        assert_eq!(mock.playlist_pin_writes(), writes + 1);
+        assert!(app.is_playlist_pinned(&made.id));
+        assert_eq!(
+            app.lib_playlists
+                .ready()
+                .unwrap()
+                .iter()
+                .find(|playlist| playlist.id == made.id)
+                .and_then(|playlist| playlist.has_catalog),
+            Some(true)
+        );
+        // Once linked, toggling again never repeats the catalog link write.
+        app.toggle_playlist_pin(&made.id);
+        app.toggle_playlist_pin(&made.id);
+        assert_eq!(mock.catalog_link_calls(), links + 1);
+
+        // A failed catalog link aborts pinning before the pin write and rolls back.
+        let failing = mock
+            .create_library_playlist(lyra_core::mock::FAIL_PLAYLIST_LINK, None, &[])
+            .unwrap();
+        app.lib_playlists = Load::Ready(mock.library_playlists().unwrap());
+        let writes = mock.playlist_pin_writes();
+        app.toggle_playlist_pin(&failing.id);
+        assert_eq!(mock.catalog_link_calls(), links + 2);
+        assert_eq!(
+            mock.playlist_pin_writes(),
+            writes,
+            "pin must not be written when the required catalog link fails"
+        );
+        assert!(!app.is_playlist_pinned(&failing.id));
+        assert!(!app.is_playlist_pin_pending(&failing.id));
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.kind),
+            Some(ToastKind::Error)
+        );
+    }
+
+    #[test]
+    fn server_backed_pins_clear_on_startup_reset_and_signout_but_local_only_pins_survive() {
+        // A saved server pin must not leak into startup, even when hydration later fails.
+        let saved = Saved {
+            pinned_playlists: vec!["pl-0".into()],
+            playlist_order: vec!["pl-4".into(), "pl-2".into()],
+            ..Saved::default()
+        };
+        let mock = std::sync::Arc::new(lyra_core::mock::MockCatalog::default());
+        let mut be = Backend::mock();
+        be.catalog = mock;
+        let mut app = Lyra::new(be, saved.clone());
+        app.sync = true;
+        assert!(app.pinned_playlists.is_empty());
+        assert!(app.saved.pinned_playlists.is_empty());
+        assert_eq!(
+            app.playlist_order,
+            ["pl-4", "pl-2"],
+            "local unpinned playlist ordering is not account pin state"
+        );
+        let seq = app.pin_hydrate_seq;
+        assert!(!app.finish_library_pin_hydration(
+            app.catalog_gen,
+            seq,
+            Err(Error::Network("offline".into()))
+        ));
+        assert!(app.pinned_playlists.is_empty());
+
+        // Switching/signing out clears server pins, their positions, and pending optimistic
+        // restores promptly, while preserving local order and download collections.
+        let (mut app, mock) = app_with_mock();
+        app.playlist_order = vec!["pl-4".into(), "pl-2".into()];
+        app.toggle_playlist_pin("pl-0");
+        app.toggle_playlist_pin("pl-1");
+        assert_eq!(app.pinned_playlists, ["pl-0", "pl-1"]);
+        assert!(!app.playlist_pin_positions.is_empty());
+        app.defer_spawns = true;
+        app.toggle_playlist_pin("pl-2");
+        assert!(app.playlist_pin_pending.is_some());
+        app.sign_out();
+        assert!(app.pinned_playlists.is_empty());
+        assert!(app.playlist_pin_positions.is_empty());
+        assert!(app.playlist_pin_pending.is_none());
+        assert!(app.song_pins.is_empty());
+        assert_eq!(app.playlist_order, ["pl-4", "pl-2"]);
+        app.deferred_spawns.remove(0)(&mut app);
+        assert!(app.pinned_playlists.is_empty());
+        assert!(app.playlist_pin_positions.is_empty());
+        assert!(app.playlist_pin_pending.is_none());
+
+        // Catalogs without server pins keep their local-only pins across reset.
+        let mock = std::sync::Arc::new(lyra_core::mock::MockCatalog::default());
+        mock.set_library_pins_supported(false);
+        let mut be = Backend::mock();
+        be.catalog = mock;
+        let local = Saved {
+            pinned_playlists: vec!["pl-0".into()],
+            ..Saved::default()
+        };
+        let mut app = Lyra::new(be, local);
+        app.sync = true;
+        assert_eq!(app.pinned_playlists, ["pl-0"]);
+        app.reset_pin_state_for_account();
+        assert_eq!(app.pinned_playlists, ["pl-0"]);
+    }
+
+    #[test]
+    fn song_pins_require_signed_in_server_catalog_for_availability_and_toggle() {
+        let (mut app, mock) = app_with_mock();
+        app.be.mock = false;
+        app.settings.creds = lyra_core::Credentials::default();
+        let library = Track {
+            id: "101".into(),
+            cloud_id: Some("i.signed".into()),
+            title: "Library Song".into(),
+            ..Track::default()
+        };
+        assert!(!app.song_pin_available(&library));
+        assert!(!app.can_toggle_song_pin(&library));
+        let writes = mock.song_pin_writes();
+        app.toggle_song_pin(&library);
+        assert_eq!(mock.song_pin_writes(), writes);
+        assert!(app.song_pins.is_empty());
+
+        app.settings.creds = lyra_core::Credentials {
+            developer_token: "developer".into(),
+            media_user_token: "media".into(),
+            storefront: "us".into(),
+        };
+        assert!(app.song_pin_available(&library));
+        assert!(app.can_toggle_song_pin(&library));
+        app.toggle_song_pin(&library);
+        assert_eq!(mock.song_pin_writes(), writes + 1);
+        assert!(app.is_song_pinned(&library));
+
+        // Offline availability is hidden too, and toggling still explains Offline Mode.
+        app.offline_mode = true;
+        assert!(!app.song_pin_available(&library));
+        assert!(!app.can_toggle_song_pin(&library));
+        app.toggle_song_pin(&library);
+        assert_eq!(mock.song_pin_writes(), writes + 1);
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("Offline Mode"))
         );
     }
 

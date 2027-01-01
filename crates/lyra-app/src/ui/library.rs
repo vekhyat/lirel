@@ -2718,6 +2718,7 @@ mod tests {
                             | "lib-artist-actions"
                             | "lib-artist-play"
                             | "lib-artist-shuffle"
+                            | "lib-artist-favorite"
                             | "lib-artist-view-page"
                             | "lib-artist-songs"
                     )
@@ -2814,7 +2815,18 @@ mod tests {
             .into_iter()
             .find_map(|e| {
                 e.key.filter(|k| {
-                    k.starts_with("lib-artist-") && k != "lib-artist-back" && !e.exiting
+                    k.starts_with("lib-artist-")
+                        && !matches!(
+                            k.as_str(),
+                            "lib-artist-back"
+                                | "lib-artist-actions"
+                                | "lib-artist-play"
+                                | "lib-artist-shuffle"
+                                | "lib-artist-favorite"
+                                | "lib-artist-view-page"
+                                | "lib-artist-songs"
+                        )
+                        && !e.exiting
                 })
             })
             .expect("first narrow artist row");

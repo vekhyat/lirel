@@ -346,6 +346,7 @@ pub(crate) fn into_playlist(res: RawResource, extra_tracks: Vec<Track>) -> Optio
         can_edit: attrs.can_edit,
         date_added: attrs.date_added.take(),
         is_favorites: is_library && attrs.tags.iter().any(|tag| tag == "favorited"),
+        has_catalog: attrs.has_catalog,
         tracks,
     })
 }

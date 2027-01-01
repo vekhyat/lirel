@@ -1,9 +1,10 @@
 //! The signed-in account's photo, display name and subscription details.
 //!
 //! Uses the existing authorized catalog transport for `/v1/me/account?meta=subscription`
-//! and the optional `/v1/me/social/profile`. Missing fields stay missing, explicit inactive
-//! subscriptions stay inactive, and avatar URLs are accepted only when pure HTTPS with no
-//! credentials or unexpected URL-template placeholders.
+//! and the optional `/v1/me/social/profile`. Display name and handle come only from the
+//! social profile, never private account fields. Missing fields stay missing, explicit
+//! inactive subscriptions stay inactive, and avatar URLs are accepted only when pure HTTPS
+//! with no credentials or unexpected URL-template placeholders.
 
 use lyra_core::{AccountProfile, AccountSubscription, Artwork, Error};
 use serde_json::Value;
@@ -21,7 +22,7 @@ pub(crate) fn account_profile(client: &AppleMusic) -> lyra_core::Result<AccountP
         .unwrap_or(Value::Null);
     let social = parse_social(&social);
     Ok(AccountProfile {
-        display_name: social.name.or(account.name),
+        display_name: social.name,
         handle: social.handle,
         subscription: account.subscription,
         storefront: account.storefront,
@@ -31,7 +32,6 @@ pub(crate) fn account_profile(client: &AppleMusic) -> lyra_core::Result<AccountP
 
 #[derive(Default)]
 struct AccountFields {
-    name: Option<String>,
     subscription: AccountSubscription,
     storefront: Option<String>,
     avatar: Option<Artwork>,
@@ -64,8 +64,6 @@ fn parse_account(value: &Value) -> lyra_core::Result<AccountFields> {
     } else {
         None
     };
-    let name = attributes
-        .and_then(|attrs| text_field(attrs, "displayName").or_else(|| text_field(attrs, "name")));
     let avatar = attributes.and_then(|attrs| private_avatar(attrs.get("avatarArtwork")));
     let mut subscription = AccountSubscription::Unknown;
     let mut storefront = None;
@@ -84,7 +82,6 @@ fn parse_account(value: &Value) -> lyra_core::Result<AccountFields> {
         storefront = text_field(sub, "storefront");
     }
     Ok(AccountFields {
-        name,
         subscription,
         storefront,
         avatar,
