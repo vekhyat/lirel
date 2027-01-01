@@ -546,6 +546,58 @@ impl AppleMusic {
         }
     }
 
+    /// Reads only an artist's account favourite mark through the same authorized catalog
+    /// artist request/fallback flow used by the artist page.
+    fn catalog_artist_favorite_state(&self, id: &str) -> lyra_core::Result<FavoriteState> {
+        if !self.is_signed_in() {
+            return Ok(FavoriteState::Unknown);
+        }
+        let sf = self.storefront()?;
+        let id = path_id(id)?;
+        let path = format!("/v1/catalog/{sf}/artists/{id}");
+        let (page, public_fallback) = self.artist_page(&path, Vec::new(), true)?;
+        let resource = page
+            .data
+            .into_iter()
+            .next()
+            .ok_or(lyra_core::Error::NotFound)?;
+        let mut artist = map::into_artist(resource).ok_or(lyra_core::Error::NotFound)?;
+        reconcile_artist_favorite(&mut artist, !public_fallback);
+        Ok(artist.favorite)
+    }
+
+    fn hydrate_library_artist_favorite(&self, artist: &mut Artist) -> lyra_core::Result<()> {
+        if artist.favorite.is_known() {
+            return Ok(());
+        }
+        let Some(catalog_id) = artist.catalog_id.as_deref().map(str::trim).filter(|id| {
+            !id.is_empty()
+                && !id.starts_with("r.")
+                && !id.starts_with("l.")
+                && !id.starts_with("p.")
+        }) else {
+            return Ok(());
+        };
+        match self.catalog_artist_favorite_state(catalog_id) {
+            Ok(state) => {
+                artist.favorite = state;
+                Ok(())
+            }
+            Err(err)
+                if matches!(
+                    err,
+                    lyra_core::Error::SessionExpired | lyra_core::Error::Unauthorized
+                ) =>
+            {
+                Err(err)
+            }
+            Err(err) => {
+                log::debug!("library artist favorite unavailable for {catalog_id}: {err}");
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn storefront(&self) -> lyra_core::Result<String> {
         let check = || {
             let state = lock(&self.inner.creds);
@@ -2074,11 +2126,15 @@ impl Catalog for AppleMusic {
 
     fn library_artists(&self) -> lyra_core::Result<Vec<Artist>> {
         self.require_user()?;
-        self.collect_typed(
+        let mut artists = self.collect_typed(
             "/v1/me/library/artists",
             &[("limit", "100"), ("include", "catalog")],
             library_artists::into_artist,
-        )
+        )?;
+        for artist in &mut artists {
+            self.hydrate_library_artist_favorite(artist)?;
+        }
+        Ok(artists)
     }
 
     fn library_artist(&self, id: &str) -> lyra_core::Result<Artist> {
@@ -2120,6 +2176,7 @@ impl Catalog for AppleMusic {
                 t
             })
             .collect();
+        self.hydrate_library_artist_favorite(&mut artist)?;
         Ok(artist)
     }
 
@@ -5579,6 +5636,89 @@ mod network_and_cache_tests {
         let artist = client.artist_summary("5468295").unwrap().expect("artist");
         assert_eq!(artist.favorite, FavoriteState::Unknown);
         assert_eq!(server.count_matching("/artists/5468295"), 2);
+    }
+
+    #[test]
+    fn library_artist_rows_hydrate_account_favorites_via_catalog_artist_flow() {
+        let lib_row = r#"{"id":"r.noart","type":"library-artists","attributes":{"name":"The Beatles"},"relationships":{"catalog":{"data":[{"id":"136975","type":"artists","attributes":{"name":"The Beatles"}}]}}}"#;
+        let list = format!(r#"{{"data":[{lib_row}]}}"#);
+        let single = format!(r#"{{"data":[{lib_row}]}}"#);
+        let catalog = r#"{"data":[{"id":"136975","type":"artists","attributes":{"name":"The Beatles","inFavorites":true}}]}"#.to_string();
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, fixture("storefront.json")))
+            } else if path.starts_with("/v1/me/library/artists/r.noart/albums") {
+                Some((200, r#"{"data":[]}"#.into()))
+            } else if path.starts_with("/v1/me/library/artists/r.noart") {
+                Some((200, single.clone()))
+            } else if path.starts_with("/v1/me/library/artists") {
+                Some((200, list.clone()))
+            } else if path.contains("/v1/catalog/us/artists/136975") && path.contains("inFavorites")
+            {
+                Some((200, catalog.clone()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+
+        let artists = Catalog::library_artists(&client).unwrap();
+        assert_eq!(artists[0].id, "r.noart");
+        assert_eq!(artists[0].favorite, FavoriteState::Favorite);
+        assert!(
+            server
+                .paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, path)| path.contains("/v1/catalog/us/artists/136975")
+                    && path.contains("inFavorites"))
+        );
+
+        server.clear_requests();
+        let detail = Catalog::library_artist(&client, "r.noart").unwrap();
+        assert_eq!(detail.favorite, FavoriteState::Favorite);
+        assert!(
+            server
+                .paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, path)| path.contains("/v1/catalog/us/artists/136975")
+                    && path.contains("inFavorites"))
+        );
+    }
+
+    #[test]
+    fn library_artist_favorite_hydration_failure_keeps_artist_unknown() {
+        let lib_row = r#"{"id":"r.noart","type":"library-artists","attributes":{"name":"The Beatles"},"relationships":{"catalog":{"data":[{"id":"136975","type":"artists","attributes":{"name":"The Beatles"}}]}}}"#;
+        let list = format!(r#"{{"data":[{lib_row}]}}"#);
+        let single = format!(r#"{{"data":[{lib_row}]}}"#);
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, fixture("storefront.json")))
+            } else if path.starts_with("/v1/me/library/artists/r.noart/albums") {
+                Some((200, r#"{"data":[]}"#.into()))
+            } else if path.starts_with("/v1/me/library/artists/r.noart") {
+                Some((200, single.clone()))
+            } else if path.starts_with("/v1/me/library/artists") {
+                Some((200, list.clone()))
+            } else if path.contains("/v1/catalog/us/artists/136975") {
+                Some((500, "{}".into()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+
+        let artists = Catalog::library_artists(&client).unwrap();
+        assert_eq!(artists[0].favorite, FavoriteState::Unknown);
+        let detail = Catalog::library_artist(&client, "r.noart").unwrap();
+        assert_eq!(detail.favorite, FavoriteState::Unknown);
     }
 
     #[test]

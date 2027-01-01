@@ -1899,6 +1899,7 @@ impl Lyra {
             },
             |s| {
                 s.lib_view_cache.get_mut().clear();
+                s.hydrate_library_artists_favorites();
                 s.open_first_library_artist();
             },
         );
@@ -1955,7 +1956,11 @@ impl Lyra {
                     );
                 }
             },
-            |_| {},
+            |s| {
+                if let Some(id) = s.library_artist_id.clone() {
+                    s.hydrate_library_artist_detail_favorite(&id);
+                }
+            },
         );
     }
 
