@@ -1,6 +1,6 @@
 //! Saving a long list of songs as one Apple Music playlist.
 //!
-//! Apple takes 100 songs a request and has no request to delete a playlist. When one in the
+//! Apple takes 100 songs a request. When one in the
 //! middle fails, the playlist stays with the first songs, and Lyra offers to add the rest.
 
 use std::collections::HashMap;
@@ -51,7 +51,7 @@ pub(super) type Missing = Option<(Unfinished, Error)>;
 /// Result of saving a playlist: a known created playlist (possibly with missing tracks), or a
 /// server-accepted create whose response was unreadable and must be refreshed instead.
 pub(super) enum SaveOutcome {
-    Created(Playlist, Missing),
+    Created(Box<Playlist>, Missing),
     ResponseUncertain(Error),
 }
 
@@ -87,7 +87,10 @@ pub(super) fn create(
                 playlist.title.clone(),
                 tracks.to_vec(),
             );
-            return Ok(SaveOutcome::Created(playlist, Some((list, error))));
+            return Ok(SaveOutcome::Created(
+                Box::new(playlist),
+                Some((list, error)),
+            ));
         }
         CreatePlaylistOutcome::ResponseUnreadable(error) => {
             return Ok(SaveOutcome::ResponseUncertain(error));
@@ -99,7 +102,7 @@ pub(super) fn create(
         )));
     }
     if left.is_empty() {
-        return Ok(SaveOutcome::Created(created, None));
+        return Ok(SaveOutcome::Created(Box::new(created), None));
     }
     let missing = add(
         be,
@@ -116,7 +119,7 @@ pub(super) fn create(
         Some((list, _)) => list.confirmed.clone(),
         None => tracks.to_vec(),
     };
-    Ok(SaveOutcome::Created(created, missing))
+    Ok(SaveOutcome::Created(Box::new(created), missing))
 }
 
 fn add(be: &Backend, epoch: &AccountEpoch, mut list: Unfinished) -> Missing {
@@ -160,12 +163,21 @@ fn finish(be: &Backend, epoch: &AccountEpoch, mut list: Unfinished) -> Missing {
             return Some((list, Error::Conflict));
         }
     }
-    let (arrived_tracks, left) = list.left.into_iter().partition(|t| arrived.take(t));
+    let mut received = list
+        .left
+        .iter()
+        .map(|t| arrived.take(t))
+        .collect::<Vec<_>>()
+        .into_iter();
     // Any remaining server track is outside the requested/confirmed copies. Do not append
     // blindly over a list that changed elsewhere.
     if arrived.remaining() > 0 {
         return Some((list, Error::Conflict));
     }
+    let (arrived_tracks, left) = list
+        .left
+        .into_iter()
+        .partition(|_| received.next() == Some(true));
     list.left = left;
     list.confirmed.extend::<Vec<Track>>(arrived_tracks);
     add(be, epoch, list)

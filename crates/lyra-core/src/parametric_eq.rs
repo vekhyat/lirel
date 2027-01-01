@@ -393,11 +393,7 @@ fn parse_filter(words: &[&str]) -> Option<ParamFilter> {
         0.0
     };
     let has_q = words.iter().any(|w| w.eq_ignore_ascii_case("Q"));
-    let q = if has_q {
-        Some(after("Q")??)
-    } else {
-        None
-    };
+    let q = if has_q { Some(after("Q")??) } else { None };
     let has_bandwidth = words
         .iter()
         .any(|w| w.eq_ignore_ascii_case("BW") || w.eq_ignore_ascii_case("Oct"));

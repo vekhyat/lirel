@@ -732,6 +732,7 @@ impl Lyra {
                 s.export_busy = false;
                 match outcome {
                     playlist_save::SaveOutcome::Created(created, missing) => {
+                        let created = *created;
                         s.playlists
                             .insert(created.id.clone(), Load::Ready(created.clone()));
                         s.session_playlists.retain(|p| p.id != created.id);

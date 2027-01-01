@@ -437,7 +437,7 @@ fn validate_in_band_sps(
             if dimensions != expected {
                 return Err("animated cover changes its SPS dimensions".into());
             }
-            if !initial_sps.iter().any(|known| *known == unit) {
+            if !initial_sps.contains(&unit) {
                 return Err("animated cover changes its SPS parameters".into());
             }
         }
@@ -852,7 +852,7 @@ mod tests {
 
         // Same dimensions, changed SPS parameters (constraints/level/profile) are rejected.
         let changed = baseline_sps(3, 3);
-        let params_changed = length_prefixed(&SPS_64);
+        let params_changed = length_prefixed(SPS_64);
         assert!(
             validate_in_band_sps(&params_changed, 4, (64, 64), &[&changed]).is_err(),
             "an in-band SPS differing from AVC configuration must be rejected"
@@ -860,10 +860,10 @@ mod tests {
 
         // Changed dimensions are rejected even when they fit the guard limits.
         let wider = length_prefixed(&baseline_sps(7, 3));
-        assert!(validate_in_band_sps(&wider, 4, (64, 64), &[&SPS_64]).is_err());
+        assert!(validate_in_band_sps(&wider, 4, (64, 64), &[SPS_64]).is_err());
 
         // Oversized in-band SPS is rejected before decoder allocation.
         let huge = length_prefixed(&baseline_sps(300, 3));
-        assert!(validate_in_band_sps(&huge, 4, (64, 64), &[&SPS_64]).is_err());
+        assert!(validate_in_band_sps(&huge, 4, (64, 64), &[SPS_64]).is_err());
     }
 }

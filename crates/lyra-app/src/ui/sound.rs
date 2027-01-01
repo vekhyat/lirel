@@ -1842,7 +1842,7 @@ fn eq_parametric_body(s: &Lyra, sheet_w: f32, t: Theme) -> El {
             );
         }
         let enabled = filter.enabled;
-        let mut editor = col()
+        let editor = col()
             .key("eq-param-editor")
             .w_full()
             .gap(8.0)

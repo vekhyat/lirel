@@ -374,7 +374,7 @@ impl Lyra {
                 playlist_save::SaveOutcome::Created(created, missing) => {
                     let tracks_complete = missing.is_none();
                     s.finish_clean_playlist_created(
-                        created,
+                        *created,
                         name,
                         description,
                         kept_tracks,
