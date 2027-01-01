@@ -393,10 +393,7 @@ fn parse_filter(words: &[&str]) -> Option<ParamFilter> {
         0.0
     };
     let q = if let Some(value) = after("Q") {
-        match value {
-            Some(value) => value,
-            None => return None,
-        }
+        value?
     } else if let Some(octaves) = parse_octaves(words) {
         octaves
     } else {
