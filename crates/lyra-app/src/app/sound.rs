@@ -95,23 +95,6 @@ impl Lyra {
         }
     }
 
-    /// Alias for [`Self::toggle_apple_binaural`].
-    pub fn toggle_binaural_atmos(&mut self) {
-        self.toggle_apple_binaural();
-    }
-
-    pub fn set_apple_binaural(&mut self, enabled: bool) {
-        if self.apple_binaural == enabled {
-            return;
-        }
-        self.apple_binaural = enabled;
-        self.save_soon();
-        self.prefetch();
-        if self.dolby_atmos {
-            self.reopen_for_new_sound();
-        }
-    }
-
     // ── Audio output, transitions, equalizer & Get Info ─────────────────────
 
     pub fn toggle_bit_perfect(&mut self) {
