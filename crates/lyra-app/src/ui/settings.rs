@@ -1129,70 +1129,18 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         |s, px, _| {
             s.animated_artwork_px = px;
             s.films.reset();
-            #[cfg(all(target_os = "linux", feature = "real"))]
-            s.ensure_cover_codecs();
         },
     );
     let hint = if s.films.decoder_missing() {
-        if cfg!(target_os = "linux") {
-            tr!("settings.covers_gstreamer")
-        } else {
-            tr!("settings.covers_h264")
-        }
+        tr!("settings.covers_h264")
     } else if s.media_cache_gib == 0 {
         tr!("settings.covers_cache")
     } else if t.reduced_motion {
         tr!("settings.covers_still")
     } else {
-        tr!("settings.covers_note")
+        tr!("settings.covers_note_pages")
     };
     let cover_help = kit::label_wrap(hint, theme::SMALL, t.text3);
-    #[cfg(all(target_os = "linux", feature = "real"))]
-    let cover_help = if s.animated_artwork_px != 0 {
-        use crate::motion::CodecSetup;
-
-        match &s.cover_codec_setup {
-            CodecSetup::Idle => cover_help,
-            CodecSetup::Preparing => {
-                kit::label_wrap(tr!("settings.covers_preparing"), theme::SMALL, t.text3)
-            }
-            CodecSetup::Restart => col()
-                .gap(6.0)
-                .child(kit::label_wrap(
-                    tr!("settings.covers_restart_note"),
-                    theme::SMALL,
-                    t.text3,
-                ))
-                .child(
-                    compact_secondary_btn("covers-restart", tr!("update.restart"), t)
-                        .on_press(Lyra::restart_for_cover_codecs),
-                ),
-            CodecSetup::UseSystem => col()
-                .gap(6.0)
-                .child(kit::label_wrap(
-                    tr!("settings.covers_bundle_failed"),
-                    theme::SMALL,
-                    t.text3,
-                ))
-                .child(
-                    compact_secondary_btn(
-                        "covers-use-system",
-                        tr!("settings.covers_use_system"),
-                        t,
-                    )
-                    .on_press(Lyra::restart_for_cover_codecs),
-                ),
-            CodecSetup::Failed(msg) => col()
-                .gap(6.0)
-                .child(kit::label_wrap(msg, theme::SMALL, t.text3))
-                .child(
-                    compact_secondary_btn("covers-retry", tr!("settings.covers_retry"), t)
-                        .on_press(Lyra::ensure_cover_codecs),
-                ),
-        }
-    } else {
-        cover_help
-    };
     let mut sections = vec![theme_palette_section(s, t)];
     if let Some(mode_row) = theme_row {
         sections.push(mode_row);

@@ -1046,14 +1046,31 @@ pub fn motion_cover(
         return None;
     }
     let layer = |name| pin_fill(el().key(format!("{name}-{key}"))).a11y_hidden();
+    let visibility = |layer: El, key: String| {
+        layer.on_visible(move |s: &mut Lyra, visible, tx| {
+            s.set_film_visible(&key, visible, tx);
+        })
+    };
     match s.films.get(key) {
-        Some(player) => Some(
+        #[cfg(not(all(target_os = "linux", feature = "real")))]
+        Some(Some(crate::motion::FilmRef::Player(player))) => Some(visibility(
             layer("film")
                 .radius(radius)
                 .clip_rounded(radius)
-                .video(player?, SurfaceFit::Fill)
+                .video(player, SurfaceFit::Fill)
                 .transition(Transition::opacity()),
-        ),
+            key.clone(),
+        )),
+        #[cfg(any(all(target_os = "linux", feature = "real"), test))]
+        Some(Some(crate::motion::FilmRef::Pixels(pixels))) => Some(visibility(
+            layer("film")
+                .radius(radius)
+                .clip_rounded(radius)
+                .pixels_fit(pixels, SurfaceFit::Fill)
+                .transition(Transition::opacity()),
+            key.clone(),
+        )),
+        Some(None) => None,
         None => {
             let request = layer("want-film");
             let (key, song) = (key.clone(), song.to_owned());

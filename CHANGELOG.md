@@ -7,6 +7,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- On Linux, animated covers now decode with a built-in H.264 decoder. Enabling them needs no codec download, system codec package or restart, and the animated-cover setup prompts in Settings are gone.
+
 ### Changed
 - Sung words in lyrics rise and stay raised until the line ends, and long held words glow softly letter by letter, as in the Apple Music app.
 

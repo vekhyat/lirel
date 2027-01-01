@@ -1,26 +1,35 @@
-//! Only visible large covers request a loop. The still image stays underneath throughout.
+//! Animated covers. Only visible large covers request a loop, and the still image stays
+//! underneath throughout. On Linux a built-in OpenH264 decoder turns the loop into paced RGBA
+//! frames; Windows keeps using Rune's Media Foundation video surface.
+#[cfg(all(target_os = "linux", feature = "real"))]
+mod decode;
 #[cfg(feature = "real")]
 mod hls;
 
-#[cfg(all(target_os = "linux", feature = "real"))]
-mod codecs;
-#[cfg(all(target_os = "linux", feature = "real"))]
-pub(crate) use codecs::{CodecSetup, check_linux_video, init_linux_video};
-
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+#[cfg(not(all(target_os = "linux", feature = "real")))]
+use std::sync::OnceLock;
+#[cfg(any(all(target_os = "linux", feature = "real"), test))]
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use rune::{Player, PlayerState, Tx};
+use rune::Tx;
 
 use crate::app::Lyra;
 use crate::backend::Backend;
 
+#[cfg(not(all(target_os = "linux", feature = "real")))]
 static DECODER: OnceLock<bool> = OnceLock::new();
 
-// A silent, two-frame 64x64 H.264 clip. Use the same native file path as real loops:
-// GStreamer can reject a fragmented MP4 when fed through a memory stream.
-#[cfg(feature = "real")]
+/// How many loops may exist at once, and how long an offscreen loop is kept before release.
+const MAX_FILMS: usize = 4;
+const HIDDEN_LINGER: Duration = Duration::from_secs(3);
+const RETRY_DELAY: Duration = Duration::from_secs(60);
+
+/// A decoder probe clip. Only Windows and other non-Linux targets need it: Linux always uses
+/// the compiled-in decoder.
+#[cfg(all(feature = "real", not(all(target_os = "linux", feature = "real"))))]
 pub(crate) fn decoder_available() -> Option<bool> {
     if let Some(&available) = DECODER.get() {
         return Some(available);
@@ -29,7 +38,7 @@ pub(crate) fn decoder_available() -> Option<bool> {
     let path = dir.path().join("probe.mp4");
     std::fs::write(&path, include_bytes!("probe.mp4")).ok()?;
     Some(*DECODER.get_or_init(|| {
-        let player = Player::video_only(path);
+        let player = rune::Player::video_only(path);
         // Media Foundation can take many seconds to load on a slow PC.
         for _ in 0..if cfg!(windows) { 600 } else { 100 } {
             player.preload();
@@ -37,11 +46,11 @@ pub(crate) fn decoder_available() -> Option<bool> {
             #[cfg(windows)]
             player.pause();
             match player.state() {
-                PlayerState::Failed(error) => {
+                rune::PlayerState::Failed(error) => {
                     log::debug!("animated cover decoder: {error}");
                     return false;
                 }
-                PlayerState::Loading => (),
+                rune::PlayerState::Loading => (),
                 _ if player.natural_size().is_some() => return true,
                 _ => (),
             }
@@ -51,42 +60,250 @@ pub(crate) fn decoder_available() -> Option<bool> {
     }))
 }
 
+/// Linux always has its built-in H.264 decoder.
+#[cfg(all(target_os = "linux", feature = "real"))]
+pub(crate) fn decoder_available() -> Option<bool> {
+    Some(true)
+}
+
+/// Smoke-check the animated-cover decoder. Linux uses the built-in decoder, without GStreamer
+/// or any other system codec.
+#[cfg(all(target_os = "linux", feature = "real"))]
+pub(crate) fn check_animated_decoder() -> bool {
+    decode::check(include_bytes!("probe.mp4"))
+}
+
+/// Wakes decoder threads when motion is paused, resumed or stopped, without polling while
+/// the window is hidden.
+#[cfg(any(all(target_os = "linux", feature = "real"), test))]
+pub(super) struct Gate {
+    state: Mutex<GateState>,
+    wake: Condvar,
+}
+
+#[cfg(any(all(target_os = "linux", feature = "real"), test))]
+#[derive(Clone, Copy, Default)]
+struct GateState {
+    active: bool,
+    stopped: bool,
+}
+
+#[cfg(any(all(target_os = "linux", feature = "real"), test))]
+impl Gate {
+    fn new(active: bool) -> Self {
+        Self {
+            state: Mutex::new(GateState {
+                active,
+                stopped: false,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "real"))]
+    pub(super) fn is_active(&self) -> bool {
+        let state = self.lock();
+        state.active && !state.stopped
+    }
+
+    #[cfg(all(target_os = "linux", feature = "real"))]
+    pub(super) fn is_stopped(&self) -> bool {
+        self.lock().stopped
+    }
+
+    fn set_active(&self, active: bool) {
+        let mut state = self.lock();
+        if state.active != active {
+            state.active = active;
+            self.wake.notify_all();
+        }
+    }
+
+    fn stop(&self) {
+        let mut state = self.lock();
+        if !state.stopped {
+            state.stopped = true;
+            self.wake.notify_all();
+        }
+    }
+
+    /// Blocks while paused; returns false once stopped.
+    pub(super) fn wait_active(&self) -> bool {
+        let mut state = self.lock();
+        loop {
+            if state.stopped {
+                return false;
+            }
+            if state.active {
+                return true;
+            }
+            state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Waits until `due` while active. Returns false if stopped or paused first.
+    pub(super) fn wait_until(&self, due: Instant) -> bool {
+        let mut state = self.lock();
+        loop {
+            if state.stopped || !state.active {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= due {
+                return true;
+            }
+            let (next, _) = self
+                .wake
+                .wait_timeout(state, due - now)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "real"))]
+struct BuiltinFilm {
+    pixels: rune::Pixels,
+    gate: Arc<Gate>,
+    failed: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(all(target_os = "linux", feature = "real"))]
+impl BuiltinFilm {
+    fn start(path: PathBuf, active: bool) -> Self {
+        let pixels = rune::Pixels::new();
+        let gate = Arc::new(Gate::new(active));
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (thread_pixels, thread_gate, thread_failed) =
+            (pixels.clone(), gate.clone(), failed.clone());
+        let thread = std::thread::Builder::new()
+            .name("animated-cover".into())
+            .spawn(move || {
+                let video = match std::fs::read(&path) {
+                    Ok(video) => video,
+                    Err(_) => {
+                        thread_failed.store(true, std::sync::atomic::Ordering::Release);
+                        return;
+                    }
+                };
+                let result = decode::run(video, thread_gate, move |frame| {
+                    thread_pixels.set(frame.width, frame.height, frame.rgba);
+                });
+                if result.is_err() {
+                    thread_failed.store(true, std::sync::atomic::Ordering::Release);
+                }
+            })
+            .ok();
+        if thread.is_none() {
+            failed.store(true, std::sync::atomic::Ordering::Release);
+        }
+        Self {
+            pixels,
+            gate,
+            failed,
+            thread,
+        }
+    }
+
+    fn set_active(&self, active: bool) {
+        self.gate.set_active(active);
+    }
+
+    fn failed(&self) -> bool {
+        self.failed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn stop(&mut self) {
+        self.gate.stop();
+        if let Some(thread) = self.thread.take()
+            && thread.is_finished()
+        {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "real"))]
+impl Drop for BuiltinFilm {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub(crate) enum FilmRef<'a> {
+    #[cfg(not(all(target_os = "linux", feature = "real")))]
+    Player(&'a rune::Player),
+    #[cfg(any(all(target_os = "linux", feature = "real"), test))]
+    Pixels(&'a rune::Pixels),
+}
+
 enum Decoder {
-    Player(Player),
+    #[cfg(all(target_os = "linux", feature = "real"))]
+    Builtin(BuiltinFilm),
+    #[cfg(not(all(target_os = "linux", feature = "real")))]
+    Player(rune::Player),
     #[cfg(test)]
     Fake(Arc<FakeDecoder>),
 }
 
 impl Decoder {
-    fn play(&self) {
-        match self {
-            Decoder::Player(player) => player.play(),
-            #[cfg(test)]
-            Decoder::Fake(player) => player.set(true),
+    fn open(path: PathBuf, active: bool) -> Self {
+        #[cfg(all(target_os = "linux", feature = "real"))]
+        {
+            Decoder::Builtin(BuiltinFilm::start(path, active))
+        }
+        #[cfg(not(all(target_os = "linux", feature = "real")))]
+        {
+            let player = rune::Player::video_only(path);
+            player.set_looping(true);
+            if active {
+                player.play();
+            }
+            Decoder::Player(player)
         }
     }
 
-    fn pause(&self) {
+    fn set_active(&self, active: bool) {
         match self {
-            Decoder::Player(player) => player.pause(),
+            #[cfg(all(target_os = "linux", feature = "real"))]
+            Decoder::Builtin(film) => film.set_active(active),
+            #[cfg(not(all(target_os = "linux", feature = "real")))]
+            Decoder::Player(player) => {
+                if active {
+                    player.play();
+                } else {
+                    player.pause();
+                }
+            }
             #[cfg(test)]
-            Decoder::Fake(player) => player.set(false),
+            Decoder::Fake(player) => player.set(active),
         }
     }
 
     fn failed(&self) -> bool {
         match self {
-            Decoder::Player(player) => matches!(player.state(), PlayerState::Failed(_)),
+            #[cfg(all(target_os = "linux", feature = "real"))]
+            Decoder::Builtin(film) => film.failed(),
+            #[cfg(not(all(target_os = "linux", feature = "real")))]
+            Decoder::Player(player) => matches!(player.state(), rune::PlayerState::Failed(_)),
             #[cfg(test)]
             Decoder::Fake(_) => false,
         }
     }
 
-    fn player(&self) -> Option<&Player> {
+    fn film(&self) -> Option<FilmRef<'_>> {
         match self {
-            Decoder::Player(player) => Some(player),
+            #[cfg(all(target_os = "linux", feature = "real"))]
+            Decoder::Builtin(film) => Some(FilmRef::Pixels(&film.pixels)),
+            #[cfg(not(all(target_os = "linux", feature = "real")))]
+            Decoder::Player(player) => Some(FilmRef::Player(player)),
             #[cfg(test)]
-            Decoder::Fake(_) => None,
+            Decoder::Fake(fake) => fake.pixels.as_ref().map(FilmRef::Pixels),
         }
     }
 }
@@ -94,8 +311,9 @@ impl Decoder {
 #[cfg(test)]
 #[derive(Default)]
 struct FakeDecoder {
-    calls: std::sync::Mutex<Vec<&'static str>>,
+    calls: Mutex<Vec<&'static str>>,
     playing: std::sync::atomic::AtomicBool,
+    pixels: Option<rune::Pixels>,
 }
 
 #[cfg(test)]
@@ -125,8 +343,15 @@ enum State {
     Ready(Decoder),
 }
 
+struct Entry {
+    key: String,
+    state: State,
+    visible: bool,
+    hidden_since: Option<Instant>,
+}
+
 pub struct Films {
-    entries: Vec<(String, State)>,
+    entries: Vec<Entry>,
     /// Last motion gate applied to ready decoders (window visible+focused, reduce motion off).
     active: bool,
 }
@@ -146,13 +371,20 @@ impl Films {
     }
 
     pub fn decoder_missing(&self) -> bool {
-        DECODER.get() == Some(&false)
+        #[cfg(all(target_os = "linux", feature = "real"))]
+        {
+            false
+        }
+        #[cfg(not(all(target_os = "linux", feature = "real")))]
+        {
+            DECODER.get() == Some(&false)
+        }
     }
 
-    pub fn get(&self, key: &str) -> Option<Option<&Player>> {
-        let (_, state) = self.entries.iter().find(|(k, _)| k == key)?;
-        Some(match state {
-            State::Ready(decoder) => decoder.player(),
+    pub fn get(&self, key: &str) -> Option<Option<FilmRef<'_>>> {
+        let entry = self.entries.iter().find(|entry| entry.key == key)?;
+        Some(match &entry.state {
+            State::Ready(decoder) => decoder.film(),
             _ => None,
         })
     }
@@ -164,19 +396,31 @@ impl Films {
             return;
         }
         self.active = active;
-        for (_, state) in &self.entries {
-            if let State::Ready(decoder) = state {
-                if active {
-                    decoder.play();
-                } else {
-                    decoder.pause();
-                }
+        for entry in &self.entries {
+            if let State::Ready(decoder) = &entry.state {
+                decoder.set_active(active && entry.visible);
             }
         }
     }
 
-    /// Reports failed decoders and re-arms failed-download retry timers. While the window
-    /// is hidden, both render-only retry work and its wakeups stay asleep until shown.
+    /// Tracks whether the layer showing this loop is on screen. Offscreen decoders pause and
+    /// are released after a short linger.
+    pub fn set_visible(&mut self, key: &str, visible: bool) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.key == key) {
+            if entry.visible == visible {
+                return;
+            }
+            entry.visible = visible;
+            entry.hidden_since = (!visible).then(Instant::now);
+            if let State::Ready(decoder) = &entry.state {
+                decoder.set_active(self.active && visible);
+            }
+        }
+    }
+
+    /// Reports failed decoders, re-arms failed-download retry timers and releases offscreen
+    /// loops. While the window is hidden, both render-only retry work and its wakeups stay
+    /// asleep until shown.
     pub fn tick(&mut self, tx: &mut Tx, rendering: bool) -> bool {
         if !rendering {
             return false;
@@ -184,18 +428,24 @@ impl Films {
         let now = Instant::now();
         let before = self.entries.len();
         let mut failed = false;
-        self.entries.retain_mut(|(_, state)| {
-            if let State::Ready(decoder) = state
+        self.entries.retain_mut(|entry| {
+            if let State::Ready(decoder) = &entry.state
                 && decoder.failed()
             {
                 failed = true;
-                *state = State::Failed(now + Duration::from_secs(60));
+                entry.state = State::Failed(now + RETRY_DELAY);
             }
-            if let State::Failed(at) = state {
+            if let State::Failed(at) = &entry.state {
                 if *at <= now {
                     return false;
                 }
                 tx.wake_after(*at - now);
+            }
+            if entry
+                .hidden_since
+                .is_some_and(|at| now.duration_since(at) >= HIDDEN_LINGER)
+            {
+                return false;
             }
             true
         });
@@ -218,7 +468,7 @@ impl Lyra {
         if !self.can_animate(&song) || self.films.get(&key).is_some() {
             return;
         }
-        if self.films.entries.len() == 4 {
+        if self.films.entries.len() >= MAX_FILMS {
             self.films.entries.remove(0);
         }
         // Dropping the slot cancels subsequent requests and invalidates late completions,
@@ -226,9 +476,12 @@ impl Lyra {
         let token = Arc::new(());
         let job = Arc::downgrade(&token);
         let completion = job.clone();
-        self.films
-            .entries
-            .push((key.clone(), State::Loading(token)));
+        self.films.entries.push(Entry {
+            key: key.clone(),
+            state: State::Loading(token),
+            visible: true,
+            hidden_since: None,
+        });
         let side = self.animated_artwork_px;
         let offline = self.offline_mode;
         self.spawn(
@@ -239,29 +492,38 @@ impl Lyra {
                     return false;
                 };
                 let motion = s.motion_allowed();
-                let Some((_, state)) = s.films.entries.iter_mut().find(
-                    |(_, state)| matches!(state, State::Loading(slot) if Arc::ptr_eq(slot, &token)),
+                let Some(index) = s.films.entries.iter().position(
+                    |entry| matches!(&entry.state, State::Loading(slot) if Arc::ptr_eq(slot, &token)),
                 ) else {
                     return false;
                 };
-                *state = match result {
+                let visible = s.films.entries[index].visible;
+                let state = match result {
                     Ok(Some(path)) => {
-                        let player = Player::video_only(path);
-                        player.set_looping(true);
-                        // A decoder that finishes loading while hidden or unfocused stays
-                        // paused; the visibility/focus gate resumes it when seen again.
-                        if motion {
-                            player.play();
-                        }
-                        State::Ready(Decoder::Player(player))
+                        State::Ready(Decoder::open(path, motion && visible))
                     }
                     Ok(None) => State::Absent,
-                    Err(()) => State::Failed(Instant::now() + Duration::from_secs(60)),
+                    Err(()) => State::Failed(Instant::now() + RETRY_DELAY),
                 };
-                s.films.active = motion;
+                s.films.entries[index].state = state;
+                s.films.set_active(motion);
                 true
             },
         );
+    }
+
+    /// Updates the visibility of a loop's on-screen layer and schedules offscreen cleanup.
+    pub fn set_film_visible(&mut self, key: &str, visible: bool, tx: &mut Tx) {
+        let was_visible = self
+            .films
+            .entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .is_some_and(|entry| entry.visible);
+        self.films.set_visible(key, visible);
+        if was_visible && !visible {
+            tx.wake_after(HIDDEN_LINGER + Duration::from_millis(50));
+        }
     }
 }
 
@@ -293,6 +555,8 @@ fn load(
     let Some(bytes) = hls::download(&master, side, &active)? else {
         return Ok(None);
     };
+    #[cfg(all(target_os = "linux", feature = "real"))]
+    decode::Film::parse(&bytes).map_err(|_| ())?;
     if !active() {
         return Ok(None);
     }
@@ -314,6 +578,17 @@ fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+
+    fn ready_fake(fake: &Arc<FakeDecoder>, visible: bool) -> Entry {
+        Entry {
+            key: "cover".into(),
+            state: State::Ready(Decoder::Fake(fake.clone())),
+            visible,
+            hidden_since: None,
+        }
+    }
 
     #[test]
     fn only_failed_requests_expire_and_reset_cancels_inflight_work() {
@@ -321,13 +596,30 @@ mod tests {
         let job = Arc::downgrade(&token);
         let mut films = Films {
             entries: vec![
-                ("loading".into(), State::Loading(token)),
-                ("missing".into(), State::Absent),
-                ("retry".into(), State::Failed(Instant::now())),
-                (
-                    "later".into(),
-                    State::Failed(Instant::now() + Duration::from_secs(60)),
-                ),
+                Entry {
+                    key: "loading".into(),
+                    state: State::Loading(token),
+                    visible: true,
+                    hidden_since: None,
+                },
+                Entry {
+                    key: "missing".into(),
+                    state: State::Absent,
+                    visible: true,
+                    hidden_since: None,
+                },
+                Entry {
+                    key: "retry".into(),
+                    state: State::Failed(Instant::now()),
+                    visible: true,
+                    hidden_since: None,
+                },
+                Entry {
+                    key: "later".into(),
+                    state: State::Failed(Instant::now() + RETRY_DELAY),
+                    visible: true,
+                    hidden_since: None,
+                },
             ],
             active: true,
         };
@@ -350,9 +642,7 @@ mod tests {
         let fake = Arc::new(FakeDecoder::default());
         let mut app = Lyra::new(Backend::mock(), Default::default());
         app.sync = true;
-        app.films
-            .entries
-            .push(("cover".into(), State::Ready(Decoder::Fake(fake.clone()))));
+        app.films.entries.push(ready_fake(&fake, true));
         let mut tx = Tx::default();
         let active = app.motion_allowed();
         app.films.set_active(active);
@@ -424,10 +714,12 @@ mod tests {
 
         let mut app = Lyra::new(Backend::mock(), Default::default());
         app.sync = true;
-        app.films.entries.push((
-            "later".into(),
-            State::Failed(Instant::now() + Duration::from_secs(60)),
-        ));
+        app.films.entries.push(Entry {
+            key: "later".into(),
+            state: State::Failed(Instant::now() + RETRY_DELAY),
+            visible: true,
+            hidden_since: None,
+        });
         app.set_window_visible(false, &mut Tx::default());
         let mut rt = Runtime::new(app, |_, _| el(), (400.0, 300.0), Env::default());
         rt.poll = Some(|s, _, tx| s.films.tick(tx, s.render_active()));
@@ -447,7 +739,12 @@ mod tests {
         let mut app = Lyra::new(Backend::mock(), Default::default());
         app.sync = true;
         app.toggle_offline_mode();
-        app.films.entries.push(("offline".into(), State::Absent));
+        app.films.entries.push(Entry {
+            key: "offline".into(),
+            state: State::Absent,
+            visible: true,
+            hidden_since: None,
+        });
         app.toggle_offline_mode();
         assert!(app.films.get("offline").is_none());
     }
@@ -465,5 +762,84 @@ mod tests {
         app.reduce_motion = false;
         app.media_cache_gib = 0;
         assert!(!app.can_animate("123"));
+    }
+
+    #[test]
+    fn per_cover_visibility_pauses_and_offscreen_loops_linger_then_release() {
+        let fake = Arc::new(FakeDecoder::default());
+        let mut films = Films {
+            entries: vec![ready_fake(&fake, true)],
+            active: true,
+        };
+        films.set_visible("cover", false);
+        assert!(!fake.playing());
+        let mut tx = Tx::default();
+        assert!(!films.tick(&mut tx, true), "kept during linger");
+        films.set_visible("cover", true);
+        assert!(fake.playing());
+
+        films.set_visible("cover", false);
+        films.entries[0].hidden_since = Some(Instant::now() - HIDDEN_LINGER * 2);
+        assert!(films.tick(&mut tx, true));
+        assert!(films.get("cover").is_none(), "released after linger");
+    }
+
+    #[test]
+    fn offscreen_cleanup_and_failed_retries_stay_asleep_while_hidden() {
+        let mut films = Films {
+            entries: vec![Entry {
+                key: "cover".into(),
+                state: State::Absent,
+                visible: false,
+                hidden_since: Some(Instant::now() - HIDDEN_LINGER * 2),
+            }],
+            active: true,
+        };
+        let mut tx = Tx::default();
+        assert!(!films.tick(&mut tx, false));
+        assert!(films.get("cover").is_some());
+        assert!(films.tick(&mut tx, true));
+        assert!(films.get("cover").is_none());
+    }
+
+    #[test]
+    fn gate_wakes_immediately_on_pause_resume_and_stop() {
+        let gate = Arc::new(Gate::new(true));
+        let (started, start_rx) = mpsc::channel();
+        let (paused, pause_rx) = mpsc::channel();
+        let (resumed, resume_rx) = mpsc::channel();
+        let worker = gate.clone();
+        let thread = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            let due = Instant::now() + Duration::from_secs(30);
+            paused.send(worker.wait_until(due)).unwrap();
+            resumed.send(worker.wait_active()).unwrap();
+            worker.wait_until(Instant::now() + Duration::from_secs(30))
+        });
+        start_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        gate.set_active(false);
+        assert!(!pause_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        gate.set_active(true);
+        assert!(resume_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        gate.stop();
+        assert!(!thread.join().unwrap());
+    }
+
+    #[test]
+    fn at_most_four_films_are_kept() {
+        let mut app = Lyra::new(Backend::mock(), Default::default());
+        app.sync = true;
+        app.be.mock = false;
+        app.animated_artwork_px = 486;
+        for i in 0..6 {
+            app.want_film(format!("art-{i}"), format!("{}", 1000 + i));
+        }
+        assert_eq!(app.films.entries.len(), MAX_FILMS);
+        assert!(app.films.get("art-0").is_none());
+        assert!(app.films.get("art-1").is_none());
+        for i in 2..6 {
+            assert!(app.films.get(&format!("art-{i}")).is_some());
+        }
     }
 }
