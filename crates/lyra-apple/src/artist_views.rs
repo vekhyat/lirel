@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use lyra_core::{Artist, Playlist, Track};
+use lyra_core::{Artist, FavoriteState, Playlist, Track};
 
 use crate::album_views;
 use crate::map;
@@ -17,15 +17,22 @@ pub(crate) const VIEWS: &str = "latest-release,top-songs,full-albums,singles,com
 /// latest release that shares the top block so the shelves below cannot move it.
 pub(crate) const SUMMARY_VIEWS: &str = "top-songs,latest-release";
 
-/// Attribute extensions requested on Get a Catalog Artist.
+/// Attribute extensions requested on Get a Catalog Artist while signed out.
 pub(crate) const EXTEND: &str =
     "artistBio,editorialArtwork,editorialNotes,origin,bornOrFormed,isGroup,plainEditorialNotes";
+/// Signed-in extension adds Apple's account-specific `inFavorites` attribute.
+pub(crate) const ACCOUNT_EXTEND: &str = "artistBio,editorialArtwork,editorialNotes,origin,bornOrFormed,isGroup,plainEditorialNotes,inFavorites";
+
+pub(crate) fn extend(signed_in: bool) -> &'static str {
+    if signed_in { ACCOUNT_EXTEND } else { EXTEND }
+}
 
 pub(crate) fn apply(artist: &mut Artist, attrs: &mut RawAttrs, views: Option<RawViews>) {
     artist.genres = normalize_genres(std::mem::take(&mut attrs.genre_names));
     artist.origin = attrs.origin.take();
     artist.born_or_formed = attrs.born_or_formed.take();
     artist.is_group = attrs.is_group;
+    artist.favorite = FavoriteState::from_option(attrs.in_favorites);
     artist.banner = map::banner_artwork(&attrs.editorial_artwork);
 
     let Some(views) = views else {
@@ -211,6 +218,32 @@ mod tests {
     }
 
     #[test]
+    fn artist_in_favorites_is_known_when_present_and_unknown_when_missing_or_malformed() {
+        let base = resource("artist_views.json");
+        for (value, expected) in [
+            (Some(Value::Bool(true)), FavoriteState::Favorite),
+            (Some(Value::Bool(false)), FavoriteState::NotFavorite),
+            (None, FavoriteState::Unknown),
+            (Some(Value::String("yes".into())), FavoriteState::Unknown),
+        ] {
+            let mut artist = base.clone();
+            if let Some(value) = value {
+                artist["attributes"]["inFavorites"] = value;
+            } else {
+                artist["attributes"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("inFavorites");
+            }
+            let mapped = map::map_artist_resource(&artist).unwrap();
+            assert_eq!(mapped.favorite, expected);
+        }
+        assert!(extend(true).contains("inFavorites"));
+        assert!(!extend(false).contains("inFavorites"));
+        assert!(EXTEND.contains("editorialArtwork"));
+    }
+
+    #[test]
     fn older_artist_json_omits_the_new_fields() {
         let artist: Artist = serde_json::from_str(
             r#"{"id":"1","name":"A","genre":null,"bio":null,"artwork":null,"top_songs":[],"albums":[]}"#,
@@ -221,6 +254,7 @@ mod tests {
         assert!(artist.music_videos.is_empty());
         assert!(artist.similar_artists.is_empty());
         assert!(!artist.is_group);
+        assert_eq!(artist.favorite, FavoriteState::Unknown);
 
         let album: lyra_core::Album = serde_json::from_str(
             r#"{"id":"1","title":"T","artist":"A","artist_id":null,"release_year":null,"genre":null,"editorial_notes":null,"copyright":null,"artwork":null,"traits":{"lossless":false,"hi_res_lossless":false,"atmos":false},"tracks":[]}"#,

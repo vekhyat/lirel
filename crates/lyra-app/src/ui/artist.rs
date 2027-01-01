@@ -691,7 +691,7 @@ fn more(artist: &Artist, key: &'static str, ink: Color, t: Theme) -> El {
     )
 }
 
-fn actions(artist: &Artist, ink: Color, t: Theme) -> El {
+fn actions(s: &Lyra, artist: &Artist, ink: Color, t: Theme) -> El {
     let fill = if t.glass.solid {
         t.glass.opaque
     } else if t.dark {
@@ -740,6 +740,26 @@ fn actions(artist: &Artist, ink: Color, t: Theme) -> El {
                     s.play_artist_top_songs(&shuffle_id, false, Start::Shuffle)
                 }),
             );
+    }
+    if s.artist_favorite_available(&artist.id) {
+        let favorite = s.artist_favorite_state(&artist.id) == lyra_core::FavoriteState::Favorite;
+        let pending = s.is_artist_favorite_pending(&artist.id);
+        let id = artist.id.clone();
+        let (icon, color, label) = if favorite {
+            (&icons::STAR, t.accent, tr!("action.unfavourite_artist"))
+        } else {
+            (&icons::STAR_OUTLINE, ink, tr!("action.favourite_artist"))
+        };
+        actions = actions.child(
+            kit::icon_btn("artist-favorite", icon, 17.0, color, label, t)
+                .size(36.0, 36.0)
+                .radius(18.0)
+                .fill(fill)
+                .border(t.hair, rim)
+                .checked(favorite)
+                .opacity(if pending { 0.6 } else { 1.0 })
+                .on_press(move |s: &mut Lyra| s.toggle_artist_favorite(&id)),
+        );
     }
     actions.child(
         more(artist, "artist-more", ink, t)
@@ -795,7 +815,7 @@ fn hero(s: &Lyra, artist: &Artist, header: Header<'_>, t: Theme) -> El {
     }
     .key("artist-caption")
     .live_opacity(&s.artist_scroll.caption)
-    .child(actions(artist, ink, t));
+    .child(actions(s, artist, ink, t));
 
     // Anchor the fade to the top of the actual caption. Wrapping the name
     // adds another protected line without changing the crop or moving the buttons.
@@ -3690,6 +3710,61 @@ mod tests {
                 .albums
                 .len(),
             6
+        );
+    }
+
+    #[test]
+    fn artist_favorite_button_toggles_and_hides_when_unknown() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Artist("artist-2".into()));
+        assert_eq!(
+            app.artist_favorite_state("artist-2"),
+            lyra_core::FavoriteState::NotFavorite
+        );
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+        assert!(rt.find("artist-favorite").is_some());
+        let before = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("artist-favorite") && !e.exiting)
+            .expect("artist favorite button");
+        assert_eq!(before.label.as_deref(), Some("Favourite Artist"));
+
+        rt.click("artist-favorite");
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.artist_favorite_state("artist-2"),
+            lyra_core::FavoriteState::Favorite
+        );
+        let active = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("artist-favorite") && !e.exiting)
+            .expect("active artist favorite button");
+        assert_eq!(active.label.as_deref(), Some("Unfavourite Artist"));
+
+        rt.click("artist-favorite");
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.artist_favorite_state("artist-2"),
+            lyra_core::FavoriteState::NotFavorite
+        );
+
+        if let Some(Load::Ready(artist)) = rt.state.artists.get_mut("artist-2") {
+            artist.favorite = lyra_core::FavoriteState::Unknown;
+        }
+        rt.frame(0.1);
+        assert!(
+            rt.find("artist-favorite").is_none(),
+            "unknown state must not be shown as not favourite"
         );
     }
 }
