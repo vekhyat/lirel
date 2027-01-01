@@ -809,14 +809,18 @@ fn feed(
             record(&meter);
         }
 
-        // Check for a prepared next track.
+        // Check for a prepared next track. The join decision is committed under
+        // the same lock as taking the track, so matching never uses a stale
+        // mode from an earlier peek.
         let position =
             current_start_offset.as_secs_f64() + track_frames_so_far as f64 / f64::from(rate);
-        let join = controls.peek_join(rate, channels, position);
-        let (next, plan, rest) = match planned {
-            Some((next, plan, rest)) => (Some(next), Some(plan), rest),
-            None if last => (None, None, Vec::new()),
-            None => (controls.take_next(), None, Vec::new()),
+        let (next, plan, rest, committed_join) = match planned {
+            Some((next, plan, rest)) => (Some(next), Some(plan), rest, Join::Gapless),
+            None if last => (None, None, Vec::new(), Join::Gapless),
+            None => match controls.take_next_joined(rate, channels, position) {
+                Some((next, join)) => (Some(next), None, Vec::new(), join),
+                None => (None, None, Vec::new(), Join::Gapless),
+            },
         };
         let Some(mut next) = next else {
             if !flush_deque(
@@ -838,14 +842,15 @@ fn feed(
 
         let mut next_fmt = next.decoder.format();
         let next_gen = decode_track_gen + 1;
-        let need_overlap = plan.is_some() || join.is_some_and(|join| join != Join::Gapless);
+        let need_overlap = plan.is_some() || committed_join != Join::Gapless;
 
         // Match an incoming track at another sample rate to the active output
         // for a processed transition. Same-rate tracks are untouched, channel
-        // layouts are never remapped, and gapless/exclusive/bit-perfect outputs
-        // stay on the boundary-switch path.
+        // layouts are never remapped, gapless/bit-perfect outputs stay on the
+        // boundary-switch path, and exclusive output suppresses only the
+        // mixed-rate conversion.
         if need_overlap
-            && controls.can_process()
+            && controls.can_match_rate()
             && next_fmt.channels == channels
             && next_fmt.rate != rate
         {
@@ -3296,6 +3301,174 @@ mod tests {
         assert_eq!(controls.active_track_id().as_deref(), Some("c"));
         assert_eq!(controls.transition_seq(), 2);
         assert_eq!(lock(&controls.clock).format.rate, RATE_A);
+    }
+
+    fn tiny_wav_decoder(rate: u32) -> Decoder {
+        let pcm: Vec<i32> = (0..rate as usize / 4)
+            .flat_map(|i| {
+                let s = ((i as i64 * 97) % 100_000) as i32 - 50_000;
+                [s, -s]
+            })
+            .collect();
+        let bytes = crate::mixer::tests::wav_32bit_stereo(rate, &pcm);
+        Decoder::media(Box::new(std::io::Cursor::new(bytes)), Duration::ZERO, false).unwrap()
+    }
+
+    #[test]
+    fn bit_perfect_still_forces_gapless_and_ignores_mode_changes() {
+        let format = crate::Format {
+            codec: "alac",
+            rate: 44_100,
+            channels: 2,
+        };
+        let output = Output {
+            bit_perfect: true,
+            ..Output::default()
+        }
+        .without_processing();
+        let controls = Controls::new(&output, format, None, None);
+        controls.queue_next(QueuedTrack {
+            track_id: "b".into(),
+            decoder: tiny_wav_decoder(96_000),
+            mode: TransitionMode::crossfade(1.0, false),
+            same_album: false,
+            duration: None,
+            loudness: None,
+            analyses: None,
+        });
+        assert_eq!(
+            lock(&controls.next_track).as_ref().unwrap().track.mode,
+            TransitionMode::Gapless
+        );
+        controls.set_transition_mode(TransitionMode::AutoMix);
+        assert_eq!(
+            lock(&controls.next_track).as_ref().unwrap().track.mode,
+            TransitionMode::Gapless
+        );
+    }
+
+    #[test]
+    fn exclusive_same_rate_crossfade_and_mode_changes_still_work() {
+        let format = crate::Format {
+            codec: "alac",
+            rate: 48_000,
+            channels: 2,
+        };
+        let output = Output {
+            exclusive: true,
+            ..Output::default()
+        };
+        let controls = Controls::new(&output, format, Some("a".into()), None);
+        controls.queue_next(QueuedTrack {
+            track_id: "b".into(),
+            decoder: tiny_wav_decoder(48_000),
+            mode: TransitionMode::AutoMix,
+            same_album: false,
+            duration: None,
+            loudness: None,
+            analyses: None,
+        });
+        assert_eq!(
+            lock(&controls.next_track).as_ref().unwrap().track.mode,
+            TransitionMode::AutoMix
+        );
+        controls.set_transition_mode(TransitionMode::crossfade(1.0, false));
+        assert_eq!(
+            lock(&controls.next_track).as_ref().unwrap().track.mode,
+            TransitionMode::crossfade(1.0, false)
+        );
+
+        let song = |frames: usize, hz: f64| -> Vec<i32> {
+            (0..frames)
+                .flat_map(|i| {
+                    let t = i as f64 / 48_000.0;
+                    let sample =
+                        ((std::f64::consts::TAU * hz * t).sin() * 0.25 * 2_147_483_648.0) as i32;
+                    [sample, sample]
+                })
+                .collect()
+        };
+        let a_pcm = song(48_000 * 2, 300.0);
+        let bytes_a = crate::mixer::tests::wav_32bit_stereo(48_000, &a_pcm);
+        let a = Decoder::media(
+            Box::new(std::io::Cursor::new(bytes_a)),
+            Duration::ZERO,
+            false,
+        )
+        .unwrap();
+        let bytes_b = crate::mixer::tests::wav_32bit_stereo(48_000, &song(48_000 * 2, 440.0));
+        let b = Decoder::media(
+            Box::new(std::io::Cursor::new(bytes_b)),
+            Duration::ZERO,
+            false,
+        )
+        .unwrap();
+        let controls = Controls::new(&output, a.format(), Some("a".into()), None);
+        controls.queue_next(QueuedTrack {
+            track_id: "b".into(),
+            decoder: b,
+            mode: TransitionMode::crossfade(1.0, false),
+            same_album: false,
+            duration: Some(Duration::from_secs(2)),
+            loudness: None,
+            analyses: None,
+        });
+        let (fed, reader, gain_rx) = feed_short(a, &controls);
+        assert!(matches!(fed, Fed::End));
+        let played = hear(&controls, reader, gain_rx, |_| {});
+        let expected_frames = 48_000usize * 3;
+        assert!(
+            played.len().abs_diff(expected_frames) <= 2,
+            "exclusive same-rate crossfade did not overlap: {} frames, expected {expected_frames}",
+            played.len()
+        );
+        let prefix = 48_000;
+        let a_left: Vec<i32> = a_pcm.iter().step_by(2).copied().collect();
+        assert_eq!(&played[..prefix], &a_left[..prefix]);
+    }
+
+    #[test]
+    fn committed_join_uses_the_taken_tracks_mode_not_a_stale_peek() {
+        let format = crate::Format {
+            codec: "alac",
+            rate: 44_100,
+            channels: 2,
+        };
+        let controls = Controls::new(&Output::default(), format, None, None);
+        controls.queue_next(QueuedTrack {
+            track_id: "b".into(),
+            decoder: tiny_wav_decoder(96_000),
+            mode: TransitionMode::crossfade(1.0, false),
+            same_album: false,
+            duration: None,
+            loudness: None,
+            analyses: None,
+        });
+        let peeked = controls.peek_join(44_100, 2, 0.0).unwrap();
+        assert_ne!(peeked, Join::Gapless);
+        controls.set_transition_mode(TransitionMode::Gapless);
+        let (track, committed) = controls.take_next_joined(44_100, 2, 0.0).unwrap();
+        assert_eq!(track.mode, TransitionMode::Gapless);
+        assert_eq!(committed, Join::Gapless);
+        assert_eq!(track.decoder.format().rate, 96_000);
+
+        let controls = Controls::new(&Output::default(), format, Some("a".into()), None);
+        controls.queue_next(QueuedTrack {
+            track_id: "b".into(),
+            decoder: tiny_wav_decoder(96_000),
+            mode: TransitionMode::crossfade(1.0, false),
+            same_album: false,
+            duration: None,
+            loudness: None,
+            analyses: None,
+        });
+        controls.set_transition_mode(TransitionMode::Gapless);
+        let a = tiny_wav_decoder(44_100);
+        let (fed, _reader, _gain_rx) = feed_short(a, &controls);
+        let Fed::NextTrackFormat { next, .. } = fed else {
+            panic!("gapless committed join must not resample the incoming track");
+        };
+        assert_eq!(next.decoder.format().rate, 96_000);
     }
 
     #[test]

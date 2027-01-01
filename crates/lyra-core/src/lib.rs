@@ -1159,6 +1159,10 @@ pub fn is_library_song_id(id: &str) -> bool {
 }
 
 /// What actually plays, for the quality badge.
+///
+/// This describes the source stream's native quality. A mixed-rate transition on shared output
+/// may send that track's PCM converted to the active output rate while the badge still reports
+/// the track's own format.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StreamQuality {
     /// "alac", "aac", "atmos", "dolby-audio", …

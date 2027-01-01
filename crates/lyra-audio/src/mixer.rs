@@ -82,8 +82,9 @@ pub struct MixedOverlap {
 }
 
 /// Mixes `tail_a_overlap` with Track B (`head_b`, starting at `b_start_frame`) over
-/// `overlap_frames` output frames. Both are at `rate`: songs at different rates do not overlap,
-/// as the output would have to reopen in the middle of the second one.
+/// `overlap_frames` output frames. Both are already at `rate`: processed transitions match an
+/// incoming track at another sample rate to the active output before pre-decoding, and keep that
+/// matched decoder through the remainder so the output does not reopen mid-song.
 ///
 /// When `bass_swap` is `true`, high frequencies crossfade smoothly over `[0, 1]` while low
 /// frequencies (<150 Hz) swap cleanly over the central `[0.25, 0.75]` window.

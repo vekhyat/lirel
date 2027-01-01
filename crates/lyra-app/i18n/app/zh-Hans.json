@@ -867,7 +867,7 @@
   "sound.codec_alac": "ALAC（Apple 无损）",
   "sound.codec_unknown": "未知",
   "sound.crossfade": "淡入淡出",
-  "sound.crossfade_blend": "将每首歌曲与下一首融合，除非两者的采样率不同。",
+  "sound.crossfade_blend_rates": "将每首歌曲与下一首融合，包括采样率不同的曲目。独占输出仅融合采样率相同的曲目。",
   "sound.crossfade_length": "淡入淡出时长",
   "sound.crossfade_note": "歌曲之间的重叠时长（1–12 秒）。",
   "sound.dolby_audio_stereo": "杜比音效 → 立体声",

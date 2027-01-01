@@ -496,9 +496,10 @@ impl TrackClock {
 /// Locks for settings, track transitions, and disconnects are only taken off the realtime thread.
 struct Controls {
     bit_perfect: bool,
-    /// Whether transitions may process samples. Exclusive and bit-perfect
-    /// outputs stay on the untouched gapless path.
-    processed: bool,
+    /// Whether processed transitions may convert an incoming track's sample
+    /// rate. Same-rate overlaps remain available on exclusive output;
+    /// bit-perfect bypasses all transitions.
+    match_rates: bool,
     request: Request,
     paused: AtomicBool,
     disconnected: Mutex<Option<String>>,
@@ -671,7 +672,7 @@ impl Controls {
     ) -> Self {
         Self {
             bit_perfect: output.bit_perfect,
-            processed: !output.bit_perfect && !output.exclusive,
+            match_rates: !output.bit_perfect && !output.exclusive,
             request: output.request.clone(),
             paused: AtomicBool::new(false),
             disconnected: Mutex::new(None),
@@ -726,8 +727,8 @@ impl Controls {
         self.paused.load(Ordering::Acquire) || self.request.hold.load(Ordering::Acquire)
     }
 
-    pub(crate) fn can_process(&self) -> bool {
-        self.processed
+    pub(crate) fn can_match_rate(&self) -> bool {
+        self.match_rates
     }
 
     pub(crate) fn wake(&self) {
@@ -980,10 +981,8 @@ impl Controls {
     }
 
     pub(crate) fn queue_next(&self, mut next: QueuedTrack) {
-        next.mode = if !self.processed {
-            if self.bit_perfect {
-                next.decoder.preserve_pcm();
-            }
+        next.mode = if self.bit_perfect {
+            next.decoder.preserve_pcm();
             TransitionMode::Gapless
         } else {
             next.mode.normalized()
@@ -1006,7 +1005,7 @@ impl Controls {
     }
 
     pub(crate) fn set_transition_mode(&self, mode: TransitionMode) {
-        if !self.processed {
+        if self.bit_perfect {
             return;
         }
         let mode = mode.normalized();
@@ -1034,9 +1033,22 @@ impl Controls {
         }
     }
 
-    /// Consumes the queued next track on the decode thread.
-    pub(crate) fn take_next(&self) -> Option<QueuedTrack> {
-        self.take_next_if(|_| true)
+    /// Consumes the queued next track together with the join decision for its
+    /// committed mode and queue contents, under the same lock.
+    pub(crate) fn take_next_joined(
+        &self,
+        rate: u32,
+        channels: u8,
+        position: f64,
+    ) -> Option<(QueuedTrack, Join)> {
+        if !self.has_next.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut slot = lock(&self.next_track);
+        let join = slot.as_mut()?.join(rate, channels, position);
+        let taken = slot.take();
+        self.has_next.store(false, Ordering::Release);
+        taken.map(|queued| (queued.track, join))
     }
 
     /// Consumes the queued next track if it still joins with `plan`.

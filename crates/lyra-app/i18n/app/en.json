@@ -896,7 +896,7 @@
   "sound.codec_alac": "ALAC (Apple Lossless)",
   "sound.codec_unknown": "Unknown",
   "sound.crossfade": "Crossfade",
-  "sound.crossfade_blend": "Blends each song into the next, unless their sample rates differ.",
+  "sound.crossfade_blend_rates": "Blends each song into the next, including tracks at different sample rates. Exclusive output only blends matching rates.",
   "sound.crossfade_length": "Crossfade length",
   "sound.crossfade_note": "Overlap duration between tracks (1–12 s).",
   "sound.dolby_audio_stereo": "Dolby Audio → Stereo",

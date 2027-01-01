@@ -187,7 +187,9 @@ impl Handoff {
     /// must begin exactly at `starts_at`; whatever the old source already output past that
     /// is decoded from `next` and dropped. It is also taken when the old source fails at or
     /// after `starts_at`, so cancelling a stalled source hands over at once. Replaces an
-    /// offer not yet taken. A `next` at another sample rate restarts the output: a short gap.
+    /// offer not yet taken. A `next` at another sample rate reports a format change on the
+    /// normal native path; a rate-matched transition keeps its active output rate and aligns
+    /// the new source's fractional phase without a gap.
     pub fn offer(&self, next: Decoder, starts_at: Elapsed) {
         let mut slot = self.slot();
         *slot = Some((next, starts_at));
@@ -563,21 +565,47 @@ impl Decoder {
         let handoff = handoff.clone();
         let next_native = next.native_format;
         let next_channels = usize::from(next_native.channels);
+        let mut keep_matched = false;
         if let Some(stage) = self.matched.as_mut() {
             if next_channels != stage.channels() {
-                log::warn!("lyra-audio: ignoring a handoff that changes channel layout");
-                return false;
+                // Preserve the offer so the normal native format-change path
+                // can reopen the output instead of dropping the replacement.
+                log::warn!(
+                    "lyra-audio: handoff changes channel layout; switching to native format"
+                );
+            } else {
+                let half = if next_native.rate == stage.source_rate() {
+                    stage.half_taps()
+                } else {
+                    crate::resample::half_taps_for(next_native.rate, stage.target_rate())
+                };
+                let (skip, phase) = handoff_phase(
+                    self.frames,
+                    self.format.rate,
+                    starts_at,
+                    next_native.rate,
+                    half,
+                );
+                match stage.restart(next_native.rate, next_channels, phase) {
+                    Ok(()) => {
+                        keep_matched = true;
+                        self.skip = skip;
+                    }
+                    Err(e) => log::warn!(
+                        "lyra-audio: handoff cannot be rate matched ({e}); switching to native format"
+                    ),
+                }
             }
-            if let Err(e) = stage.restart(next_native.rate, next_channels) {
-                log::warn!("lyra-audio: ignoring a handoff that cannot be rate matched: {e}");
-                return false;
-            }
+        }
+        if keep_matched {
             self.native_format = next_native;
             self.format.codec = next_native.codec;
             self.format.channels = next_native.channels;
             self.matched_mix = next_native.mix();
-            self.skip = time_to_frames(decoded - starts_at, next_native.rate);
         } else {
+            // Normal native handoff: a channel or rate change leaves the matched
+            // stage and is reported by the next decoded block.
+            self.matched = None;
             let rate = next_native.rate;
             if rate != self.format.rate {
                 self.base = decoded;
@@ -683,6 +711,22 @@ impl Decoder {
             }
             match self.next_native_chunk()? {
                 Some(chunk) => {
+                    // A channel-changing handoff leaves matched mode and
+                    // propagates the replacement as a normal native block.
+                    if self.matched.is_none() {
+                        let channels = usize::from(chunk.channels);
+                        let frames = (chunk.end - chunk.start) / channels;
+                        self.frames += frames as u64;
+                        self.publish_decoded();
+                        return Ok(Some(Block {
+                            rate: chunk.rate,
+                            channels: chunk.channels,
+                            precision: chunk.precision,
+                            mix: chunk.mix,
+                            loudness: self.loudness,
+                            samples: &self.samples[chunk.start..chunk.end],
+                        }));
+                    }
                     let channels = usize::from(chunk.channels);
                     let (source_rate, stage_channels) = {
                         let stage = self.matched.as_ref().expect("checked above");
@@ -697,7 +741,7 @@ impl Decoder {
                         self.matched
                             .as_mut()
                             .expect("checked above")
-                            .restart(chunk.rate, channels)?;
+                            .restart(chunk.rate, channels, 0.0)?;
                     }
                     self.matched_mix = chunk.mix;
                     let samples = &self.samples[chunk.start..chunk.end];
@@ -901,6 +945,38 @@ fn time_to_frames(time: Elapsed, rate: u32) -> u64 {
     u64::try_from(frames).unwrap_or(u64::MAX)
 }
 
+/// Integer native frames to drop and fractional phase for replacing a source
+/// inside a rate-matched decoder. Keeping `half - 1` pre-roll frames lets the
+/// new source fill the filter history before the first output at the current
+/// output frame. The phase is computed from exact output-frame time, not a
+/// rounded native-frame count, so repeated handoffs do not drift.
+fn handoff_phase(
+    output_frames: u64,
+    target_rate: u32,
+    starts_at: Elapsed,
+    source_rate: u32,
+    half: u64,
+) -> (u64, f64) {
+    let target = u128::from(target_rate.max(1));
+    let source = u128::from(source_rate);
+    let decoded_ns = u128::from(output_frames) * 1_000_000_000;
+    let start_ns = starts_at.as_nanos() * target;
+    let elapsed_ns = decoded_ns.saturating_sub(start_ns);
+    let denominator = target * 1_000_000_000;
+    let numerator = elapsed_ns.saturating_mul(source);
+    let integral = numerator / denominator;
+    let fractional = (numerator % denominator) as f64 / denominator as f64;
+    let preroll = half.saturating_sub(1);
+    if integral >= u128::from(preroll) {
+        let skip = integral - u128::from(preroll);
+        let skip = u64::try_from(skip).unwrap_or(u64::MAX);
+        (skip, preroll as f64 + fractional)
+    } else {
+        let integral = u64::try_from(integral).unwrap_or(u64::MAX);
+        (0, integral as f64 + fractional)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -971,6 +1047,140 @@ mod tests {
             assert!(damage.silence(Duration::new(25), base, 48_000).is_ok());
         }
         assert!(damage.silence(Duration::new(25), base, 48_000).is_err());
+    }
+
+    const EAC3_51: &[u8] = include_bytes!("../tests/fixtures/eac3-51-48000.eac3");
+
+    struct Eac3Packets(std::slice::Chunks<'static, u8>);
+
+    impl PacketSource for Eac3Packets {
+        fn next_packet(
+            &mut self,
+        ) -> std::result::Result<Option<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>>
+        {
+            Ok(self.0.next().map(<[u8]>::to_vec))
+        }
+    }
+
+    fn eac3_51_decoder() -> Decoder {
+        Decoder::eac3(
+            &[0x0e, 0x00, 0x20, 0x0f, 0x00],
+            crate::ChannelLayout::Surround51,
+            Box::new(Eac3Packets(EAC3_51.chunks(EAC3_51.len() / 16))),
+        )
+        .unwrap()
+    }
+
+    fn wav_decoder(rate: u32, pcm: &[i32]) -> Decoder {
+        let bytes = crate::mixer::tests::wav_32bit_stereo(rate, pcm);
+        Decoder::media(Box::new(Cursor::new(bytes)), Elapsed::ZERO, false).unwrap()
+    }
+
+    fn sine_pcm(rate: u32, frames: usize) -> Vec<i32> {
+        (0..frames)
+            .flat_map(|i| {
+                let t = i as f64 / f64::from(rate);
+                let x = (std::f64::consts::TAU * 1_000.0 * t).sin() * 0.3
+                    + (std::f64::consts::TAU * 1_700.0 * t).sin() * 0.1;
+                let sample = (x * 2_147_483_648.0) as i32;
+                [sample, sample]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn matched_handoff_channel_change_propagates_native_format() {
+        let pcm = sine_pcm(96_000, 48_000);
+        let mut decoder = wav_decoder(96_000, &pcm);
+        decoder.matched_rate(44_100).unwrap();
+        let handoff = decoder.handoff();
+        let first = decoder.next_pcm().unwrap().unwrap();
+        assert_eq!((first.rate, first.channels), (44_100, 2));
+        handoff.offer(eac3_51_decoder(), Elapsed::ZERO);
+        let mut switched = false;
+        while let Some(block) = decoder.next_pcm().unwrap() {
+            if block.rate == 48_000 {
+                assert_eq!(block.channels, 6);
+                switched = true;
+                break;
+            }
+            assert_eq!((block.rate, block.channels), (44_100, 2));
+        }
+        assert!(switched, "channel-changing offer was not accepted");
+        assert_eq!(handoff.switches(), 1);
+        assert_eq!(decoder.format().rate, 48_000);
+        assert_eq!(decoder.format().channels, 6);
+        let next = decoder.next_pcm().unwrap().unwrap();
+        assert_eq!((next.rate, next.channels), (48_000, 6));
+    }
+
+    #[test]
+    fn matched_handoff_channel_change_recovers_a_stalled_source() {
+        struct Failing;
+        impl PacketSource for Failing {
+            fn next_packet(
+                &mut self,
+            ) -> std::result::Result<Option<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>>
+            {
+                Err(Error::Stream("stalled source".into()).into())
+            }
+        }
+        let mut decoder = Decoder::aac(&[0x12, 0x10], Box::new(Failing)).unwrap();
+        decoder.matched_rate(48_000).unwrap();
+        let handoff = decoder.handoff();
+        handoff.offer(eac3_51_decoder(), Elapsed::ZERO);
+        let block = decoder.next_pcm().unwrap().unwrap();
+        assert_eq!((block.rate, block.channels), (48_000, 6));
+        assert_eq!(handoff.switches(), 1);
+    }
+
+    #[test]
+    fn matched_handoff_phase_uses_exact_fractional_position() {
+        let half = crate::resample::half_taps_for(96_000, 44_100);
+        let (skip, phase) = handoff_phase(4_096, 44_100, Elapsed::ZERO, 96_000, half);
+        let expected: f64 = 4_096.0 * 96_000.0 / 44_100.0;
+        let preroll = half - 1;
+        assert_eq!(skip, expected.floor() as u64 - preroll);
+        assert!(
+            (phase - (preroll as f64 + expected.fract())).abs() < 1e-9,
+            "phase {phase}, expected {}",
+            preroll as f64 + expected.fract()
+        );
+    }
+
+    #[test]
+    fn matched_mid_track_handoff_keeps_history_and_phase() {
+        const RATE: u32 = 96_000;
+        const TARGET: u32 = 44_100;
+        let pcm = sine_pcm(RATE, RATE as usize);
+        let mut reference = wav_decoder(RATE, &pcm);
+        reference.matched_rate(TARGET).unwrap();
+        let mut expected = Vec::new();
+        while let Some(block) = reference.next_pcm().unwrap() {
+            expected.extend_from_slice(block.samples);
+        }
+
+        let mut decoder = wav_decoder(RATE, &pcm);
+        decoder.matched_rate(TARGET).unwrap();
+        let handoff = decoder.handoff();
+        let first = decoder.next_pcm().unwrap().unwrap().samples.to_vec();
+        handoff.offer(wav_decoder(RATE, &pcm), Elapsed::ZERO);
+        let mut actual = first;
+        while let Some(block) = decoder.next_pcm().unwrap() {
+            actual.extend_from_slice(block.samples);
+        }
+        assert_eq!(handoff.switches(), 1);
+        assert_eq!(actual.len(), expected.len());
+        let max_diff = actual
+            .iter()
+            .zip(&expected)
+            .map(|(&a, &b)| (i64::from(a) - i64::from(b)).abs())
+            .max()
+            .unwrap();
+        assert!(
+            max_diff <= 16,
+            "matched handoff broke continuity: max sample difference {max_diff}"
+        );
     }
 
     #[test]

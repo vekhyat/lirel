@@ -678,7 +678,7 @@ fn transitions_section(s: &Lyra, t: Theme) -> El {
     let subtitle = match s.transition_mode {
         TransitionMode::Gapless => tr!("sound.gapless_note"),
         TransitionMode::Crossfade { .. } => {
-            tr!("sound.crossfade_blend")
+            tr!("sound.crossfade_blend_rates")
         }
         TransitionMode::AutoMix => tr!("sound.automix_blend"),
     };

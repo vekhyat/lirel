@@ -45,6 +45,19 @@ link and never falls back to shared mode. A matching rate alone cannot establish
 bit-perfect hardware output. System volume, effects, and the sink can still
 change samples.
 
+## Transitions and sample rates
+
+The playback engine supports gapless handoff, crossfade and AutoMix. On shared
+output, a processed transition joins tracks at different sample rates by
+band-limited converting the incoming track to the active output rate for the
+overlap and the rest of that track. The output therefore stays on one rate; the
+reported song quality still describes the track's native stream quality, not
+the converted PCM sent during that transition. Same-rate tracks are not
+converted. Exclusive output keeps same-rate crossfade/AutoMix but switches at
+the track boundary for different rates; bit-perfect output bypasses all mixing
+and keeps the untouched native stream. Channel layouts are never remapped, and
+gapless/same-album-preserved transitions stay bit-exact.
+
 ## Verify
 
 `cargo test --locked -p lyra-audio` checks the decoded samples against two
