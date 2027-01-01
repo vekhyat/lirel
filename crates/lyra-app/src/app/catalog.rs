@@ -480,6 +480,7 @@ impl Lyra {
                 sh.id.starts_with("songs-") || sh.title.to_ascii_lowercase().contains("top song");
             for item in &sh.items {
                 if let Item::Track(tr) = item
+                    && !tr.is_music_video
                     && (is_top_songs || tr.popular)
                 {
                     added |= self.record_popular_tracks(std::iter::once(tr));
@@ -495,7 +496,9 @@ impl Lyra {
         let mut added = false;
         for item in &res.top {
             match item {
-                Item::Track(tr) => added |= self.record_popular_tracks(std::iter::once(tr)),
+                Item::Track(tr) if !tr.is_music_video => {
+                    added |= self.record_popular_tracks(std::iter::once(tr));
+                }
                 Item::Artist(a) => added |= self.record_popular_tracks(&a.top_songs),
                 _ => {}
             }

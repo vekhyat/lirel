@@ -45,6 +45,11 @@ stroke!(
     "copy",
     "M10 8H19Q21 8 21 10V19Q21 21 19 21H10Q8 21 8 19V10Q8 8 10 8ZM4 15Q3 15 3 13V5Q3 3 5 3H13Q15 3 15 5"
 );
+stroke!(
+    EXTERNAL,
+    "external",
+    "M14 4H20V10M20 4L11 13M18 14V19Q18 20 17 20H5Q4 20 4 19V7Q4 6 5 6H10"
+);
 
 /// The app's own icon, in its own colours.
 pub static LYRA: Icon = Icon {

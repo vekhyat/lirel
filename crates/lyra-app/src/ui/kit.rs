@@ -1278,13 +1278,16 @@ impl<'a> ItemRef<'a> {
     }
 
     pub fn disabled(self) -> bool {
-        matches!(self, Self::Track(track) if !track.playable())
+        matches!(self, Self::Track(track) if !track.playable() && !track.is_music_video)
     }
 
     /// The title as assistive technology hears it, with an album's explicit rating.
     pub fn accessible_label(self) -> Cow<'a, str> {
         match self {
             Self::Album(album) => Cow::Owned(album_card_label(album)),
+            Self::Track(track) if track.is_music_video => {
+                Cow::Owned(tr!("action.watch_video", title = track.title))
+            }
             _ => Cow::Borrowed(self.title()),
         }
     }
@@ -1328,6 +1331,7 @@ impl CardAction {
             Self::Playlist(id) => s.go_from(Page::Playlist(id.clone()), matched),
             Self::Artist(id, art) => s.open_artist_card(id.clone(), matched, art.as_deref()),
             Self::Station(st) => s.open_station((**st).clone()),
+            Self::Track(t) if t.is_music_video => s.open_video(&**t),
             Self::Track(t) => s.play_tracks(vec![(**t).clone()], Start::Track(0)),
         }
     }
@@ -1352,6 +1356,7 @@ impl CardAction {
             Self::Playlist(id) => s.play_playlist(id, Start::Play),
             Self::Artist(id, _) => s.go(Page::Artist(id.clone())),
             Self::Station(st) => s.open_station((**st).clone()),
+            Self::Track(t) if t.is_music_video => s.open_video(&**t),
             Self::Track(t) => s.play_tracks(vec![(**t).clone()], Start::Track(0)),
         }
     }
@@ -1534,7 +1539,8 @@ pub fn item_card_ref_guarded(
         }
     };
     let action = Rc::new(CardAction::from_ref(item));
-    let play = (!round && !item.disabled()).then(|| {
+    let is_video = matches!(item, ItemRef::Track(track) if track.is_music_video);
+    let play = (!round && !item.disabled() && !is_video).then(|| {
         let play_action = Rc::clone(&action);
         card_hover_play(!t.glass.solid)
             .role("button")

@@ -210,7 +210,17 @@ mod tests {
         assert_eq!(artist.playlists[0].title, "Daft Punk Essentials");
         assert_eq!(artist.music_videos.len(), 1);
         assert!(artist.music_videos[0].is_music_video);
+        assert!(!artist.music_videos[0].is_playable_song());
+        assert_eq!(artist.music_videos[0].id, "697195999");
         assert_eq!(artist.music_videos[0].title, "One More Time");
+        assert_eq!(artist.music_videos[0].artist, "Daft Punk");
+        assert_eq!(
+            artist.music_videos[0]
+                .artwork
+                .as_ref()
+                .map(|art| art.url_template.as_str()),
+            Some("https://example.test/video/{w}x{h}mv.jpg")
+        );
         assert_eq!(artist.similar_artists.len(), 1);
         assert_eq!(artist.similar_artists[0].name, "Justice");
         assert!(artist.similar_artists[0].albums.is_empty());

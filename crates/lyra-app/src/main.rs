@@ -298,8 +298,8 @@ fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {
     changed |= s.films.tick(tx, rendering);
     changed |= s.tick_updates(tx);
     s.tick_station(tx);
-    if let Some(url) = s.open_link.take() {
-        let _ = share::safe_open_url(tx, &url);
+    if let Some(url) = s.drain_open_link() {
+        let _ = share::safe_open_music_video_url(tx, &url);
     }
     changed |= s.tick_support(t, tx);
     s.tick_prefs(t, tx);

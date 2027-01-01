@@ -125,6 +125,8 @@
   "action.unpin": "Unpin",
   "action.unpin_playlist": "Unpin Playlist",
   "action.unpin_song": "Unpin Song",
+  "action.watch_on_apple_music": "Watch on Apple Music",
+  "action.watch_video": "Watch {{title}} on Apple Music in your browser",
 
   "artist.about": "About {{artist}}",
   "artist.about_section": "About",
@@ -629,6 +631,7 @@
   "search.count_playlists": "Playlists ({{count}})",
   "search.count_songs": "Songs ({{count}})",
   "search.count_stations": "Stations ({{count}})",
+  "search.count_videos": "Music Videos ({{count}})",
   "search.filter_results": "Filter search results",
   "search.in_library": "In Your Library",
   "search.library_idle": "Search Your Library",

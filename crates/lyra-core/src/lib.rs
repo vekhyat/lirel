@@ -899,6 +899,9 @@ pub struct Shelf {
 pub struct SearchResults {
     pub top: Vec<Item>,
     pub songs: Vec<Track>,
+    /// Catalog music videos. They stay apart from `songs` and are never queued as audio.
+    #[serde(default)]
+    pub music_videos: Vec<Track>,
     pub albums: Vec<Album>,
     pub artists: Vec<Artist>,
     pub playlists: Vec<Playlist>,

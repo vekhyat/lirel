@@ -123,6 +123,27 @@ pub fn validate_music_video_url(url: &str) -> Result<&str, &'static str> {
     crate::links::validate_music_video_url(url)
 }
 
+/// Both the Apple-only music-video rule and the generic browser-opener rule. The final
+/// open path for queued music-video actions uses this, not the generic HTTPS validator.
+pub fn validate_music_video_external_url(url: &str) -> Result<&str, &'static str> {
+    let apple = validate_music_video_url(url)?;
+    validate_external_url(apple)
+}
+
+/// Opens a validated Apple Music music-video URL in the system browser. Any other URL,
+/// including another HTTPS host or a non-video Apple Music page, is refused.
+pub fn safe_open_music_video_url(tx: &mut rune::Tx, url: &str) -> Result<(), &'static str> {
+    let valid = match validate_music_video_external_url(url) {
+        Ok(valid) => valid,
+        Err(reason) => {
+            log::warn!("refused to open music-video URL: {reason}");
+            return Err(reason);
+        }
+    };
+    let _ = tx.open_url(valid);
+    Ok(())
+}
+
 /// A song, or a music video when `music_video` is set.
 ///
 /// A song that belongs to an album uses the album URL with `?i={songId}`.
@@ -278,6 +299,22 @@ mod tests {
         }
         // The generic external URL validator stays permissive about non-Apple HTTPS hosts.
         assert!(validate_external_url("https://example.test/video").is_ok());
+        for bad in [
+            "https://example.test/us/music-video/shake-it-off/9",
+            "http://music.apple.com/us/music-video/shake-it-off/9",
+            "HTTPS://music.apple.com/us/music-video/shake-it-off/9",
+            "https://music.apple.com/us/music-video/shake-it-off/i.9",
+            "https://music.apple.com/us/music-video/shake-it-off/9?i=1",
+            "https://music.apple.com/us/album/1989/144",
+            "https://user@music.apple.com/us/music-video/shake-it-off/9",
+        ] {
+            assert!(
+                validate_music_video_external_url(bad).is_err(),
+                "final music-video open path must reject {bad}"
+            );
+            let mut tx = rune::Tx::default();
+            assert!(safe_open_music_video_url(&mut tx, bad).is_err(), "{bad}");
+        }
         assert_eq!(
             song_link("us", "9", "Signal", Some("1"), "Album", false).as_deref(),
             Some("https://music.apple.com/us/album/album/1?i=9")
