@@ -301,6 +301,13 @@
   "font.skipped": "（已跳过 {{skipped}} 个）",
   "font.system": "系统",
   "font.too_long": "字体系列名称过长（最多 120 个字符）。",
+  "folder.collapse": "折叠“{{folder}}”",
+  "folder.empty": "空文件夹",
+  "folder.expand": "展开“{{folder}}”",
+  "folder.pinned_only": "置顶歌单显示在上方",
+  "folder.pinned_playlist": "置顶歌单",
+  "folder.title": "文件夹",
+  "folder.untitled": "未命名文件夹",
 
   "home.empty": "主页暂无内容",
   "home.empty_signed_in": "听几张专辑或几个歌单后，推荐内容就会显示在这里。",

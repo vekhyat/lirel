@@ -36,6 +36,7 @@ mod desktop;
 pub mod downloads;
 mod duplicates;
 mod favorites;
+mod folders;
 pub(crate) mod gestures;
 #[cfg(test)]
 mod latency_tests;
@@ -416,6 +417,11 @@ pub struct Lyra {
     pub(crate) lib_view_cache: RefCell<LibraryViewCache>,
     pub(crate) playlist_order_cache: RefCell<playlists::PlaylistOrderCache>,
     pub pinned_playlists: Vec<String>,
+    /// Read-only nested Apple Music playlist folders, or a flat fallback when unavailable.
+    pub playlist_folders: Load<Vec<lyra_core::PlaylistFolder>>,
+    pub open_playlist_folders: HashSet<String>,
+    playlist_folder_seq: u64,
+    playlist_folder_revision: u64,
     /// `positionUUID` for each pinned playlist, used to move pins on the account.
     pub(super) playlist_pin_positions: HashMap<String, String>,
     pub(super) playlist_pin_pending: Option<pins::PendingPlaylistPin>,
@@ -933,6 +939,10 @@ impl Lyra {
             lib_view_cache: RefCell::new(LibraryViewCache::default()),
             playlist_order_cache: RefCell::new(playlists::PlaylistOrderCache::default()),
             pinned_playlists: saved.pinned_playlists.clone(),
+            playlist_folders: Load::Idle,
+            open_playlist_folders: HashSet::new(),
+            playlist_folder_seq: 0,
+            playlist_folder_revision: 0,
             playlist_pin_positions: HashMap::new(),
             playlist_pin_pending: None,
             playlist_pin_seq: 0,

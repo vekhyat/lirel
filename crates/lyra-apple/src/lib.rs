@@ -10,6 +10,7 @@ mod album_views;
 mod artist_views;
 mod browse;
 mod favorites;
+mod folders;
 mod library_artists;
 mod library_write;
 mod locale;
@@ -2236,6 +2237,14 @@ impl Catalog for AppleMusic {
         playlists::delete_library_playlist(self, id)
     }
 
+    fn supports_playlist_folders(&self) -> bool {
+        true
+    }
+
+    fn library_playlist_folders(&self) -> lyra_core::Result<Vec<lyra_core::PlaylistFolder>> {
+        folders::library_playlist_folders(self)
+    }
+
     fn supports_library_pins(&self) -> bool {
         true
     }
@@ -4442,6 +4451,142 @@ mod network_and_cache_tests {
         let signed_out = AppleMusic::new(Credentials::default());
         assert!(matches!(
             crate::pins::set_playlist_pinned(&signed_out, "p.one", true),
+            Err(lyra_core::Error::Unauthorized)
+        ));
+    }
+
+    #[test]
+    fn playlist_folders_follow_nested_pages_empty_folders_and_cycle_guards() {
+        let root = serde_json::json!({
+            "data": [
+                {"id":"p.loose","type":"library-playlists"},
+                {"id":"p.rock","type":"library-playlist-folders","attributes":{"name":"Rock"}},
+                {"id":"p.rock2","type":"library-playlist-folders","attributes":{"name":"Rock"}}
+            ]
+        })
+        .to_string();
+        let rock = serde_json::json!({
+            "data": [
+                {"id":"p.a","type":"library-playlists"},
+                {"id":"p.old","type":"library-playlist-folders","attributes":{"name":"Old"}}
+            ],
+            "next": "/v1/me/library/playlist-folders/p.rock/children?offset=2"
+        })
+        .to_string();
+        let rock_more = serde_json::json!({
+            "data": [{"id":"p.b","type":"library-playlists"}]
+        })
+        .to_string();
+        let dup = serde_json::json!({
+            "data": [{"id":"p.c","type":"library-playlists"}]
+        })
+        .to_string();
+        let old = serde_json::json!({
+            "data": [
+                {"id":"p.deep","type":"library-playlist-folders","attributes":{"name":"Deep"}},
+                {"id":"p.rock","type":"library-playlist-folders","attributes":{"name":"Cycle"}}
+            ]
+        })
+        .to_string();
+        let deep = serde_json::json!({
+            "data": [{"id":"p.d","type":"library-playlists"}]
+        })
+        .to_string();
+        let server = FakeAmp::start(move |method, path, _| {
+            if method == "GET"
+                && path.starts_with("/v1/me/library/playlist-folders/p.playlistsroot/children?")
+            {
+                Some((200, root.clone()))
+            } else if path == "/v1/me/library/playlist-folders/p.rock/children?limit=100" {
+                Some((200, rock.clone()))
+            } else if path.contains("p.rock/children?offset=2") {
+                Some((200, rock_more.clone()))
+            } else if path == "/v1/me/library/playlist-folders/p.rock2/children?limit=100" {
+                Some((200, dup.clone()))
+            } else if path == "/v1/me/library/playlist-folders/p.old/children?limit=100" {
+                Some((200, old.clone()))
+            } else if path == "/v1/me/library/playlist-folders/p.deep/children?limit=100" {
+                Some((200, deep.clone()))
+            } else {
+                Some((404, String::new()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let folders = client.library_playlist_folders().unwrap();
+        let ids: Vec<_> = folders.iter().map(|f| f.id.as_str()).collect();
+        assert!(ids.contains(&"p.rock") && ids.contains(&"p.rock2"));
+        assert!(ids.contains(&"p.old") && ids.contains(&"p.deep"));
+        assert_eq!(ids.iter().filter(|id| **id == "p.rock").count(), 1);
+        let rock = folders.iter().find(|f| f.id == "p.rock").unwrap();
+        assert_eq!(rock.parent, None);
+        // Same-named sibling copies merge ({p.rock,p.rock2}), children merge, and playlists
+        // keep their exact library IDs.
+        assert_eq!(rock.playlists, ["p.a", "p.b", "p.c"]);
+        let old = folders.iter().find(|f| f.id == "p.old").unwrap();
+        assert_eq!(old.parent.as_deref(), Some("p.rock"));
+        let deeep = folders.iter().find(|f| f.id == "p.deep").unwrap();
+        assert_eq!(deeep.parent.as_deref(), Some("p.old"));
+        assert_eq!(deeep.playlists, ["p.d"]);
+        let paths = server.paths.lock().unwrap().clone();
+        assert!(
+            paths[0]
+                .1
+                .starts_with("/v1/me/library/playlist-folders/p.playlistsroot/children?")
+        );
+        assert!(paths[0].1.contains("limit=100"));
+        assert!(
+            paths
+                .iter()
+                .any(|(m, p)| m == "GET" && p.contains("offset=2"))
+        );
+
+        // Empty folder (404) is valid, and malformed/partial/loop failures reject the read.
+        let empty = FakeAmp::start(|_, _, _| Some((404, String::new())));
+        let client = test_client(&empty.base, "us");
+        assert!(client.library_playlist_folders().unwrap().is_empty());
+        let malformed = FakeAmp::start(|_, _, _| Some((200, r#"{"data":"no"}"#.into())));
+        let client = test_client(&malformed.base, "us");
+        assert!(matches!(
+            client.library_playlist_folders(),
+            Err(lyra_core::Error::Incomplete)
+        ));
+        let partial = FakeAmp::start(move |_, path, _| {
+            if path.contains("offset=1") {
+                Some((500, "{}".into()))
+            } else {
+                Some((
+                    200,
+                    serde_json::json!({
+                        "data": [{"id":"p.a","type":"library-playlists"}],
+                        "next": "/v1/me/library/playlist-folders/p.playlistsroot/children?offset=1"
+                    })
+                    .to_string(),
+                ))
+            }
+        });
+        let client = test_client(&partial.base, "us");
+        assert!(matches!(
+            client.library_playlist_folders(),
+            Err(lyra_core::Error::Incomplete)
+        ));
+        let offhost = FakeAmp::start(|_, _, _| {
+            Some((
+                200,
+                serde_json::json!({
+                    "data": [],
+                    "next": "https://evil.example/next"
+                })
+                .to_string(),
+            ))
+        });
+        let client = test_client(&offhost.base, "us");
+        assert!(matches!(
+            client.library_playlist_folders(),
+            Err(lyra_core::Error::Incomplete)
+        ));
+        let signed_out = AppleMusic::new(Credentials::default());
+        assert!(matches!(
+            signed_out.library_playlist_folders(),
             Err(lyra_core::Error::Unauthorized)
         ));
     }

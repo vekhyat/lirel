@@ -280,6 +280,7 @@ impl Lyra {
         self.playlist_write_seq = self.playlist_write_seq.wrapping_add(1);
         self.delete_playlist_prompt = None;
         self.reset_pin_state_for_account();
+        self.reset_playlist_folder_state_for_account();
         // The duplicate finder owns a snapshot of this account and may be
         // waiting for a save callback that will now be deliberately ignored.
         self.duplicates = None;
@@ -990,6 +991,7 @@ impl Lyra {
         self.playlist_write_seq = self.playlist_write_seq.wrapping_add(1);
         self.delete_playlist_prompt = None;
         self.reset_pin_state_for_account();
+        self.reset_playlist_folder_state_for_account();
         self.favorites.clear();
         self.favorited_here.clear();
         self.favorited_unsure.clear();

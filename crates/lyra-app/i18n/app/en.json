@@ -323,6 +323,13 @@
   "font.skipped": " ({{skipped}} skipped)",
   "font.system": "System",
   "font.too_long": "Font family name is too long (max 120 characters).",
+  "folder.collapse": "Collapse {{folder}}",
+  "folder.empty": "Empty folder",
+  "folder.expand": "Expand {{folder}}",
+  "folder.pinned_only": "Pinned playlists are shown above",
+  "folder.pinned_playlist": "Pinned playlist",
+  "folder.title": "Folders",
+  "folder.untitled": "Untitled Folder",
 
   "home.empty": "Nothing on Home yet",
   "home.empty_signed_in": "Listen to a few albums or playlists and recommendations will appear here.",

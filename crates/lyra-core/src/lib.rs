@@ -402,6 +402,20 @@ pub struct Playlist {
     pub tracks: Vec<Track>,
 }
 
+/// A folder in the signed-in account's library playlist tree.
+///
+/// Folders are read-only in Lirel: Apple exposes their hierarchy through
+/// `/v1/me/library/playlist-folders/{id}/children`, but no folder writes are made.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistFolder {
+    pub id: String,
+    pub name: String,
+    pub parent: Option<String>,
+    /// Playlist IDs directly inside this folder, in Apple's order.
+    #[serde(default)]
+    pub playlists: Vec<String>,
+}
+
 /// Apple resource type used when replacing a library playlist's complete track list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PlaylistTrackKind {
@@ -1759,6 +1773,16 @@ pub trait Catalog: Send + Sync {
         Err(Error::Other(
             "this catalog cannot delete library playlists".into(),
         ))
+    }
+
+    /// Whether this catalog can read the account's nested library playlist folders.
+    fn supports_playlist_folders(&self) -> bool {
+        false
+    }
+
+    /// Every readable playlist folder, parent before child, nested at all depths.
+    fn library_playlist_folders(&self) -> Result<Vec<PlaylistFolder>> {
+        Ok(Vec::new())
     }
 
     /// Whether this catalog can read and change the account's library pins.

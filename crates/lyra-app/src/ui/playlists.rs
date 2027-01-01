@@ -2,9 +2,10 @@
 //! drag or menu reordering. Favorite Songs / Favourite Songs is an Apple-managed library
 //! playlist: it gets a star instead of cover art, and it is never deleted or renamed.
 
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use lyra_core::Playlist;
+use lyra_core::{Playlist, PlaylistFolder};
 use rune::{
     Color, Cursor, Drag, El, Phase, PopupItem, PopupMenu, Transition, Tx, col, el, row, text,
 };
@@ -248,7 +249,8 @@ fn smart_playlist_row(
         )
 }
 
-/// Sidebar Pins and unified Playlists sections (including Smart Playlists, matching Apple Music).
+/// Sidebar Pins and unified Playlists sections (including nested Apple Music folders and
+/// Smart Playlists). Folders are read-only browsing; pins stay in their own section.
 pub(super) fn sections(s: &Lyra, selection: &mut ActiveSelection, t: Theme) -> Option<El> {
     let has_library = s.lib_playlists.ready().is_some();
     if !has_library && s.smart_playlists.is_empty() {
@@ -259,12 +261,18 @@ pub(super) fn sections(s: &Lyra, selection: &mut ActiveSelection, t: Theme) -> O
     } else {
         Vec::new()
     };
+    let show_folders = has_library && s.has_playlist_folders();
+    let filed: HashSet<&str> = if show_folders {
+        s.filed_playlist_ids()
+    } else {
+        HashSet::new()
+    };
     let mut pinned_rows = Vec::new();
     let mut rest_rows = Vec::with_capacity(ordered.len());
     for p in ordered {
         if s.is_playlist_pinned(&p.id) {
             pinned_rows.push(p);
-        } else {
+        } else if !show_folders || !filed.contains(p.id.as_str()) {
             rest_rows.push(p);
         }
     }
@@ -279,12 +287,37 @@ pub(super) fn sections(s: &Lyra, selection: &mut ActiveSelection, t: Theme) -> O
                 .transition_opacity_motion(fade_in, fade_out),
         );
         for (i, p) in pinned_rows.iter().enumerate() {
-            list = list.child(playlist_row(s, p, i, pinned_rows.len(), selection, t));
+            list = list.child(playlist_row(s, p, i, pinned_rows.len(), 0.0, selection, t));
         }
     }
     list = list.child(playlists_header(s, selection, t));
+    if show_folders && let Some(folders) = s.playlist_folders.ready() {
+        let by_id: HashMap<&str, &Playlist> = s
+            .lib_playlists
+            .ready()
+            .into_iter()
+            .flatten()
+            .map(|playlist| (playlist.id.as_str(), playlist))
+            .collect();
+        let mut seen = HashSet::new();
+        let mut folder_rows = Vec::new();
+        sidebar_folder_rows(
+            s,
+            folders,
+            None,
+            0,
+            &mut seen,
+            &by_id,
+            selection,
+            t,
+            &mut folder_rows,
+        );
+        for row in folder_rows {
+            list = list.child(row);
+        }
+    }
     for (i, p) in rest_rows.iter().enumerate() {
-        list = list.child(playlist_row(s, p, i, rest_rows.len(), selection, t));
+        list = list.child(playlist_row(s, p, i, rest_rows.len(), 0.0, selection, t));
     }
     for (i, sp) in s.smart_playlists.iter().enumerate() {
         if !sp.id.is_empty() && s.smart_playlists[..i].iter().any(|prev| prev.id == sp.id) {
@@ -394,11 +427,151 @@ fn playlists_header(s: &Lyra, selection: &mut ActiveSelection, t: Theme) -> El {
         )
 }
 
+fn folder_display_name(folder: &PlaylistFolder) -> String {
+    let name = folder.name.trim();
+    if name.is_empty() {
+        tr!("folder.untitled").to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+fn sidebar_folder_row(folder: &PlaylistFolder, depth: usize, open: bool, t: Theme) -> El {
+    let name = folder_display_name(folder);
+    let label = if open {
+        tr!("folder.collapse", folder = name.clone())
+    } else {
+        tr!("folder.expand", folder = name.clone())
+    };
+    let id = folder.id.clone();
+    row()
+        .key(format!("nav-folder-{}", folder.id))
+        .w_full()
+        .h(ROW_H)
+        .pl(6.0 + depth as f32 * 12.0)
+        .pr(6.0)
+        .gap(5.0)
+        .center_y()
+        .radius(8.0)
+        .continuous_corners()
+        .role("button")
+        .label(&label)
+        .checked(open)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover(t.glass.hover)
+        .press(t.press)
+        .motion(theme::SNAP)
+        .on_press(move |s: &mut Lyra| s.toggle_playlist_folder(&id))
+        .child(ic(
+            if open {
+                &icons::CHEVRON_DOWN
+            } else {
+                &icons::CHEVRON_RIGHT
+            },
+            11.0,
+            t.text3,
+        ))
+        .child(ic(&icons::FOLDER, 14.0, t.text3))
+        .child(
+            text(name)
+                .key("label")
+                .font(theme::SIDEBAR_ITEM)
+                .color(t.text)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+}
+
+fn sidebar_folder_message(id: &str, depth: usize, message: &str, t: Theme) -> El {
+    text(message)
+        .key(format!("nav-folder-empty-{id}"))
+        .pl(24.0 + depth as f32 * 12.0)
+        .pr(6.0)
+        .h(22.0)
+        .font(theme::SMALL)
+        .color(t.text3)
+        .truncate()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sidebar_folder_rows(
+    s: &Lyra,
+    folders: &[PlaylistFolder],
+    parent: Option<&str>,
+    depth: usize,
+    seen: &mut HashSet<String>,
+    by_id: &HashMap<&str, &Playlist>,
+    selection: &mut ActiveSelection,
+    t: Theme,
+    out: &mut Vec<El>,
+) {
+    if depth >= 64 {
+        return;
+    }
+    for folder in folders {
+        if folder.parent.as_deref() != parent || folder.id.trim().is_empty() {
+            continue;
+        }
+        if !seen.insert(folder.id.clone()) {
+            continue;
+        }
+        let open = s.is_playlist_folder_open(&folder.id);
+        out.push(sidebar_folder_row(folder, depth, open, t));
+        if !open {
+            continue;
+        }
+        let before = out.len();
+        sidebar_folder_rows(
+            s,
+            folders,
+            Some(&folder.id),
+            depth + 1,
+            seen,
+            by_id,
+            selection,
+            t,
+            out,
+        );
+        let mut had_playlist = false;
+        let mut had_pinned = false;
+        for id in &folder.playlists {
+            if s.is_playlist_pinned(id) {
+                had_pinned = true;
+                continue;
+            }
+            let Some(playlist) = by_id.get(id.as_str()) else {
+                continue;
+            };
+            had_playlist = true;
+            out.push(playlist_row(
+                s,
+                playlist,
+                0,
+                1,
+                (depth + 1) as f32 * 12.0,
+                selection,
+                t,
+            ));
+        }
+        if out.len() == before && !had_playlist {
+            let message = if had_pinned {
+                tr!("folder.pinned_only")
+            } else {
+                tr!("folder.empty")
+            };
+            out.push(sidebar_folder_message(&folder.id, depth, message, t));
+        }
+    }
+}
+
 fn playlist_row(
     s: &Lyra,
     p: &Playlist,
     index: usize,
     len: usize,
+    indent: f32,
     selection: &mut ActiveSelection,
     t: Theme,
 ) -> El {
@@ -460,7 +633,8 @@ fn playlist_row(
         .key(row_key)
         .w_full()
         .h(ROW_H)
-        .px(6.0)
+        .pl(6.0 + indent)
+        .pr(6.0)
         .gap(7.0)
         .center_y()
         .radius(8.0)

@@ -575,6 +575,8 @@ struct LibraryEdits {
     appended: HashMap<String, Vec<Track>>,
     playlist_tracks: HashMap<String, Vec<Track>>,
     deleted_playlists: HashSet<String>,
+    folders: Vec<PlaylistFolder>,
+    fail_folders: bool,
     pins: Vec<LibraryPin>,
     next_pin_position: u64,
     song_favorites: HashMap<String, FavoriteState>,
@@ -788,6 +790,16 @@ impl MockCatalog {
             .filter(|row| row.kind == kind)
             .map(|row| row.id.clone())
             .collect()
+    }
+
+    /// Replaces the mock account's nested playlist folder tree.
+    pub fn set_playlist_folders(&self, folders: Vec<PlaylistFolder>) {
+        self.edits().folders = folders;
+    }
+
+    /// Makes the mock folder read fail deterministically.
+    pub fn set_playlist_folders_failure(&self, fail: bool) {
+        self.edits().fail_folders = fail;
     }
 
     /// How many times pin state was read from this mock catalog.
@@ -1345,6 +1357,18 @@ impl Catalog for MockCatalog {
             .pins
             .retain(|pin| !(pin.kind == LibraryPinKind::Playlist && pin.id == id));
         Ok(())
+    }
+
+    fn supports_playlist_folders(&self) -> bool {
+        true
+    }
+
+    fn library_playlist_folders(&self) -> Result<Vec<PlaylistFolder>> {
+        let edits = self.edits();
+        if edits.fail_folders {
+            return Err(Error::Other("mock playlist folders failed".into()));
+        }
+        Ok(edits.folders.clone())
     }
 
     fn supports_library_pins(&self) -> bool {

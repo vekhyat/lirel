@@ -461,6 +461,7 @@ fn sidebar_version(
         &s.smart_playlists,
         &s.pinned_playlists,
         s.pin_revision,
+        s.playlist_folder_revision(),
         &s.playlist_order,
         s.playlist_menu.as_ref().map(|m| (&m.id, &m.anchor)),
         s.playlist_drag

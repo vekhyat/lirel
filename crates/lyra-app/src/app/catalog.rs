@@ -621,6 +621,7 @@ impl Lyra {
         self.be.forget_catalog_cache();
         if !self.settings.creds.signed_in() {
             self.hydrate_library_pins();
+            self.hydrate_playlist_folders();
         }
         let play = self.pending_play.take();
         self.refresh_startup_catalog();
@@ -1853,6 +1854,7 @@ impl Lyra {
             },
         );
         self.hydrate_library_pins();
+        self.hydrate_playlist_folders();
     }
 
     pub fn load_recent(&mut self) {
@@ -2710,15 +2712,15 @@ mod tests {
         app.startup.force_refresh = false;
         assert_eq!(
             app.deferred_spawns.len(),
-            3,
-            "playlist, list and pin hydration"
+            4,
+            "playlist, list, pin and folder hydration"
         );
         app.deferred_spawns.remove(1)(&mut app);
         assert_eq!(app.marked_favorites(), Some("pl-fav"));
         assert_eq!(
             app.deferred_spawns.len(),
-            2,
-            "playlist and pins remain, not asked twice"
+            3,
+            "playlist, pins and folders remain, not asked twice"
         );
         assert!(matches!(app.playlists["pl-fav"], Load::Loading));
         // Then it comes, in the order that Apple has.
