@@ -461,7 +461,7 @@ impl Lyra {
             || self
                 .quality
                 .as_ref()
-                .is_none_or(|q| !q.codec.eq_ignore_ascii_case("aac"))
+                .is_none_or(|q| !q.codec.eq_ignore_ascii_case("aac") || q.is_binaural())
             || self.queue.current().is_none_or(|t| t.id != track.id)
         {
             return;
@@ -1040,7 +1040,7 @@ mod tests {
 
     use lyra_core::{
         Credentials, DrmAuthStep, LosslessStatus, PlaybackPref, PlayerState, PlayerStatus,
-        QualityPref, StreamQuality, Track,
+        QualityPref, SpatialMode, StreamQuality, Track,
     };
     use rune::TextEdit;
     use rune::edit::SecretInput;
@@ -1563,6 +1563,39 @@ mod tests {
         assert!(app.lossless_active());
         assert_eq!(fake.plays.lock().unwrap().len(), 1);
         assert_eq!(app.quality.as_ref().unwrap().codec, "aac");
+    }
+
+    #[test]
+    fn fairplay_restore_does_not_reopen_the_selected_binaural_mix() {
+        let (mut app, fake) = with_drm(restoring_fake());
+        app.pref = QualityPref::HiResLossless;
+        app.dolby_atmos = true;
+        app.spatial_audio = SpatialMode::On;
+        app.apple_binaural = true;
+        app.play_tracks(vec![long_track("a")], Start::Track(0));
+        // Pretend the restoring engine started on the selected binaural AAC rendition.
+        app.quality = Some(StreamQuality {
+            codec: "aac".into(),
+            sample_rate: Some(48_000),
+            bitrate_kbps: Some(256),
+            channels: Some(2),
+            spatial: true,
+            ..Default::default()
+        });
+        assert!(app.quality.as_ref().unwrap().is_binaural());
+        assert!(app.lossless_upgrade_pending);
+
+        set_drm(&fake, drm_state(true, "FairPlay ready"));
+        app.clock = 40.0;
+        app.poll_drm_restore();
+        assert!(app.lossless_active());
+        assert_eq!(
+            fake.plays.lock().unwrap().len(),
+            1,
+            "binaural mix stays put"
+        );
+        let quality = app.quality.as_ref().unwrap();
+        assert!(quality.codec.eq_ignore_ascii_case("aac") && quality.is_binaural());
     }
 
     #[test]
