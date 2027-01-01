@@ -48,6 +48,16 @@ fn is_miniplayer_shortcut(e: &KeyEvent) -> bool {
 /// Capture-phase shortcut handler so Space always toggles play/pause outside text inputs,
 /// even when a button, track row or scroll container currently holds keyboard focus.
 pub fn on_key_capture(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
+    // Zoom is a window-wide chord: consume it before a focused text field, dialog or modal can
+    // see the key. Plain -, = and 0 do not match and still type normally.
+    if let Some(command) = zoom_command(e) {
+        match command {
+            ZoomCommand::In => s.zoom_in(tx),
+            ZoomCommand::Out => s.zoom_out(tx),
+            ZoomCommand::Reset => s.reset_zoom(tx),
+        }
+        return true;
+    }
     if tx.text_focused() || e.mods.ctrl || e.mods.cmd || e.mods.alt || e.mods.shift {
         return false;
     }
@@ -516,7 +526,8 @@ mod tests {
         }
         assert_eq!(app.zoom_percent, 100);
 
-        // Typing in Search keeps plain characters, while the global Ctrl/Cmd zoom chords work.
+        // Typing in Search keeps plain characters, including '=', while the global Ctrl/Cmd zoom
+        // chords work without adding a character or replacing the text.
         let mut rt = runtime_with_track();
         rt.key(text_key("/"));
         rt.frame(0.1);
@@ -525,21 +536,35 @@ mod tests {
             rt.key(text_key(ch));
         }
         rt.frame(0.1);
+        assert_eq!(
+            rt.state.query.text, "-=0",
+            "plain characters must type into Search"
+        );
         assert_eq!(rt.state.zoom_percent, 100);
         rt.key(ctrl_text("="));
         rt.frame(0.1);
         assert_eq!(rt.state.zoom_percent, 110);
-        assert!(
-            !rt.state.query.text.contains('='),
-            "zoom shortcut must not type into Search: {:?}",
-            rt.state.query.text
+        assert_eq!(
+            rt.state.query.text, "-=0",
+            "zoom shortcut must not type into Search"
         );
+        rt.key(ctrl_text("-"));
+        rt.frame(0.1);
+        assert_eq!(rt.state.zoom_percent, 100);
+        assert_eq!(rt.state.query.text, "-=0");
         rt.key(KeyEvent {
             key: Key::Command('0'),
             mods: Mods::CMD,
         });
         rt.frame(0.1);
         assert_eq!(rt.state.zoom_percent, 100);
+        assert_eq!(rt.state.query.text, "-=0");
+
+        // The real app handles zoom in the capture phase before a focused field receives a chord.
+        let mut capture = Tx::default();
+        assert!(on_key_capture(&mut rt.state, &ctrl_text("+"), &mut capture));
+        assert_eq!(rt.state.zoom_percent, 110);
+        assert_eq!(rt.state.query.text, "-=0");
     }
 
     #[test]
