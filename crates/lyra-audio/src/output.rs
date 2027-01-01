@@ -716,7 +716,7 @@ fn feed(
                     let keep = block.samples.len() - (past as usize * ch).min(block.samples.len());
                     let whole =
                         past as u64 <= block_frames && tail_a.len() + keep >= lookahead_frames * ch;
-                    if whole && let Some(next) = controls.take_planned(plan) {
+                    if whole && let Some(next) = controls.take_planned(plan, rate) {
                         tail_a.extend(&block.samples[..keep]);
                         track_frames_so_far -= past as u64;
                         planned = Some((next, plan.clone(), block.samples[keep..].to_vec()));
@@ -4232,6 +4232,117 @@ mod tests {
         assert_eq!(controls.active_track_id().as_deref(), Some("b"));
         assert_eq!(controls.clock.lock().unwrap().format.rate, RATE_A);
         assert_eq!(controls.played(), Duration::from_secs(8));
+    }
+
+    #[test]
+    fn planned_exclusive_mixed_rate_automix_is_full_length_without_skip_or_fade() {
+        const RATE_A: u32 = 44_100;
+        const RATE_B: u32 = 96_000;
+        const FRAMES_A: usize = RATE_A as usize * 6;
+        const FRAMES_B: usize = RATE_B as usize * 6;
+        let pcm = |frames: usize, seed: i64| -> Vec<i32> {
+            (0..frames)
+                .flat_map(|i| {
+                    let s = ((i as i64 * 97 + seed) % 200_001 - 100_000) as i32;
+                    [s, -s]
+                })
+                .collect()
+        };
+        let decoder = |rate: u32, pcm: &[i32]| {
+            Decoder::media(
+                Box::new(std::io::Cursor::new(crate::mixer::tests::wav_32bit_stereo(
+                    rate, pcm,
+                ))),
+                Duration::ZERO,
+                false,
+            )
+            .unwrap()
+        };
+        let a_pcm = pcm(FRAMES_A, 11);
+        let b_pcm = pcm(FRAMES_B, 53);
+        let analysis = || {
+            Arc::new(lyra_core::SongAnalysis {
+                mixable: true,
+                duration: 6.0,
+                beats: (0..12).map(|k| k as f64 * 0.5).collect(),
+                bars: (0..12).map(|k| k as f64 * 0.5).step_by(4).collect(),
+                phrases: vec![0.0],
+                loudness: vec![
+                    -10.0, -10.0, -10.0, -10.0, -10.0, -10.0, -10.0, -10.0, -45.0, -80.0, -80.0,
+                    -80.0,
+                ],
+                ..Default::default()
+            })
+        };
+        let outputs = [
+            Output {
+                exclusive: true,
+                ..Output::default()
+            },
+            Output {
+                bit_perfect: true,
+                ..Output::default()
+            }
+            .without_processing(),
+        ];
+        for output in outputs {
+            let duration = Some(Duration::from_secs(6));
+            let controls = Controls::new(
+                &output,
+                decoder(RATE_A, &a_pcm).format(),
+                Some("a".into()),
+                duration,
+            );
+            controls.queue_next(QueuedTrack {
+                track_id: "b".into(),
+                decoder: decoder(RATE_B, &b_pcm),
+                mode: TransitionMode::AutoMix,
+                same_album: false,
+                duration,
+                loudness: None,
+                analyses: Some((analysis(), analysis())),
+            });
+            let (writer, reader) = RingBuffer::new(8 * RATE_A as usize * 2);
+            let (gains, gain_rx) = RingBuffer::new(32);
+            let fed = feed(
+                decoder(RATE_A, &a_pcm),
+                writer,
+                gains,
+                &controls,
+                Vec::new(),
+                true,
+                0,
+                Some("a".into()),
+                0,
+                Duration::ZERO,
+                duration,
+                None,
+                RATE_A,
+                2,
+                &FeedSync::new(false),
+            )
+            .unwrap();
+            let Fed::NextTrackFormat {
+                mut next,
+                carry,
+                b_offset,
+                ..
+            } = fed
+            else {
+                panic!("expected a native-format boundary handoff");
+            };
+            assert!(carry.is_empty(), "Track B intro must not be skipped");
+            assert!(b_offset.is_zero());
+            assert_eq!(next.decoder.format().rate, RATE_B);
+            let played = hear(&controls, reader, gain_rx, |_| {});
+            let a_left: Vec<i32> = a_pcm.iter().step_by(2).copied().collect();
+            assert_eq!(played, a_left, "Track A was cut, faded, or resampled");
+            let mut remaining = Vec::new();
+            while let Some(block) = next.decoder.next_pcm().unwrap() {
+                remaining.extend_from_slice(block.samples);
+            }
+            assert_eq!(remaining, b_pcm, "Track B was trimmed or resampled");
+        }
     }
 
     #[test]
