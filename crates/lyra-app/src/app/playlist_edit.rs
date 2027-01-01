@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use lyra_core::{Playlist, PlaylistTrackRef, Track};
+use lyra_core::{CreatePlaylistOutcome, Playlist, PlaylistTrackRef, Track};
 use rune::TextEdit;
 
 use super::{Load, Lyra, Page, playlists::is_favorite_songs};
@@ -419,16 +419,20 @@ impl Lyra {
         self.go(Page::Playlist(pending.clone()));
         let desc_for_call = description.clone();
         let made = pending.clone();
+        let title_for_done = name.clone();
         self.spawn_account_change(
             "create playlist",
             crate::i18n::text(CREATE_FAILED),
             move |be, epoch| {
                 epoch.request(|| {
-                    be.catalog
-                        .create_library_playlist(&name, desc_for_call.as_deref(), &tracks)
+                    be.catalog.create_library_playlist_outcome(
+                        &name,
+                        desc_for_call.as_deref(),
+                        &tracks,
+                    )
                 })
             },
-            move |s, created| s.reconcile_created(&made, created),
+            move |s, outcome| s.finish_new_playlist(&made, &title_for_done, outcome),
             move |s, _| s.revert_created(&pending),
         );
     }
@@ -526,15 +530,66 @@ impl Lyra {
         self.save_soon();
     }
 
-    fn reconcile_created(&mut self, pending: &str, mut created: Playlist) {
+    fn finish_new_playlist(&mut self, pending: &str, title: &str, outcome: CreatePlaylistOutcome) {
+        match outcome {
+            CreatePlaylistOutcome::Complete(created) => {
+                self.reconcile_created(pending, created, true);
+            }
+            CreatePlaylistOutcome::TracksIncomplete { playlist, error } => {
+                if playlist.id.trim().is_empty() {
+                    self.finish_playlist_create_uncertain(pending, title, &error);
+                    return;
+                }
+                let optimistic_tracks = self
+                    .playlists
+                    .get(pending)
+                    .and_then(Load::ready)
+                    .map(|playlist| playlist.tracks.clone())
+                    .unwrap_or_default();
+                let created_id = playlist.id.clone();
+                let created_title = if playlist.title.trim().is_empty() {
+                    title.to_string()
+                } else {
+                    playlist.title.clone()
+                };
+                self.reconcile_created(pending, playlist, false);
+                let list = super::playlist_save::Unfinished::created_incomplete(
+                    created_id,
+                    created_title,
+                    optimistic_tracks,
+                );
+                self.offer_rest(list, &error);
+            }
+            CreatePlaylistOutcome::ResponseUnreadable(error) => {
+                self.finish_playlist_create_uncertain(pending, title, &error);
+            }
+        }
+    }
+
+    fn finish_playlist_create_uncertain(
+        &mut self,
+        pending: &str,
+        title: &str,
+        err: &lyra_core::Error,
+    ) {
+        self.forget_playlist(pending);
+        self.handle_playlist_create_uncertain(title, err);
+    }
+
+    fn reconcile_created(&mut self, pending: &str, mut created: Playlist, fill_tracks: bool) {
         if created.id.trim().is_empty() {
-            self.revert_created(pending);
+            let title = self
+                .playlists
+                .get(pending)
+                .and_then(Load::ready)
+                .map(|playlist| playlist.title.clone())
+                .unwrap_or_default();
             let err = lyra_core::Error::Other(tr!("playlist.no_id").into());
-            self.report_failure(crate::i18n::text(CREATE_FAILED), &err);
+            self.finish_playlist_create_uncertain(pending, &title, &err);
             return;
         }
         if let Some(opt) = self.playlists.get(pending).and_then(Load::ready).cloned() {
-            if created.tracks.is_empty() {
+            if fill_tracks && created.tracks.is_empty() {
                 created.tracks = opt.tracks;
             }
             if created.title.trim().is_empty() {
@@ -794,6 +849,102 @@ mod tests {
         assert_eq!(editor.tracks.len(), 1);
         let toast = lyra.toast.as_ref().expect("a failed create says so");
         assert!(toast.text.starts_with("Could not create playlist"));
+    }
+
+    #[test]
+    fn create_preserves_playlist_and_offers_reconcile_when_tracks_unconfirmed() {
+        let mut lyra = Lyra::new(Backend::mock(), Saved::default());
+        lyra.sync = true;
+        lyra.boot();
+        lyra.open_new_playlist(vec![song("42"), song("43")]);
+        lyra.new_playlist.as_mut().unwrap().name =
+            TextEdit::new(lyra_core::mock::CREATE_TRACKS_INCOMPLETE);
+        lyra.submit_new_playlist();
+        assert!(
+            lyra.new_playlist.is_none(),
+            "a created playlist must not reopen the draft and invite a duplicate"
+        );
+        let Page::Playlist(id) = &lyra.page else {
+            panic!("expected the created playlist, got {:?}", lyra.page);
+        };
+        assert!(!id.starts_with(PENDING_PREFIX));
+        let id = id.clone();
+        let playlist = lyra.playlists[&id].ready().unwrap().clone();
+        assert_eq!(playlist.title, lyra_core::mock::CREATE_TRACKS_INCOMPLETE);
+        assert!(
+            playlist.tracks.is_empty(),
+            "unconfirmed tracks must not be shown as created"
+        );
+        assert!(lyra.can_add_rest(&id));
+        let toast = lyra.toast.as_ref().expect("uncertain result is exposed");
+        assert_eq!(toast.kind, crate::app::ToastKind::Error);
+        assert!(
+            toast.text.contains("Created") && toast.text.contains("couldn’t be confirmed"),
+            "{}",
+            toast.text
+        );
+        assert_eq!(toast.action, Some(crate::app::ToastAction::AddRest));
+
+        let created_on_server: Vec<_> = lyra
+            .be
+            .catalog
+            .library_playlists()
+            .unwrap()
+            .into_iter()
+            .filter(|playlist| playlist.title == lyra_core::mock::CREATE_TRACKS_INCOMPLETE)
+            .collect();
+        assert_eq!(created_on_server.len(), 1);
+        // Add Rest waits for the server state and refuses a blind append while it is empty.
+        lyra.add_rest_of_last_playlist();
+        assert!(lyra.can_add_rest(&id));
+        assert!(lyra.be.catalog.playlist(&id).unwrap().tracks.is_empty());
+    }
+
+    #[test]
+    fn create_unreadable_response_refreshes_without_reopening_draft_or_resubmitting() {
+        let mut lyra = Lyra::new(Backend::mock(), Saved::default());
+        lyra.sync = true;
+        lyra.boot();
+        lyra.open_new_playlist(vec![song("42")]);
+        lyra.new_playlist.as_mut().unwrap().name =
+            TextEdit::new(lyra_core::mock::CREATE_RESPONSE_UNREADABLE);
+        lyra.submit_new_playlist();
+        assert!(lyra.new_playlist.is_none());
+        assert!(
+            lyra.playlists
+                .keys()
+                .all(|key| !key.starts_with(PENDING_PREFIX))
+        );
+        assert_eq!(
+            lyra.lib_playlists
+                .ready()
+                .unwrap()
+                .iter()
+                .filter(|playlist| playlist.title == lyra_core::mock::CREATE_RESPONSE_UNREADABLE)
+                .count(),
+            1,
+            "the refresh finds the server playlist instead of resubmitting"
+        );
+        let toast = lyra.toast.as_ref().expect("unreadable response is exposed");
+        assert!(
+            toast.text.contains("response couldn’t be read")
+                && toast.text.contains("Refreshed the library"),
+            "{}",
+            toast.text
+        );
+        assert_eq!(toast.action, None);
+        // The sheet is not restored, so calling submit again cannot create a duplicate.
+        lyra.submit_new_playlist();
+        assert_eq!(
+            lyra.be
+                .catalog
+                .library_playlists()
+                .unwrap()
+                .iter()
+                .filter(|playlist| playlist.title == lyra_core::mock::CREATE_RESPONSE_UNREADABLE)
+                .count(),
+            1
+        );
     }
 
     #[test]

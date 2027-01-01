@@ -1501,6 +1501,14 @@ mod tests {
     fn song_pin_menu_uses_resolved_library_id_and_toggles_on_account() {
         let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
         s.sync = true;
+        s.settings.account = crate::app::AccountUi::SignedIn {
+            storefront: "us".into(),
+        };
+        s.settings.creds = lyra_core::Credentials {
+            developer_token: "developer".into(),
+            media_user_token: "media".into(),
+            storefront: "us".into(),
+        };
         let catalog_song = Track {
             id: "101".into(),
             cloud_id: Some("i.lib101".into()),
@@ -1529,7 +1537,10 @@ mod tests {
         assert!(enabled(&pinned, "pin-song"));
 
         s.offline_mode = true;
-        assert!(!enabled(&lines(&s, &target), "pin-song"));
+        assert!(
+            !ids(&lines(&s, &target)).contains(&"pin-song"),
+            "offline hides the song pin action instead of offering a dead item"
+        );
         s.offline_mode = false;
         run(&mut s, &mut tx, &target, "pin-song");
         assert!(!s.is_song_pinned(&catalog_song));

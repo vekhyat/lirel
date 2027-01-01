@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use lyra_core::{Error, Playlist, Track};
+use lyra_core::{CreatePlaylistOutcome, Error, Playlist, Track};
 
 use super::account::AccountEpoch;
 use super::{Load, Lyra, Toast, ToastAction, ToastKind};
@@ -32,9 +32,28 @@ impl Unfinished {
     pub(super) fn playlist_id(&self) -> &str {
         &self.id
     }
+
+    /// A created playlist whose initial tracks failed or could not be confirmed. All requested
+    /// tracks remain unconfirmed until a fresh server read reconciles them.
+    pub(super) fn created_incomplete(id: String, title: String, tracks: Vec<Track>) -> Self {
+        Self {
+            id,
+            title,
+            confirmed: Vec::new(),
+            left: tracks,
+            failed_at: Instant::now(),
+        }
+    }
 }
 
-type Missing = Option<(Unfinished, Error)>;
+pub(super) type Missing = Option<(Unfinished, Error)>;
+
+/// Result of saving a playlist: a known created playlist (possibly with missing tracks), or a
+/// server-accepted create whose response was unreadable and must be refreshed instead.
+pub(super) enum SaveOutcome {
+    Created(Playlist, Missing),
+    ResponseUncertain(Error),
+}
 
 /// Creates a library playlist with all of `tracks`, or with the first ones and what is missing.
 pub(super) fn create(
@@ -43,15 +62,44 @@ pub(super) fn create(
     name: &str,
     description: Option<&str>,
     tracks: &[Track],
-) -> lyra_core::Result<(Playlist, Missing)> {
+) -> lyra_core::Result<SaveOutcome> {
     let (first, left) = tracks.split_at(tracks.len().min(BATCH));
-    let mut created =
-        epoch.request(|| be.catalog.create_library_playlist(name, description, first))?;
+    let outcome = epoch.request(|| {
+        be.catalog
+            .create_library_playlist_outcome(name, description, first)
+    })?;
+    let mut created = match outcome {
+        CreatePlaylistOutcome::Complete(created) => created,
+        CreatePlaylistOutcome::TracksIncomplete {
+            mut playlist,
+            error,
+        } => {
+            if playlist.id.trim().is_empty() {
+                return Ok(SaveOutcome::ResponseUncertain(Error::Other(
+                    "missing playlist id".into(),
+                )));
+            }
+            if playlist.title.trim().is_empty() {
+                playlist.title = name.trim().to_string();
+            }
+            let list = Unfinished::created_incomplete(
+                playlist.id.clone(),
+                playlist.title.clone(),
+                tracks.to_vec(),
+            );
+            return Ok(SaveOutcome::Created(playlist, Some((list, error))));
+        }
+        CreatePlaylistOutcome::ResponseUnreadable(error) => {
+            return Ok(SaveOutcome::ResponseUncertain(error));
+        }
+    };
     if created.id.trim().is_empty() {
-        return Err(Error::Other("missing playlist id".into()));
+        return Ok(SaveOutcome::ResponseUncertain(Error::Other(
+            "missing playlist id".into(),
+        )));
     }
     if left.is_empty() {
-        return Ok((created, None));
+        return Ok(SaveOutcome::Created(created, None));
     }
     let missing = add(
         be,
@@ -68,7 +116,7 @@ pub(super) fn create(
         Some((list, _)) => list.confirmed.clone(),
         None => tracks.to_vec(),
     };
-    Ok((created, missing))
+    Ok(SaveOutcome::Created(created, missing))
 }
 
 fn add(be: &Backend, epoch: &AccountEpoch, mut list: Unfinished) -> Missing {
@@ -205,14 +253,23 @@ impl Lyra {
         self.note_session_error(err);
         // The rest can only be added in the session that made the playlist.
         let can_add = epoch.current();
-        self.toast = Some(Toast {
-            text: tr!(
+        let text = if list.confirmed.is_empty() {
+            tr!(
+                "playlist.created_tracks_uncertain",
+                title = list.title,
+                error = crate::i18n::error(err)
+            )
+        } else {
+            tr!(
                 "playlist.confirmed_only",
                 confirmed = list.confirmed.len(),
                 total = list.confirmed.len() + list.left.len(),
                 title = list.title,
                 error = crate::i18n::error(err)
-            ),
+            )
+        };
+        self.toast = Some(Toast {
+            text,
             kind: ToastKind::Error,
             until: self.clock + 20.0,
             action: can_add.then_some(ToastAction::AddRest),
@@ -220,6 +277,22 @@ impl Lyra {
         if can_add {
             self.unfinished_playlists.push(list);
         }
+    }
+
+    /// The server accepted creating a playlist, but its response could not be read. Refresh
+    /// the library instead of reopening a draft that would invite a duplicate create.
+    pub(super) fn handle_playlist_create_uncertain(&mut self, title: &str, err: &Error) {
+        self.note_session_error(err);
+        let before = std::mem::replace(&mut self.startup.force_refresh, true);
+        self.library_changed();
+        self.load_library_playlists();
+        self.startup.force_refresh = before;
+        self.toast = Some(Toast {
+            text: tr!("playlist.create_response_uncertain", title = title),
+            kind: ToastKind::Error,
+            until: self.clock + 20.0,
+            action: None,
+        });
     }
 
     /// For the button in the message.
@@ -321,6 +394,76 @@ mod tests {
             left: tracks[BATCH..].to_vec(),
             failed_at: Instant::now(),
         }
+    }
+
+    #[test]
+    fn create_preserves_partial_playlist_and_reports_unconfirmed_tracks() {
+        let be = Backend::mock();
+        let epoch = AccountEpoch::default();
+        let tracks = songs(0..3);
+        let outcome = create(
+            &be,
+            &epoch,
+            lyra_core::mock::CREATE_TRACKS_INCOMPLETE,
+            None,
+            &tracks,
+        )
+        .unwrap();
+        let SaveOutcome::Created(playlist, Some((list, err))) = outcome else {
+            panic!("expected created playlist with unconfirmed tracks");
+        };
+        assert_eq!(list.playlist_id(), playlist.id);
+        assert!(playlist.tracks.is_empty());
+        assert!(list.confirmed.is_empty());
+        assert_eq!(list.left.len(), 3);
+        assert!(matches!(err, Error::NotConfirmed));
+        assert_eq!(
+            be.catalog
+                .library_playlists()
+                .unwrap()
+                .iter()
+                .filter(|playlist| playlist.title == lyra_core::mock::CREATE_TRACKS_INCOMPLETE)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn create_unreadable_response_is_uncertain_and_not_retried() {
+        let be = Backend::mock();
+        let epoch = AccountEpoch::default();
+        let outcome = create(
+            &be,
+            &epoch,
+            lyra_core::mock::CREATE_RESPONSE_UNREADABLE,
+            None,
+            &songs(0..2),
+        )
+        .unwrap();
+        assert!(matches!(outcome, SaveOutcome::ResponseUncertain(_)));
+        assert_eq!(
+            be.catalog
+                .library_playlists()
+                .unwrap()
+                .iter()
+                .filter(|playlist| playlist.title == lyra_core::mock::CREATE_RESPONSE_UNREADABLE)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn offer_rest_explains_created_playlist_with_unconfirmed_tracks() {
+        let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+        app.sync = true;
+        app.boot();
+        let list =
+            Unfinished::created_incomplete("p.mock-partial".into(), "New Mix".into(), songs(0..2));
+        app.offer_rest(list, &Error::NotConfirmed);
+        assert!(app.can_add_rest("p.mock-partial"));
+        let toast = app.toast.as_ref().expect("partial create toast");
+        assert!(toast.text.contains("Created") && toast.text.contains("New Mix"));
+        assert_eq!(toast.action, Some(ToastAction::AddRest));
     }
 
     #[test]

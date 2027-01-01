@@ -2268,6 +2268,15 @@ impl Catalog for AppleMusic {
     ) -> lyra_core::Result<Playlist> {
         playlists::create_library_playlist(self, name, description, tracks)
     }
+
+    fn create_library_playlist_outcome(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        tracks: &[Track],
+    ) -> lyra_core::Result<lyra_core::CreatePlaylistOutcome> {
+        playlists::create_library_playlist_outcome(self, name, description, tracks)
+    }
     fn add_playlist_tracks(&self, id: &str, tracks: &[Track]) -> lyra_core::Result<()> {
         playlists::add_playlist_tracks(self, id, tracks)
     }
@@ -3764,6 +3773,7 @@ mod lyric_fetch_tests {
 #[cfg(test)]
 mod network_and_cache_tests {
     use super::*;
+    use lyra_core::CreatePlaylistOutcome;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::Condvar;
@@ -4347,7 +4357,7 @@ mod network_and_cache_tests {
     }
 
     #[test]
-    fn create_playlist_uses_flat_attributes_links_catalog_and_appends_tracks_once() {
+    fn create_playlist_prefers_atomic_relationships_then_links() {
         let created = r#"{"data":[{"id":"p.new","type":"library-playlists","attributes":{"name":"Harbour Lights","canEdit":true,"hasCatalog":false}}]}"#.to_string();
         let server = FakeAmp::start(move |method, path, _| {
             if method == "POST" && path == "/v1/me/library/playlists" {
@@ -4373,9 +4383,12 @@ mod network_and_cache_tests {
                 ..Track::default()
             },
         ];
-        let playlist = client
-            .create_library_playlist("Harbour Lights", Some("Night drives"), &tracks)
+        let outcome = client
+            .create_library_playlist_outcome("Harbour Lights", Some("Night drives"), &tracks)
             .unwrap();
+        let CreatePlaylistOutcome::Complete(playlist) = outcome else {
+            panic!("expected complete create");
+        };
         assert_eq!(playlist.id, "p.new");
         assert_eq!(playlist.has_catalog, Some(true));
         assert_eq!(
@@ -4395,11 +4408,8 @@ mod network_and_cache_tests {
                     "POST".into(),
                     "/v1/me/library/playlists/p.new/catalog".into()
                 ),
-                (
-                    "POST".into(),
-                    "/v1/me/library/playlists/p.new/tracks".into()
-                ),
-            ]
+            ],
+            "atomic creation must not append tracks separately"
         );
         let bodies = server.request_bodies();
         let create: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
@@ -4409,24 +4419,128 @@ mod network_and_cache_tests {
                 "attributes": {
                     "name": "Harbour Lights",
                     "description": "Night drives"
+                },
+                "relationships": {
+                    "tracks": {
+                        "data": [
+                            {"id": "907242702", "type": "songs"},
+                            {"id": "i.4Xk", "type": "library-songs"}
+                        ]
+                    }
                 }
             })
         );
         assert!(create.get("data").is_none());
         assert!(create.get("type").is_none());
-        assert!(create.get("relationships").is_none());
         assert_eq!(bodies[1], "{}");
-        let append: serde_json::Value = serde_json::from_str(&bodies[2]).unwrap();
+        assert!(!bodies.join(" ").contains("mut-test"));
+    }
+
+    #[test]
+    fn create_playlist_falls_back_to_flat_after_definitive_atomic_400() {
+        let created = r#"{"data":[{"id":"p.new","type":"library-playlists","attributes":{"name":"Harbour Lights","canEdit":true,"hasCatalog":false}}]}"#.to_string();
+        let server = FakeAmp::start(move |method, path, seq| {
+            if method == "POST" && path == "/v1/me/library/playlists" && seq == 0 {
+                Some((400, "{}".into()))
+            } else if method == "POST" && path == "/v1/me/library/playlists" {
+                Some((201, created.clone()))
+            } else if method == "POST" && path == "/v1/me/library/playlists/p.new/catalog" {
+                Some((200, r#"{"data":[]}"#.into()))
+            } else if method == "POST" && path == "/v1/me/library/playlists/p.new/tracks" {
+                Some((204, String::new()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let track = Track {
+            id: "907242702".into(),
+            title: "Halo".into(),
+            ..Track::default()
+        };
+        let outcome = client
+            .create_library_playlist_outcome(
+                "Harbour Lights",
+                Some("Night drives"),
+                std::slice::from_ref(&track),
+            )
+            .unwrap();
+        let CreatePlaylistOutcome::Complete(playlist) = outcome else {
+            panic!("expected complete fallback create");
+        };
+        assert_eq!(playlist.id, "p.new");
+        assert_eq!(playlist.has_catalog, Some(true));
+        assert_eq!(playlist.tracks.len(), 1);
+        let paths = server.paths.lock().unwrap().clone();
+        assert_eq!(
+            paths,
+            vec![
+                ("POST".into(), "/v1/me/library/playlists".into()),
+                ("POST".into(), "/v1/me/library/playlists".into()),
+                (
+                    "POST".into(),
+                    "/v1/me/library/playlists/p.new/catalog".into()
+                ),
+                (
+                    "POST".into(),
+                    "/v1/me/library/playlists/p.new/tracks".into()
+                ),
+            ]
+        );
+        let bodies = server.request_bodies();
+        let atomic: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert!(atomic.get("relationships").is_some());
+        let flat: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert_eq!(
+            flat,
+            serde_json::json!({
+                "attributes": {
+                    "name": "Harbour Lights",
+                    "description": "Night drives"
+                }
+            })
+        );
+        assert!(flat.get("relationships").is_none());
+        let append: serde_json::Value = serde_json::from_str(&bodies[3]).unwrap();
         assert_eq!(
             append,
             serde_json::json!({
-                "data": [
-                    {"id": "907242702", "type": "songs"},
-                    {"id": "i.4Xk", "type": "library-songs"}
-                ]
+                "data": [{"id": "907242702", "type": "songs"}]
             })
         );
-        assert!(!bodies.join(" ").contains("mut-test"));
+    }
+
+    #[test]
+    fn create_playlist_response_unreadable_refreshes_instead_of_falling_back() {
+        let server = FakeAmp::start(|method, path, _| {
+            if method == "POST" && path == "/v1/me/library/playlists" {
+                Some((201, r#"{"data":"oops"}"#.into()))
+            } else {
+                Some((204, String::new()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let track = Track {
+            id: "101".into(),
+            title: "Halo".into(),
+            ..Track::default()
+        };
+        let outcome = client
+            .create_library_playlist_outcome("Mix", None, std::slice::from_ref(&track))
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            CreatePlaylistOutcome::ResponseUnreadable(_)
+        ));
+        assert_eq!(server.count_matching("/v1/me/library/playlists"), 1);
+        assert_eq!(server.count_matching("/catalog"), 0);
+        assert_eq!(server.count_matching("/tracks"), 0);
+        assert!(matches!(
+            client.create_library_playlist("Mix", None, std::slice::from_ref(&track)),
+            Err(lyra_core::Error::Other(_) | lyra_core::Error::NotFound)
+        ));
+        assert_eq!(server.count_matching("/v1/me/library/playlists"), 2);
+        assert_eq!(server.count_matching("/tracks"), 0);
     }
 
     #[test]
@@ -4442,7 +4556,12 @@ mod network_and_cache_tests {
             }
         });
         let client = test_client(&server.base, "us");
-        let playlist = client.create_library_playlist("Empty", None, &[]).unwrap();
+        let outcome = client
+            .create_library_playlist_outcome("Empty", None, &[])
+            .unwrap();
+        let CreatePlaylistOutcome::Complete(playlist) = outcome else {
+            panic!("expected complete create");
+        };
         assert_eq!(playlist.id, "p.new");
         assert_eq!(
             playlist.has_catalog,
@@ -4461,10 +4580,12 @@ mod network_and_cache_tests {
     }
 
     #[test]
-    fn create_playlist_append_failure_and_create_errors_do_not_replay_create() {
+    fn create_playlist_append_failure_preserves_created_playlist_without_retry() {
         let created = r#"{"data":[{"id":"p.new","type":"library-playlists","attributes":{"name":"Mix","canEdit":true,"hasCatalog":false}}]}"#.to_string();
-        let append_fail = FakeAmp::start(move |method, path, _| {
-            if method == "POST" && path == "/v1/me/library/playlists" {
+        let server = FakeAmp::start(move |method, path, seq| {
+            if method == "POST" && path == "/v1/me/library/playlists" && seq == 0 {
+                Some((400, "{}".into()))
+            } else if method == "POST" && path == "/v1/me/library/playlists" {
                 Some((201, created.clone()))
             } else if method == "POST" && path == "/v1/me/library/playlists/p.new/catalog" {
                 Some((200, r#"{"data":[]}"#.into()))
@@ -4474,18 +4595,27 @@ mod network_and_cache_tests {
                 Some((404, "{}".into()))
             }
         });
-        let client = test_client(&append_fail.base, "us");
+        let client = test_client(&server.base, "us");
         let track = Track {
             id: "101".into(),
             title: "Halo".into(),
             ..Track::default()
         };
-        assert!(matches!(
-            client.create_library_playlist("Mix", None, std::slice::from_ref(&track)),
-            Err(lyra_core::Error::Network(_))
-        ));
+        let outcome = client
+            .create_library_playlist_outcome("Mix", None, std::slice::from_ref(&track))
+            .unwrap();
+        let CreatePlaylistOutcome::TracksIncomplete { playlist, error } = outcome else {
+            panic!("expected partial playlist");
+        };
+        assert_eq!(playlist.id, "p.new");
+        assert_eq!(playlist.has_catalog, Some(true));
+        assert!(
+            playlist.tracks.is_empty(),
+            "unconfirmed tracks must not be filled into the known server playlist"
+        );
+        assert!(matches!(error, lyra_core::Error::Network(_)));
         assert_eq!(
-            append_fail
+            server
                 .paths
                 .lock()
                 .unwrap()
@@ -4494,26 +4624,36 @@ mod network_and_cache_tests {
                 .collect::<Vec<_>>(),
             vec![
                 ("POST", "/v1/me/library/playlists"),
+                ("POST", "/v1/me/library/playlists"),
                 ("POST", "/v1/me/library/playlists/p.new/catalog"),
                 ("POST", "/v1/me/library/playlists/p.new/tracks"),
-            ]
+            ],
+            "only the definite 400 fallback creates again; append failure never repeats create"
         );
+    }
 
-        let create_fail = FakeAmp::start(|method, path, _| {
+    #[test]
+    fn create_playlist_errors_do_not_speculatively_fallback() {
+        let server = FakeAmp::start(|method, path, _| {
             if method == "POST" && path == "/v1/me/library/playlists" {
                 Some((500, "{}".into()))
             } else {
                 Some((204, String::new()))
             }
         });
-        let client = test_client(&create_fail.base, "us");
+        let client = test_client(&server.base, "us");
+        let track = Track {
+            id: "101".into(),
+            title: "Halo".into(),
+            ..Track::default()
+        };
         assert!(matches!(
-            client.create_library_playlist("Mix", None, &[track]),
+            client.create_library_playlist_outcome("Mix", None, std::slice::from_ref(&track)),
             Err(lyra_core::Error::Network(_))
         ));
-        assert_eq!(create_fail.count_matching("/v1/me/library/playlists"), 1);
-        assert_eq!(create_fail.count_matching("/catalog"), 0);
-        assert_eq!(create_fail.count_matching("/tracks"), 0);
+        assert_eq!(server.count_matching("/v1/me/library/playlists"), 1);
+        assert_eq!(server.count_matching("/catalog"), 0);
+        assert_eq!(server.count_matching("/tracks"), 0);
     }
 
     #[test]

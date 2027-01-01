@@ -363,16 +363,33 @@ impl Lyra {
         let work_name = name.clone();
         let work_desc = description.clone();
         let work_tracks = kept_tracks.clone();
+        let uncertain_name = name.clone();
         self.spawn_playlist_create(
             "create deduplicated playlist",
             tr!("playlist.create_failed"),
             move |be, epoch| {
                 playlist_save::create(be, epoch, &work_name, work_desc.as_deref(), &work_tracks)
             },
-            move |s, (created, missing)| {
-                s.finish_clean_playlist_created(created, name, description, kept_tracks);
-                if let Some((list, err)) = missing {
-                    s.offer_rest(list, &err);
+            move |s, outcome| match outcome {
+                playlist_save::SaveOutcome::Created(created, missing) => {
+                    let tracks_complete = missing.is_none();
+                    s.finish_clean_playlist_created(
+                        created,
+                        name,
+                        description,
+                        kept_tracks,
+                        tracks_complete,
+                    );
+                    if let Some((list, err)) = missing {
+                        s.offer_rest(list, &err);
+                    }
+                }
+                playlist_save::SaveOutcome::ResponseUncertain(err) => {
+                    if let Some(st) = &mut s.duplicates {
+                        st.busy = false;
+                    }
+                    s.duplicates = None;
+                    s.handle_playlist_create_uncertain(&uncertain_name, &err);
                 }
             },
             |s| {
@@ -439,11 +456,12 @@ impl Lyra {
         fallback_name: String,
         fallback_desc: Option<String>,
         fallback_tracks: Vec<Track>,
+        tracks_complete: bool,
     ) {
         if created.title.trim().is_empty() {
             created.title = fallback_name;
         }
-        if created.tracks.is_empty() {
+        if tracks_complete && created.tracks.is_empty() {
             created.tracks = fallback_tracks;
         }
         created.description = created.description.or(fallback_desc);
