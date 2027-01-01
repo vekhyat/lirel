@@ -452,7 +452,9 @@ impl Lyra {
         for key in keys {
             self.favorite_pending.remove(key);
         }
-        let state = if ambiguous_write_failure(err) {
+        let ambiguous = ambiguous_write_failure(err);
+        let state = if ambiguous {
+            self.favorites_catalog_complete = false;
             FavoriteState::Unknown
         } else {
             before
@@ -520,6 +522,7 @@ impl Lyra {
         }
         if !success {
             if ambiguous {
+                self.favorites_catalog_complete = false;
                 self.apply_song_favorite_cache(track, FavoriteState::Unknown);
                 self.record_song_state_override(keys, FavoriteState::Unknown);
             }
@@ -1125,6 +1128,7 @@ mod tests {
         assert_eq!(app.favorite_state(&song), FavoriteState::NotFavorite);
 
         let keys = song_keys(&song);
+        app.favorites_catalog_complete = true;
         app.favorite_pending
             .insert("901".into(), (1, FavoriteState::Favorite));
         app.finish_song_favorite_failure(
@@ -1134,6 +1138,7 @@ mod tests {
             FavoriteState::NotFavorite,
             &lyra_core::Error::Network("response timed out".into()),
         );
+        assert!(!app.favorites_catalog_complete);
         assert_eq!(app.favorite_state(&song), FavoriteState::Unknown);
         assert!(!app.favorite_states.contains_key("901"));
 
