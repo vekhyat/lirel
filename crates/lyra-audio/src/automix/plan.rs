@@ -130,11 +130,23 @@ fn blend(a: &SongAnalysis, b: &SongAnalysis, earliest: f64) -> Option<MixPlan> {
             continue;
         }
         let opening_bar = b.bars[opening];
-        let entries: Vec<f64> = b.bars[opening..]
+        let reach_end = opening_bar + PHRASE_REACH_SECS;
+        let first_heard = starts_at(b) - 0.05;
+        // Consider the next song's phrases within reach, with bars as fallback.
+        let mut entries: Vec<f64> = b
+            .phrases
             .iter()
             .copied()
-            .take_while(|&entry| entry <= opening_bar + PHRASE_REACH_SECS + 1e-6)
+            .filter(|&t| t >= first_heard && t <= reach_end + 1e-6)
             .collect();
+        entries.extend(
+            b.bars[opening..]
+                .iter()
+                .copied()
+                .take_while(|&entry| entry <= reach_end + 1e-6),
+        );
+        entries.sort_by(f64::total_cmp);
+        entries.dedup_by(|a, b| (*a - *b).abs() < 0.03);
         let mut pick: Option<(f64, Vec<Moment>)> = None;
         for &entry in &entries {
             for grid in aligned_candidates(a, b, entry, bars, earliest, end) {
@@ -746,6 +758,19 @@ mod tests {
         assert!(short_plan.first().from >= 0.0);
         assert!(short_plan.last().from <= 3.0 + 1e-9);
         assert!(short_plan.last().to <= 3.0 + 1e-9);
+    }
+
+    #[test]
+    fn b_entry_phrases_within_reach_are_considered_before_bars() {
+        let (mut a, mut b) = (song(120.0, 200.0, 0.0), song(120.0, 200.0, 0.0));
+        a.vocals = vec![(0.0, 200.0)];
+        b.vocals = vec![(0.0, 3.0)];
+        // Make the 3 s phrase the first viable vocal-free entry, with no 2 s bar candidate.
+        b.bars.retain(|&bar| bar != 2.0);
+        b.phrases.push(3.0);
+        let plan = mix(&a, &b, 100.0);
+        assert_eq!(plan.first().to, 3.0);
+        assert_eq!(clash(&a, &b, &plan.grid), 0.0);
     }
 
     #[test]

@@ -1122,9 +1122,10 @@ pub(crate) mod tests {
         fn clicks(rate: u32, bpm: f64, secs: usize, hz: f64, phase: f64) -> Vec<i32> {
             let frames = rate as usize * secs;
             let period = 60.0 / bpm * f64::from(rate);
+            let phase_frames = phase * f64::from(rate);
             (0..frames)
                 .flat_map(|i| {
-                    let t = i as f64 / f64::from(rate) - phase;
+                    let t = i as f64 - phase_frames;
                     let dt = t.rem_euclid(period) / f64::from(rate);
                     let env = (-dt / 0.02).exp();
                     let x = env * (2.0 * std::f64::consts::PI * hz * dt).sin() * 0.4;
