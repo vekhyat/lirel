@@ -61,6 +61,11 @@ If available, sample GPU engines with `intel_gpu_top` or `nvidia-smi dmon` along
 the playhead/scrobble/history still advance while hidden, and verify lyrics/progress refresh and
 the cover loop resumes after restoring focus.
 
+Platform scope: Windows, macOS, and supported compositors report full occlusion where the OS
+exposes it; on X11 a window merely covered by another window is not guaranteed to emit an
+occlusion notification (minimizing or hiding it still does). Treat the X11 covered-window CPU
+numbers accordingly, and measure actual minimize/hide there.
+
 ## Translations
 
 Lirel's own words are in `i18n/app/<id>.json`, one flat file per language, and

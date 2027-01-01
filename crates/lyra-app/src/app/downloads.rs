@@ -523,9 +523,11 @@ impl Lyra {
     }
 
     pub fn tick_downloads(&mut self, tx: &mut Tx) -> bool {
-        // Only re-scan the media cache periodically on Settings while audio or a download
-        // is actually writing to disk; idle Settings stays completely asleep.
-        if !self.be.mock
+        let rendering = self.render_active() && tx.window_visible();
+        // Only re-scan the media cache periodically on visible Settings while audio or a
+        // download is actually writing to disk; idle or hidden Settings stays completely asleep.
+        if rendering
+            && !self.be.mock
             && self.page == Page::Settings
             && (self.is_playing() || self.downloads.active.is_some())
         {
@@ -538,10 +540,16 @@ impl Lyra {
         let Some(job) = &mut self.downloads.active else {
             return false;
         };
-        tx.wake_after(Duration::from_millis(250));
+        // The download worker updates `pending` off-thread regardless of window visibility.
+        // Keep the snapshot current silently while hidden; only visible progress schedules a
+        // redraw wake or reports a view change.
         let latest = *job.pending.lock().unwrap_or_else(|e| e.into_inner());
         let changed = job.progress != latest;
         job.progress = latest;
+        if !rendering {
+            return false;
+        }
+        tx.wake_after(Duration::from_millis(250));
         changed
     }
 }
@@ -668,6 +676,105 @@ mod tests {
         assert!(!downloadable_song(&video));
         assert!(!downloadable_song(&unplayable));
         assert!(!downloadable_song(&Track::default()));
+    }
+
+    #[test]
+    fn hidden_window_gates_download_redraw_wake_and_settings_cache_scans() {
+        use rune::{Env, Runtime};
+        use std::sync::Arc;
+
+        struct NoSave(Runtime<Lyra>);
+        impl Drop for NoSave {
+            fn drop(&mut self) {
+                self.0.state.sync = true;
+                self.0.state.prefs_save_at = None;
+            }
+        }
+
+        let pin = Pin {
+            kind: Kind::Album,
+            id: "alb-hidden".into(),
+        };
+        let job = Job::preview(
+            pin,
+            "Hidden Mix",
+            Progress {
+                done: 1,
+                songs: 10,
+                bytes: 0,
+                total: 100,
+            },
+        );
+        let pending = Arc::clone(&job.pending);
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = false;
+        app.be.mock = false;
+        app.page = Page::Settings;
+        app.clock = 1.0;
+        app.downloads.active = Some(job);
+        app.downloads.next_cache_check = 0.0;
+        app.set_window_visible(false, &mut Tx::default());
+
+        *pending.lock().unwrap() = Progress {
+            done: 2,
+            songs: 10,
+            bytes: 10,
+            total: 100,
+        };
+        let mut rt = NoSave(Runtime::new(
+            app,
+            |_, _| rune::el(),
+            (400.0, 300.0),
+            Env::default(),
+        ));
+        rt.0.poll = Some(|s, _, tx| s.tick_downloads(tx));
+        rt.0.frame(0.0);
+        assert_eq!(
+            rt.0.state
+                .downloads
+                .active
+                .as_ref()
+                .map(|j| j.progress.done),
+            Some(2),
+            "background download progress is still observed while hidden"
+        );
+        assert!(
+            !rt.0.state.downloads.cache_busy && rt.0.state.downloads.next_cache_check == 0.0,
+            "hidden Settings must not run periodic media-cache scans"
+        );
+        assert_eq!(
+            rt.0.next_wake(),
+            None,
+            "hidden download progress arms no 250 ms redraw wake"
+        );
+
+        rt.0.state.set_window_visible(true, &mut Tx::default());
+        *pending.lock().unwrap() = Progress {
+            done: 3,
+            songs: 10,
+            bytes: 20,
+            total: 100,
+        };
+        rt.0.frame(0.0);
+        assert_eq!(
+            rt.0.state
+                .downloads
+                .active
+                .as_ref()
+                .map(|j| j.progress.done),
+            Some(3)
+        );
+        assert!(
+            rt.0.state.downloads.cache_busy && rt.0.state.downloads.next_cache_check > 1.0,
+            "visible Settings resumes the media-cache scan"
+        );
+        let wait =
+            rt.0.next_wake()
+                .expect("visible download redraw wake armed");
+        assert!(
+            wait <= Duration::from_millis(300),
+            "visible download progress redraw resumes at 250 ms: {wait:?}"
+        );
     }
 
     #[test]
