@@ -5,8 +5,10 @@ use std::time::Duration;
 use lyra_core::Track;
 use rune::{AppHandle, Tx, WindowHandle};
 
-use super::zoom::primary_display_work_area;
-use super::{Lyra, Panel, PendingPlay, WindowFrame, scaled_size};
+use super::zoom::{
+    placement_logical_content_size, primary_display_work_area, size_within_work_area,
+};
+use super::{Lyra, Panel, PendingPlay, WindowFrame};
 use crate::notify::{format_window_title, notice_for, should_notify, window_title_matches};
 use crate::tray::TrayController;
 use crate::ui::mini::MiniStyle;
@@ -249,8 +251,8 @@ impl Lyra {
     // ── MiniPlayer, notifications, window title & system tray ───────────────
 
     pub fn set_window_handle(&mut self, wh: WindowHandle) {
-        if let Some((_, area)) = wh
-            .placement()
+        let placement = wh.placement();
+        if let Some((_, area)) = placement
             .and_then(|placement| placement.logical_work_area())
             .filter(|(_, (width, height))| {
                 width.is_finite() && height.is_finite() && *width > 0.0 && *height > 0.0
@@ -262,10 +264,26 @@ impl Lyra {
         if self.mini.active && self.mini.on_top {
             wh.set_always_on_top(true);
         }
-        if self.window_work_area.is_some() {
+        if let Some(area) = self.window_work_area {
             let min = self.window_min_size();
             self.window_min_applied = Some(min);
             wh.set_size_limits(Some(min), None);
+            let current = placement
+                .filter(|p| !p.maximized && !p.minimized && !p.full_screen)
+                .and_then(|p| placement_logical_content_size(&p));
+            if self.mini.active {
+                let target = self.mini_window_size();
+                if current.is_none_or(|current| {
+                    (target.0 - current.0).abs() > 0.5 || (target.1 - current.1).abs() > 0.5
+                }) {
+                    wh.resize_instant(target);
+                }
+            } else if let Some(current) = current {
+                let target = size_within_work_area(current, min, Some(area));
+                if (target.0 - current.0).abs() > 0.5 || (target.1 - current.1).abs() > 0.5 {
+                    wh.resize_instant(target);
+                }
+            }
         }
         self.window_handle = Some(wh);
     }
@@ -367,7 +385,7 @@ impl Lyra {
         let min = self.window_min_size();
         self.window_min_applied = Some(min);
         tx.set_window_size_limits(Some(min), None);
-        tx.resize_window(scaled_size(self.mini.target_size(), self.zoom_percent));
+        tx.resize_window(self.mini_window_size());
     }
 
     pub fn set_mini_style(&mut self, style: MiniStyle, tx: &mut Tx) {
@@ -401,7 +419,7 @@ impl Lyra {
         if self.mini.panel != next {
             self.mini.panel = next;
             if self.mini.active {
-                tx.resize_window(scaled_size(self.mini.target_size(), self.zoom_percent));
+                tx.resize_window(self.mini_window_size());
             }
         }
     }
@@ -430,10 +448,17 @@ impl Lyra {
     }
 
     /// Whether continuous visual motion may run: the window must be visible and focused,
-    /// and reduce motion must be off. Animated-cover decoders and future marquee/hero
-    /// loops gate on this; audio playback and background work do not.
+    /// and both the app preference and the effective OS Reduce Motion setting must allow it.
+    /// Animated-cover decoders and future marquee/hero loops gate on this; audio playback and
+    /// background work do not.
     pub fn motion_allowed(&self) -> bool {
-        self.window_visible && self.window_focused && !self.reduce_motion
+        self.window_visible && self.window_focused && !self.motion_reduced()
+    }
+
+    /// Whether motion should land immediately: the app's Reduce Motion preference or Rune's
+    /// effective OS preference (latched from `ui::view`).
+    pub(crate) fn motion_reduced(&self) -> bool {
+        self.reduce_motion || self.system_reduced_motion.get()
     }
 
     /// Applies the host's real visibility (hidden, minimized or fully occluded) from

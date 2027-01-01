@@ -67,6 +67,33 @@ fn valid_work_area(work_area: Option<(f32, f32)>) -> Option<(f32, f32)> {
     })
 }
 
+/// Fits `size` to at least `min` and, when known, no larger than the display work area.
+pub(crate) fn size_within_work_area(
+    size: (f32, f32),
+    min: (f32, f32),
+    work_area: Option<(f32, f32)>,
+) -> (f32, f32) {
+    let max = valid_work_area(work_area).unwrap_or((f32::INFINITY, f32::INFINITY));
+    (size.0.max(min.0).min(max.0), size.1.max(min.1).min(max.1))
+}
+
+/// Logical content size of a normal placement, using its own display scale.
+pub(crate) fn placement_logical_content_size(
+    placement: &rune::WindowPlacement,
+) -> Option<(f32, f32)> {
+    let scale = if placement.scale.is_finite() && placement.scale > 0.0 {
+        placement.scale as f32
+    } else {
+        1.0
+    };
+    let (width, height) = (
+        placement.content_size.0 as f32 / scale,
+        placement.content_size.1 as f32 / scale,
+    );
+    (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
+        .then_some((width, height))
+}
+
 /// Logical work area of the primary display as a fallback for hosts that do not yet report a
 /// placement work area when the window handle first arrives. `Display::work_area` is in the
 /// display's physical desktop pixels, while the app's window sizes are logical points.
@@ -100,20 +127,62 @@ impl Lyra {
         )
     }
 
-    /// Updates the logical work area of the current display and reapplies the zoom limits when
-    /// it changes (monitor move, resolution/scale change, or work-area change).
+    /// Preferred MiniPlayer content size for the current panel/zoom, capped to the display work
+    /// area so a compact window cannot open larger than the monitor it is on.
+    pub(crate) fn mini_window_size(&self) -> (f32, f32) {
+        size_within_work_area(
+            scaled_size(self.mini.target_size(), self.zoom_percent),
+            self.window_min_size(),
+            self.window_work_area,
+        )
+    }
+
+    /// Updates the logical work area of the current display and reapplies the zoom limits.
+    /// Even when the area is unchanged, fitting still runs so an oversized window can be
+    /// brought back inside the display after a placement report.
     pub(crate) fn set_window_work_area(&mut self, work_area: Option<(f32, f32)>, tx: &mut Tx) {
-        let area = valid_work_area(work_area);
-        if self.window_work_area == area {
+        self.window_work_area = valid_work_area(work_area);
+        self.apply_zoom_window_limits(tx);
+    }
+
+    /// Applies a native placement report: latches the display work area and fits the window
+    /// from this placement's own size, whether or not the work area changed.
+    pub(crate) fn apply_window_placement(
+        &mut self,
+        work_area: Option<(f32, f32)>,
+        placement: &rune::WindowPlacement,
+        tx: &mut Tx,
+    ) {
+        self.window_work_area = valid_work_area(work_area);
+        let min = self.window_min_size();
+        self.window_min_applied = Some(min);
+        tx.set_window_size_limits(Some(min), None);
+        if placement.maximized || placement.minimized || placement.full_screen {
             return;
         }
-        self.window_work_area = area;
-        self.apply_zoom_window_limits(tx);
+        let current = placement_logical_content_size(placement);
+        if self.mini.active {
+            let target = self.mini_window_size();
+            if current.is_none_or(|current| {
+                (target.0 - current.0).abs() > 0.5 || (target.1 - current.1).abs() > 0.5
+            }) {
+                tx.resize_window(target);
+            }
+            return;
+        }
+        let Some(current) = current else {
+            return;
+        };
+        let target = size_within_work_area(current, min, self.window_work_area);
+        if (target.0 - current.0).abs() > 0.5 || (target.1 - current.1).abs() > 0.5 {
+            tx.resize_window_instant(target);
+        }
     }
 
     /// Applies the zoom minimum/limits once the display work area is known. Cheap when nothing
     /// changed; called from the first poll after the window handle/placement arrives.
     pub(crate) fn sync_zoom_window_limits(&mut self, tx: &mut Tx) {
+        let mut area_just_known = false;
         if self.window_work_area.is_none() && self.window_handle.is_some() {
             if let Some(area) = self
                 .window_handle
@@ -124,6 +193,7 @@ impl Lyra {
                 .or_else(primary_display_work_area)
             {
                 self.window_work_area = Some(area);
+                area_just_known = true;
             }
             if self.window_work_area.is_none() {
                 // Wait for the first placement/display report rather than briefly imposing an
@@ -132,7 +202,7 @@ impl Lyra {
             }
         }
         let min = self.window_min_size();
-        if self.window_min_applied != Some(min) {
+        if area_just_known || self.window_min_applied != Some(min) {
             self.apply_zoom_window_limits(tx);
         }
     }
@@ -176,32 +246,25 @@ impl Lyra {
         let min = self.window_min_size();
         self.window_min_applied = Some(min);
         tx.set_window_size_limits(Some(min), None);
-        if self.mini.active {
-            tx.resize_window(scaled_size(self.mini.target_size(), self.zoom_percent));
-            return;
-        }
-        let Some(current) = self
+        let current = self
             .window_handle
             .as_ref()
             .and_then(|handle| handle.placement())
             .filter(|p| !p.maximized && !p.minimized && !p.full_screen)
-            .map(|p| {
-                let scale = p.scale.max(1.0) as f32;
-                (
-                    p.content_size.0 as f32 / scale,
-                    p.content_size.1 as f32 / scale,
-                )
-            })
-        else {
+            .and_then(|p| placement_logical_content_size(&p));
+        if self.mini.active {
+            let target = self.mini_window_size();
+            if current.is_none_or(|current| {
+                (target.0 - current.0).abs() > 0.5 || (target.1 - current.1).abs() > 0.5
+            }) {
+                tx.resize_window(target);
+            }
+            return;
+        }
+        let Some(current) = current else {
             return;
         };
-        let max = self
-            .window_work_area
-            .unwrap_or((f32::INFINITY, f32::INFINITY));
-        let target = (
-            current.0.max(min.0).min(max.0),
-            current.1.max(min.1).min(max.1),
-        );
+        let target = size_within_work_area(current, min, self.window_work_area);
         if (target.0 - current.0).abs() > 0.5 || (target.1 - current.1).abs() > 0.5 {
             tx.resize_window_instant(target);
         }

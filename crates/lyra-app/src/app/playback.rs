@@ -222,6 +222,10 @@ impl Lyra {
     /// Plays an album, loading it first when its tracks are not here yet (a card's play
     /// button or context menu on a shelf the user has not opened).
     pub fn play_album(&mut self, id: &str, start: Start) {
+        let id = id.trim();
+        if !super::is_openable_album_id(id) {
+            return;
+        }
         self.queue_seq += 1;
         if let Some(a) = self.albums.get(id).and_then(Load::ready) {
             let tracks = a.tracks.clone();
@@ -1075,10 +1079,11 @@ impl Lyra {
     }
 
     /// Reveals and focuses the track named by an album `?i=` or song link once its album has
-    /// loaded. The row may be far beyond the album page's mounted virtual window; the virtual
-    /// list scroll request materializes it, focus makes it the keyboard/assistive target, and a
-    /// polite announcement says which song and album are being shown.
-    fn follow_linked_album_song(&mut self, tx: &mut Tx) -> bool {
+    /// loaded and the album track list has been laid out. The row may be far beyond the album
+    /// page's mounted virtual window; the virtual list scroll request materializes it, focus
+    /// makes it the keyboard/assistive target, and a polite announcement says which song and
+    /// album are being shown.
+    pub(crate) fn follow_linked_album_song(&mut self, tx: &mut Tx) -> bool {
         if !self.linked_album_reveal {
             return false;
         }
@@ -1114,7 +1119,7 @@ impl Lyra {
             self.linked_album_reveal = false;
             return false;
         };
-        if self.reduce_motion {
+        if self.motion_reduced() {
             tx.scroll_center_in_instant("scroll", row_key);
         } else {
             tx.scroll_center_in("scroll", row_key);
@@ -1139,7 +1144,7 @@ impl Lyra {
         }
         if let Some(key) = self.current_row_key() {
             self.reveal_current = false;
-            if self.reduce_motion {
+            if self.motion_reduced() {
                 tx.scroll_center_in_instant("scroll", key);
             } else {
                 tx.scroll_center_in("scroll", key);
@@ -1307,12 +1312,6 @@ impl Lyra {
         // still run. Gate app-owned visual timers and render prep here while keeping audio
         // status polling, history/scrobbling, downloads, updates and DRM restore running.
         let rendering = self.render_active() && tx.window_visible();
-        if self.pending_link_exit_mini {
-            self.pending_link_exit_mini = false;
-            if self.mini.active {
-                self.set_miniplayer(false, tx);
-            }
-        }
         if self.fullscreen != self.fullscreen_was_open {
             if !self.fullscreen {
                 let session = self.fullscreen_session;
@@ -1342,7 +1341,19 @@ impl Lyra {
         }
         let mut changed = false;
         if rendering {
-            changed |= self.follow_linked_album_song(tx);
+            if self.linked_album_reveal {
+                let stale = match &self.page {
+                    Page::Album(id) => {
+                        self.linked_album_song.is_none()
+                            || matches!(self.albums.get(id), Some(Load::Failed(_)))
+                    }
+                    _ => true,
+                };
+                if stale {
+                    self.linked_album_reveal = false;
+                    changed = true;
+                }
+            }
             changed |= self.follow_current_row(tx);
         }
         if rendering && self.fullscreen_fallback_at > 0.0 {

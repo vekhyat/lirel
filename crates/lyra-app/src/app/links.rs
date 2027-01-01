@@ -18,9 +18,9 @@ impl Lyra {
     pub(crate) fn receive_external_url(&mut self, raw: &str, tx: &mut Tx) {
         match parse_deep_link(raw) {
             Ok(link) => {
-                if self.links_ready {
-                    self.bring_window_forward(tx);
-                }
+                // Even a cold-launch link queued until account restore must restore and focus
+                // the existing window immediately; routing itself waits for `links_ready`.
+                self.bring_window_forward(tx);
                 self.accept_apple_link(link, tx);
             }
             Err(LinkError::Unsupported) => {
@@ -49,20 +49,15 @@ impl Lyra {
 
     /// Called once account restore and catalog setup have finished. Links that arrived
     /// during startup are applied now, in arrival order, with only the newest queued
-    /// destinations retained within the bounded queue.
-    pub(crate) fn finish_apple_link_startup(&mut self) {
+    /// destinations retained within the bounded queue. Before routing, they get the same
+    /// non-destructive window preparation as links received after startup.
+    pub(crate) fn finish_apple_link_startup(&mut self, tx: &mut Tx) {
         self.links_ready = true;
         let pending = std::mem::take(&mut self.pending_apple_links);
         if pending.is_empty() {
             return;
         }
-        if self.mini.active {
-            self.pending_link_exit_mini = true;
-        }
-        if crate::ui::first_run::shows(self) {
-            self.dismiss_setup();
-        }
-        self.clear_link_overlays();
+        self.prepare_link_window(tx);
         for link in pending {
             self.route_apple_link(link);
         }
@@ -300,6 +295,62 @@ mod tests {
         assert!(app.links_ready);
         assert!(app.pending_apple_links.is_empty());
         assert_eq!(app.page, Page::Album("19".into()));
+    }
+
+    #[test]
+    fn pre_ready_link_restores_and_prepares_window_without_confirming_deletion() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        let made = app
+            .be
+            .catalog
+            .create_library_playlist(
+                "Keep me",
+                None,
+                &[lyra_core::Track {
+                    id: "keep".into(),
+                    title: "Keep".into(),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        let id = made.id.clone();
+        app.load_library_playlists();
+        app.load_playlist(&id);
+        app.go(Page::Playlist(id.clone()));
+        app.open_delete_playlist(&id);
+        app.mini.active = true;
+        app.menu = Some(crate::ui::menu::OpenMenu {
+            target: crate::ui::menu::MenuTarget::Playlist(id.clone()),
+            anchor: "pl-menu".into(),
+        });
+        app.search_focused = true;
+        let restores = app.link_window_restores;
+        let mut tx = Tx::default();
+
+        app.receive_external_url("https://music.apple.com/us/album/midnight/42", &mut tx);
+        assert_eq!(
+            app.link_window_restores,
+            restores + 1,
+            "a valid link restores the window before startup routing is ready"
+        );
+        assert_eq!(app.page, Page::Playlist(id.clone()));
+
+        app.boot();
+        assert!(app.links_ready);
+        assert_eq!(app.page, Page::Album("42".into()));
+        assert!(
+            !app.mini.active,
+            "startup link preparation leaves MiniPlayer"
+        );
+        assert!(app.menu.is_none());
+        assert!(app.delete_playlist_prompt.is_none());
+        assert!(!app.search_focused);
+        assert!(
+            app.playlists.contains_key(&id),
+            "startup link preparation must not confirm a pending playlist deletion"
+        );
+        assert!(!app.is_playlist_write_pending(&id));
     }
 
     #[test]

@@ -886,7 +886,7 @@ impl Lyra {
         let epoch = self.settings.account_epoch;
         let guard = Arc::clone(&self.settings.account_epoch_guard);
         let offline = self.offline_mode;
-        self.spawn(
+        self.spawn_with_tx(
             "restore account",
             move |be| {
                 let stored = if be.mock {
@@ -916,7 +916,7 @@ impl Lyra {
                 }
                 creds
             },
-            move |s, creds| {
+            move |s, creds, tx| {
                 if epoch != s.settings.account_epoch {
                     return false;
                 }
@@ -930,7 +930,7 @@ impl Lyra {
                 s.configure_history();
                 s.settings.restored = true;
                 if s.offline_mode {
-                    s.finish_apple_link_startup();
+                    s.finish_apple_link_startup(tx);
                     return true;
                 }
                 // Signed out still needs the developer token applied before charts load.
@@ -945,7 +945,7 @@ impl Lyra {
                     }
                 }
                 s.maybe_auto_link();
-                s.finish_apple_link_startup();
+                s.finish_apple_link_startup(tx);
                 true
             },
         );

@@ -101,6 +101,7 @@ fn shell_layout(width: f32, open: bool, overlay_open: bool) -> ShellLayout {
 
 pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
     cx.zoom(s.zoom_scale());
+    s.system_reduced_motion.set(cx.system_reduced_motion());
     if s.reduce_motion {
         cx.reduced_motion(true);
     }
