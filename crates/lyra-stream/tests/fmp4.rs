@@ -1427,6 +1427,7 @@ fn aac_seek_keeps_preroll_across_batches_and_detects_a_truncated_tail() {
             1024.0 / 44100.0,
         )
         .unwrap();
+        assert_eq!(stream.is_binaural(), binaural);
         for i in 2..9 {
             assert_eq!(stream.next_packet().unwrap(), Some(sample(i, 100)));
             assert_eq!(stream.discard_frames(), 1024 + 64);

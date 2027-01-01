@@ -26,6 +26,7 @@ pub(crate) fn key(track_id: &str, mix: Mix) -> String {
         Mix::Atmos => format!("{track_id}:atmos"),
         Mix::DolbyAudio => format!("{track_id}:dolby-audio"),
         Mix::DolbyAudioInStereo => format!("{track_id}:dolby-audio-stereo"),
+        Mix::Binaural => format!("{track_id}:binaural"),
     }
 }
 
@@ -390,6 +391,21 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn binaural_mix_has_its_own_key_without_changing_other_mixes() {
+        assert_eq!(key("42", Mix::Stereo), "42");
+        assert_eq!(key("42", Mix::Atmos), "42:atmos");
+        assert_eq!(key("42", Mix::DolbyAudio), "42:dolby-audio");
+        assert_eq!(key("42", Mix::DolbyAudioInStereo), "42:dolby-audio-stereo");
+        assert_eq!(key("42", Mix::Binaural), "42:binaural");
+        let mut cache = LoudnessCache::in_memory();
+        assert!(cache.record(key("42", Mix::Stereo), -14.0, 0.9));
+        assert!(cache.record(key("42", Mix::Binaural), -20.0, 0.8));
+        assert_eq!(cache.get(&key("42", Mix::Stereo)), Some((-14.0, 0.9)));
+        assert_eq!(cache.get(&key("42", Mix::Binaural)), Some((-20.0, 0.8)));
+        assert_eq!(cache.len(), 2);
     }
 
     #[test]

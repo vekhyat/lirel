@@ -1980,16 +1980,19 @@ impl MockPlayback {
             }
         };
         let output = pref.for_output(spatial, false);
+        if output.dolby_atmos
+            && output.apple_binaural
+            && (track.traits.atmos || track.traits.dolby_audio)
+        {
+            return Ok(StreamQuality {
+                codec: "aac".into(),
+                bitrate_kbps: Some(256),
+                channels: Some(2),
+                spatial: true,
+                ..Default::default()
+            });
+        }
         if output.dolby_atmos && track.traits.atmos {
-            if output.apple_binaural {
-                return Ok(StreamQuality {
-                    codec: "aac".into(),
-                    bitrate_kbps: Some(256),
-                    channels: Some(2),
-                    spatial: true,
-                    ..Default::default()
-                });
-            }
             return Ok(StreamQuality {
                 codec: "atmos".into(),
                 sample_rate: Some(48_000),

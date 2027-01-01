@@ -3675,7 +3675,7 @@ mod tests {
         assert!(quality.spatial && quality.is_binaural());
         assert_eq!(quality.channels_label(), Some("Binaural"));
         assert_eq!(quality.label(), "256 kbps AAC");
-        assert!(!quality.is_atmos());
+        assert!(!quality.is_atmos() && !quality.is_dolby_audio() && !quality.is_dolby());
     }
 
     #[test]
@@ -4938,6 +4938,56 @@ mod tests {
         assert!(record_completed_if_eligible(&cache, &in_stereo, true));
         near(Mix::DolbyAudioInStereo, 4.0);
         near(Mix::DolbyAudio, -8.0);
+        // Pre-rendered binaural AAC is its own mix: its measurement does not replace
+        // stereo AAC, and the stereo AAC cache never supplies its level.
+        let binaural = lyra_audio::CompletedMeasurement {
+            integrated_lufs: -24.0,
+            mix: Mix::Binaural,
+            ..atmos
+        };
+        assert!(record_completed_if_eligible(&cache, &binaural, true));
+        near(Mix::Binaural, 8.0);
+        near(Mix::Stereo, -8.0);
+        near(Mix::Atmos, 2.0);
+        assert_eq!(lock(&cache).get("1:binaural"), Some((-24.0, 0.5)));
+        assert_eq!(lock(&cache).get("1"), None);
+
+        // A stereo measurement does not populate the binaural key, and binaural has no
+        // stale stereo cache hit before its own measurement or iTunNORM.
+        let isolated = Mutex::new(LoudnessCache::in_memory());
+        assert!(record_measurement_if_eligible(
+            &isolated,
+            "2",
+            Mix::Stereo,
+            -12.0,
+            0.9,
+            Duration::ZERO,
+            180.0,
+            Duration::from_secs(180),
+            true,
+            false,
+        ));
+        assert_eq!(
+            resolve_known_loudness(&isolated, "2", Mix::Binaural, None),
+            None
+        );
+        let from_sc = resolve_known_loudness(&isolated, "2", Mix::Binaural, apple)
+            .expect("binaural falls back to its own iTunNORM");
+        assert!((from_sc.integrated_lufs - (-8.0)).abs() < 0.01);
+        assert!(record_measurement_if_eligible(
+            &isolated,
+            "2",
+            Mix::Binaural,
+            -19.0,
+            0.7,
+            Duration::ZERO,
+            180.0,
+            Duration::from_secs(180),
+            true,
+            true,
+        ));
+        assert_eq!(lock(&isolated).get("2"), Some((-12.0, 0.9)));
+        assert_eq!(lock(&isolated).get("2:binaural"), Some((-19.0, 0.7)));
     }
 
     #[test]

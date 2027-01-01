@@ -1052,7 +1052,7 @@ pub struct PlaybackPref {
     #[serde(default)]
     pub spatial_only: bool,
     /// On 2-channel spatial outputs, play Apple's pre-rendered binaural AAC-LC headphone
-    /// Atmos mix instead of decoding Dolby Atmos and rendering HRTF locally. Ignored with
+    /// spatial mix instead of decoding Dolby Atmos and rendering HRTF locally. Ignored with
     /// Spatial Audio off, bit-perfect output, and on multichannel surround outputs.
     #[serde(default, alias = "prefer_binaural", alias = "binaural_atmos")]
     pub apple_binaural: bool,
@@ -1091,7 +1091,7 @@ impl PlaybackPref {
         }
     }
 
-    /// Prefer Apple's pre-rendered binaural AAC-LC headphone Atmos mix when eligible.
+    /// Prefer Apple's pre-rendered binaural AAC-LC headphone spatial mix when eligible.
     pub const fn with_apple_binaural(mut self, enabled: bool) -> Self {
         self.apple_binaural = enabled && !self.bit_perfect;
         self

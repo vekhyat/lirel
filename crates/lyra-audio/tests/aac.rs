@@ -3,7 +3,7 @@
 //! Fixtures: ffmpeg AAC-LC 44.1 kHz stereo (aac-44100: two sines; aac-loud: a
 //! full-scale square, whose decoded overshoot must clamp).
 
-use lyra_audio::{Decoder, Error, Format, PacketSource};
+use lyra_audio::{Decoder, Error, Format, Mix, PacketSource};
 use std::{fs::File, path::PathBuf, time::Duration};
 use symphonia::core::{
     formats::{FormatReader, TrackType, probe::Hint},
@@ -83,6 +83,43 @@ fn pcm(decoder: &mut Decoder) -> Vec<i32> {
 fn whole_pcm(name: &str) -> Vec<i32> {
     let (source, asc) = Mp4Packets::open(name);
     pcm(&mut Decoder::aac(&asc, Box::new(source)).unwrap())
+}
+
+#[test]
+fn binaural_aac_keeps_its_own_mix_and_other_formats_stay_unchanged() {
+    let (streamed, plain) = (Mp4Packets::open("aac-44100"), Mp4Packets::open("aac-44100"));
+    let (binaural_source, binaural_asc) = streamed;
+    let (plain_source, plain_asc) = plain;
+    let mut binaural = Decoder::aac_binaural(&binaural_asc, Box::new(binaural_source)).unwrap();
+    let mut stereo = Decoder::aac(&plain_asc, Box::new(plain_source)).unwrap();
+    assert_eq!(binaural.format().codec, "aac-binaural");
+    assert_eq!(
+        (binaural.format().rate, binaural.format().channels),
+        (44_100, 2)
+    );
+    assert_eq!(binaural.format().mix(), Mix::Binaural);
+    assert_eq!(stereo.format().codec, "aac");
+    assert_eq!(stereo.format().mix(), Mix::Stereo);
+
+    let block = binaural.next_pcm().unwrap().expect("binaural AAC block");
+    assert_eq!(block.mix, Mix::Binaural);
+    let stereo_block = stereo.next_pcm().unwrap().expect("plain AAC block");
+    assert_eq!(stereo_block.mix, Mix::Stereo);
+    // Every existing mix keeps its old codec mapping.
+    let mapped = |codec, channels| {
+        Format {
+            codec,
+            rate: 48_000,
+            channels,
+        }
+        .mix()
+    };
+    assert_eq!(mapped("atmos", 2), Mix::Atmos);
+    assert_eq!(mapped("dolby-audio", 6), Mix::DolbyAudio);
+    assert_eq!(mapped("dolby-audio", 2), Mix::DolbyAudioInStereo);
+    assert_eq!(mapped("aac", 2), Mix::Stereo);
+    assert_eq!(mapped("alac", 2), Mix::Stereo);
+    assert_eq!(mapped("aac-binaural", 2), Mix::Binaural);
 }
 
 #[test]

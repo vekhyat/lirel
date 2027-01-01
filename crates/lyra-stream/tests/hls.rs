@@ -265,6 +265,60 @@ fn real_spatial_master_selects_highest_binaural_aac_lc_stereo() {
 }
 
 #[test]
+fn dolby_audio_master_offers_explicit_binaural_and_never_uses_downmix() {
+    let m = Master::parse(&url(APPLE_BASE), MASTER_DOLBY_AUDIO).unwrap();
+    let binaural = m.select_binaural().unwrap();
+    assert!(
+        binaural
+            .url
+            .ends_with("P1249516815_A1739659142_audio_en_gr256_mp4a-40-2_bm.m3u8"),
+        "{}",
+        binaural.url
+    );
+    assert_eq!(binaural.bitrate_kbps, 256);
+    assert!(binaural.binaural && binaural.is_binaural());
+    assert!(!binaural.url.ends_with("_dm.m3u8"));
+    // Existing Dolby Audio and plain stereo AAC selections stay unchanged.
+    let dolby = m.select_dolby_audio().unwrap();
+    assert!(dolby.url.ends_with("_gr448_mp4a-A5.m3u8"));
+    assert_eq!(dolby.bitrate_kbps, 448);
+    let plain = m.select_aac().unwrap();
+    assert!(plain.url.ends_with("_gr256_mp4a-40-2.m3u8"));
+    assert!(!plain.binaural);
+
+    // Removing the 256 kbps binaural variant falls back to 128 kbps binaural,
+    // skipping every downmix, plain stereo and HE-AAC binaural entry.
+    let without_256: Vec<Variant> = m
+        .variants
+        .iter()
+        .filter(|v| v.audio_group != "audio-stereo-256-binaural")
+        .cloned()
+        .collect();
+    let fallback = Master {
+        variants: without_256,
+    }
+    .select_binaural()
+    .unwrap();
+    assert!(
+        fallback.url.ends_with("_gr128_mp4a-40-2_bm.m3u8"),
+        "{}",
+        fallback.url
+    );
+    assert_eq!(fallback.bitrate_kbps, 128);
+    assert!(fallback.binaural);
+
+    // A master with only downmix, stereo and HE binaural has no binaural selection.
+    let no_binaural = Master {
+        variants: m
+            .variants
+            .into_iter()
+            .filter(|v| !v.audio_group.ends_with("-binaural") || v.codecs != "mp4a.40.2")
+            .collect(),
+    };
+    assert_eq!(no_binaural.select_binaural(), None);
+}
+
+#[test]
 fn binaural_selection_rejects_downmix_stereo_he_and_unlabelled() {
     let pick = |variants: Vec<Variant>| Master { variants }.select_binaural();
     assert_eq!(

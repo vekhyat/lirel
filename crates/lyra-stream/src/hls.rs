@@ -53,7 +53,7 @@ pub struct AlacVariant {
 pub struct AacVariant {
     pub url: String,
     pub bitrate_kbps: u32,
-    /// Apple's pre-rendered binaural headphone Atmos mix (`audio-stereo-<kbps>-binaural`).
+    /// Apple's pre-rendered binaural headphone spatial mix (`audio-stereo-<kbps>-binaural`).
     /// Older saved receipts lack this field and load as plain stereo AAC.
     #[serde(default, skip_serializing_if = "is_false")]
     pub binaural: bool,
@@ -186,11 +186,12 @@ impl Master {
         })
     }
 
-    /// Best Apple pre-rendered binaural headphone Atmos variant: stereo AAC-LC
+    /// Best Apple pre-rendered binaural headphone spatial variant: stereo AAC-LC
     /// (`CODECS="mp4a.40.2"`) whose AUDIO group is explicitly
     /// `audio-stereo-<kbps>-binaural`, highest kbps first, then highest bandwidth.
     /// Plain stereo, downmix (`-downmix`), HE-AAC (`mp4a.40.5`), Atmos, AC-3 and muxed
-    /// video variants never match. A master without an explicit binaural group has none.
+    /// video variants never match. A master without an explicit binaural group has none;
+    /// Apple offers one on Atmos and Dolby Audio songs alike.
     pub fn select_binaural(&self) -> Option<AacVariant> {
         let mut best: Option<((u32, u64), &Variant)> = None;
         for v in &self.variants {
