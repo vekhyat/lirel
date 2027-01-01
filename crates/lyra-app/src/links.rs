@@ -214,7 +214,7 @@ fn split_and_validate(raw: &str) -> Option<(bool, &str)> {
 /// Splits and percent-decodes a path without any URL normalisation. Raw `.`/`..` and
 /// their encoded forms, empty segments, encoded separators, controls and double-encoded
 /// percent signs are all rejected.
-fn decode_path<'a>(raw_path: &'a str) -> Option<Vec<(&'a str, String)>> {
+fn decode_path(raw_path: &str) -> Option<Vec<(&str, String)>> {
     let mut body = raw_path.strip_prefix('/')?;
     if let Some(stripped) = body.strip_suffix('/') {
         body = stripped;

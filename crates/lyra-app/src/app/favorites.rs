@@ -613,7 +613,6 @@ mod tests {
     use super::*;
     use crate::app::{Load, Page, Saved, ToastKind};
     use crate::backend::Backend;
-    use lyra_core::Catalog;
 
     fn app() -> Lyra {
         let mut app = Lyra::new(Backend::mock(), Saved::default());
