@@ -36,7 +36,8 @@ pub enum Want {
     Alac { hi_res: bool },
     /// Stereo AAC-LC, 256 kbps on Apple Music.
     Aac,
-    /// Apple's pre-rendered binaural AAC-LC headphone Atmos mix.
+    /// Apple's pre-rendered binaural AAC-LC headphone spatial mix, explicitly
+    /// offered on Atmos and Dolby Audio songs.
     Binaural,
 }
 
@@ -113,7 +114,7 @@ impl Selected {
         }
     }
 
-    /// Whether this is Apple's pre-rendered binaural AAC-LC headphone Atmos variant.
+    /// Whether this is Apple's pre-rendered binaural AAC-LC headphone spatial variant.
     pub fn is_binaural(&self) -> bool {
         matches!(self, Selected::Aac(variant) if variant.binaural)
     }
@@ -314,17 +315,12 @@ impl Track {
         let eligible: Vec<Want> = wants
             .iter()
             .copied()
-            .filter(|w| match w {
-                Want::Atmos | Want::Binaural => song.atmos(),
-                Want::DolbyAudio => song.dolby_audio(),
-                Want::Alac { .. } => song.lossless(),
-                Want::Aac => true,
-            })
+            .filter(|&w| want_available(&song, w))
             .collect();
         if eligible.is_empty() {
             return Err(Error::Unavailable(match first_want {
                 Want::Atmos => "this song has no Dolby Atmos version".into(),
-                Want::Binaural => "this song has no binaural Dolby Atmos version".into(),
+                Want::Binaural => "this song has no binaural spatial version".into(),
                 Want::DolbyAudio => "this song has no Dolby Audio version".into(),
                 Want::Alac { .. } => "this song has no lossless version".into(),
                 Want::Aac => "this song has no stereo AAC version".into(),
@@ -549,7 +545,7 @@ impl Track {
         self.variant.codec()
     }
 
-    /// Whether this track is Apple's pre-rendered binaural AAC-LC headphone Atmos mix.
+    /// Whether this track is Apple's pre-rendered binaural AAC-LC headphone spatial mix.
     pub fn is_binaural(&self) -> bool {
         self.variant.is_binaural()
     }
@@ -1054,6 +1050,9 @@ pub struct AudioStream<D: SampleDecryptor> {
     reader: fmp4::Reader<Download>,
     canceller: Canceller,
     codec: Codec,
+    /// Apple's pre-rendered binaural AAC-LC headphone mix, which has its own
+    /// Sound Check level separate from plain stereo AAC.
+    binaural: bool,
     media: CbcsMedia,
     adam_id: String,
     decryptor: D,
@@ -1145,6 +1144,7 @@ impl<D: SampleDecryptor> AudioStream<D> {
         let Some((media, codec)) = track.media.clone().zip(track.codec()) else {
             return Err(Error::Unavailable("expected an Apple Music stream".into()));
         };
+        let binaural = track.is_binaural();
         let adam_id = track.song.id.clone();
         let read_ahead = playback_read_ahead(track.bits_per_sec());
         let (mut segment, mut segment_start) = media.segment_for(start_secs);
@@ -1253,6 +1253,7 @@ impl<D: SampleDecryptor> AudioStream<D> {
             reader,
             canceller,
             codec,
+            binaural,
             media,
             adam_id,
             decryptor,
@@ -1278,6 +1279,11 @@ impl<D: SampleDecryptor> AudioStream<D> {
 
     pub fn codec(&self) -> Codec {
         self.codec
+    }
+
+    /// Whether this stream is Apple's pre-rendered binaural AAC-LC headphone mix.
+    pub fn is_binaural(&self) -> bool {
+        self.binaural
     }
 
     /// PCM frames to drop from the start of the decoded output: the AAC
@@ -1440,6 +1446,18 @@ fn warm_track_key<D: SampleDecryptor>(decryptor: &D, media: &CbcsMedia, adam_id:
         return;
     };
     decryptor.warm_key(hls::key_adam_id(adam_id, key), key);
+}
+
+/// Whether Apple's catalog traits allow asking `song` for `want`. The binaural
+/// headphone rendition is supplied for both Atmos and Dolby Audio spatial songs.
+fn want_available(song: &catalog::Song, want: Want) -> bool {
+    match want {
+        Want::Atmos => song.atmos(),
+        Want::Binaural => song.binaural(),
+        Want::DolbyAudio => song.dolby_audio(),
+        Want::Alac { .. } => song.lossless(),
+        Want::Aac => true,
+    }
 }
 
 fn select_variant(master: &hls::Master, want: Want) -> Option<Selected> {
@@ -1925,6 +1943,29 @@ mod tests {
     }
 
     #[test]
+    fn binaural_is_available_for_atmos_and_dolby_audio_but_not_plain_songs() {
+        let song = |traits: &[&str]| Song {
+            id: "1".into(),
+            name: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            duration_ms: 0,
+            enhanced_hls: None,
+            audio_traits: traits.iter().map(|t| (*t).to_owned()).collect(),
+        };
+        let atmos = song(&["atmos", "spatial"]);
+        let dolby_audio = song(&["spatial", "surround"]);
+        let plain = song(&["lossy-stereo"]);
+        assert!(want_available(&atmos, Want::Binaural));
+        assert!(!want_available(&dolby_audio, Want::Atmos));
+        assert!(want_available(&dolby_audio, Want::DolbyAudio));
+        // Apple explicitly offers its binaural headphone mix on Dolby Audio songs too.
+        assert!(want_available(&dolby_audio, Want::Binaural));
+        assert!(!want_available(&plain, Want::Binaural));
+        assert!(!want_available(&plain, Want::Atmos));
+    }
+
+    #[test]
     fn stale_key_retries_mid_batch_from_untouched_ciphertext() {
         struct FlakyDecryptor {
             opens: usize,
@@ -1989,6 +2030,7 @@ mod tests {
             reader: fmp4::Reader::resume(download, init, 0),
             canceller,
             codec: Codec::Alac,
+            binaural: false,
             media: CbcsMedia {
                 file_url: url,
                 key_uris: vec![hls::PREFETCH_KEY.into()],

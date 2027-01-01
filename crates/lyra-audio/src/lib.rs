@@ -52,18 +52,23 @@ impl Decoder {
     }
 
     /// Decode a decrypted Apple Music stream, rendering Dolby Atmos (`ec-3`) and
-    /// Dolby Audio (`ac-3`) to `layout`.
+    /// Dolby Audio (`ac-3`) to `layout`. Pre-rendered binaural AAC-LC keeps its
+    /// own [`Mix`] identity for Sound Check.
     pub fn apple_with_layout<D: lyra_stream::SampleDecryptor + Send + 'static>(
         stream: lyra_stream::stream::AudioStream<D>,
         layout: ChannelLayout,
     ) -> Result<Self> {
         let config = stream.init().codec_config.clone();
+        let binaural = stream.is_binaural();
         match stream.codec() {
             lyra_stream::stream::Codec::Atmos => Decoder::eac3(&config, layout, Box::new(stream)),
             lyra_stream::stream::Codec::DolbyAudio => {
                 Decoder::ac3(&config, layout, Box::new(stream))
             }
             lyra_stream::stream::Codec::Alac => Decoder::alac(&config, Box::new(stream)),
+            lyra_stream::stream::Codec::Aac if binaural => {
+                Decoder::aac_binaural(&config, Box::new(stream))
+            }
             lyra_stream::stream::Codec::Aac => Decoder::aac(&config, Box::new(stream)),
         }
     }

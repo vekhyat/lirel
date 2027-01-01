@@ -40,6 +40,7 @@ impl Format {
             "atmos" => Mix::Atmos,
             "dolby-audio" if self.channels > 2 => Mix::DolbyAudio,
             "dolby-audio" => Mix::DolbyAudioInStereo,
+            "aac-binaural" | "binaural-aac" => Mix::Binaural,
             _ => Mix::Stereo,
         }
     }
@@ -54,6 +55,9 @@ pub enum Mix {
     DolbyAudio,
     /// Dolby Audio mixed down to two channels, which lowers it so that it can't clip.
     DolbyAudioInStereo,
+    /// Apple's pre-rendered binaural AAC-LC headphone mix, which has its own level
+    /// separate from the plain stereo AAC mix.
+    Binaural,
 }
 
 /// Compressed packets from outside a container file, e.g. a decrypted Apple Music stream.
@@ -336,15 +340,34 @@ impl Decoder {
     /// it gives the rate and channels. HE-AAC is rejected. Output is the
     /// decoder's f32 converted to full-scale i32, clamped at ±1.0.
     pub fn aac(asc: &[u8], source: Box<dyn PacketSource>) -> Result<Self> {
+        Self::aac_with_codec(asc, source, "aac")
+    }
+
+    /// Like [`Self::aac`], for Apple's pre-rendered binaural AAC-LC headphone
+    /// mix. It reports [`Mix::Binaural`] so Sound Check keeps its own level
+    /// apart from the plain stereo AAC mix.
+    pub fn aac_binaural(asc: &[u8], source: Box<dyn PacketSource>) -> Result<Self> {
+        Self::aac_with_codec(asc, source, "aac-binaural")
+    }
+
+    fn aac_with_codec(
+        asc: &[u8],
+        source: Box<dyn PacketSource>,
+        codec: &'static str,
+    ) -> Result<Self> {
         if asc.len() < 2 {
             return Err(Error::Source("AudioSpecificConfig shorter than 2 bytes"));
         }
         let mut params = AudioCodecParameters::new();
         params.for_codec(CODEC_ID_AAC).with_extra_data(asc.into());
-        Self::stereo_source(
+        let mut decoder = Self::stereo_source(
             Box::new(AacDecoder::try_new(&params, &Default::default())?),
             source,
-        )
+        )?;
+        decoder.format.codec = codec;
+        decoder.native_format.codec = codec;
+        decoder.matched_mix = decoder.native_format.mix();
+        Ok(decoder)
     }
 
     fn stereo_source(

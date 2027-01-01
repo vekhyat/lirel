@@ -149,8 +149,8 @@ pub struct Saved {
     pub atmos_spatial_only: bool,
     /// Binaural 7.1.4 HRTF rendering for Dolby Atmos on 2-channel outputs.
     pub spatial_audio: SpatialMode,
-    /// Prefer Apple's pre-rendered binaural AAC-LC headphone Atmos mix when Spatial Audio
-    /// is on, the output is 2-channel, and bit-perfect audio is off.
+    /// Prefer Apple's pre-rendered binaural AAC-LC headphone spatial mix when Spatial
+    /// Audio is on, the output is 2-channel, and bit-perfect audio is off.
     #[serde(default, alias = "prefer_binaural", alias = "binaural_atmos")]
     pub apple_binaural: bool,
     pub sidebar_open: bool,
