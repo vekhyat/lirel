@@ -2198,7 +2198,7 @@ fn format_pod(rate: u32, channels: u8, surround_rear_51: bool) -> Result<Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Mix;
+    use crate::{Mix, TransitionMode};
 
     #[test]
     fn bit_perfect_device_failures_are_output_errors() {
