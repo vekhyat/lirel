@@ -23,6 +23,8 @@ const INTRO_ONSET_DB: f64 = -42.0;
 const QUIET_PASSAGE_DB: f64 = -34.0;
 /// Maximum relative tempo difference for beat-matched AutoMix (3%).
 const MAX_TEMPO_DIFF_RATIO: f64 = 0.03;
+/// Most a beat-matched PCM fallback may drift apart over an overlap without stretching.
+const MAX_BEAT_DRIFT_BEATS: f64 = 0.25;
 /// Minimum autocorrelation confidence to treat a track as rhythmically beat-driven.
 const MIN_TEMPO_CONFIDENCE: f64 = 0.22;
 /// Minimum contextual beat trust after checking energy coverage and grid hits.
@@ -380,10 +382,10 @@ fn onset_curve(samples: &[i32], rate: u32, channels: usize) -> Option<OnsetCurve
 /// lightweight high-passed onset-flux autocorrelation.
 pub fn estimate_tempo(samples: &[i32], rate: u32, channels: usize) -> Option<TempoEstimate> {
     let curve = onset_curve(samples, rate, channels)?;
-    Some(estimate_tempo_from_curve(&curve, rate))
+    Some(estimate_tempo_from_curve(&curve))
 }
 
-fn estimate_tempo_from_curve(curve: &OnsetCurve, rate: u32) -> TempoEstimate {
+fn estimate_tempo_from_curve(curve: &OnsetCurve) -> TempoEstimate {
     let centered = &curve.centered;
     let n_frames = centered.len();
     let hop = curve.hop;
@@ -534,7 +536,7 @@ fn active_coverage(levels_db: &[f64]) -> f64 {
 /// Contextual rhythm measurement over the same bounded window as [`estimate_tempo`].
 fn analyze_rhythm(samples: &[i32], rate: u32, channels: usize) -> Option<RhythmContext> {
     let curve = onset_curve(samples, rate, channels)?;
-    let tempo = estimate_tempo_from_curve(&curve, rate);
+    let tempo = estimate_tempo_from_curve(&curve);
     let n_frames = curve.centered.len();
     let step_frames = curve.hop as f64;
     let beat_frames = (60.0 / tempo.bpm * f64::from(rate)).max(1.0);
@@ -629,6 +631,50 @@ fn lcm(a: usize, b: usize) -> usize {
         y = rem;
     }
     a / x * b
+}
+
+/// Cumulative beat drift over an overlap without time stretching, measured in beats.
+fn pulse_drift_beats(overlap_frames: usize, pulse: &PulseMatch) -> f64 {
+    let a = pulse.pulse_frames_a.max(1.0);
+    let b = pulse.pulse_frames_b.max(1.0);
+    let mismatch = (a - b).abs() / a.max(b);
+    (overlap_frames as f64 / a) * mismatch
+}
+
+/// Chooses a bar-aligned beat-matched overlap whose cumulative drift stays bounded.
+fn beat_overlap_frames(
+    pulse: &PulseMatch,
+    min_overlap: usize,
+    hard_max: usize,
+    rate: u32,
+) -> Option<usize> {
+    if min_overlap == 0 || min_overlap > hard_max {
+        return None;
+    }
+    let common_bar_pulses = lcm(
+        (4 / pulse.a_step.max(1)).max(1),
+        (4 / pulse.b_step.max(1)).max(1),
+    )
+    .max(1);
+    let common_bar_frames = common_bar_pulses as f64 * pulse.pulse_frames_a;
+    for pulses in [16usize, 8] {
+        let target_secs = pulses as f64 * pulse.pulse_secs;
+        let mut overlap =
+            ((target_secs * f64::from(rate)).round() as usize).clamp(min_overlap, hard_max);
+        if common_bar_frames >= 1.0 {
+            let units = (overlap as f64 / common_bar_frames).floor();
+            if units >= 1.0 {
+                let rounded = (units * common_bar_frames).round() as usize;
+                if rounded >= min_overlap {
+                    overlap = rounded.min(hard_max);
+                }
+            }
+        }
+        if pulse_drift_beats(overlap, pulse) <= MAX_BEAT_DRIFT_BEATS {
+            return Some(overlap);
+        }
+    }
+    None
 }
 
 /// Matching pulse geometry for equal, half-time, or double-time tempo pairs.
@@ -773,41 +819,18 @@ pub fn plan_transition(
     let min_overlap_a =
         ((AUTOMIX_MIN_SECS * f64::from(rate)).round() as usize).min(hard_max_overlap);
 
-    if let Some((pulse, ra, rb)) = matched {
+    if let Some((pulse, ra, rb)) = matched
+        && let Some(overlap_frames_a) =
+            beat_overlap_frames(&pulse, min_overlap_a, hard_max_overlap, rate)
+    {
         // Beat-matched AutoMix: pick an overlap spanning 8 or 16 matched pulses inside 3–10 s,
-        // aligned on a shared 4/4 bar grid so the bass swap can land on a bar line.
-        let preferred_secs = {
-            let sixteen = 16.0 * pulse.pulse_secs;
-            let eight = 8.0 * pulse.pulse_secs;
-            if (AUTOMIX_MIN_SECS..=AUTOMIX_MAX_SECS).contains(&sixteen) {
-                sixteen
-            } else if (AUTOMIX_MIN_SECS..=AUTOMIX_MAX_SECS).contains(&eight) {
-                eight
-            } else {
-                sixteen.clamp(AUTOMIX_MIN_SECS, AUTOMIX_MAX_SECS)
-            }
-        };
-        let mut overlap_frames_a = ((preferred_secs * f64::from(rate)).round() as usize)
-            .clamp(min_overlap_a, hard_max_overlap);
-
-        // Keep the overlap on an integer multiple of both songs' bars (in matched pulses)
-        // whenever one whole shared bar unit fits.
+        // aligned on a shared 4/4 bar grid so the bass swap can land on a bar line, while
+        // bounding cumulative drift when the fallback cannot time-stretch.
         let common_bar_pulses = lcm(
             (4 / pulse.a_step.max(1)).max(1),
             (4 / pulse.b_step.max(1)).max(1),
         )
         .max(1);
-        let common_bar_frames = common_bar_pulses as f64 * pulse.pulse_frames_a;
-        if common_bar_frames >= 1.0 {
-            let units = (overlap_frames_a as f64 / common_bar_frames).floor();
-            if units >= 1.0 {
-                let rounded = (units * common_bar_frames).round() as usize;
-                if rounded >= min_overlap_a {
-                    overlap_frames_a = rounded.min(hard_max_overlap);
-                }
-            }
-        }
-
         let nominal_start = a_active_end.saturating_sub(overlap_frames_a);
         let use_downbeats = ra.downbeat_strength >= MIN_DOWNBEAT_STRENGTH
             && rb.downbeat_strength >= MIN_DOWNBEAT_STRENGTH;
@@ -1195,6 +1218,41 @@ mod tests {
         assert!(!plan.beat_matched, "irregular pulse must not beat-match");
         assert!(!plan.bass_swap);
         assert!(plan.overlap_frames_a > 0);
+    }
+
+    #[test]
+    fn fallback_bounds_cumulative_beat_drift_without_stretching() {
+        let rate = 44_100;
+        let tail = beat_track(rate, 120.0, 10.0, 0.0, 0.6);
+        let head = beat_track(rate, 123.0, 10.0, 0.07, 0.6);
+        let plan = plan_transition(
+            &tail,
+            rate as usize * 180,
+            &head,
+            rate,
+            Some(rate as usize * 180),
+            2,
+            false,
+        );
+        assert!(
+            plan.beat_matched,
+            "close tempos should beat-match: {plan:?}"
+        );
+        let ta = plan.tempo_a.expect("tempo A");
+        let tb = plan.tempo_b.expect("tempo B");
+        let pulse_a = 60.0 / ta.bpm * f64::from(rate);
+        let pulse_b = 60.0 / tb.bpm * f64::from(rate);
+        let mismatch = (pulse_a - pulse_b).abs() / pulse_a.max(pulse_b);
+        let drift = plan.overlap_frames_a as f64 / pulse_a * mismatch;
+        assert!(
+            drift <= MAX_BEAT_DRIFT_BEATS + 0.02,
+            "drift {drift:.3} beats over {:?}",
+            plan.overlap_frames_a as f64 / f64::from(rate)
+        );
+        assert!(
+            plan.overlap_frames_a < 6 * rate as usize,
+            "expected a shorter blend than 16 beats"
+        );
     }
 
     #[test]

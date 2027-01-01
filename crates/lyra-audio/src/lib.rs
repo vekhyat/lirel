@@ -1105,9 +1105,7 @@ impl Controls {
             return None;
         }
         let mut slot = lock(&self.next_track);
-        let Some(next) = slot.as_ref() else {
-            return None;
-        };
+        let next = slot.as_ref()?;
         if !matches!(&next.planned, Some(Decision::Mix(p)) if p == plan) {
             return None;
         }
