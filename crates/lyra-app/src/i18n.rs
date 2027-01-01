@@ -91,6 +91,7 @@ pub fn error_text(msg: &str) -> Cow<'_, str> {
         (Error::ReadOnly, msg!("error.playlist_read_only")),
         (Error::Conflict, msg!("error.playlist_changed")),
         (Error::Incomplete, msg!("error.playlist_incomplete")),
+        (Error::NotConfirmed, msg!("error.pin_unconfirmed")),
         (Error::SongUnavailable, msg!("error.song_unavailable")),
         (Error::DownloadKey, msg!("error.download_key")),
     ];
@@ -315,6 +316,7 @@ mod tests {
             Error::ReadOnly,
             Error::Conflict,
             Error::Incomplete,
+            Error::NotConfirmed,
             Error::SongUnavailable,
             Error::DownloadKey,
             Error::Network("HTTP 503".into()),

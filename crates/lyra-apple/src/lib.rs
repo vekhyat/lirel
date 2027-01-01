@@ -15,6 +15,7 @@ mod library_write;
 mod locale;
 mod lyrics;
 mod map;
+mod pins;
 mod playlists;
 mod radio;
 mod text;
@@ -2234,6 +2235,26 @@ impl Catalog for AppleMusic {
     fn delete_library_playlist(&self, id: &str) -> lyra_core::Result<()> {
         playlists::delete_library_playlist(self, id)
     }
+
+    fn supports_library_pins(&self) -> bool {
+        true
+    }
+
+    fn library_pins(&self) -> lyra_core::Result<Vec<lyra_core::LibraryPin>> {
+        pins::library_pins(self)
+    }
+
+    fn set_playlist_pinned(&self, id: &str, pinned: bool) -> lyra_core::Result<()> {
+        pins::set_playlist_pinned(self, id, pinned)
+    }
+
+    fn move_playlist_pin(&self, id: &str, after: &str) -> lyra_core::Result<()> {
+        pins::move_playlist_pin(self, id, after)
+    }
+
+    fn set_song_pinned(&self, id: &str, pinned: bool) -> lyra_core::Result<()> {
+        pins::set_song_pinned(self, id, pinned)
+    }
 }
 
 /// Prefer syllable lyrics, falling back to line-timed lyrics unless rate-limited/offline.
@@ -4239,6 +4260,190 @@ mod network_and_cache_tests {
             Err(lyra_core::Error::Network(_))
         ));
         assert_eq!(failed.count_method("DELETE"), 1);
+    }
+
+    #[test]
+    fn library_pins_follow_pages_and_keep_playlist_and_song_identity() {
+        let first = serde_json::json!({
+            "data": [
+                {"id":"p.b","type":"library-playlists","meta":{"libraryPin":{"positionUUID":"UUID-B"}}},
+                {"id":"i.song1","type":"library-songs","meta":{"libraryPin":{"positionUUID":"UUID-S1"}}},
+                {"id":"p.a","type":"library-playlists"}
+            ],
+            "next": "/v1/me/library/pins?offset=3"
+        })
+        .to_string();
+        let second = serde_json::json!({
+            "data": [
+                {"id":"i.song2","type":"library-songs"},
+                {"id":"p.b","type":"library-playlists","meta":{"libraryPin":{"positionUUID":"DUP"}}},
+                {"id":"p.other","type":"library-unknown"}
+            ]
+        })
+        .to_string();
+        let server = FakeAmp::start(move |method, path, _| {
+            if method == "GET"
+                && path.starts_with("/v1/me/library/pins?")
+                && !path.contains("offset=")
+            {
+                Some((200, first.clone()))
+            } else if method == "GET" && path.contains("/v1/me/library/pins?offset=3") {
+                Some((200, second.clone()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let pins = client.library_pins().unwrap();
+        assert_eq!(
+            pins,
+            vec![
+                lyra_core::LibraryPin::new(
+                    "p.b",
+                    lyra_core::LibraryPinKind::Playlist,
+                    Some("UUID-B".into())
+                ),
+                lyra_core::LibraryPin::new(
+                    "i.song1",
+                    lyra_core::LibraryPinKind::Song,
+                    Some("UUID-S1".into())
+                ),
+                lyra_core::LibraryPin::new("p.a", lyra_core::LibraryPinKind::Playlist, None),
+                lyra_core::LibraryPin::new("i.song2", lyra_core::LibraryPinKind::Song, None),
+                lyra_core::LibraryPin::new("p.other", lyra_core::LibraryPinKind::Playlist, None),
+            ]
+        );
+        let paths = server.paths.lock().unwrap().clone();
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].1.contains("meta=libraryPin"), "{:?}", paths[0]);
+        assert!(paths[1].1.contains("offset=3"), "{:?}", paths[1]);
+        assert!(
+            paths[1].1.contains("meta=libraryPin"),
+            "query carried to next page"
+        );
+
+        // A failed later page rejects the whole snapshot and an empty/malformed page fails.
+        let first_bad = serde_json::json!({
+            "data": [{"id":"p.a","type":"library-playlists"}],
+            "next": "/v1/me/library/pins?offset=3"
+        })
+        .to_string();
+        let incomplete = FakeAmp::start(move |method, path, _| {
+            if method == "GET" && path.contains("offset=3") {
+                Some((500, "{}".into()))
+            } else if method == "GET" {
+                Some((200, first_bad.clone()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&incomplete.base, "us");
+        assert!(matches!(
+            client.library_pins(),
+            Err(lyra_core::Error::Incomplete)
+        ));
+        let malformed = FakeAmp::start(|_, _, _| Some((200, r#"{"data":"nope"}"#.into())));
+        let client = test_client(&malformed.base, "us");
+        assert!(matches!(
+            client.library_pins(),
+            Err(lyra_core::Error::Incomplete)
+        ));
+    }
+
+    #[test]
+    fn library_pin_writes_use_exact_rest_paths_bodies_and_accept_202() {
+        let server = FakeAmp::start(|method, path, _| {
+            if path.starts_with("/v1/me/library/pins/") {
+                if method == "DELETE" && path.ends_with("/missing") {
+                    Some((404, "{}".into()))
+                } else if method == "POST" || method == "DELETE" {
+                    Some((202, String::new()))
+                } else {
+                    Some((405, "{}".into()))
+                }
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        client.set_playlist_pinned("p.one", true).unwrap();
+        client.set_playlist_pinned("p.one", false).unwrap();
+        client.move_playlist_pin("p.one", "top").unwrap();
+        client.move_playlist_pin("p.one", "UUID-B").unwrap();
+        client.set_song_pinned("i.song", true).unwrap();
+        client.set_song_pinned("i.song", false).unwrap();
+        // Removing an already-absent pin is idempotent.
+        client.set_song_pinned("i.missing", false).unwrap();
+
+        let paths = server.paths.lock().unwrap().clone();
+        assert_eq!(paths.len(), 7);
+        assert_eq!(
+            paths
+                .iter()
+                .map(|(m, p)| (m.as_str(), p.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("POST", "/v1/me/library/pins/p.one"),
+                ("DELETE", "/v1/me/library/pins/p.one"),
+                ("POST", "/v1/me/library/pins/p.one?after=top"),
+                ("POST", "/v1/me/library/pins/p.one?after=UUID-B"),
+                ("POST", "/v1/me/library/pins/i.song"),
+                ("DELETE", "/v1/me/library/pins/i.song"),
+                ("DELETE", "/v1/me/library/pins/i.missing"),
+            ]
+        );
+        for (index, body) in server.request_bodies().into_iter().enumerate() {
+            if paths[index].0 == "POST" {
+                assert_eq!(body, "{}", "POST body at {index}");
+            } else {
+                assert!(body.is_empty(), "DELETE body at {index}");
+            }
+        }
+        // Non-library songs/playlists are rejected before any request.
+        let before = server.total_requests();
+        assert!(matches!(
+            client.set_song_pinned("123", true),
+            Err(lyra_core::Error::NotFound)
+        ));
+        assert!(matches!(
+            client.set_playlist_pinned("i.song", true),
+            Err(lyra_core::Error::NotFound)
+        ));
+        assert_eq!(server.total_requests(), before);
+    }
+
+    #[test]
+    fn library_pin_writes_are_not_replayed_and_leave_202_to_refresh() {
+        let server = FakeAmp::start(move |method, path, _| {
+            if method == "POST" && path == "/v1/me/library/pins/p.one" {
+                Some((202, String::new()))
+            } else if method == "GET" && path.starts_with("/v1/me/library/pins?") {
+                Some((200, serde_json::json!({"data": []}).to_string()))
+            } else if method == "DELETE" {
+                Some((500, "{}".into()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        client.set_playlist_pinned("p.one", true).unwrap();
+        assert_eq!(server.count_method("POST"), 1);
+        assert_eq!(server.count_matching("/v1/me/library/pins?"), 0);
+        // The catalog reports 202 as success; the app must refresh separately to confirm.
+        let pins = client.library_pins().unwrap();
+        assert!(pins.is_empty());
+
+        assert!(matches!(
+            client.set_song_pinned("i.song", false),
+            Err(lyra_core::Error::Network(_))
+        ));
+        assert_eq!(server.count_method("DELETE"), 1);
+
+        let signed_out = AppleMusic::new(Credentials::default());
+        assert!(matches!(
+            crate::pins::set_playlist_pinned(&signed_out, "p.one", true),
+            Err(lyra_core::Error::Unauthorized)
+        ));
     }
 
     #[test]

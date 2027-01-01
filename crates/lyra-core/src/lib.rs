@@ -497,6 +497,61 @@ pub fn playlist_rewrite_preserves_contents(
     true
 }
 
+/// Resource kind of an account library pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LibraryPinKind {
+    Playlist,
+    Song,
+}
+
+impl LibraryPinKind {
+    /// The kind implied by Apple's library resource prefixes.
+    pub fn from_id(id: &str) -> Option<Self> {
+        let id = id.trim();
+        if id.starts_with("i.") && id.len() > 2 {
+            Some(Self::Song)
+        } else if !id.is_empty() && !id.starts_with("i.") {
+            Some(Self::Playlist)
+        } else {
+            None
+        }
+    }
+}
+
+/// One ordered pin on the signed-in Apple Music account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryPin {
+    pub id: String,
+    pub kind: LibraryPinKind,
+    /// Apple's `positionUUID`, needed to move another pin after this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_uuid: Option<String>,
+}
+
+impl LibraryPin {
+    pub fn new(id: impl Into<String>, kind: LibraryPinKind, position_uuid: Option<String>) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            position_uuid,
+        }
+    }
+
+    pub fn playlist_ids<'a>(pins: &'a [Self]) -> Vec<&'a str> {
+        pins.iter()
+            .filter(|pin| pin.kind == LibraryPinKind::Playlist)
+            .map(|pin| pin.id.as_str())
+            .collect()
+    }
+
+    pub fn song_ids<'a>(pins: &'a [Self]) -> Vec<&'a str> {
+        pins.iter()
+            .filter(|pin| pin.kind == LibraryPinKind::Song)
+            .map(|pin| pin.id.as_str())
+            .collect()
+    }
+}
+
 impl Playlist {
     /// Whether this is Apple's Favorite Songs. Without Apple's mark, its English titles count.
     pub fn is_favorite_songs(&self) -> bool {
@@ -1383,9 +1438,12 @@ pub enum Error {
     /// The playlist differs from the snapshot the user acted on.
     #[error("This playlist changed on another device. It has been reloaded.")]
     Conflict,
-    /// A playlist could not be read completely, so no replacement was attempted.
-    #[error("The playlist couldn’t be checked completely, so nothing was changed.")]
+    /// A list could not be read completely, so no replacement was attempted.
+    #[error("The list couldn’t be checked completely, so nothing was changed.")]
     Incomplete,
+    /// Apple accepted an asynchronous write but a fresh read did not confirm it yet.
+    #[error("Apple Music hasn’t confirmed this change yet.")]
+    NotConfirmed,
     #[error("This song is unavailable.")]
     SongUnavailable,
     #[error("{}", downloads::KEY_MESSAGE)]
@@ -1700,6 +1758,37 @@ pub trait Catalog: Send + Sync {
     fn delete_library_playlist(&self, _id: &str) -> Result<()> {
         Err(Error::Other(
             "this catalog cannot delete library playlists".into(),
+        ))
+    }
+
+    /// Whether this catalog can read and change the account's library pins.
+    fn supports_library_pins(&self) -> bool {
+        false
+    }
+
+    /// Every account pin, in Apple's pin order, across all pages.
+    fn library_pins(&self) -> Result<Vec<LibraryPin>> {
+        Ok(Vec::new())
+    }
+
+    /// Pins or unpins an account library playlist on Apple's servers.
+    fn set_playlist_pinned(&self, _id: &str, _pinned: bool) -> Result<()> {
+        Err(Error::Other(
+            "this catalog cannot update library playlist pins".into(),
+        ))
+    }
+
+    /// Moves a pinned playlist after `"top"` or another pin's `positionUUID`.
+    fn move_playlist_pin(&self, _id: &str, _after: &str) -> Result<()> {
+        Err(Error::Other(
+            "this catalog cannot reorder library playlist pins".into(),
+        ))
+    }
+
+    /// Pins or unpins a library song by its resolved `i.*` library ID.
+    fn set_song_pinned(&self, _id: &str, _pinned: bool) -> Result<()> {
+        Err(Error::Other(
+            "this catalog cannot update library song pins".into(),
         ))
     }
 }

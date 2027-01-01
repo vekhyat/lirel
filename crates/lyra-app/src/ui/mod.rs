@@ -460,6 +460,7 @@ fn sidebar_version(
         inline_ghost.as_deref(),
         &s.smart_playlists,
         &s.pinned_playlists,
+        s.pin_revision,
         &s.playlist_order,
         s.playlist_menu.as_ref().map(|m| (&m.id, &m.anchor)),
         s.playlist_drag

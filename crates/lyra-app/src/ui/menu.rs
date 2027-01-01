@@ -173,6 +173,17 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             }
             v.push(fav_item(s, track));
             v.push(suggest_less_item(s, track));
+            if s.song_pin_available(track) {
+                v.push(item_if(
+                    "pin-song",
+                    if s.is_song_pinned(track) {
+                        tr!("action.unpin_song")
+                    } else {
+                        tr!("action.pin_song")
+                    },
+                    s.can_toggle_song_pin(track),
+                ));
+            }
             if track.playable() {
                 v.push(item("station", tr!("action.create_station")));
             }
@@ -324,6 +335,17 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                     fav_item(s, track),
                     suggest_less_item(s, track),
                 ]);
+                if s.song_pin_available(track) {
+                    v.push(item_if(
+                        "pin-song",
+                        if s.is_song_pinned(track) {
+                            tr!("action.unpin_song")
+                        } else {
+                            tr!("action.pin_song")
+                        },
+                        s.can_toggle_song_pin(track),
+                    ));
+                }
                 push_nav_links(s, &mut v, track);
             }
             v
@@ -506,6 +528,12 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
         ("suggest-less", MenuTarget::Player) => {
             if let Some(track) = s.now.clone() {
                 s.suggest_less(&track);
+            }
+        }
+        ("pin-song", MenuTarget::Track { track, .. }) => s.toggle_song_pin(track),
+        ("pin-song", MenuTarget::Player) => {
+            if let Some(track) = s.now.clone() {
+                s.toggle_song_pin(&track);
             }
         }
         ("fav-artist", MenuTarget::Artist(id)) => s.toggle_artist_favorite(id),
@@ -1334,6 +1362,56 @@ mod tests {
 
         run(&mut s, &mut tx, &track_target, "remove-from-playlist");
         assert_eq!(s.playlists[&id].ready().unwrap().tracks.len(), 1);
+    }
+
+    #[test]
+    fn song_pin_menu_uses_resolved_library_id_and_toggles_on_account() {
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
+        let catalog_song = Track {
+            id: "101".into(),
+            cloud_id: Some("i.lib101".into()),
+            title: "Pinned Song".into(),
+            ..Track::default()
+        };
+        let target = MenuTarget::Track {
+            track: Box::new(catalog_song.clone()),
+            playlist: None,
+        };
+        let menu = lines(&s, &target);
+        assert!(ids(&menu).contains(&"pin-song"));
+        assert!(enabled(&menu, "pin-song"));
+        assert!(titles(&menu).contains(&"Pin Song".to_string()));
+
+        let mut tx = Tx::default();
+        run(&mut s, &mut tx, &target, "pin-song");
+        assert!(s.is_song_pinned(&catalog_song));
+        assert_eq!(
+            s.be.catalog.library_pins().unwrap()[0].id.as_str(),
+            "i.lib101",
+            "the resolved library ID, not the catalog ID, is sent"
+        );
+        let pinned = lines(&s, &target);
+        assert!(titles(&pinned).contains(&"Unpin Song".to_string()));
+        assert!(enabled(&pinned, "pin-song"));
+
+        s.offline_mode = true;
+        assert!(!enabled(&lines(&s, &target), "pin-song"));
+        s.offline_mode = false;
+        run(&mut s, &mut tx, &target, "pin-song");
+        assert!(!s.is_song_pinned(&catalog_song));
+
+        // Catalog-only songs don't offer a pin action.
+        let catalog_only = Track {
+            id: "202".into(),
+            title: "Catalog only".into(),
+            ..Track::default()
+        };
+        let other = MenuTarget::Track {
+            track: Box::new(catalog_only),
+            playlist: None,
+        };
+        assert!(!ids(&lines(&s, &other)).contains(&"pin-song"));
     }
 
     #[test]

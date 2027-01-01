@@ -531,6 +531,14 @@ pub const FAIL_PLAYLIST_REPLACE: &str = "fail-replace";
 pub const FAIL_PLAYLIST_DELETE: &str = "fail-delete";
 /// Mock playlist title whose server tracks change just before a rewrite is checked.
 pub const FAIL_PLAYLIST_CONFLICT: &str = "fail-conflict";
+/// Mock playlist title whose pin write fails deterministically.
+pub const FAIL_PLAYLIST_PIN: &str = "fail-pin";
+/// Mock playlist title whose pin write is accepted (202) but never appears on refresh.
+pub const FAIL_PLAYLIST_PIN_PENDING: &str = "fail-pin-pending";
+/// Mock library song ID whose pin write fails deterministically.
+pub const FAIL_SONG_PIN: &str = "i.fail-pin";
+/// Mock library song ID whose pin write is accepted (202) but never appears on refresh.
+pub const FAIL_SONG_PIN_PENDING: &str = "i.fail-pin-pending";
 
 fn library_playlist(i: usize) -> Playlist {
     let mut pl = playlist(i);
@@ -567,6 +575,8 @@ struct LibraryEdits {
     appended: HashMap<String, Vec<Track>>,
     playlist_tracks: HashMap<String, Vec<Track>>,
     deleted_playlists: HashSet<String>,
+    pins: Vec<LibraryPin>,
+    next_pin_position: u64,
     song_favorites: HashMap<String, FavoriteState>,
     artist_favorites: HashMap<String, FavoriteState>,
 }
@@ -764,6 +774,7 @@ pub struct MockCatalog {
     added: Mutex<Vec<AddedRecord>>,
     library: Mutex<LibraryEdits>,
     art_cache: Mutex<HashMap<(usize, u32, u32), Vec<u8>>>,
+    pin_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl MockCatalog {
@@ -777,6 +788,29 @@ impl MockCatalog {
             .filter(|row| row.kind == kind)
             .map(|row| row.id.clone())
             .collect()
+    }
+
+    /// How many times pin state was read from this mock catalog.
+    pub fn library_pin_reads(&self) -> usize {
+        self.pin_reads.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn set_pin(&self, kind: LibraryPinKind, id: &str, pinned: bool) -> Result<()> {
+        let mut edits = self.edits();
+        let existing = edits
+            .pins
+            .iter()
+            .position(|pin| pin.kind == kind && pin.id == id);
+        if pinned {
+            if existing.is_none() {
+                edits.next_pin_position += 1;
+                let position = format!("pin-pos-{:04}", edits.next_pin_position);
+                edits.pins.push(LibraryPin::new(id, kind, Some(position)));
+            }
+        } else if let Some(index) = existing {
+            edits.pins.remove(index);
+        }
+        Ok(())
     }
 
     fn added_items(&self) -> Vec<Item> {
@@ -1307,7 +1341,84 @@ impl Catalog for MockCatalog {
         edits.playlist_tracks.remove(id);
         edits.appended.remove(id);
         edits.created.retain(|pl| pl.id != id);
+        edits
+            .pins
+            .retain(|pin| !(pin.kind == LibraryPinKind::Playlist && pin.id == id));
         Ok(())
+    }
+
+    fn supports_library_pins(&self) -> bool {
+        true
+    }
+
+    fn library_pins(&self) -> Result<Vec<LibraryPin>> {
+        self.pin_reads
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(self.edits().pins.clone())
+    }
+
+    fn set_playlist_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        let id = id.trim();
+        if id.is_empty() || id.starts_with("i.") || self.edits().deleted_playlists.contains(id) {
+            return Err(Error::NotFound);
+        }
+        if let Ok(playlist) = self.playlist(id) {
+            if playlist.title == FAIL_PLAYLIST_PIN {
+                return Err(Error::Other("mock playlist pin failed".into()));
+            }
+            if playlist.title == FAIL_PLAYLIST_PIN_PENDING {
+                return Ok(());
+            }
+        }
+        self.set_pin(LibraryPinKind::Playlist, id, pinned)
+    }
+
+    fn move_playlist_pin(&self, id: &str, after: &str) -> Result<()> {
+        let id = id.trim();
+        let after = after.trim();
+        if id.is_empty() || after.is_empty() {
+            return Err(Error::NotFound);
+        }
+        let mut edits = self.edits();
+        let Some(pos) = edits
+            .pins
+            .iter()
+            .position(|pin| pin.kind == LibraryPinKind::Playlist && pin.id == id)
+        else {
+            return Err(Error::NotFound);
+        };
+        let mut pin = edits.pins.remove(pos);
+        let insert_at = if after == "top" {
+            0
+        } else {
+            let Some(anchor) = edits
+                .pins
+                .iter()
+                .position(|candidate| candidate.position_uuid.as_deref() == Some(after))
+            else {
+                edits.pins.insert(pos, pin);
+                return Err(Error::NotFound);
+            };
+            anchor + 1
+        };
+        pin.position_uuid = Some(format!("pin-pos-{:04}", edits.next_pin_position + 1));
+        edits.next_pin_position += 1;
+        edits.pins.insert(insert_at, pin);
+        Ok(())
+    }
+
+    fn set_song_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        let id = id.trim();
+        if !id.starts_with("i.") || id.len() <= 2 {
+            return Err(Error::NotFound);
+        }
+        if id == FAIL_SONG_PIN {
+            return Err(Error::Other("mock song pin failed".into()));
+        }
+        if id == FAIL_SONG_PIN_PENDING {
+            return Ok(());
+        }
+        self.set_pin(LibraryPinKind::Song, id, pinned)
     }
 
     fn library_albums(&self) -> Result<Vec<Album>> {
@@ -2569,6 +2680,68 @@ mod tests {
         );
         assert!(matches!(cat.playlist("pl-0"), Err(Error::NotFound)));
         assert!(cat.add_playlist_tracks("pl-0", &tracks[..1]).is_err());
+    }
+
+    #[test]
+    fn mock_pins_are_ordered_movable_and_can_fail_or_stay_unconfirmed() {
+        let cat = MockCatalog::default();
+        assert!(cat.supports_library_pins());
+        let reads = cat.library_pin_reads();
+        cat.set_playlist_pinned("p.a", true).unwrap();
+        cat.set_song_pinned("i.song", true).unwrap();
+        cat.set_playlist_pinned("p.b", true).unwrap();
+        let pins = cat.library_pins().unwrap();
+        assert_eq!(cat.library_pin_reads(), reads + 1);
+        assert_eq!(
+            pins.iter()
+                .filter(|p| p.kind == LibraryPinKind::Playlist)
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["p.a", "p.b"]
+        );
+        assert_eq!(LibraryPin::song_ids(&pins), ["i.song"]);
+        let a_pos = pins[0].position_uuid.clone().unwrap();
+        cat.move_playlist_pin("p.b", "top").unwrap();
+        let pins = cat.library_pins().unwrap();
+        assert_eq!(LibraryPin::playlist_ids(&pins), ["p.b", "p.a"]);
+        let b_pos = pins[0].position_uuid.clone().unwrap();
+        cat.move_playlist_pin("p.a", &b_pos).unwrap();
+        let pins = cat.library_pins().unwrap();
+        assert_eq!(LibraryPin::playlist_ids(&pins), ["p.b", "p.a"]);
+        assert!(pins[0].position_uuid.is_some());
+        assert_ne!(a_pos, b_pos);
+        cat.set_playlist_pinned("p.a", false).unwrap();
+        cat.set_song_pinned("i.song", false).unwrap();
+        let pins = cat.library_pins().unwrap();
+        assert_eq!(LibraryPin::playlist_ids(&pins), ["p.b"]);
+        assert!(LibraryPin::song_ids(&pins).is_empty());
+
+        assert!(matches!(
+            cat.set_song_pinned("123", true),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            cat.set_playlist_pinned("i.x", true),
+            Err(Error::NotFound)
+        ));
+        assert!(cat.set_song_pinned("i.fail-pin", true).is_err());
+        let before = cat.library_pins().unwrap();
+        cat.set_song_pinned("i.fail-pin-pending", true).unwrap();
+        assert_eq!(cat.library_pins().unwrap(), before, "202 not yet reflected");
+        let made = cat
+            .create_library_playlist(FAIL_PLAYLIST_PIN, None, &[])
+            .unwrap();
+        assert!(cat.set_playlist_pinned(&made.id, true).is_err());
+        let pending = cat
+            .create_library_playlist(FAIL_PLAYLIST_PIN_PENDING, None, &[])
+            .unwrap();
+        cat.set_playlist_pinned(&pending.id, true).unwrap();
+        assert!(
+            !cat.library_pins()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == pending.id)
+        );
     }
 
     #[test]

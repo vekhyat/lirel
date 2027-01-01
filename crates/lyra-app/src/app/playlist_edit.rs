@@ -332,6 +332,7 @@ impl Lyra {
         }
         self.playlist_order_cache.get_mut().clear();
         self.playlist_order.retain(|have| have != id);
+        self.forget_playlist_pin(id);
         self.pinned_playlists.retain(|have| have != id);
         self.track_order.remove(id);
         self.session_playlists.retain(|playlist| playlist.id != id);

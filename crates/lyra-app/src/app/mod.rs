@@ -41,6 +41,7 @@ pub(crate) mod gestures;
 mod latency_tests;
 mod lyrics;
 pub use lyrics::{Light, Piece, dot_times, pieces};
+mod pins;
 mod playback;
 mod playlist_edit;
 mod playlist_save;
@@ -415,6 +416,17 @@ pub struct Lyra {
     pub(crate) lib_view_cache: RefCell<LibraryViewCache>,
     pub(crate) playlist_order_cache: RefCell<playlists::PlaylistOrderCache>,
     pub pinned_playlists: Vec<String>,
+    /// `positionUUID` for each pinned playlist, used to move pins on the account.
+    pub(super) playlist_pin_positions: HashMap<String, String>,
+    pub(super) playlist_pin_pending: Option<pins::PendingPlaylistPin>,
+    playlist_pin_seq: u64,
+    pin_hydrate_seq: u64,
+    /// Resolved `i.*` library IDs pinned on the signed-in account.
+    pub song_pins: HashSet<String>,
+    pub(super) song_pin_pending: HashMap<String, u64>,
+    song_pin_seq: u64,
+    /// Bumped whenever visible pin state changes so the Rune view invalidates.
+    pub pin_revision: u64,
     pub playlist_order: Vec<String>,
     pub playlist_menu: Option<PlaylistMenu>,
     pub playlist_drag: Option<PlaylistDrag>,
@@ -921,6 +933,14 @@ impl Lyra {
             lib_view_cache: RefCell::new(LibraryViewCache::default()),
             playlist_order_cache: RefCell::new(playlists::PlaylistOrderCache::default()),
             pinned_playlists: saved.pinned_playlists.clone(),
+            playlist_pin_positions: HashMap::new(),
+            playlist_pin_pending: None,
+            playlist_pin_seq: 0,
+            pin_hydrate_seq: 0,
+            song_pins: HashSet::new(),
+            song_pin_pending: HashMap::new(),
+            song_pin_seq: 0,
+            pin_revision: 0,
             playlist_order: saved.playlist_order.clone(),
             playlist_menu: None,
             playlist_drag: None,

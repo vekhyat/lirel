@@ -240,10 +240,23 @@ impl Lyra {
         !self.pinned_playlists.is_empty() && self.pinned_playlists.iter().any(|p| p == id)
     }
 
-    /// Pins `id` at the end of Pins, or unpins it. The detail "…" menu passes the playlist id.
+    /// Pins `id` at the end of Pins, or unpins it. With account pins supported this
+    /// writes to Apple's servers and reconciles against a fresh pins read; catalogs
+    /// without pins keep the local-only preference.
     pub fn toggle_playlist_pin(&mut self, id: &str) {
+        let id = id.trim();
         if id.is_empty() {
             return;
+        }
+        if self.be.catalog.supports_library_pins() {
+            if self.offline_mode {
+                self.show_info_toast(tr!("toast.pins_offline"));
+                return;
+            }
+            if self.can_spawn() && (self.be.mock || self.settings.creds.signed_in()) {
+                self.toggle_server_playlist_pin(id);
+                return;
+            }
         }
         if self.is_playlist_pinned(id) {
             self.pinned_playlists.retain(|p| p != id);
@@ -254,13 +267,24 @@ impl Lyra {
     }
 
     /// Moves `id` by `delta` places in its section. Negative is up, positive is down.
-    /// Pins move among pins; everything else moves in the unpinned order. Clamped.
+    /// Pinned playlists move on the account; unpinned playlists keep local order.
     /// Unknown ids and a zero delta do nothing.
     pub fn move_playlist(&mut self, id: &str, delta: i32) {
+        let id = id.trim();
         if delta == 0 || id.is_empty() {
             return;
         }
         if self.is_playlist_pinned(id) {
+            if self.be.catalog.supports_library_pins() {
+                if self.offline_mode {
+                    self.show_info_toast(tr!("toast.pins_offline"));
+                    return;
+                }
+                if self.can_spawn() && (self.be.mock || self.settings.creds.signed_in()) {
+                    self.move_server_playlist_pin(id, delta);
+                    return;
+                }
+            }
             if shift_id(&mut self.pinned_playlists, id, delta) {
                 self.save_soon();
             }
