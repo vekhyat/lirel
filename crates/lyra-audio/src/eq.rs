@@ -349,6 +349,11 @@ pub struct EqFilter {
     preamp_two_pole: bool,
     preamp_lead: f64,
     preamp_db: Glide,
+    /// Latest preamp target requested for the settled curve; held targets differ while curves
+    /// still transition so attenuation is not released early.
+    preamp_desired_db: f64,
+    preamp_auto: bool,
+    preamp_needed_db: f64,
     preamp_linear: f64,
     bands: [Band; 10],
     /// Prefix of `bands` strictly below Nyquist (`g > 0.0`). Every usable band stays warm while
@@ -387,6 +392,9 @@ impl EqFilter {
             preamp_two_pole: false,
             preamp_lead: 0.0,
             preamp_db: Glide::at(0.0),
+            preamp_desired_db: 0.0,
+            preamp_auto: true,
+            preamp_needed_db: 0.0,
             preamp_linear: 1.0,
             bands,
             usable_len,
@@ -417,6 +425,9 @@ impl EqFilter {
     fn snap_prepared(&mut self, prepared: &PreparedEqualizer) {
         self.preamp_db = Glide::at(prepared.target_preamp_db);
         self.preamp_lead = prepared.target_preamp_db;
+        self.preamp_desired_db = prepared.target_preamp_db;
+        self.preamp_auto = prepared.eq.auto_preamp;
+        self.preamp_needed_db = prepared.auto_preamp_db;
         self.preamp_two_pole = false;
         self.preamp_linear = db_to_linear(prepared.target_preamp_db);
         self.warmup = 0;
@@ -486,7 +497,33 @@ impl EqFilter {
         target_bands
     }
 
+    fn curves_gliding(&self) -> bool {
+        self.pending_target.is_some()
+            || (self.param_on && self.param_mix < 1.0)
+            || (self.graphic_on
+                && self.bands[..self.usable_len]
+                    .iter()
+                    .any(|b| !b.gain_db.settled()))
+            || self.warmup > 0
+    }
+
     fn aim_preamp(&mut self, target_preamp: f64, auto_preamp: bool, target_needed: f64) {
+        self.preamp_desired_db = target_preamp;
+        self.preamp_auto = auto_preamp;
+        self.preamp_needed_db = target_needed;
+        let effective = if self.curves_gliding() && target_preamp > self.preamp_db.target {
+            // Hold the stronger attenuation of an outgoing boost until every active chain and
+            // queued target has finished transitioning.
+            self.preamp_db.target
+        } else {
+            target_preamp
+        };
+        if effective != self.preamp_db.target {
+            self.set_preamp_goal(effective, auto_preamp, target_needed);
+        }
+    }
+
+    fn set_preamp_goal(&mut self, target_preamp: f64, auto_preamp: bool, target_needed: f64) {
         self.preamp_db.target = target_preamp;
         let headroom_safe = auto_preamp || target_preamp <= target_needed + 1e-6;
         self.preamp_two_pole = headroom_safe && target_preamp > self.preamp_db.now;
@@ -540,7 +577,7 @@ impl EqFilter {
 
         let target_bands = self.target_bands(&prepared.eq.bands_db);
         let target_preamp = prepared.target_preamp_db;
-        let mut unchanged = target_preamp == self.preamp_db.target;
+        let mut unchanged = target_preamp == self.preamp_desired_db;
         for (&target_f32, band) in target_bands.iter().zip(&self.bands) {
             unchanged &= f64::from(target_f32) == band.gain_db.target;
         }
@@ -564,15 +601,15 @@ impl EqFilter {
         self.param_on = false;
         self.pending_target = None;
 
+        for (band, &target) in self.bands[..self.usable_len].iter_mut().zip(&target_bands) {
+            band.set_target(f64::from(target));
+        }
+        self.graphic_on = true;
         self.aim_preamp(
             target_preamp,
             prepared.eq.auto_preamp,
             prepared.auto_preamp_db,
         );
-        for (band, &target) in self.bands[..self.usable_len].iter_mut().zip(&target_bands) {
-            band.set_target(f64::from(target));
-        }
-        self.graphic_on = true;
         let needs_glide = !self.preamp_db.settled()
             || self.bands[..self.usable_len]
                 .iter()
@@ -616,7 +653,7 @@ impl EqFilter {
                 return;
             }
             if self.param.filters() == &prepared.param
-                && self.preamp_db.target == prepared.target_preamp_db
+                && self.preamp_desired_db == prepared.target_preamp_db
             {
                 self.pending_target = None;
                 return;
@@ -691,6 +728,7 @@ impl EqFilter {
     fn is_settled_flat(&self) -> bool {
         self.preamp_db.now == 0.0
             && self.preamp_db.target == 0.0
+            && self.preamp_desired_db == 0.0
             && self.bands[..self.usable_len].iter().all(Band::is_identity)
             && !self.param_on
             && self.param.is_identity()
@@ -829,6 +867,13 @@ impl EqFilter {
         }
         if self.graphic_on && self.graphic_bands_flat() && self.param_on {
             self.graphic_on = false;
+        }
+        if !self.curves_gliding() && self.preamp_db.target != self.preamp_desired_db {
+            self.set_preamp_goal(
+                self.preamp_desired_db,
+                self.preamp_auto,
+                self.preamp_needed_db,
+            );
         }
         let band_gliding = self.bands[..self.usable_len]
             .iter()
@@ -1641,5 +1686,155 @@ mod tests {
             "graphic/parametric mode switch clicked: bend {bend}"
         );
         assert!(left.iter().all(|x| x.abs() <= 1.0));
+    }
+
+    fn peak(samples: &[i32]) -> f64 {
+        samples
+            .iter()
+            .fold(0.0f64, |top, &s| top.max(f64::from(s).abs()))
+            / FULL_SCALE
+    }
+
+    fn clipped(samples: &[i32]) -> usize {
+        samples
+            .iter()
+            .filter(|&&s| s == i32::MAX || s == i32::MIN)
+            .count()
+    }
+
+    #[test]
+    fn queued_weaker_parametric_boost_keeps_headroom_until_first_fade_ends() {
+        let rate = 48_000;
+        let source = tone(rate, 1_000.0, 0.95, rate as usize / 2, 2);
+        let strong = param_eq(
+            &[param_filter(ParamFilterKind::Peak, 1_000.0, 12.0, 1.0)],
+            true,
+        );
+        let weaker = param_eq(
+            &[param_filter(ParamFilterKind::Peak, 1_000.0, 3.0, 1.0)],
+            true,
+        );
+        let mut filter = EqFilter::new(rate);
+        let mut out = source.clone();
+        filter.set(Some(&strong));
+        let switch_at = 512;
+        filter.process_channels(&mut out[..switch_at * 2], 2);
+        // The +12 dB target is still fading in; queue the +3 dB target now.
+        filter.set(Some(&weaker));
+        assert!(
+            filter.preamp_db.target <= -12.0 + 1e-6,
+            "queued +3 dB target released preamp to {} while +12 dB was active",
+            filter.preamp_db.target
+        );
+        filter.process_channels(&mut out[switch_at * 2..], 2);
+        assert_eq!(
+            clipped(&out),
+            0,
+            "queued weaker boost clipped at peak {}",
+            peak(&out)
+        );
+        // Once all crossfades settle the preamp is allowed to release to the +3 dB target.
+        assert!(
+            filter.preamp_db.target > -3.5 && filter.preamp_db.target < -2.5,
+            "preamp never released to the final curve: {}",
+            filter.preamp_db.target
+        );
+    }
+
+    #[test]
+    fn queued_graphic_and_flat_targets_preserve_active_parametric_headroom() {
+        let rate = 48_000;
+        let source = tone(rate, 1_000.0, 0.95, rate as usize / 2, 2);
+        let strong = param_eq(
+            &[param_filter(ParamFilterKind::Peak, 1_000.0, 12.0, 1.0)],
+            true,
+        );
+        let mild_graphic = {
+            let mut bands = [0.0f32; 10];
+            bands[5] = 3.0;
+            Equalizer {
+                preamp_db: 0.0,
+                auto_preamp: true,
+                bands_db: bands,
+                parametric: Default::default(),
+            }
+        };
+        for (queued, name) in [
+            (Some(mild_graphic), "+3 dB graphic"),
+            (None, "flat"),
+            (None, "flat-during-fade-in"),
+        ] {
+            let mut filter = EqFilter::new(rate);
+            let mut out = source.clone();
+            filter.set(Some(&strong));
+            let switch_at = if name == "flat-during-fade-in" {
+                512
+            } else {
+                1_600
+            };
+            filter.process_channels(&mut out[..switch_at * 2], 2);
+            if name == "flat-during-fade-in" {
+                // Strong crossfade still active; queue flat directly.
+                filter.set_prepared(None);
+            } else {
+                filter.set(queued.as_ref());
+            }
+            assert!(
+                filter.preamp_db.target <= -12.0 + 1e-6,
+                "{name} released preamp to {} while +12 dB was still active",
+                filter.preamp_db.target
+            );
+            filter.process_channels(&mut out[switch_at * 2..], 2);
+            assert_eq!(clipped(&out), 0, "{name} clipped at peak {}", peak(&out));
+        }
+    }
+
+    #[test]
+    fn queued_weaker_graphic_boost_holds_preamp_until_band_glide_ends() {
+        let rate = 48_000;
+        let source = tone(rate, 1_000.0, 0.95, rate as usize / 2, 2);
+        let strong = {
+            let mut bands = [0.0f32; 10];
+            bands[5] = 12.0;
+            Equalizer {
+                preamp_db: 0.0,
+                auto_preamp: true,
+                bands_db: bands,
+                parametric: Default::default(),
+            }
+        };
+        let weak = {
+            let mut bands = [0.0f32; 10];
+            bands[5] = 3.0;
+            Equalizer {
+                preamp_db: 0.0,
+                auto_preamp: true,
+                bands_db: bands,
+                parametric: Default::default(),
+            }
+        };
+        let mut filter = EqFilter::new(rate);
+        let mut out = source.clone();
+        filter.set(Some(&strong));
+        let switch_at = 512;
+        filter.process_channels(&mut out[..switch_at * 2], 2);
+        filter.set(Some(&weak));
+        assert!(
+            filter.preamp_db.target <= -12.0 + 1e-6,
+            "weaker graphic target released preamp to {} during band glide",
+            filter.preamp_db.target
+        );
+        filter.process_channels(&mut out[switch_at * 2..], 2);
+        assert_eq!(
+            clipped(&out),
+            0,
+            "graphic glide clipped at peak {}",
+            peak(&out)
+        );
+        assert!(
+            filter.preamp_db.target > -3.5 && filter.preamp_db.target < -2.5,
+            "graphic preamp never released: {}",
+            filter.preamp_db.target
+        );
     }
 }

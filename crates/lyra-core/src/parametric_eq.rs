@@ -392,17 +392,25 @@ fn parse_filter(words: &[&str]) -> Option<ParamFilter> {
     } else {
         0.0
     };
-    let q = if let Some(value) = after("Q") {
-        value?
-    } else if let Some(octaves) = parse_octaves(words) {
-        octaves
+    let has_q = words.iter().any(|w| w.eq_ignore_ascii_case("Q"));
+    let q = if has_q {
+        Some(after("Q")??)
     } else {
-        match kind {
-            ParamFilterKind::Peak => 1.0,
-            ParamFilterKind::Notch => 8.0,
-            _ => std::f32::consts::FRAC_1_SQRT_2,
-        }
+        None
     };
+    let has_bandwidth = words
+        .iter()
+        .any(|w| w.eq_ignore_ascii_case("BW") || w.eq_ignore_ascii_case("Oct"));
+    let bandwidth_q = if has_bandwidth {
+        Some(parse_octaves(words)?)
+    } else {
+        None
+    };
+    let q = q.or(bandwidth_q).unwrap_or(match kind {
+        ParamFilterKind::Peak => 1.0,
+        ParamFilterKind::Notch => 8.0,
+        _ => std::f32::consts::FRAC_1_SQRT_2,
+    });
     if !q.is_finite() || q <= 0.0 {
         return None;
     }
@@ -658,7 +666,9 @@ fn parametric_peak_db_for_rate(curve: &ParamEq, rate: u32) -> f64 {
             .map(|section| section.magnitude_db_at_turn(turn))
             .sum()
     };
-    let mut peak = 0.0_f64;
+    // Include DC and Nyquist: shelves reach their full plateau at the edges of the band,
+    // beyond any log grid that stops at 20 Hz / 20 kHz.
+    let mut peak = at(0.0).max(at(nyquist));
     const GRID: usize = 256;
     for step in 0..GRID {
         let fraction = step as f64 / (GRID - 1) as f64;
@@ -777,6 +787,27 @@ mod tests {
         let many = EqProfile::parse(&text).expect("profile");
         assert_eq!(many.filters.len(), EQ_PARAM_MAX_FILTERS);
         assert_eq!(many.skipped, 6);
+    }
+
+    #[test]
+    fn malformed_explicit_bandwidth_is_rejected_not_defaulted() {
+        for text in [
+            "Filter 1: ON PK Fc 1000 Hz Gain 5 dB BW Oct 0",
+            "Filter 1: ON PK Fc 1000 Hz Gain 5 dB BW Oct bad",
+            "Filter 1: ON PK Fc 1000 Hz Gain 5 dB BW Oct -1",
+            "Filter 1: ON PK Fc 1000 Hz Gain 5 dB BW Oct",
+            "Filter 1: ON PK Fc 1000 Hz Gain 5 dB BW bad",
+            "Filter 1: ON PK Fc 1000 Hz Gain 5 dB Q 1 BW Oct 0",
+        ] {
+            assert_eq!(EqProfile::parse(text), None, "{text}");
+        }
+        let mixed = "Preamp: -3 dB\n\
+            Filter 1: ON PK Fc 1000 Hz Gain 3 dB Q 1\n\
+            Filter 2: ON PK Fc 2000 Hz Gain 2 dB BW Oct 0\n\
+            Filter 3: ON PK Fc 3000 Hz Gain 2 dB BW Oct bad\n";
+        let profile = EqProfile::parse(mixed).expect("profile");
+        assert_eq!(profile.filters.len(), 1);
+        assert_eq!(profile.skipped, 2);
     }
 
     #[test]
@@ -958,6 +989,54 @@ mod tests {
         }));
         assert_eq!(parametric_auto_preamp_db_for_rate(&cuts, 48_000), 0.0);
     }
+
+    #[test]
+    fn automatic_preamp_covers_dc_and_nyquist_shelf_plateaus() {
+        for rate in [44_100, 48_000, 96_000, 192_000] {
+            let mut low = ParamEq::default();
+            assert!(low.push(ParamFilter {
+                kind: ParamFilterKind::LowShelf,
+                frequency: EQ_PARAM_FREQ_MIN,
+                gain: 12.0,
+                q: std::f32::consts::FRAC_1_SQRT_2,
+                ..ParamFilter::default()
+            }));
+            let preamp = parametric_auto_preamp_db_for_rate(&low, rate);
+            assert!(
+                (-12.2..=-12.0).contains(&preamp),
+                "20 Hz low shelf plateau at DC, {rate} Hz: preamp {preamp}"
+            );
+            let low_section = filter_biquad(*low.get(0).unwrap(), rate).expect("section");
+            assert!(low_section.magnitude_db_at_turn(0.0) >= 11.9);
+
+            let mut high = ParamEq::default();
+            assert!(high.push(ParamFilter {
+                kind: ParamFilterKind::HighShelf,
+                frequency: EQ_PARAM_FREQ_MAX,
+                gain: 12.0,
+                q: std::f32::consts::FRAC_1_SQRT_2,
+                ..ParamFilter::default()
+            }));
+            let preamp = parametric_auto_preamp_db_for_rate(&high, rate);
+            assert!(
+                (-12.2..=-12.0).contains(&preamp),
+                "20 kHz high shelf plateau at Nyquist, {rate} Hz: preamp {preamp}"
+            );
+            let high_section = filter_biquad(*high.get(0).unwrap(), rate).expect("section");
+            assert!(high_section.magnitude_db_at_turn(std::f64::consts::PI) >= 11.9);
+        }
+        // At 32 kHz the 20 kHz high shelf is above Nyquist and contributes no boost.
+        let mut high = ParamEq::default();
+        assert!(high.push(ParamFilter {
+            kind: ParamFilterKind::HighShelf,
+            frequency: EQ_PARAM_FREQ_MAX,
+            gain: 12.0,
+            q: std::f32::consts::FRAC_1_SQRT_2,
+            ..ParamFilter::default()
+        }));
+        assert_eq!(parametric_auto_preamp_db_for_rate(&high, 32_000), 0.0);
+    }
+
     #[test]
     fn saved_equalizer_preferences_stay_backward_compatible() {
         use crate::EqualizerSettings;

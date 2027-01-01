@@ -1207,15 +1207,26 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
 }
 
 pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
-    let sheet_w = (win_w - 48.0).clamp(320.0, 628.0);
+    let sheet_w = (win_w - 24.0).clamp(220.0, 628.0);
+    let sheet_inner_w = (sheet_w - 44.0).max(120.0);
+    let mode_w = sheet_inner_w.min(196.0).max(120.0);
+    let sheet_h = (win_h - 48.0).max(200.0);
+    let scroll_h = (sheet_h - 44.0 - 32.0 - 16.0).max(80.0);
     let eq = &s.equalizer;
     let header = row()
         .key("eq-header")
         .w_full()
+        .h(32.0)
         .center_y()
         .gap(10.0)
         .child(ic(&icons::SLIDERS, 16.0, t.accent_text))
-        .child(kit::label(tr!("sound.equalizer"), theme::H3, t.text).grow(1.0))
+        .child(
+            kit::label(tr!("sound.equalizer"), theme::H3, t.text)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
         .child(
             row()
                 .gap(8.0)
@@ -1244,13 +1255,16 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
             )
             .on_press(|s: &mut Lyra| s.close_equalizer()),
         );
-    let mode_row = row()
+    let mode_row = col()
         .key("eq-mode-row")
         .w_full()
-        .center_y()
-        .gap(10.0)
-        .child(kit::label(tr!("sound.eq_mode"), theme::SMALL_STRONG, t.text2).grow(1.0))
-        .child(eq_mode_segmented(eq.mode, t));
+        .gap(6.0)
+        .child(kit::label(
+            tr!("sound.eq_mode"),
+            theme::SMALL_STRONG,
+            t.text2,
+        ))
+        .child(eq_mode_segmented(eq.mode, mode_w, t));
 
     let preset_btn = row()
         .key("eq-preset-btn")
@@ -1432,12 +1446,17 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
             )
             .on_press(|s: &mut Lyra| s.set_equalizer_auto_preamp(!s.equalizer.auto_preamp)),
         );
-    let inner = col()
-        .key("eq-sheet-inner")
-        .w(sheet_w)
-        .padding(22.0)
+    let scroll_body = col()
+        .key("eq-scroll")
+        .w_full()
+        .min_h(0.0)
+        .max_h(scroll_h)
         .gap(16.0)
-        .child(header)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(16.0)
+        .scroll_margin(12.0)
         .child(kit::divider_subtle(t))
         .child(mode_row)
         .child(if eq.mode == EqualizerMode::Parametric {
@@ -1446,6 +1465,13 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
             graphic_body
         })
         .child(auto_preamp_row);
+    let inner = col()
+        .key("eq-sheet-inner")
+        .w(sheet_w)
+        .padding(22.0)
+        .gap(16.0)
+        .child(header)
+        .child(scroll_body);
     kit::modal_sheet(
         inner,
         "eq-overlay",
@@ -1468,7 +1494,7 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
     )
 }
 
-fn eq_mode_segmented(mode: EqualizerMode, t: Theme) -> El {
+fn eq_mode_segmented(mode: EqualizerMode, width: f32, t: Theme) -> El {
     let options = [
         (
             EqualizerMode::Graphic,
@@ -1481,7 +1507,7 @@ fn eq_mode_segmented(mode: EqualizerMode, t: Theme) -> El {
             tr!("sound.eq_mode_parametric"),
         ),
     ];
-    let (width, seg_h, pad) = (196.0, 32.0, 2.0);
+    let (seg_h, pad) = (32.0, 2.0);
     let each = (width - pad * 2.0) / 2.0;
     let idx = options
         .iter()
@@ -1824,6 +1850,7 @@ fn eq_parametric_body(s: &Lyra, sheet_w: f32, t: Theme) -> El {
                 row()
                     .key("eq-param-editor-head")
                     .w_full()
+                    .flex_wrap()
                     .center_y()
                     .gap(8.0)
                     .child(
@@ -1896,7 +1923,6 @@ fn eq_parametric_body(s: &Lyra, sheet_w: f32, t: Theme) -> El {
                 control_w,
                 t,
             ));
-        editor = editor.child(eq_param_preamp_slider(s, control_w, t));
         editor
     });
 
@@ -1917,6 +1943,7 @@ fn eq_parametric_body(s: &Lyra, sheet_w: f32, t: Theme) -> El {
                 .child(eq_response_graph(&eq.parametric, t))
                 .child(list_wrap)
                 .child_opt(editor)
+                .child(eq_param_preamp_slider(s, control_w, t))
                 .child(
                     kit::label_wrap(tr!("sound.eq_param_ranges"), theme::NUM_TINY, t.text3)
                         .key("eq-param-range-legend"),
@@ -3292,5 +3319,238 @@ mod tests {
         assert_eq!(rt.state.equalizer.mode, EqualizerMode::Graphic);
         assert!(rt.find("eq-fader-row").is_some());
         assert!(rt.find("eq-preset-btn").is_some());
+    }
+
+    #[test]
+    fn parametric_preamp_only_is_visible_and_editable_without_filters() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.paste_equalizer_profile("Preamp: -5 dB\n");
+        assert!(app.equalizer.parametric.is_empty());
+        assert!(app.equalizer.enabled);
+        assert!(!app.equalizer.auto_preamp);
+        app.open_equalizer();
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 2400.0), Env::default());
+        rt.on_key = Some(crate::keys::on_key);
+        rt.frame(0.0);
+        rt.frame(0.5);
+        assert!(rt.find("eq-param-empty").is_some());
+        assert!(rt.find("eq-param-editor").is_none());
+        assert!(rt.find("eq-param-preamp").is_some());
+
+        rt.update(|_, tx| tx.focus("eq-param-preamp", true));
+        rt.frame(0.05);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Right,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.1);
+        assert!(
+            rt.state.equalizer.preamp > -5.0,
+            "preamp-only slider did not step: {}",
+            rt.state.equalizer.preamp
+        );
+        assert!(!rt.state.equalizer.auto_preamp);
+        assert!(rt.state.equalizer.enabled);
+        assert_eq!(rt.state.equalizer.mode, EqualizerMode::Parametric);
+        assert!(rt.state.equalizer.parametric.is_empty());
+    }
+
+    #[test]
+    fn parametric_filter_list_scroll_reaches_all_rows_in_small_modal() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.open_equalizer();
+        app.set_equalizer_mode(EqualizerMode::Parametric);
+        for _ in 0..lyra_core::EQ_PARAM_MAX_FILTERS {
+            assert!(app.add_equalizer_filter());
+        }
+        let mut rt = Runtime::new(app, crate::ui::view, (560.0, 520.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+        assert!(
+            rt.scroll_max_f64("eq-param-list")
+                .is_some_and(|(_, max)| max > 20.0),
+            "filter list needs its own scroll path"
+        );
+        for index in [0usize, 12, lyra_core::EQ_PARAM_MAX_FILTERS - 1] {
+            let key = format!("eq-param-row-{index}");
+            rt.update(|_, tx| {
+                tx.scroll_into_view(key.clone());
+                tx.instant();
+                tx.focus(key.clone(), true);
+            });
+            for _ in 0..4 {
+                rt.frame(0.02);
+            }
+            assert!(
+                rt.elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key.as_str()))
+                    .is_some_and(|e| e.focused),
+                "{key} not reachable/focused"
+            );
+            let row = rt.presented(&key).expect("filter row presented").0;
+            let list = rt.presented("eq-param-list").expect("filter list").0;
+            assert!(
+                row[1] >= list[1] - 1.0 && row[1] + row[3] <= list[1] + list[3] + 1.0,
+                "{key} {row:?} clipped outside filter list {list:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parametric_modal_scrolls_without_clipping_and_preserves_focus() {
+        for (win_w, win_h, scale) in [
+            (560.0_f32, 520.0_f32, 1.0_f32),
+            (1280.0, 680.0, 1.0),
+            (640.0, 340.0, 2.0),
+            (280.0, 260.0, 2.0),
+            (1280.0, 680.0, 2.0),
+        ] {
+            let mut app = Lyra::new(Backend::mock(), Saved::default());
+            app.sync = true;
+            app.boot();
+            app.open_equalizer();
+            app.set_equalizer_mode(EqualizerMode::Parametric);
+            assert!(app.add_equalizer_filter());
+            let mut rt = Runtime::new(app, crate::ui::view, (win_w, win_h), Env::new(true, scale));
+            rt.on_key = Some(crate::keys::on_key);
+            rt.frame(0.0);
+            for _ in 0..30 {
+                rt.frame(0.02);
+            }
+            let sheet = rt.presented("eq-sheet").expect("eq-sheet").0;
+            assert!(
+                sheet[0] >= -0.5
+                    && sheet[1] >= -0.5
+                    && sheet[0] + sheet[2] <= win_w + 0.5
+                    && sheet[1] + sheet[3] <= win_h + 0.5,
+                "{win_w}x{win_h}@{scale}: sheet {sheet:?} spills outside window"
+            );
+            let scroll = rt.presented("eq-scroll").expect("eq-scroll").0;
+            let max_y = rt.scroll_max_f64("eq-scroll").expect("eq-scroll max").1;
+            assert!(
+                max_y > 20.0,
+                "{win_w}x{win_h}@{scale}: equalizer content must overflow into a real scroll path, max={max_y}"
+            );
+            assert_eq!(
+                rt.scroll_offset_f64("eq-scroll")
+                    .expect("eq-scroll offset")
+                    .1,
+                0.0
+            );
+
+            // Notched mouse-wheel scrolling moves the modal body down its real scroll path.
+            let at = (scroll[0] + scroll[2] * 0.5, scroll[1] + scroll[3] * 0.5);
+            rt.wheel_event(
+                rune::WheelEvent::new(0.0, -120.0)
+                    .at(at.0, at.1)
+                    .precise(false)
+                    .notch(true),
+            );
+            for _ in 0..20 {
+                rt.frame(0.02);
+            }
+            let scrolled = rt
+                .scroll_offset_f64("eq-scroll")
+                .expect("eq-scroll offset")
+                .1;
+            assert!(
+                scrolled > 0.0,
+                "{win_w}x{win_h}@{scale}: wheel did not scroll the modal ({scrolled})"
+            );
+
+            // Every control can be reached by focus/reveal and stays focused while scrolling.
+            for key in [
+                "eq-switch",
+                "eq-close",
+                "eq-profile-import",
+                "eq-profile-paste",
+                "eq-param-add",
+                "eq-reset",
+                "eq-param-kind-peak",
+                "eq-param-frequency",
+                "eq-param-gain",
+                "eq-param-q",
+                "eq-param-preamp",
+                "eq-param-remove",
+                "eq-auto-preamp",
+            ] {
+                let in_header = matches!(key, "eq-switch" | "eq-close");
+                rt.update(|_, tx| {
+                    if !in_header {
+                        tx.scroll_into_view(key);
+                        tx.instant();
+                    }
+                    tx.focus(key, true);
+                });
+                for _ in 0..4 {
+                    rt.frame(0.02);
+                }
+                let element = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{win_w}x{win_h}@{scale}: missing {key}"));
+                assert!(element.focused, "{win_w}x{win_h}@{scale}: {key} lost focus");
+                let rect = rt
+                    .presented(key)
+                    .unwrap_or_else(|| panic!("{win_w}x{win_h}@{scale}: {key} not presented"))
+                    .0;
+                let bounds = if in_header {
+                    sheet
+                } else {
+                    rt.presented("eq-scroll").expect("eq-scroll").0
+                };
+                assert!(
+                    rect[0] >= sheet[0] - 1.0
+                        && rect[0] + rect[2] <= sheet[0] + sheet[2] + 1.0
+                        && rect[1] >= bounds[1] - 1.0
+                        && rect[1] + rect[3] <= bounds[1] + bounds[3] + 1.0,
+                    "{win_w}x{win_h}@{scale}: {key} {rect:?} is clipped outside {bounds:?}"
+                );
+            }
+
+            // Keyboard editing continues on the focused control after scrolling.
+            rt.update(|_, tx| {
+                tx.scroll_into_view("eq-param-gain");
+                tx.instant();
+                tx.focus("eq-param-gain", true);
+            });
+            rt.frame(0.05);
+            let before = rt.state.equalizer.parametric.get(0).unwrap().gain;
+            rt.wheel_event(
+                rune::WheelEvent::new(0.0, -120.0)
+                    .at(at.0, at.1)
+                    .precise(false)
+                    .notch(true),
+            );
+            for _ in 0..20 {
+                rt.frame(0.02);
+            }
+            assert!(
+                rt.elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some("eq-param-gain"))
+                    .is_some_and(|e| e.focused),
+                "{win_w}x{win_h}@{scale}: wheel scrolled focus away"
+            );
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Right,
+                mods: rune::Mods::default(),
+            });
+            rt.frame(0.05);
+            let after = rt.state.equalizer.parametric.get(0).unwrap().gain;
+            assert_ne!(
+                before, after,
+                "{win_w}x{win_h}@{scale}: focused slider stopped responding after scroll"
+            );
+        }
     }
 }
