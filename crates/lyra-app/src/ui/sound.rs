@@ -4,8 +4,10 @@
 use std::borrow::Cow;
 
 use lyra_core::{
-    AudioOutputDevice, EQ_BAND_LABELS, EqualizerPreset, MAX_CROSSFADE_SECS, MIN_CROSSFADE_SECS,
-    OutputKind, QualityPref, StreamQuality, TransitionMode,
+    AudioOutputDevice, EQ_BAND_LABELS, EQ_PARAM_FREQ_MAX, EQ_PARAM_FREQ_MIN, EQ_PARAM_GAIN_MAX_DB,
+    EQ_PARAM_MAX_FILTERS, EQ_PARAM_Q_MAX, EQ_PARAM_Q_MIN, EQ_PREAMP_MAX_DB, EQ_PREAMP_MIN_DB,
+    EqualizerMode, EqualizerPreset, MAX_CROSSFADE_SECS, MIN_CROSSFADE_SECS, OutputKind, ParamEq,
+    ParamFilter, ParamFilterKind, QualityPref, StreamQuality, TransitionMode,
 };
 use rune::{
     Align, Anim, Color, Cursor, Drag, El, Phase, ScrollSpec, Side, Spring, Transition, Tx, col, el,
@@ -172,10 +174,20 @@ pub fn output_popover(s: &Lyra, t: Theme) -> El {
             )))
         }
     }
-    let (eq_val, eq_color) = if s.equalizer.enabled {
-        (preset_label(s.equalizer.preset), t.accent_text)
+    let (eq_val, eq_color): (Cow<'_, str>, Color) = if s.equalizer.enabled {
+        if s.equalizer.mode == EqualizerMode::Parametric {
+            (
+                Cow::Borrowed(tr!("sound.eq_mode_parametric")),
+                t.accent_text,
+            )
+        } else {
+            (
+                Cow::Borrowed(preset_label(s.equalizer.preset)),
+                t.accent_text,
+            )
+        }
     } else {
-        (tr!("label.off"), t.text3)
+        (Cow::Borrowed(tr!("label.off")), t.text3)
     };
     body = body
         .child_opt(s.output_error.as_deref().map(|err| {
@@ -1102,10 +1114,17 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
         out_col = out_col.child(list);
     }
     let eq_sub: Cow<'_, str> = if s.equalizer.enabled {
-        Cow::Owned(tr!(
-            "sound.eq_on",
-            preset = preset_label(s.equalizer.preset)
-        ))
+        if s.equalizer.mode == EqualizerMode::Parametric {
+            Cow::Owned(tr!(
+                "sound.eq_on_parametric",
+                count = s.equalizer.parametric.len()
+            ))
+        } else {
+            Cow::Owned(tr!(
+                "sound.eq_on",
+                preset = preset_label(s.equalizer.preset)
+            ))
+        }
     } else {
         Cow::Borrowed(tr!("sound.eq_off"))
     };
@@ -1225,6 +1244,14 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
             )
             .on_press(|s: &mut Lyra| s.close_equalizer()),
         );
+    let mode_row = row()
+        .key("eq-mode-row")
+        .w_full()
+        .center_y()
+        .gap(10.0)
+        .child(kit::label(tr!("sound.eq_mode"), theme::SMALL_STRONG, t.text2).grow(1.0))
+        .child(eq_mode_segmented(eq.mode, t));
+
     let preset_btn = row()
         .key("eq-preset-btn")
         .h(32.0)
@@ -1355,6 +1382,32 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
         .items_start()
         .child(col().w(42.0).gap(6.0).child(scale_col).child(el().h(28.0)))
         .child(fader_stage);
+    let graphic_body = col()
+        .key("eq-graphic-body")
+        .w_full()
+        .gap(16.0)
+        .child(preset_row)
+        .child(
+            el().key("eq-deck")
+                .w_full()
+                .px(14.0)
+                .py(16.0)
+                .radius(12.0)
+                .fill(t.surface_alt)
+                .border(1.0, t.sep)
+                .opacity(if eq.enabled { 1.0 } else { 0.62 })
+                .child(
+                    col().w_full().gap(6.0).child(sliders).child(
+                        kit::label_wrap(tr!("sound.eq_ranges"), theme::NUM_TINY, t.text3)
+                            .key("eq-range-legend"),
+                    ),
+                ),
+        );
+    let param_body = if eq.mode == EqualizerMode::Parametric {
+        eq_parametric_body(s, sheet_w, t)
+    } else {
+        el().key("eq-param-hidden")
+    };
     let auto_preamp_row = row()
         .key("eq-auto-preamp-row")
         .w_full()
@@ -1386,23 +1439,12 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
         .gap(16.0)
         .child(header)
         .child(kit::divider_subtle(t))
-        .child(preset_row)
-        .child(
-            el().key("eq-deck")
-                .w_full()
-                .px(14.0)
-                .py(16.0)
-                .radius(12.0)
-                .fill(t.surface_alt)
-                .border(1.0, t.sep)
-                .opacity(if eq.enabled { 1.0 } else { 0.62 })
-                .child(
-                    col().w_full().gap(6.0).child(sliders).child(
-                        kit::label_wrap(tr!("sound.eq_ranges"), theme::NUM_TINY, t.text3)
-                            .key("eq-range-legend"),
-                    ),
-                ),
-        )
+        .child(mode_row)
+        .child(if eq.mode == EqualizerMode::Parametric {
+            param_body
+        } else {
+            graphic_body
+        })
         .child(auto_preamp_row);
     kit::modal_sheet(
         inner,
@@ -1420,7 +1462,792 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
             }
         },
     )
-    .child_opt(s.eq_preset_menu_open.then(|| eq_preset_popover(s, t)))
+    .child_opt(
+        (s.eq_preset_menu_open && eq.mode == EqualizerMode::Graphic)
+            .then(|| eq_preset_popover(s, t)),
+    )
+}
+
+fn eq_mode_segmented(mode: EqualizerMode, t: Theme) -> El {
+    let options = [
+        (
+            EqualizerMode::Graphic,
+            "graphic",
+            tr!("sound.eq_mode_graphic"),
+        ),
+        (
+            EqualizerMode::Parametric,
+            "parametric",
+            tr!("sound.eq_mode_parametric"),
+        ),
+    ];
+    let (width, seg_h, pad) = (196.0, 32.0, 2.0);
+    let each = (width - pad * 2.0) / 2.0;
+    let idx = options
+        .iter()
+        .position(|(value, _, _)| *value == mode)
+        .unwrap_or(0);
+    let mut segs = row().key("eq-mode-segs");
+    for (i, (choice, id, label)) in options.into_iter().enumerate() {
+        let on = i == idx;
+        segs = segs.child(
+            el().key(format!("eq-mode-{id}"))
+                .size(each, seg_h - pad * 2.0)
+                .center()
+                .radius(6.0)
+                .hover(if on { Color::TRANSPARENT } else { t.hover })
+                .role("segment")
+                .label(label)
+                .checked(on)
+                .focusable(true)
+                .on_press(move |s: &mut Lyra| s.set_equalizer_mode(choice))
+                .child(kit::label(
+                    label,
+                    if on {
+                        theme::SMALL_STRONG
+                    } else {
+                        theme::SMALL
+                    },
+                    if on { t.text } else { t.text2 },
+                )),
+        );
+    }
+    el().key("eq-mode-segmented")
+        .role("segmented")
+        .size(width, seg_h)
+        .padding(pad)
+        .radius(8.0)
+        .fill(t.surface_alt)
+        .border(1.0, t.sep)
+        .motion(theme::SNAP)
+        .child(
+            el().key("eq-mode-indicator")
+                .size(each, seg_h - pad * 2.0)
+                .absolute(pad + idx as f32 * each, pad)
+                .radius(6.0)
+                .fill(t.seg_active)
+                .shadow(0.5, 2.0, t.shadow_soft)
+                .motion(theme::SNAP)
+                .a11y_hidden(),
+        )
+        .child(segs)
+}
+
+fn kind_label(kind: ParamFilterKind) -> &'static str {
+    match kind {
+        ParamFilterKind::Peak => tr!("sound.eq_kind_peak"),
+        ParamFilterKind::LowShelf => tr!("sound.eq_kind_low_shelf"),
+        ParamFilterKind::HighShelf => tr!("sound.eq_kind_high_shelf"),
+        ParamFilterKind::LowPass => tr!("sound.eq_kind_low_pass"),
+        ParamFilterKind::HighPass => tr!("sound.eq_kind_high_pass"),
+        ParamFilterKind::Notch => tr!("sound.eq_kind_notch"),
+    }
+}
+
+fn kind_id(kind: ParamFilterKind) -> &'static str {
+    match kind {
+        ParamFilterKind::Peak => "peak",
+        ParamFilterKind::LowShelf => "low-shelf",
+        ParamFilterKind::HighShelf => "high-shelf",
+        ParamFilterKind::LowPass => "low-pass",
+        ParamFilterKind::HighPass => "high-pass",
+        ParamFilterKind::Notch => "notch",
+    }
+}
+
+fn format_frequency(frequency: f32) -> String {
+    if frequency >= 1_000.0 {
+        format!("{:.2} kHz", frequency / 1_000.0)
+    } else {
+        format!("{:.0} Hz", frequency)
+    }
+}
+
+fn format_db_signed(db: f32) -> String {
+    let rounded = (db * 10.0).round() / 10.0;
+    if rounded.abs() < 0.05 {
+        "0.0 dB".into()
+    } else if rounded > 0.0 {
+        format!("+{rounded:.1} dB")
+    } else {
+        format!("{rounded:.1} dB")
+    }
+}
+
+fn eq_response_graph(curve: &ParamEq, t: Theme) -> El {
+    const BARS: usize = 48;
+    let mut bars = row()
+        .key("eq-param-graph-bars")
+        .w_full()
+        .h_full()
+        .gap(2.0)
+        .center_y();
+    for index in 0..BARS {
+        let fraction = index as f32 / (BARS - 1) as f32;
+        let frequency = EQ_PARAM_FREQ_MIN * (EQ_PARAM_FREQ_MAX / EQ_PARAM_FREQ_MIN).powf(fraction);
+        let gain = lyra_core::parametric_gain_db(curve, 48_000, frequency).clamp(-18.0, 18.0);
+        let height = (gain.abs() / 18.0 * 27.0).max(1.0);
+        let color = match (gain >= 0.0, curve.is_flat()) {
+            (true, false) => t.accent,
+            (true, true) => t.text3,
+            (false, _) => t.text2,
+        };
+        bars = bars.child(
+            col()
+                .grow(1.0)
+                .h_full()
+                .items_center()
+                .justify_center()
+                .child(el().w(2.0).h(height).radius(1.0).fill(color)),
+        );
+    }
+    el().key("eq-param-graph")
+        .w_full()
+        .h(64.0)
+        .px(8.0)
+        .py(4.0)
+        .radius(10.0)
+        .fill(if t.dark {
+            Color::WHITE.alpha(0.04)
+        } else {
+            Color::BLACK.alpha(0.035)
+        })
+        .border(t.hair, t.sep_subtle)
+        .child(bars)
+}
+
+fn eq_parametric_body(s: &Lyra, sheet_w: f32, t: Theme) -> El {
+    let eq = &s.equalizer;
+    let control_w = (sheet_w - 44.0 - 28.0).max(120.0);
+    let count_label = tr!(
+        "sound.eq_filter_count",
+        count = eq.parametric.len(),
+        max = EQ_PARAM_MAX_FILTERS
+    );
+    let profile_row = row()
+        .key("eq-profile-row")
+        .w_full()
+        .flex_wrap()
+        .center_y()
+        .gap(8.0)
+        .child(kit::label(count_label, theme::SMALL_STRONG, t.text2).grow(1.0))
+        .child(
+            secondary_btn("eq-profile-import", None, tr!("sound.eq_profile_import"), t)
+                .h(30.0)
+                .px(10.0)
+                .radius(7.0)
+                .on_press(|s: &mut Lyra, tx: &mut Tx| {
+                    s.eq_profile_notice = None;
+                    let options = rune::FileDialogOptions {
+                        title: tr!("sound.eq_profile_import_title").to_string(),
+                        ..Default::default()
+                    }
+                    .filter(
+                        tr!("sound.eq_profile_filter"),
+                        &["txt", "apo", "eq", "peq", "vyp"],
+                    );
+                    tx.pick_file(options, |s: &mut Lyra, result, _| match result {
+                        Ok(Some(handle)) => s.import_equalizer_profile_file(handle),
+                        Ok(None) => {}
+                        Err(err) => {
+                            s.eq_profile_notice = Some((
+                                tr!("sound.eq_profile_open_failed", error = err.to_string())
+                                    .to_string(),
+                                true,
+                            ));
+                        }
+                    });
+                }),
+        )
+        .child(
+            secondary_btn("eq-profile-paste", None, tr!("sound.eq_profile_paste"), t)
+                .h(30.0)
+                .px(10.0)
+                .radius(7.0)
+                .on_press(|s: &mut Lyra, tx: &mut Tx| {
+                    s.eq_profile_notice = None;
+                    tx.read_clipboard(|s: &mut Lyra, content, _| {
+                        s.paste_equalizer_profile(content.text());
+                    });
+                }),
+        )
+        .child(
+            secondary_btn("eq-param-add", None, tr!("sound.eq_add_filter"), t)
+                .h(30.0)
+                .px(10.0)
+                .radius(7.0)
+                .opacity(if eq.parametric.len() >= EQ_PARAM_MAX_FILTERS {
+                    0.5
+                } else {
+                    1.0
+                })
+                .on_press(|s: &mut Lyra| {
+                    s.add_equalizer_filter();
+                }),
+        )
+        .child(
+            secondary_btn("eq-reset", None, tr!("action.reset"), t)
+                .h(30.0)
+                .px(10.0)
+                .radius(7.0)
+                .on_press(|s: &mut Lyra| s.reset_equalizer()),
+        );
+    let profile_note =
+        kit::label_wrap(tr!("sound.eq_profile_note"), theme::SMALL, t.text3).key("eq-profile-note");
+    let notice = s.eq_profile_notice.as_ref().map(|(message, error)| {
+        kit::label_wrap(
+            message.as_str(),
+            theme::SMALL,
+            if *error { t.red } else { t.green },
+        )
+        .key("eq-profile-notice")
+    });
+
+    let mut list = col().key("eq-param-list").w_full().gap(2.0);
+    if eq.parametric.is_empty() {
+        list = list.child(
+            kit::label_wrap(tr!("sound.eq_no_filters"), theme::SMALL, t.text3)
+                .key("eq-param-empty"),
+        );
+    } else {
+        for index in 0..eq.parametric.len() {
+            let filter = &eq.parametric.as_slice()[index];
+            let selected = s.eq_param_selected.min(eq.parametric.len() - 1) == index;
+            let mut summary = format!(
+                "{}. {} · {}",
+                index + 1,
+                kind_label(filter.kind),
+                format_frequency(filter.frequency)
+            );
+            if filter.kind.has_gain() {
+                summary.push_str(" · ");
+                summary.push_str(&format_db_signed(filter.gain));
+            }
+            summary.push_str(&format!(" · Q {:.2}", filter.q));
+            if !filter.enabled {
+                summary.push_str(" · ");
+                summary.push_str(tr!("label.off"));
+            }
+            let row_el = row()
+                .key(format!("eq-param-row-{index}"))
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .center_y()
+                .radius(6.0)
+                .role("button")
+                .label(summary.clone())
+                .checked(selected)
+                .focusable(true)
+                .hover(t.hover)
+                .press(t.press)
+                .on_press(move |s: &mut Lyra| {
+                    s.eq_param_selected = index;
+                })
+                .child(
+                    kit::label(
+                        summary,
+                        if selected {
+                            theme::SMALL_STRONG
+                        } else {
+                            theme::SMALL
+                        },
+                        if filter.enabled { t.text } else { t.text3 },
+                    )
+                    .grow(1.0)
+                    .truncate(),
+                );
+            list = list.child(if selected {
+                row_el.fill(t.glass.sel)
+            } else {
+                row_el
+            });
+        }
+    }
+    let list_wrap = if eq.parametric.len() > 5 {
+        el().w_full().child(list.max_h(142.0).scroll(ScrollSpec {
+            stick_bottom: false,
+        }))
+    } else {
+        el().w_full().child(list)
+    };
+
+    let selected_index = s
+        .eq_param_selected
+        .min(eq.parametric.len().saturating_sub(1));
+    let editor = eq.parametric.get(selected_index).map(|filter| {
+        let mut kinds = row().key("eq-param-kind-row").w_full().flex_wrap().gap(4.0);
+        for kind in ParamFilterKind::ALL {
+            let on = filter.kind == kind;
+            let label = kind_label(kind);
+            kinds = kinds.child(
+                el().key(format!("eq-param-kind-{}", kind_id(kind)))
+                    .h(26.0)
+                    .px(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .role("radio")
+                    .label(label)
+                    .checked(on)
+                    .focusable(true)
+                    .fill(if on { t.glass.sel } else { t.control })
+                    .border(
+                        t.hair,
+                        if on {
+                            t.accent.alpha(0.55)
+                        } else {
+                            t.sep_subtle
+                        },
+                    )
+                    .hover(t.hover)
+                    .press(t.press)
+                    .on_press(move |s: &mut Lyra| {
+                        s.set_equalizer_filter_kind(selected_index, kind);
+                    })
+                    .child(kit::label(
+                        label,
+                        if on {
+                            theme::SMALL_STRONG
+                        } else {
+                            theme::SMALL
+                        },
+                        if on { t.text } else { t.text2 },
+                    )),
+            );
+        }
+        let enabled = filter.enabled;
+        let mut editor = col()
+            .key("eq-param-editor")
+            .w_full()
+            .gap(8.0)
+            .child(
+                row()
+                    .key("eq-param-editor-head")
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        kit::label(
+                            tr!("sound.eq_filter_n", n = selected_index + 1),
+                            theme::SMALL_STRONG,
+                            t.text2,
+                        )
+                        .grow(1.0),
+                    )
+                    .child(kit::label(
+                        tr!("sound.eq_filter_enabled"),
+                        theme::SMALL,
+                        t.text2,
+                    ))
+                    .child(
+                        switch(
+                            "eq-param-enabled",
+                            tr!("sound.eq_filter_enabled"),
+                            enabled,
+                            t,
+                        )
+                        .on_press(move |s: &mut Lyra| {
+                            let enabled = s
+                                .equalizer
+                                .parametric
+                                .get(selected_index)
+                                .is_some_and(|f| f.enabled);
+                            s.set_equalizer_filter_enabled(selected_index, !enabled);
+                        }),
+                    )
+                    .child(
+                        secondary_btn("eq-param-remove", None, tr!("sound.eq_remove_filter"), t)
+                            .h(30.0)
+                            .px(10.0)
+                            .radius(7.0)
+                            .on_press(move |s: &mut Lyra| {
+                                s.remove_equalizer_filter(selected_index);
+                            }),
+                    ),
+            )
+            .child(
+                col()
+                    .key("eq-param-kind-label")
+                    .w_full()
+                    .gap(4.0)
+                    .child(kit::label(
+                        tr!("sound.eq_filter_kind"),
+                        theme::SMALL_STRONG,
+                        t.text2,
+                    ))
+                    .child(kinds),
+            )
+            .child(eq_param_slider(
+                selected_index,
+                filter,
+                ParamField::Frequency,
+                control_w,
+                t,
+            ))
+            .child_opt(
+                filter.kind.has_gain().then(|| {
+                    eq_param_slider(selected_index, filter, ParamField::Gain, control_w, t)
+                }),
+            )
+            .child(eq_param_slider(
+                selected_index,
+                filter,
+                ParamField::Q,
+                control_w,
+                t,
+            ));
+        editor = editor.child(eq_param_preamp_slider(s, control_w, t));
+        editor
+    });
+
+    let deck = el()
+        .key("eq-param-deck")
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .radius(12.0)
+        .fill(t.surface_alt)
+        .border(1.0, t.sep)
+        .opacity(if eq.enabled { 1.0 } else { 0.62 })
+        .child(
+            col()
+                .key("eq-param-deck-inner")
+                .w_full()
+                .gap(10.0)
+                .child(eq_response_graph(&eq.parametric, t))
+                .child(list_wrap)
+                .child_opt(editor)
+                .child(
+                    kit::label_wrap(tr!("sound.eq_param_ranges"), theme::NUM_TINY, t.text3)
+                        .key("eq-param-range-legend"),
+                ),
+        );
+
+    col()
+        .key("eq-param-body")
+        .w_full()
+        .gap(10.0)
+        .child(profile_row)
+        .child(profile_note)
+        .child_opt(notice)
+        .child(deck)
+}
+
+#[derive(Clone, Copy)]
+enum ParamField {
+    Frequency,
+    Gain,
+    Q,
+}
+
+impl ParamField {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Frequency => "frequency",
+            Self::Gain => "gain",
+            Self::Q => "q",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Frequency => tr!("sound.eq_frequency"),
+            Self::Gain => tr!("sound.eq_gain"),
+            Self::Q => tr!("sound.eq_q"),
+        }
+    }
+
+    fn min(self) -> f32 {
+        match self {
+            Self::Frequency => EQ_PARAM_FREQ_MIN,
+            Self::Gain => -EQ_PARAM_GAIN_MAX_DB,
+            Self::Q => EQ_PARAM_Q_MIN,
+        }
+    }
+
+    fn max(self) -> f32 {
+        match self {
+            Self::Frequency => EQ_PARAM_FREQ_MAX,
+            Self::Gain => EQ_PARAM_GAIN_MAX_DB,
+            Self::Q => EQ_PARAM_Q_MAX,
+        }
+    }
+
+    fn get(self, filter: &ParamFilter) -> f32 {
+        match self {
+            Self::Frequency => filter.frequency,
+            Self::Gain => filter.gain,
+            Self::Q => filter.q,
+        }
+    }
+
+    fn current(self, s: &Lyra, index: usize) -> f32 {
+        s.equalizer
+            .parametric
+            .get(index)
+            .map(|filter| self.get(filter))
+            .unwrap_or_else(|| self.min())
+    }
+
+    fn fraction(self, value: f32) -> f32 {
+        let value = value.clamp(self.min(), self.max());
+        match self {
+            Self::Gain => (value - self.min()) / (self.max() - self.min()),
+            Self::Frequency | Self::Q => (value / self.min()).ln() / (self.max() / self.min()).ln(),
+        }
+    }
+
+    fn value_at(self, fraction: f32) -> f32 {
+        let fraction = fraction.clamp(0.0, 1.0);
+        match self {
+            Self::Gain => {
+                let value = self.min() + fraction * (self.max() - self.min());
+                (value * 10.0).round() / 10.0
+            }
+            Self::Frequency => {
+                let value = self.min() * (self.max() / self.min()).powf(fraction);
+                value.round().clamp(self.min(), self.max())
+            }
+            Self::Q => {
+                let value = self.min() * (self.max() / self.min()).powf(fraction);
+                (value * 100.0).round() / 100.0
+            }
+        }
+    }
+
+    fn step(self, value: f32, delta: i32) -> f32 {
+        match self {
+            Self::Gain => ((value + delta as f32 * 0.5) * 10.0).round() / 10.0,
+            Self::Frequency => {
+                let next = value * 1.05_f32.powi(delta);
+                next.round().clamp(self.min(), self.max())
+            }
+            Self::Q => {
+                let next = value * 1.05_f32.powi(delta);
+                (next * 100.0).round() / 100.0
+            }
+        }
+    }
+
+    fn preview(self, s: &mut Lyra, index: usize, value: f32) {
+        match self {
+            Self::Frequency => s.set_equalizer_filter_frequency_preview(index, value),
+            Self::Gain => s.set_equalizer_filter_gain_preview(index, value),
+            Self::Q => s.set_equalizer_filter_q_preview(index, value),
+        }
+    }
+
+    fn display(self, value: f32) -> String {
+        match self {
+            Self::Frequency => format_frequency(value),
+            Self::Gain => format_db_signed(value),
+            Self::Q => format!("{value:.2}"),
+        }
+    }
+}
+
+fn eq_param_slider(
+    index: usize,
+    filter: &ParamFilter,
+    field: ParamField,
+    width: f32,
+    t: Theme,
+) -> El {
+    let value = field.get(filter);
+    let min = field.min();
+    let max = field.max();
+    let fraction = field.fraction(value);
+    let thumb = 12.0;
+    let thumb_x = ((width - thumb) * fraction).clamp(0.0, (width - thumb).max(0.0));
+    let value_text = field.display(value);
+    let slider_key = format!("eq-param-{}", field.key());
+    let fill_color = if filter.enabled { t.accent } else { t.text3 };
+    let field_copy = field;
+    let slider = el()
+        .key(slider_key)
+        .w(width)
+        .h(22.0)
+        .center_y()
+        .role("slider")
+        .label(field.title())
+        .range_value(f64::from(value), f64::from(min), f64::from(max))
+        .focusable(true)
+        .on_step(move |s: &mut Lyra, delta: i32, _tx: &mut Tx| {
+            let current = field_copy.current(s, index);
+            let next = field_copy.step(current, delta);
+            field_copy.preview(s, index, next);
+            s.commit_equalizer_filter();
+        })
+        .on_step_limit(move |s: &mut Lyra, max_end: bool, _tx: &mut Tx| {
+            let value = if max_end {
+                field_copy.max()
+            } else {
+                field_copy.min()
+            };
+            field_copy.preview(s, index, value);
+            s.commit_equalizer_filter();
+        })
+        .on_drag(move |s: &mut Lyra, d: &mut Drag, tx: &mut Tx| {
+            let fraction = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+            let value = field_copy.value_at(fraction);
+            field_copy.preview(s, index, value);
+            if d.phase == Phase::Up {
+                s.commit_equalizer_filter();
+            } else {
+                tx.instant();
+            }
+        })
+        .child(
+            el().key("track")
+                .absolute(0.0, 9.0)
+                .size(width, 4.0)
+                .radius(2.0)
+                .fill(t.track)
+                .a11y_hidden(),
+        )
+        .child(
+            el().key("fill")
+                .absolute(0.0, 9.0)
+                .size(width * fraction, 4.0)
+                .radius(2.0)
+                .fill(fill_color)
+                .a11y_hidden(),
+        )
+        .child(
+            el().key("thumb")
+                .absolute(thumb_x, 5.0)
+                .size(thumb, thumb)
+                .radius(thumb / 2.0)
+                .fill(if t.dark {
+                    Color::srgb(0xF5F5F7)
+                } else {
+                    Color::WHITE
+                })
+                .border(1.0, Color::BLACK.alpha(if t.dark { 0.34 } else { 0.20 }))
+                .shadow(
+                    1.5,
+                    3.5,
+                    Color::BLACK.alpha(if t.dark { 0.34 } else { 0.20 }),
+                )
+                .a11y_hidden(),
+        );
+    col()
+        .key(format!("eq-param-{}-field", field.key()))
+        .w(width)
+        .gap(4.0)
+        .child(
+            row()
+                .key(format!("eq-param-{}-label", field.key()))
+                .w_full()
+                .center_y()
+                .child(kit::label(field.title(), theme::SMALL_STRONG, t.text2).grow(1.0))
+                .child(kit::label(value_text, theme::NUM, t.text)),
+        )
+        .child(slider)
+}
+
+fn eq_param_preamp_slider(s: &Lyra, width: f32, t: Theme) -> El {
+    let value = s
+        .equalizer_preamp_db()
+        .clamp(EQ_PREAMP_MIN_DB, EQ_PREAMP_MAX_DB);
+    let fraction =
+        ((value - EQ_PREAMP_MIN_DB) / (EQ_PREAMP_MAX_DB - EQ_PREAMP_MIN_DB)).clamp(0.0, 1.0);
+    let thumb = 12.0;
+    let thumb_x = ((width - thumb) * fraction).clamp(0.0, (width - thumb).max(0.0));
+    let value_text = format_db_signed(value);
+    let fill_color = if s.equalizer.enabled {
+        t.accent
+    } else {
+        t.text3
+    };
+    let slider = el()
+        .key("eq-param-preamp")
+        .w(width)
+        .h(22.0)
+        .center_y()
+        .role("slider")
+        .label(tr!("sound.preamp"))
+        .range_value(
+            f64::from(value),
+            f64::from(EQ_PREAMP_MIN_DB),
+            f64::from(EQ_PREAMP_MAX_DB),
+        )
+        .focusable(true)
+        .on_step(|s: &mut Lyra, delta: i32, _tx: &mut Tx| {
+            let next = (s.equalizer_preamp_db() + delta as f32 * 0.5)
+                .clamp(EQ_PREAMP_MIN_DB, EQ_PREAMP_MAX_DB);
+            s.set_equalizer_preamp_preview(next);
+            s.equalizer.enabled = true;
+            s.commit_equalizer();
+        })
+        .on_step_limit(|s: &mut Lyra, max_end: bool, _tx: &mut Tx| {
+            let next = if max_end {
+                EQ_PREAMP_MAX_DB
+            } else {
+                EQ_PREAMP_MIN_DB
+            };
+            s.set_equalizer_preamp_preview(next);
+            s.equalizer.enabled = true;
+            s.commit_equalizer();
+        })
+        .on_drag(|s: &mut Lyra, d: &mut Drag, tx: &mut Tx| {
+            let fraction = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+            let db = EQ_PREAMP_MIN_DB + fraction * (EQ_PREAMP_MAX_DB - EQ_PREAMP_MIN_DB);
+            s.set_equalizer_preamp_preview(db);
+            if d.phase == Phase::Up {
+                s.equalizer.enabled = true;
+                s.commit_equalizer();
+            } else {
+                tx.instant();
+            }
+        })
+        .child(
+            el().key("track")
+                .absolute(0.0, 9.0)
+                .size(width, 4.0)
+                .radius(2.0)
+                .fill(t.track)
+                .a11y_hidden(),
+        )
+        .child(
+            el().key("fill")
+                .absolute(0.0, 9.0)
+                .size(width * fraction, 4.0)
+                .radius(2.0)
+                .fill(fill_color)
+                .a11y_hidden(),
+        )
+        .child(
+            el().key("thumb")
+                .absolute(thumb_x, 5.0)
+                .size(thumb, thumb)
+                .radius(thumb / 2.0)
+                .fill(if t.dark {
+                    Color::srgb(0xF5F5F7)
+                } else {
+                    Color::WHITE
+                })
+                .border(1.0, Color::BLACK.alpha(if t.dark { 0.34 } else { 0.20 }))
+                .shadow(
+                    1.5,
+                    3.5,
+                    Color::BLACK.alpha(if t.dark { 0.34 } else { 0.20 }),
+                )
+                .a11y_hidden(),
+        );
+    col()
+        .key("eq-param-preamp-field")
+        .w(width)
+        .gap(4.0)
+        .child(
+            row()
+                .key("eq-param-preamp-label")
+                .w_full()
+                .center_y()
+                .child(kit::label(tr!("sound.preamp"), theme::SMALL_STRONG, t.text2).grow(1.0))
+                .child(kit::label(value_text, theme::NUM, t.text)),
+        )
+        .child(slider)
 }
 
 fn eq_preset_popover(s: &Lyra, t: Theme) -> El {
@@ -1673,6 +2500,8 @@ fn eq_fader(
 mod tests {
     use super::EqTarget;
     use std::sync::Arc;
+
+    use lyra_core::{EqualizerMode, ParamFilterKind};
 
     use lyra_core::mock::MockPlayback;
     use rune::{Env, Runtime};
@@ -2310,5 +3139,158 @@ mod tests {
             (sing_rm_now[1] - sing_rm_settled[1]).abs() < 0.5,
             "Reduce Motion must land sibling position immediately: now={sing_rm_now:?}, end={sing_rm_settled:?}"
         );
+    }
+    #[test]
+    fn parametric_equalizer_ui_edits_filters_and_imports_profiles() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.open_equalizer();
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 2400.0), Env::default());
+        rt.on_key = Some(crate::keys::on_key);
+        rt.frame(0.0);
+        rt.frame(0.5);
+        assert!(rt.find("eq-mode-graphic").is_some());
+        assert!(rt.find("eq-mode-parametric").is_some());
+        assert!(rt.find("eq-param-add").is_none());
+
+        rt.click("eq-mode-parametric");
+        rt.frame(0.2);
+        assert_eq!(rt.state.equalizer.mode, EqualizerMode::Parametric);
+        assert!(rt.find("eq-param-empty").is_some());
+        assert!(rt.find("eq-param-add").is_some());
+        assert!(rt.find("eq-param-graph").is_some());
+
+        rt.click("eq-param-add");
+        rt.frame(0.2);
+        assert_eq!(rt.state.equalizer.parametric.len(), 1);
+        assert!(rt.find("eq-param-row-0").is_some());
+        assert!(rt.find("eq-param-frequency").is_some());
+        assert!(rt.find("eq-param-gain").is_some());
+        assert!(rt.find("eq-param-q").is_some());
+        assert!(rt.find("eq-param-enabled").is_some());
+        assert!(rt.find("eq-param-remove").is_some());
+        assert!(rt.find("eq-param-preamp").is_some());
+
+        // Filter types can be switched; no-gain types hide the gain field.
+        rt.click("eq-param-kind-low-pass");
+        rt.frame(0.2);
+        assert_eq!(
+            rt.state.equalizer.parametric.get(0).unwrap().kind,
+            ParamFilterKind::LowPass
+        );
+        assert!(rt.find("eq-param-gain").is_none());
+        rt.click("eq-param-kind-low-shelf");
+        rt.frame(0.2);
+        assert_eq!(
+            rt.state.equalizer.parametric.get(0).unwrap().kind,
+            ParamFilterKind::LowShelf
+        );
+        assert!(rt.find("eq-param-gain").is_some());
+
+        // Dragging the frequency slider updates the filter and commits on release.
+        let rect = rt
+            .presented("eq-param-frequency")
+            .expect("frequency slider")
+            .0;
+        let y = rect[1] + rect[3] * 0.5;
+        let middle = rect[0] + rect[2] * 0.5;
+        rt.pointer_down(middle - 4.0, y);
+        rt.pointer_move(middle, y);
+        rt.frame(0.016);
+        rt.pointer_up(middle, y);
+        rt.frame(0.1);
+        let frequency = rt.state.equalizer.parametric.get(0).unwrap().frequency;
+        assert!(
+            (frequency - 632.0).abs() <= 2.0,
+            "log slider at half width should be about 632 Hz, got {frequency}"
+        );
+
+        // Keyboard stepping on Q and enabling/disabling the filter.
+        rt.update(|s, tx| {
+            tx.focus("eq-param-q", true);
+            let _ = s;
+        });
+        rt.frame(0.05);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Right,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.05);
+        assert!(rt.state.equalizer.parametric.get(0).unwrap().q > 1.0);
+        rt.click("eq-param-enabled");
+        rt.frame(0.2);
+        assert!(!rt.state.equalizer.parametric.get(0).unwrap().enabled);
+        rt.click("eq-param-enabled");
+        rt.frame(0.2);
+        assert!(rt.state.equalizer.parametric.get(0).unwrap().enabled);
+
+        // Adding and removing rows.
+        rt.click("eq-param-add");
+        rt.frame(0.2);
+        assert_eq!(rt.state.equalizer.parametric.len(), 2);
+        rt.click("eq-param-row-0");
+        rt.frame(0.1);
+        assert_eq!(rt.state.eq_param_selected, 0);
+        rt.click("eq-param-remove");
+        rt.frame(0.2);
+        assert_eq!(rt.state.equalizer.parametric.len(), 1);
+
+        // Pasting from the app clipboard imports a profile and reports its status.
+        let board = rune::clipboard::memory();
+        board.set_text("Preamp: -5 dB\nFilter 1: ON PK Fc 1500 Hz Gain 4 dB Q 2\n");
+        rt.use_clipboard(&board);
+        rt.click("eq-profile-paste");
+        for _ in 0..6 {
+            rt.frame(0.1);
+        }
+        assert_eq!(rt.state.equalizer.parametric.len(), 1);
+        assert_eq!(rt.state.equalizer.preamp, -5.0);
+        assert!(!rt.state.equalizer.auto_preamp);
+        assert!(rt.find("eq-profile-notice").is_some());
+        assert_eq!(
+            rt.state.equalizer.parametric.get(0).unwrap().frequency,
+            1500.0
+        );
+
+        // File picker import through Rune's handle flow.
+        rt.click("eq-profile-import");
+        rt.frame(0.1);
+        rt.resolve_file_dialog_handle(Some(rune::FileHandle::from_bytes(
+            "profile.txt",
+            b"Preamp: -2 dB\nFilter 1: ON HSC Fc 8000 Hz Gain 3 dB Q 0.7\n".to_vec(),
+        )))
+        .expect("resolve file picker");
+        for _ in 0..6 {
+            rt.frame(0.1);
+        }
+        assert_eq!(rt.state.equalizer.parametric.len(), 1);
+        assert_eq!(rt.state.equalizer.preamp, -2.0);
+        assert_eq!(
+            rt.state.equalizer.parametric.get(0).unwrap().kind,
+            ParamFilterKind::HighShelf
+        );
+
+        // Malformed clipboard text reports an error and leaves the filters untouched.
+        board.set_text("this is not: a profile\n");
+        rt.click("eq-profile-paste");
+        for _ in 0..6 {
+            rt.frame(0.1);
+        }
+        assert!(
+            rt.state
+                .eq_profile_notice
+                .as_ref()
+                .is_some_and(|(_, error)| *error)
+        );
+        assert_eq!(rt.state.equalizer.parametric.len(), 1);
+
+        // Switching back keeps the 10-band editor and its preset picker.
+        rt.click("eq-mode-graphic");
+        rt.frame(0.2);
+        assert_eq!(rt.state.equalizer.mode, EqualizerMode::Graphic);
+        assert!(rt.find("eq-fader-row").is_some());
+        assert!(rt.find("eq-preset-btn").is_some());
     }
 }

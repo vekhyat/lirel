@@ -24,6 +24,7 @@ pub use automix::{AutoMixPlan, IntroAnalysis, OutroAnalysis, TempoEstimate};
 pub use decode::{Block, Decoder, Format, Handoff, Mix, PacketSource};
 pub use devices::{DeviceKind, OutputDevice, output_devices, output_devices_cached};
 pub use eac3::ChannelLayout;
+pub(crate) use eq::PreparedEqualizer;
 pub use eq::{EqFilter, Equalizer};
 pub use loudness::{GainNormalizer, Loudness, LoudnessMeter, compute_gain_db};
 pub use lyra_core::{Blend, EQ_BANDS_HZ, LoudnessSettings, SingAlongSettings, TransitionMode};
@@ -1093,6 +1094,13 @@ impl Controls {
 
     fn equalizer(&self) -> Option<Equalizer> {
         *lock(&self.equalizer)
+    }
+
+    /// Prepares the stored equalizer for the active stream rate off the realtime callback.
+    pub(crate) fn prepared_equalizer(&self) -> Option<PreparedEqualizer> {
+        let eq = self.equalizer();
+        let rate = self.rate.load(Ordering::Acquire);
+        eq.map(|eq| PreparedEqualizer::prepare(rate, Some(&eq)))
     }
 
     pub(crate) fn effective_loudness(&self) -> (bool, f32) {

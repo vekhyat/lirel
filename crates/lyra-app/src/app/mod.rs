@@ -587,6 +587,10 @@ pub struct Lyra {
     pub eq_open: bool,
     pub eq_preset_menu_open: bool,
     pub eq_drag: Option<(f32, f32, bool)>,
+    /// Selected row in the parametric filter editor.
+    pub eq_param_selected: usize,
+    /// Inline status of the last profile import: `(message, is_error)`.
+    pub eq_profile_notice: Option<(String, bool)>,
     pub equalizer: EqualizerSettings,
     pub transition_mode: TransitionMode,
     pub bit_perfect: bool,
@@ -1084,6 +1088,8 @@ impl Lyra {
             eq_open: false,
             eq_preset_menu_open: false,
             eq_drag: None,
+            eq_param_selected: 0,
+            eq_profile_notice: None,
             equalizer: saved.equalizer.clone(),
             transition_mode,
             bit_perfect: saved.bit_perfect,
