@@ -49,10 +49,78 @@ fn artist_matches(artist: &Artist, catalog_id: &str, page_id: Option<&str>) -> b
         || page_id.is_some_and(|page| artist.id == page)
 }
 
+fn ambiguous_write_failure(err: &lyra_core::Error) -> bool {
+    matches!(
+        err,
+        lyra_core::Error::Network(_) | lyra_core::Error::Engine(_)
+    )
+}
+
 impl Lyra {
-    /// Whether the song has an Apple rating resource ID (catalog or `i.*` library song).
+    fn rating_account_available(&self) -> bool {
+        self.be.mock || self.settings.creds.signed_in()
+    }
+
+    /// Whether the song has an Apple rating resource ID and the account can rate it.
     pub fn can_favorite(&self, track: &Track) -> bool {
-        song_rating_id(track).is_some()
+        self.rating_account_available() && song_rating_id(track).is_some()
+    }
+
+    /// Whether a favourite control may present a known account state.
+    pub fn favorite_action_available(&self, track: &Track) -> bool {
+        self.can_favorite(track) && self.favorite_state(track).is_known()
+    }
+
+    /// Clears every cached favourite on the UI thread as soon as an account ends,
+    /// including the favourite marks on already-loaded artists.
+    pub(super) fn reset_favorite_state_for_account(&mut self) {
+        self.favorites.clear();
+        self.favorited_here.clear();
+        self.favorited_unsure.clear();
+        self.favorites_from.clear();
+        self.favorites_stale.clear();
+        self.favorite_states.clear();
+        self.favorite_pending.clear();
+        self.favorite_seq = self.favorite_seq.wrapping_add(1);
+        self.favorite_hydrate_seq = self.favorite_hydrate_seq.wrapping_add(1);
+        self.favorite_hydrate_ids.clear();
+        self.favorite_hydrate_epoch = self.favorite_hydrate_epoch.wrapping_add(1);
+        self.favorites_catalog_complete = false;
+        self.unfavorited_here.clear();
+        self.suggest_less_pending.clear();
+        self.artist_favorite_pending.clear();
+        self.artist_favorite_overrides.clear();
+        self.artist_favorite_seq = self.artist_favorite_seq.wrapping_add(1);
+        for load in self.artists.values_mut() {
+            if let Load::Ready(artist) = load {
+                artist.favorite = FavoriteState::Unknown;
+            }
+        }
+        for load in self.lib_artist_detail.values_mut() {
+            if let Load::Ready(artist) = load {
+                artist.favorite = FavoriteState::Unknown;
+            }
+        }
+        if let Load::Ready(list) = &mut self.lib_artists {
+            for artist in list {
+                artist.favorite = FavoriteState::Unknown;
+            }
+        }
+        if let Load::Ready(results) = &mut self.results {
+            for item in &mut results.top {
+                if let Item::Artist(artist) = item {
+                    artist.favorite = FavoriteState::Unknown;
+                }
+            }
+            for artist in &mut results.artists {
+                artist.favorite = FavoriteState::Unknown;
+            }
+        }
+        for item in &mut self.suggestions.top {
+            if let Item::Artist(artist) = item {
+                artist.favorite = FavoriteState::Unknown;
+            }
+        }
     }
 
     /// Known account favourite state, or `Unknown` before hydration succeeds.
@@ -162,13 +230,15 @@ impl Lyra {
 
     /// Hydrates actual account state for visible songs that are not known yet.
     ///
-    /// Only the newest hydration request may apply; pending mutations and recent local
-    /// overrides are never overwritten by an older or lagging server answer.
+    /// Responses are matched per song ID, so a newer disjoint request does not discard an
+    /// earlier reply, while pending mutations and recent local overrides are never overwritten
+    /// by an older or lagging server answer.
     pub fn hydrate_song_favorites<'a>(&mut self, tracks: impl IntoIterator<Item = &'a Track>) {
-        if self.offline_mode || !self.can_spawn() || !self.be.catalog.supports_song_favorites() {
-            return;
-        }
-        if !self.be.mock && !self.settings.creds.signed_in() {
+        if self.offline_mode
+            || !self.can_spawn()
+            || !self.rating_account_available()
+            || !self.be.catalog.supports_song_favorites()
+        {
             return;
         }
         let mut ids = Vec::new();
@@ -199,12 +269,23 @@ impl Lyra {
         }
         self.favorite_hydrate_seq = self.favorite_hydrate_seq.wrapping_add(1);
         let seq = self.favorite_hydrate_seq;
-        let epoch = self.catalog_gen;
+        let epoch = self.favorite_hydrate_epoch;
+        for id in &ids {
+            self.favorite_hydrate_ids.insert(id.clone(), seq);
+        }
         self.spawn(
             "song favorites",
             move |be| be.catalog.song_favorites(&ids),
             move |s, result| s.finish_song_favorite_hydration(epoch, seq, result),
         );
+    }
+
+    /// Hydrates the playing song so every surface (play bar, menus, now playing) can show
+    /// its account state without waiting for a page load.
+    pub(super) fn hydrate_now_playing_favorites(&mut self) {
+        if let Some(track) = self.now.clone() {
+            self.hydrate_song_favorites(std::iter::once(&track));
+        }
     }
 
     fn finish_song_favorite_hydration(
@@ -213,12 +294,13 @@ impl Lyra {
         seq: u64,
         result: lyra_core::Result<Vec<(String, FavoriteState)>>,
     ) -> bool {
-        if epoch != self.catalog_gen || seq != self.favorite_hydrate_seq {
+        if epoch != self.favorite_hydrate_epoch {
             return false;
         }
         let entries = match result {
             Ok(entries) => entries,
             Err(err) => {
+                self.favorite_hydrate_ids.retain(|_, token| *token != seq);
                 log::debug!("song favorites hydration unavailable: {err}");
                 return false;
             }
@@ -226,7 +308,11 @@ impl Lyra {
         let mut changed = false;
         for (raw_id, state) in entries {
             let id = raw_id.trim();
-            if id.is_empty() || !state.is_known() {
+            if id.is_empty() || self.favorite_hydrate_ids.get(id).copied() != Some(seq) {
+                continue;
+            }
+            self.favorite_hydrate_ids.remove(id);
+            if !state.is_known() {
                 continue;
             }
             if self.favorite_pending.contains_key(id)
@@ -269,6 +355,9 @@ impl Lyra {
         }) {
             return;
         }
+        if !self.rating_account_available() {
+            return;
+        }
         if self.offline_mode {
             self.show_info_toast(tr!("toast.favourite_offline"));
             return;
@@ -307,8 +396,8 @@ impl Lyra {
             move |s, ()| {
                 s.finish_song_favorite_success(&track_done, &keys_done, seq, desired);
             },
-            move |s, _| {
-                s.finish_song_favorite_failure(&track_undo, &keys_undo, seq, before);
+            move |s, err| {
+                s.finish_song_favorite_failure(&track_undo, &keys_undo, seq, before, err);
             },
         );
     }
@@ -355,6 +444,7 @@ impl Lyra {
         keys: &[String],
         seq: u64,
         before: FavoriteState,
+        err: &lyra_core::Error,
     ) {
         if !self.pending_favorite_matches(keys, seq) {
             return;
@@ -362,7 +452,12 @@ impl Lyra {
         for key in keys {
             self.favorite_pending.remove(key);
         }
-        self.apply_song_favorite_cache(track, before);
+        let state = if ambiguous_write_failure(err) {
+            FavoriteState::Unknown
+        } else {
+            before
+        };
+        self.apply_song_favorite_cache(track, state);
         self.record_song_state_override(keys, FavoriteState::Unknown);
         self.recommender
             .note_favorite(track, before == FavoriteState::Favorite);
@@ -378,6 +473,9 @@ impl Lyra {
         if keys.iter().any(|key| {
             self.favorite_pending.contains_key(key) || self.suggest_less_pending.contains(key)
         }) {
+            return;
+        }
+        if !self.rating_account_available() {
             return;
         }
         if self.offline_mode {
@@ -396,8 +494,16 @@ impl Lyra {
             "suggest less",
             tr!("toast.suggest_less_failed"),
             move |be, epoch| epoch.request(|| be.catalog.suggest_less(&id)),
-            move |s, ()| s.finish_suggest_less(&track_done, &keys_done, before, true),
-            move |s, _| s.finish_suggest_less(&track_undo, &keys_undo, before, false),
+            move |s, ()| s.finish_suggest_less(&track_done, &keys_done, before, true, false),
+            move |s, err| {
+                s.finish_suggest_less(
+                    &track_undo,
+                    &keys_undo,
+                    before,
+                    false,
+                    ambiguous_write_failure(err),
+                )
+            },
         );
     }
 
@@ -407,11 +513,16 @@ impl Lyra {
         keys: &[String],
         before: FavoriteState,
         success: bool,
+        ambiguous: bool,
     ) {
         for key in keys {
             self.suggest_less_pending.remove(key);
         }
         if !success {
+            if ambiguous {
+                self.apply_song_favorite_cache(track, FavoriteState::Unknown);
+                self.record_song_state_override(keys, FavoriteState::Unknown);
+            }
             return;
         }
         // A dislike replaces a positive rating on Apple's side, so the local favourite cache
@@ -427,28 +538,44 @@ impl Lyra {
 
     // ── Artist favourites ───────────────────────────────────────────────────
 
+    fn favorite_artist(&self, page_id: &str) -> Option<&Artist> {
+        if let Some(artist) = self.artists.get(page_id).and_then(Load::ready) {
+            return Some(artist);
+        }
+        if let Some(artist) = self.lib_artist_detail.get(page_id).and_then(Load::ready) {
+            return Some(artist);
+        }
+        if let Some(artist) = self
+            .lib_artists
+            .ready()
+            .and_then(|list| list.iter().find(|artist| artist.id == page_id))
+        {
+            return Some(artist);
+        }
+        match self.resolve_library_artist_catalog_id(page_id) {
+            super::ArtistCatalogResolution::Resolved(id) => {
+                self.artists.get(&id).and_then(Load::ready)
+            }
+            _ => None,
+        }
+    }
+
     /// The page artist's favourite state (`Unknown` until Apple returned it).
     pub fn artist_favorite_state(&self, page_id: &str) -> FavoriteState {
-        self.artists
-            .get(page_id)
-            .and_then(Load::ready)
+        self.favorite_artist(page_id)
             .map_or(FavoriteState::Unknown, |artist| artist.favorite)
     }
 
     /// Whether the page has a usable catalog artist ID and a known favourite state.
     pub fn artist_favorite_available(&self, page_id: &str) -> bool {
-        self.artists
-            .get(page_id)
-            .and_then(Load::ready)
-            .is_some_and(|artist| {
+        self.rating_account_available()
+            && self.favorite_artist(page_id).is_some_and(|artist| {
                 artist.favorite.is_known() && self.catalog_artist_id(artist).is_some()
             })
     }
 
     pub fn is_artist_favorite_pending(&self, page_id: &str) -> bool {
-        self.artists
-            .get(page_id)
-            .and_then(Load::ready)
+        self.favorite_artist(page_id)
             .and_then(|artist| self.catalog_artist_id(artist))
             .is_some_and(|id| self.artist_favorite_pending.contains_key(&id))
     }
@@ -519,11 +646,11 @@ impl Lyra {
 
     /// Toggles the page artist's favourite using its resolved catalog ID, never an `r.*` ID.
     pub fn toggle_artist_favorite(&mut self, page_id: &str) {
-        let Some(artist) = self.artists.get(page_id).and_then(Load::ready).cloned() else {
+        let Some(artist) = self.favorite_artist(page_id).cloned() else {
             return;
         };
         let before = artist.favorite;
-        if !before.is_known() {
+        if !before.is_known() || !self.rating_account_available() {
             return;
         }
         if self.offline_mode {
@@ -569,9 +696,10 @@ impl Lyra {
                     seq,
                     desired,
                     true,
+                    false,
                 );
             },
-            move |s, _| {
+            move |s, err| {
                 s.finish_artist_favorite(
                     &target_undo,
                     Some(&page_undo),
@@ -579,6 +707,7 @@ impl Lyra {
                     seq,
                     before,
                     false,
+                    ambiguous_write_failure(err),
                 );
             },
         );
@@ -592,6 +721,7 @@ impl Lyra {
         seq: u64,
         state: FavoriteState,
         success: bool,
+        ambiguous: bool,
     ) {
         if self.artist_favorite_pending.get(catalog_id).copied() != Some(seq) {
             return;
@@ -608,6 +738,11 @@ impl Lyra {
             }
         } else {
             self.artist_favorite_overrides.remove(catalog_id);
+            let state = if ambiguous {
+                FavoriteState::Unknown
+            } else {
+                state
+            };
             self.apply_artist_favorite_state(catalog_id, page_id, state);
         }
     }
@@ -763,15 +898,16 @@ mod tests {
     }
 
     #[test]
-    fn stale_hydration_cannot_overwrite_recent_or_pending_state() {
+    fn stale_hydration_cannot_overwrite_recent_pending_or_newer_id_state() {
         let mut app = app();
+        let epoch = app.favorite_hydrate_epoch;
         let song = track("401");
         app.favorite_states
             .insert("401".into(), FavoriteState::NotFavorite);
         app.unfavorited_here.insert("401".into(), app.clock);
-        app.favorite_hydrate_seq = 7;
+        app.favorite_hydrate_ids.insert("401".into(), 7);
         assert!(!app.finish_song_favorite_hydration(
-            app.catalog_gen,
+            epoch,
             7,
             Ok(vec![("401".into(), FavoriteState::Favorite)])
         ));
@@ -780,20 +916,33 @@ mod tests {
         let pending = track("402");
         app.favorite_pending
             .insert("402".into(), (1, FavoriteState::Favorite));
+        app.favorite_hydrate_ids.insert("402".into(), 7);
         assert!(!app.finish_song_favorite_hydration(
-            app.catalog_gen,
+            epoch,
             7,
             Ok(vec![("402".into(), FavoriteState::NotFavorite)])
         ));
         assert_eq!(app.favorite_state(&pending), FavoriteState::Favorite);
 
+        // A newer disjoint request does not make an earlier reply stale.
+        let third = track("403");
+        app.favorite_hydrate_ids.insert("403".into(), 7);
         app.favorite_hydrate_seq = 8;
-        assert!(!app.finish_song_favorite_hydration(
-            app.catalog_gen,
+        assert!(app.finish_song_favorite_hydration(
+            epoch,
             7,
             Ok(vec![("403".into(), FavoriteState::Favorite)])
         ));
-        assert_eq!(app.favorite_state(&track("403")), FavoriteState::Unknown);
+        assert_eq!(app.favorite_state(&third), FavoriteState::Favorite);
+
+        // A newer request for the same ID does win.
+        app.favorite_hydrate_ids.insert("403".into(), 8);
+        assert!(!app.finish_song_favorite_hydration(
+            epoch,
+            7,
+            Ok(vec![("403".into(), FavoriteState::NotFavorite)])
+        ));
+        assert_eq!(app.favorite_state(&third), FavoriteState::Favorite);
     }
 
     #[test]
@@ -951,11 +1100,84 @@ mod tests {
         app.toggle_artist_favorite(id);
         let stale_callback = app.deferred_spawns.remove(0);
         app.sign_out();
-        app.deferred_spawns.remove(0)(&mut app);
+        assert_eq!(
+            app.artist_favorite_state(id),
+            FavoriteState::Unknown,
+            "sign-out clears loaded artist favourite marks immediately"
+        );
+        let signout = std::mem::take(&mut app.deferred_spawns);
+        for callback in signout {
+            callback(&mut app);
+        }
         let toast_before = app.toast.clone();
         stale_callback(&mut app);
         assert_eq!(app.toast, toast_before);
         assert!(app.artists.is_empty());
         assert!(app.artist_favorite_pending.is_empty());
+    }
+
+    #[test]
+    fn ambiguous_favorite_failure_clears_cached_state_for_rehydration() {
+        let mut app = app();
+        let song = track("901");
+        app.be.catalog.set_song_favorite("901", true).unwrap();
+        app.hydrate_song_favorites(std::iter::once(&song));
+        assert_eq!(app.favorite_state(&song), FavoriteState::NotFavorite);
+
+        let keys = song_keys(&song);
+        app.favorite_pending
+            .insert("901".into(), (1, FavoriteState::Favorite));
+        app.finish_song_favorite_failure(
+            &song,
+            &keys,
+            1,
+            FavoriteState::NotFavorite,
+            &lyra_core::Error::Network("response timed out".into()),
+        );
+        assert_eq!(app.favorite_state(&song), FavoriteState::Unknown);
+        assert!(!app.favorite_states.contains_key("901"));
+
+        app.hydrate_song_favorites(std::iter::once(&song));
+        assert_eq!(app.favorite_state(&song), FavoriteState::Favorite);
+    }
+
+    #[test]
+    fn library_artist_detail_uses_the_resolved_catalog_artist_for_favorites() {
+        let mut app = app();
+        let page_id = "r.detail";
+        app.lib_artist_detail.insert(
+            page_id.into(),
+            Load::Ready(artist(
+                page_id,
+                Some("artist-2"),
+                FavoriteState::NotFavorite,
+            )),
+        );
+        assert!(app.artist_favorite_available(page_id));
+        app.toggle_artist_favorite(page_id);
+        assert_eq!(app.artist_favorite_state(page_id), FavoriteState::Favorite);
+        assert_eq!(
+            app.be.catalog.artist("artist-2").unwrap().favorite,
+            FavoriteState::Favorite
+        );
+    }
+
+    #[test]
+    fn signed_out_real_account_cannot_toggle_or_suggest_less() {
+        let mut app = app();
+        let song = track("902");
+        app.hydrate_song_favorites(std::iter::once(&song));
+        app.be.mock = false;
+        app.settings.creds = lyra_core::Credentials::default();
+        app.defer_spawns = true;
+
+        assert!(!app.can_favorite(&song));
+        assert_eq!(app.favorite_state(&song), FavoriteState::Unknown);
+        app.toggle_favorite(&song);
+        app.suggest_less(&song);
+        assert!(app.deferred_spawns.is_empty());
+        assert!(app.favorite_pending.is_empty());
+        assert!(app.suggest_less_pending.is_empty());
+        assert_eq!(app.favorite_state(&song), FavoriteState::Unknown);
     }
 }

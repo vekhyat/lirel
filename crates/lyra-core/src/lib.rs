@@ -710,18 +710,45 @@ impl Artist {
 
     /// The catalog artist ID suitable for account favorites.
     ///
-    /// Library-scoped `r.*` IDs are never sent: their verified `catalog_id` is used instead.
+    /// Matches the app's resolution rules for what can be proven from this artist alone:
+    /// a verified non-library `catalog_id`, a direct catalog ID, or a unanimous catalog ID
+    /// inferred from matching albums/top songs. Ambiguous evidence is never guessed.
     pub fn favorite_catalog_id(&self) -> Option<&str> {
-        if let Some(id) = self
-            .catalog_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty() && !id.starts_with("r."))
-        {
+        fn catalog_id(id: &str) -> Option<&str> {
+            let id = id.trim();
+            (!id.is_empty() && !id.starts_with("r.")).then_some(id)
+        }
+        if let Some(id) = self.catalog_id.as_deref().and_then(catalog_id) {
             return Some(id);
         }
-        let own = self.id.trim();
-        (!own.is_empty() && !own.starts_with("r.")).then_some(own)
+        if let Some(id) = catalog_id(&self.id) {
+            return Some(id);
+        }
+        let mut unique: Option<&str> = None;
+        for (name, id) in self
+            .albums
+            .iter()
+            .map(|album| (album.artist.as_str(), album.artist_id.as_deref()))
+            .chain(
+                self.top_songs
+                    .iter()
+                    .map(|song| (song.artist.as_str(), song.artist_id.as_deref())),
+            )
+        {
+            let name = name.trim();
+            if name.is_empty() || !name.eq_ignore_ascii_case(self.name.trim()) {
+                continue;
+            }
+            let Some(id) = id.and_then(catalog_id) else {
+                continue;
+            };
+            match unique {
+                None => unique = Some(id),
+                Some(previous) if previous == id => {}
+                Some(_) => return None,
+            }
+        }
+        unique
     }
 }
 
@@ -2745,6 +2772,27 @@ mod tests {
             .favorite_catalog_id(),
             None
         );
+        let inferred = Artist {
+            id: "r.library".into(),
+            name: "Neon Tides".into(),
+            albums: vec![Album {
+                id: "a1".into(),
+                artist: "Neon Tides".into(),
+                artist_id: Some("42".into()),
+                ..Album::default()
+            }],
+            ..Artist::default()
+        };
+        assert_eq!(inferred.favorite_catalog_id(), Some("42"));
+        let mut conflicting = inferred.clone();
+        conflicting.top_songs.push(Track {
+            id: "s1".into(),
+            title: "Song".into(),
+            artist: "Neon Tides".into(),
+            artist_id: Some("99".into()),
+            ..Track::default()
+        });
+        assert_eq!(conflicting.favorite_catalog_id(), None);
         let old: Artist = serde_json::from_str(r#"{"id":"7","name":"A"}"#).unwrap();
         assert_eq!(old.favorite, FavoriteState::Unknown);
     }

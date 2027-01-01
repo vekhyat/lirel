@@ -282,6 +282,7 @@ impl Lyra {
         self.reset_pin_state_for_account();
         self.reset_playlist_folder_state_for_account();
         self.reset_account_profile_state_for_account();
+        self.reset_favorite_state_for_account();
         // The duplicate finder owns a snapshot of this account and may be
         // waiting for a save callback that will now be deliberately ignored.
         self.duplicates = None;
@@ -999,21 +1000,7 @@ impl Lyra {
         self.reset_pin_state_for_account();
         self.reset_playlist_folder_state_for_account();
         self.reset_account_profile_state_for_account();
-        self.favorites.clear();
-        self.favorited_here.clear();
-        self.favorited_unsure.clear();
-        self.favorites_from.clear();
-        self.favorites_stale.clear();
-        self.favorite_states.clear();
-        self.favorite_pending.clear();
-        self.favorite_seq = self.favorite_seq.wrapping_add(1);
-        self.favorite_hydrate_seq = self.favorite_hydrate_seq.wrapping_add(1);
-        self.favorites_catalog_complete = false;
-        self.unfavorited_here.clear();
-        self.suggest_less_pending.clear();
-        self.artist_favorite_pending.clear();
-        self.artist_favorite_overrides.clear();
-        self.artist_favorite_seq = self.artist_favorite_seq.wrapping_add(1);
+        self.reset_favorite_state_for_account();
         self.library_added.clear();
         self.popular_track_ids.clear();
         self.popular_track_keys.clear();

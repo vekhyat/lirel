@@ -483,6 +483,7 @@ impl Lyra {
             },
             move |s, r| s.finish_play(seq, start_ms, r),
         );
+        self.hydrate_now_playing_favorites();
         // Only fetch hero-size artwork ahead of play() when it is immediately on screen;
         // lyrics, track-id enrichment, notifications, autoplay, and prefetch run once audio
         // opens so they never contend with the time-to-first-audio critical path.
@@ -589,6 +590,7 @@ impl Lyra {
                 // and leave the surviving selection ready for an explicit Play.
                 self.play_seq += 1;
                 self.now = next;
+                self.hydrate_now_playing_favorites();
                 self.quality = None;
                 self.status = PlayerStatus::default();
                 self.progress = Default::default();
@@ -1662,6 +1664,7 @@ impl Lyra {
         if st.state != PlayerState::Error {
             self.prefetch();
         }
+        self.hydrate_now_playing_favorites();
     }
 
     /// No poll is out. Sends the next one if something asked for it meanwhile.

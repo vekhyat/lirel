@@ -721,6 +721,36 @@ fn artist_detail(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
                     }),
                 );
         }
+        if s.artist_favorite_available(id) {
+            let favorite = s.artist_favorite_state(id) == lyra_core::FavoriteState::Favorite;
+            let pending = s.is_artist_favorite_pending(id);
+            let page_id = id.to_string();
+            r = r.child(
+                kit::icon_btn(
+                    "lib-artist-favorite",
+                    if favorite {
+                        &icons::STAR
+                    } else {
+                        &icons::STAR_OUTLINE
+                    },
+                    17.0,
+                    if favorite { t.accent } else { t.text2 },
+                    if favorite {
+                        tr!("action.unfavourite_artist")
+                    } else {
+                        tr!("action.favourite_artist")
+                    },
+                    t,
+                )
+                .size(34.0, 34.0)
+                .radius(17.0)
+                .hover(t.hover)
+                .press(t.press)
+                .checked(favorite)
+                .opacity(if pending { 0.6 } else { 1.0 })
+                .on_press(move |s: &mut Lyra| s.toggle_artist_favorite(&page_id)),
+            );
+        }
         if can_open_artist_page {
             let lib_id = id.to_string();
             let artist_name = artist.name.clone();

@@ -1810,7 +1810,7 @@ fn bar_now(s: &Lyra, show_favorite: bool, t: Theme) -> El {
                 .group_opacity(0.0, 1.0)
                 .child(ic(&icons::EXPAND, 13.0, Color::WHITE)),
         );
-    let can_fav = show_favorite && s.can_favorite(tr);
+    let can_fav = show_favorite && s.favorite_action_available(tr);
     let meta = col()
         .key("bar-meta")
         .shrink()
@@ -3723,7 +3723,7 @@ fn fs_immersive(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> E
                 .center_y()
                 .child(fs_meta(s, tr, inner, t).grow(1.0).shrink())
                 .child_opt(
-                    s.can_favorite(tr)
+                    s.favorite_action_available(tr)
                         .then(|| bar_favorite_btn_sized(s, tr, 32.0, 17.0, g)),
                 ),
         )
@@ -4041,7 +4041,7 @@ mod tests {
         let mut s = Lyra::new(Backend::mock(), Saved::default());
         s.sync = true;
         s.fullscreen = true;
-        s.now = Some(Track {
+        let now = Track {
             id: "t1".into(),
             title: "BOOMERAN".into(),
             artist: "Jaze".into(),
@@ -4049,7 +4049,9 @@ mod tests {
             artist_id: Some("artist-2".into()),
             album_id: Some("album-0".into()),
             ..Default::default()
-        });
+        };
+        s.hydrate_song_favorites(std::iter::once(&now));
+        s.now = Some(now);
         s
     }
 
@@ -5793,6 +5795,8 @@ mod tests {
             if let Some(now) = s.now.as_mut() {
                 now.id = "i.upload123".into();
             }
+            let now = s.now.clone().expect("current track");
+            s.hydrate_song_favorites(std::iter::once(&now));
         });
         rt.frame(0.1);
         assert!(fav_btn(&rt).is_some());
@@ -6725,6 +6729,8 @@ mod tests {
                 if let Some(now) = s.now.as_mut() {
                     now.id = lyra_core::mock::FAIL_FAVORITE_SONG.into();
                 }
+                let now = s.now.clone().expect("current track");
+                s.hydrate_song_favorites(std::iter::once(&now));
             });
             rt.click("bar-more");
             settle(&mut rt);

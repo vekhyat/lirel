@@ -179,6 +179,8 @@ fn reset_loading_map<T>(map: &mut std::collections::HashMap<String, Load<T>>) {
 impl Lyra {
     pub(super) fn refresh_startup_catalog(&mut self) {
         self.catalog_gen = self.catalog_gen.wrapping_add(1);
+        self.favorite_hydrate_epoch = self.favorite_hydrate_epoch.wrapping_add(1);
+        self.favorite_hydrate_ids.clear();
         self.pending_play = None;
         // Any in-flight loads from the previous `catalog_gen` will drop their responses, so
         // reset `Loading` slots back to `Idle` before re-evaluating `ensure_page` (preventing

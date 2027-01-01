@@ -84,16 +84,19 @@ fn item_if(id: &'static str, title: impl Into<String>, enabled: bool) -> Line {
     }
 }
 
-fn fav_item(s: &Lyra, track: &Track) -> Line {
-    item_if(
+fn fav_item(s: &Lyra, track: &Track) -> Option<Line> {
+    if !s.favorite_action_available(track) {
+        return None;
+    }
+    Some(item_if(
         "fav",
         if s.is_favorite(track) {
             tr!("action.unfavourite")
         } else {
             tr!("action.favourite")
         },
-        s.can_favorite(track) && !s.is_song_rating_pending(track),
-    )
+        !s.is_song_rating_pending(track),
+    ))
 }
 
 fn suggest_less_item(s: &Lyra, track: &Track) -> Line {
@@ -171,7 +174,9 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                     Line::Sep,
                 ]);
             }
-            v.push(fav_item(s, track));
+            if let Some(line) = fav_item(s, track) {
+                v.push(line);
+            }
             v.push(suggest_less_item(s, track));
             if s.song_pin_available(track) {
                 v.push(item_if(
@@ -329,12 +334,11 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 },
             )];
             if let Some(track) = &s.now {
-                v.extend([
-                    item("now-playing", tr!("player.full_screen")),
-                    Line::Sep,
-                    fav_item(s, track),
-                    suggest_less_item(s, track),
-                ]);
+                v.extend([item("now-playing", tr!("player.full_screen")), Line::Sep]);
+                if let Some(line) = fav_item(s, track) {
+                    v.push(line);
+                }
+                v.push(suggest_less_item(s, track));
                 if s.song_pin_available(track) {
                     v.push(item_if(
                         "pin-song",
@@ -934,12 +938,14 @@ mod tests {
 
     #[test]
     fn song_menu_offers_queue_and_navigation() {
-        let s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
         let track = Track {
             id: "1".into(),
             album_id: Some("a".into()),
             ..Default::default()
         };
+        s.hydrate_song_favorites(std::iter::once(&track));
         let l = lines(
             &s,
             &MenuTarget::Track {
@@ -970,12 +976,14 @@ mod tests {
     #[test]
     fn library_membership_hides_add_and_only_public_things_are_shared() {
         let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
         let saved = Track {
             id: "1".into(),
             album_id: Some("a".into()),
             in_library: true,
             ..Default::default()
         };
+        s.hydrate_song_favorites(std::iter::once(&saved));
         let saved_lines = lines(
             &s,
             &MenuTarget::Track {
@@ -1107,13 +1115,16 @@ mod tests {
     #[test]
     fn player_menu_offers_miniplayer_entry() {
         let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
         assert_eq!(ids(&lines(&s, &MenuTarget::Player)), ["miniplayer"]);
-        s.now = Some(Track {
+        let now = Track {
             id: "1".into(),
             album_id: Some("a".into()),
             artist_id: Some("ar".into()),
             ..Default::default()
-        });
+        };
+        s.now = Some(now.clone());
+        s.hydrate_song_favorites(std::iter::once(&now));
         assert_eq!(
             ids(&lines(&s, &MenuTarget::Player)),
             [
@@ -1412,6 +1423,28 @@ mod tests {
             playlist: None,
         };
         assert!(!ids(&lines(&s, &other)).contains(&"pin-song"));
+    }
+
+    #[test]
+    fn song_favorite_menu_is_absent_until_account_state_is_known() {
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
+        let track = Track {
+            id: "42".into(),
+            title: "Song".into(),
+            ..Default::default()
+        };
+        let target = MenuTarget::Track {
+            track: Box::new(track.clone()),
+            playlist: None,
+        };
+        assert!(!ids(&lines(&s, &target)).contains(&"fav"));
+        s.hydrate_song_favorites(std::iter::once(&track));
+        assert!(ids(&lines(&s, &target)).contains(&"fav"));
+
+        s.be.mock = false;
+        s.settings.creds = lyra_core::Credentials::default();
+        assert!(!ids(&lines(&s, &target)).contains(&"fav"));
     }
 
     #[test]
