@@ -1307,7 +1307,12 @@ impl Lyra {
                 tx.wake_after(Duration::from_secs_f64(self.fullscreen_fallback_at - t));
             }
         }
-        changed |= self.retry_recommendations(tx);
+        if rendering {
+            // AutoPlay retry/refill changes the visible queue and may arm its own timer for a
+            // future render; keep it asleep with the other visual timers while hidden and let the
+            // first visible poll resume an overdue retry.
+            changed |= self.retry_recommendations(tx);
+        }
         if rendering && let Some(at) = self.fullscreen_detail_at {
             if !self.fullscreen || t >= at {
                 self.fullscreen_detail_at = None;
@@ -2797,7 +2802,65 @@ mod tests {
             app.status_in_flight && !app.status_wake,
             "hidden window must still dispatch the one-shot status poll"
         );
+        assert!(
+            !app.recommendations.loading,
+            "hidden tick must not run the overdue autoplay retry (which would report a UI change)"
+        );
+        // Showing the window resumes the deferred retry, which reports its visible change.
+        app.set_window_visible(true, &mut Tx::default());
+        assert!(
+            app.tick(10.0, &mut tx),
+            "showing the window must resume the deferred autoplay retry"
+        );
+        assert!(
+            app.recommendations.loading,
+            "deferred autoplay retry actually starts once visible"
+        );
         app.sync = true;
+    }
+
+    #[test]
+    fn hidden_window_does_not_arm_autoplay_retry_wake() {
+        use rune::{Env, Runtime};
+        struct NoSave(Runtime<Lyra>);
+        impl Drop for NoSave {
+            fn drop(&mut self) {
+                self.0.state.sync = true;
+                self.0.state.prefs_save_at = None;
+            }
+        }
+
+        let mut app = player();
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
+        let seq = app.play_seq;
+        app.on_status(
+            seq,
+            Ok(PlayerStatus {
+                state: PlayerState::Playing,
+                duration: Duration::from_secs(180),
+                track_id: Some("a".into()),
+                ..Default::default()
+            }),
+        );
+        app.sync = false;
+        app.be.mock = false; // status poll every 1 s
+        app.status_in_flight = true;
+        app.last_status = 4.8;
+        app.set_window_visible(false, &mut Tx::default());
+
+        let mut rt = NoSave(Runtime::new(
+            app,
+            |_, _| rune::el(),
+            (500.0, 400.0),
+            Env::default(),
+        ));
+        rt.0.poll = Some(|s, t, tx| s.tick(t, tx));
+        rt.0.frame(4.8);
+        let wait = rt.0.next_wake().expect("status poll wake remains armed");
+        assert!(
+            wait >= Duration::from_millis(900) && wait <= Duration::from_millis(1100),
+            "hidden window must arm only the 1 s status poll, not the 0.2 s autoplay retry: {wait:?}"
+        );
     }
 
     #[test]
