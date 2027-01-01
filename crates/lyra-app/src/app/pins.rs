@@ -343,6 +343,9 @@ impl Lyra {
     }
 
     pub(super) fn toggle_server_playlist_pin(&mut self, id: &str) {
+        if !self.uses_server_pins() || !self.can_spawn() {
+            return;
+        }
         if self.playlist_pin_pending.is_some() {
             self.show_info_toast(tr!("playlist.pin_busy"));
             return;
@@ -389,6 +392,9 @@ impl Lyra {
     }
 
     pub(super) fn move_server_playlist_pin(&mut self, id: &str, delta: i32) {
+        if !self.uses_server_pins() || !self.can_spawn() {
+            return;
+        }
         if self.playlist_pin_pending.is_some() {
             self.show_info_toast(tr!("playlist.pin_busy"));
             return;
@@ -865,6 +871,81 @@ mod tests {
         app.deferred_spawns.remove(0)(&mut app);
         assert!(!app.is_playlist_pin_pending("pl-0"));
         assert!(!app.pinned_playlists.contains(&"pl-4".into()));
+    }
+
+    #[test]
+    fn expired_session_server_pin_routes_never_fall_back_to_local_persistence() {
+        let (mut app, mock) = app_with_mock();
+        app.settings.account = crate::app::AccountUi::SignedIn {
+            storefront: "us".into(),
+        };
+        app.settings.creds = lyra_core::Credentials {
+            developer_token: "developer".into(),
+            media_user_token: "media".into(),
+            storefront: "us".into(),
+        };
+        app.lib_playlists = Load::Ready(mock.library_playlists().unwrap());
+        app.toggle_playlist_pin("pl-1");
+        assert_eq!(app.pinned_playlists, ["pl-1"]);
+        assert!(app.expire_session());
+        app.be.mock = false;
+        assert!(!app.settings.creds.signed_in());
+        assert!(
+            app.lib_playlists.ready().is_some(),
+            "cached playlists stay visible after expiry"
+        );
+
+        let writes = mock.playlist_pin_writes();
+        let moves = mock.playlist_pin_moves();
+        let pins_before = app.pinned_playlists.clone();
+        let toast_before = app.toast.clone();
+        app.toggle_playlist_pin("pl-0");
+        assert_eq!(app.pinned_playlists, pins_before);
+        assert_eq!(mock.playlist_pin_writes(), writes);
+        assert_eq!(
+            app.toast, toast_before,
+            "no local pin feedback or server write"
+        );
+
+        // A pinned move route is gated as well even if cached pin state is still present.
+        app.pinned_playlists = vec!["pl-1".into(), "pl-2".into()];
+        app.move_playlist("pl-2", -1);
+        assert_eq!(app.pinned_playlists, ["pl-1", "pl-2"]);
+        assert_eq!(mock.playlist_pin_moves(), moves);
+        app.toggle_server_playlist_pin("pl-0");
+        app.move_server_playlist_pin("pl-1", 1);
+        assert_eq!(app.pinned_playlists, ["pl-1", "pl-2"]);
+        assert_eq!(mock.playlist_pin_writes(), writes);
+        assert_eq!(mock.playlist_pin_moves(), moves);
+
+        // Local-only unpinned ordering remains local and local-only catalogs keep local pins.
+        app.pinned_playlists.clear();
+        app.playlist_order = vec!["pl-4".into(), "pl-3".into(), "pl-2".into()];
+        app.move_playlist("pl-4", 1);
+        assert_eq!(app.playlist_order, ["pl-3", "pl-4", "pl-2"]);
+
+        let local = std::sync::Arc::new(lyra_core::mock::MockCatalog::default());
+        local.set_library_pins_supported(false);
+        let mut be = Backend::mock();
+        be.catalog = local;
+        be.mock = false;
+        let mut local_app = Lyra::new(be, Saved::default());
+        local_app.sync = true;
+        local_app.lib_playlists = Load::Ready(
+            [("a", "Alpha"), ("b", "Beta")]
+                .map(|(id, title)| lyra_core::Playlist {
+                    id: id.into(),
+                    title: title.into(),
+                    is_library: true,
+                    ..Default::default()
+                })
+                .to_vec(),
+        );
+        local_app.toggle_playlist_pin("a");
+        local_app.toggle_playlist_pin("b");
+        assert_eq!(local_app.pinned_playlists, ["a", "b"]);
+        local_app.move_playlist("b", -1);
+        assert_eq!(local_app.pinned_playlists, ["b", "a"]);
     }
 
     #[test]

@@ -253,10 +253,11 @@ impl Lyra {
                 self.show_info_toast(tr!("toast.pins_offline"));
                 return;
             }
-            if self.can_spawn() && (self.be.mock || self.settings.creds.signed_in()) {
-                self.toggle_server_playlist_pin(id);
+            if !self.uses_server_pins() || !self.can_spawn() {
                 return;
             }
+            self.toggle_server_playlist_pin(id);
+            return;
         }
         if self.is_playlist_pinned(id) {
             self.pinned_playlists.retain(|p| p != id);
@@ -280,10 +281,11 @@ impl Lyra {
                     self.show_info_toast(tr!("toast.pins_offline"));
                     return;
                 }
-                if self.can_spawn() && (self.be.mock || self.settings.creds.signed_in()) {
-                    self.move_server_playlist_pin(id, delta);
+                if !self.uses_server_pins() || !self.can_spawn() {
                     return;
                 }
+                self.move_server_playlist_pin(id, delta);
+                return;
             }
             if shift_id(&mut self.pinned_playlists, id, delta) {
                 self.save_soon();
