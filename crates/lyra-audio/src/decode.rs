@@ -596,6 +596,12 @@ impl Decoder {
                 log::warn!(
                     "lyra-audio: handoff changes channel layout; switching to native format"
                 );
+            } else if next_native.rate == stage.target_rate() {
+                // The replacement already produces the active output rate, so keep
+                // its PCM untouched instead of passing it through the resampler.
+                log::debug!(
+                    "lyra-audio: handoff source is already at active output rate; dropping rate match"
+                );
             } else {
                 let half = if next_native.rate == stage.source_rate() {
                     stage.half_taps()
@@ -1204,6 +1210,31 @@ mod tests {
             max_diff <= 16,
             "matched handoff broke continuity: max sample difference {max_diff}"
         );
+    }
+
+    #[test]
+    fn matched_handoff_to_native_target_rate_drops_resampling_exactly() {
+        const SOURCE_RATE: u32 = 96_000;
+        const TARGET_RATE: u32 = 48_000;
+        let source_pcm = sine_pcm(SOURCE_RATE, SOURCE_RATE as usize);
+        let target_pcm: Vec<i32> = (0..TARGET_RATE as usize)
+            .flat_map(|i| {
+                let s = ((i as i64 * 7_919) % 200_001 - 100_000) as i32;
+                [s, -s]
+            })
+            .collect();
+        let mut decoder = wav_decoder(SOURCE_RATE, &source_pcm);
+        decoder.matched_rate(TARGET_RATE).unwrap();
+        let handoff = decoder.handoff();
+        handoff.offer(wav_decoder(TARGET_RATE, &target_pcm), Elapsed::ZERO);
+        let mut output = Vec::new();
+        while let Some(block) = decoder.next_pcm().unwrap() {
+            assert_eq!(block.rate, TARGET_RATE);
+            output.extend_from_slice(block.samples);
+        }
+        assert_eq!(handoff.switches(), 1);
+        assert_eq!(decoder.format().rate, TARGET_RATE);
+        assert_eq!(output, target_pcm);
     }
 
     #[test]

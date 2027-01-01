@@ -395,16 +395,26 @@ pub(crate) enum Join {
 struct Queued {
     track: QueuedTrack,
     planned: Option<Decision>,
+    rate_match_failed: bool,
 }
 
 impl Queued {
     /// `position` is how far into the playing song the decode thread is, in seconds.
-    fn join(&mut self, rate: u32, channels: u8, position: f64) -> Join {
-        let track = &self.track;
-        let format = track.decoder.format();
+    fn join(
+        &mut self,
+        rate: u32,
+        channels: u8,
+        position: f64,
+        match_rates: bool,
+        allow_planned: bool,
+    ) -> Join {
+        let format = self.track.decoder.format();
+        let mode = self.track.mode;
+        let same_album = self.track.same_album;
+        let has_analyses = self.track.analyses.is_some();
         let secs = mixer::lookahead_secs(
-            track.mode,
-            track.same_album,
+            mode,
+            same_album,
             rate,
             format.rate,
             channels,
@@ -413,17 +423,33 @@ impl Queued {
         if secs == 0.0 {
             return Join::Gapless;
         }
-        if track.mode == TransitionMode::AutoMix
-            && let Some((from, to)) = &track.analyses
-        {
-            let decision = self
-                .planned
-                .get_or_insert_with(|| automix::plan::decide(from, to, position, false));
-            match decision {
-                Decision::LeaveWhole => return Join::Gapless,
-                Decision::Mix(plan) => return Join::Planned(plan.clone()),
-                Decision::Unknown => {}
+        if mode == TransitionMode::AutoMix && has_analyses {
+            if self.planned.is_none()
+                && let Some((from, to)) = &self.track.analyses
+            {
+                let decision = automix::plan::decide(from, to, position, false);
+                self.planned = Some(decision);
             }
+            let plan = match self.planned.as_ref() {
+                Some(Decision::LeaveWhole) => return Join::Gapless,
+                Some(Decision::Mix(plan)) => Some(plan.clone()),
+                _ => None,
+            };
+            if let Some(plan) = plan {
+                // Planned overlaps require a matching channel layout. Mixed-rate
+                // plans also need rate matching; exclusive and bit-perfect output
+                // degrade them to gapless before any tail or intro is touched.
+                if !allow_planned
+                    || format.channels != channels
+                    || (format.rate != rate && !match_rates)
+                {
+                    return Join::Gapless;
+                }
+                return Join::Planned(plan);
+            }
+        }
+        if mode == TransitionMode::AutoMix && self.rate_match_failed {
+            return Join::Gapless;
         }
         Join::Tail((secs * f64::from(rate)).round() as usize)
     }
@@ -996,6 +1022,7 @@ impl Controls {
         *lock(&self.next_track) = Some(Queued {
             track: next,
             planned: None,
+            rate_match_failed: false,
         });
         self.has_next.store(true, Ordering::Release);
         self.wake();
@@ -1018,6 +1045,7 @@ impl Controls {
         if let Some(next) = lock(&self.next_track).as_mut() {
             next.track.mode = mode;
             next.planned = None;
+            next.rate_match_failed = false;
             self.wake();
         }
     }
@@ -1029,7 +1057,13 @@ impl Controls {
             return None;
         }
         let mut slot = lock(&self.next_track);
-        Some(slot.as_mut()?.join(rate, channels, position))
+        Some(slot.as_mut()?.join(
+            rate,
+            channels,
+            position,
+            self.match_rates,
+            !self.bit_perfect,
+        ))
     }
 
     /// Gives up on a blend whose start has passed, for one over the song's last seconds.
@@ -1051,24 +1085,54 @@ impl Controls {
             return None;
         }
         let mut slot = lock(&self.next_track);
-        let join = slot.as_mut()?.join(rate, channels, position);
+        let join = slot.as_mut()?.join(
+            rate,
+            channels,
+            position,
+            self.match_rates,
+            !self.bit_perfect,
+        );
         let taken = slot.take();
         self.has_next.store(false, Ordering::Release);
         taken.map(|queued| (queued.track, join))
     }
 
-    /// Consumes the queued next track if it still joins with `plan`.
-    pub(crate) fn take_planned(&self, plan: &MixPlan) -> Option<QueuedTrack> {
-        self.take_next_if(|next| matches!(&next.planned, Some(Decision::Mix(p)) if p == plan))
-    }
-
-    fn take_next_if(&self, wanted: impl FnOnce(&Queued) -> bool) -> Option<QueuedTrack> {
+    /// Consumes the queued next track if it still joins with `plan`, setting up
+    /// any required rate match before the tail is trimmed. On setup failure the
+    /// plan is abandoned so Track A can finish untouched.
+    pub(crate) fn take_planned(&self, plan: &MixPlan, rate: u32) -> Option<QueuedTrack> {
         if !self.has_next.load(Ordering::Acquire) {
             return None;
         }
         let mut slot = lock(&self.next_track);
-        if !slot.as_ref().is_some_and(wanted) {
+        let Some(next) = slot.as_ref() else {
             return None;
+        };
+        if !matches!(&next.planned, Some(Decision::Mix(p)) if p == plan) {
+            return None;
+        }
+        let format = next.track.decoder.format();
+        if format.rate != rate {
+            if !self.match_rates || self.bit_perfect {
+                return None;
+            }
+            if let Err(e) = slot
+                .as_mut()
+                .expect("checked above")
+                .track
+                .decoder
+                .matched_rate(rate)
+            {
+                log::warn!(
+                    "lyra-audio: cannot match next track {} Hz to active output {rate} Hz for planned AutoMix: {e}",
+                    format.rate
+                );
+                if let Some(next) = slot.as_mut() {
+                    next.planned = Some(Decision::Unknown);
+                    next.rate_match_failed = true;
+                }
+                return None;
+            }
         }
         let taken = slot.take();
         self.has_next.store(false, Ordering::Release);
