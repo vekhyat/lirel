@@ -399,6 +399,9 @@ pub struct Lyra {
     pub(super) pending_apple_links: VecDeque<crate::links::AppleMusicLink>,
     /// Song named by an album `?i=` or song link, highlighted in its album track row.
     pub(crate) linked_album_song: Option<String>,
+    /// The highlighted linked song still needs its virtual row revealed and focused once the
+    /// album has loaded and the window is rendering.
+    pub(crate) linked_album_reveal: bool,
     /// Bumped when a link starts and on ordinary navigation, cancelling stale song lookups.
     link_seq: u64,
     /// Deferred startup link needs MiniPlayer to close on the next poll.
@@ -796,6 +799,10 @@ pub struct Lyra {
     pub window_visible: bool,
     /// Interface zoom percentage, 80–200 (100 default), persisted in saved preferences.
     pub zoom_percent: u16,
+    /// Logical work area of the display the window currently occupies, once known.
+    pub(crate) window_work_area: Option<(f32, f32)>,
+    /// Last minimum size requested from the host, so polls avoid duplicate limit updates.
+    pub(crate) window_min_applied: Option<(f32, f32)>,
     /// Compact MiniPlayer state (square artwork or strip, always-on-top, drawer).
     pub mini: MiniState,
     /// Desktop track-change notifications toggle (off by default).
@@ -956,6 +963,7 @@ impl Lyra {
             links_ready: false,
             pending_apple_links: VecDeque::new(),
             linked_album_song: None,
+            linked_album_reveal: false,
             link_seq: 0,
             pending_link_exit_mini: false,
             #[cfg(test)]
@@ -1217,6 +1225,8 @@ impl Lyra {
             scroll_shade: rune::Live::new(0.0),
             artist_scroll: Default::default(),
             zoom_percent: clamp_zoom_percent(saved.zoom_percent),
+            window_work_area: None,
+            window_min_applied: None,
             saved,
             prefs_save_at: None,
             window_handle: None,

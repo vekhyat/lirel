@@ -122,11 +122,10 @@ fn main() {
     } else {
         (1440.0, 900.0)
     };
-    let min_size = if launch_mini {
-        app::window_min_size(Some(saved.miniplayer_style), saved.zoom_percent)
-    } else {
-        app::window_min_size(None, saved.zoom_percent)
-    };
+    // The real zoom minimum is applied as soon as the window handle/placement tells us the
+    // display work area; starting from no floor avoids opening a 200% window taller than a
+    // small or scaled work area before that information is available.
+    let min_size = (0.0, 0.0);
     let placement = if launch_mini {
         None
     } else {
@@ -283,6 +282,7 @@ fn poll(s: &mut Lyra, t: f64, tx: &mut Tx) -> bool {
     // reads the live state through `tx.window_visible()`. Sync it before any playback or
     // animated-cover work so a startup-hidden window starts paused.
     s.sync_window_visibility(tx);
+    s.sync_zoom_window_limits(tx);
     let mut changed = std::mem::take(&mut s.dirty);
     if !s.custom_fonts_loaded && !s.sync && !s.be.mock {
         s.load_custom_fonts(tx, false);
@@ -329,6 +329,7 @@ fn on_placement(s: &mut Lyra, p: WindowPlacement, tx: &mut Tx) -> bool {
     if p.minimized || p.full_screen || s.mini.active {
         return false;
     }
+    s.set_window_work_area(p.logical_work_area().map(|(_, size)| size), tx);
     if !p.maximized {
         s.window_border_offset = Some((
             p.content_position.0 - p.position.0,
@@ -457,6 +458,36 @@ mod tests {
             rt.state
                 .can_animate(&lyra_core::MotionTarget::Song("123".into()))
         );
+    }
+
+    #[test]
+    fn zoomed_minimum_fits_scaled_work_area_on_placement() {
+        let mut app = Lyra::new(
+            Backend::mock(),
+            Saved {
+                zoom_percent: 200,
+                ..Saved::default()
+            },
+        );
+        let mut tx = Tx::default();
+        on_placement(
+            &mut app,
+            WindowPlacement {
+                position: (0, 0),
+                content_position: (0, 0),
+                content_size: (1280, 680),
+                scale: 2.0,
+                work_area: Some(((0, 0), (2560, 1360))),
+                ..Default::default()
+            },
+            &mut tx,
+        );
+        assert_eq!(app.window_work_area, Some((1280.0, 680.0)));
+        assert_eq!(app.zoom_percent, 200, "zoom stays at full 200%");
+        let min = app.window_min_size();
+        assert_eq!(min, (840.0, 680.0));
+        assert!(min.0 <= 1280.0 && min.1 <= 680.0);
+        assert_eq!(app.window_min_applied, Some(min));
     }
 
     #[test]

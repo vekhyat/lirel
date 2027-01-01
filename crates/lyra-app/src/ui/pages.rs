@@ -2522,6 +2522,11 @@ pub(crate) fn song_row(
             .a11y_hidden()
     }))
     .child_opt(lead);
+    if linked {
+        r = r
+            .description_static(tr!("collection.linked_song"))
+            .a11y_selected(true);
+    }
 
     let dragging_this = drag.is_some_and(|d| d.from == i);
     if current {
@@ -3909,6 +3914,95 @@ mod tests {
         settle_nav(&mut rt);
         assert_eq!(rt.state.linked_album_song, None);
         assert!(rt.find("row-linked-170000000000").is_none());
+    }
+
+    #[test]
+    fn album_link_reveals_late_virtualized_track_with_focus_and_accessible_feedback() {
+        use rune::{Env, Runtime};
+
+        let tracks: Vec<Track> = (0..120)
+            .map(|i| Track {
+                id: format!("late-{i:03}"),
+                title: format!("Late Track {i:03}"),
+                artist: "Neon Tides".into(),
+                album: "Long Album".into(),
+                duration_ms: 180_000,
+                track_number: Some((i + 1) as u16),
+                ..Default::default()
+            })
+            .collect();
+        let album = Album {
+            id: "alb-long".into(),
+            title: "Long Album".into(),
+            artist: "Neon Tides".into(),
+            tracks,
+            ..Default::default()
+        };
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.reduce_motion = true;
+        app.boot();
+        app.albums.insert("alb-long".into(), Load::Loading);
+        app.go(Page::Album("alb-long".into()));
+        app.open_linked_album("alb-long".into(), Some("late-100".into()));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 800.0), Env::default());
+        rt.poll = Some(|s, t, tx| s.tick(t, tx));
+        for _ in 0..4 {
+            rt.frame(0.02);
+        }
+        assert!(
+            rt.find("late-100-100").is_none(),
+            "the late track starts outside the album's first virtual viewport"
+        );
+
+        rt.update(|s, _| {
+            s.albums.insert("alb-long".into(), Load::Ready(album));
+            s.dirty = true;
+        });
+        for _ in 0..8 {
+            rt.frame(0.02);
+        }
+        assert!(
+            rt.find("late-100-100").is_some(),
+            "revealing the linked song must mount the late virtualized row"
+        );
+        assert!(
+            rt.find("row-linked-late-100").is_some(),
+            "revealed late song keeps its linked highlight"
+        );
+        let row = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("row-late-100-100") && !e.exiting)
+            .expect("late linked row");
+        assert!(row.focused, "linked track row receives keyboard focus");
+        assert_eq!(
+            row.description.as_deref(),
+            Some(tr!("collection.linked_song")),
+            "linked row explains its marker to assistive technology"
+        );
+        assert!(
+            !rt.state.linked_album_reveal,
+            "the reveal runs once after the album loads"
+        );
+        let rect = rt
+            .presented("row-late-100-100")
+            .expect("presented linked row")
+            .0;
+        assert!(
+            rect[1] >= 0.0 && rect[1] + rect[3] <= 800.5,
+            "revealed row must be on screen: {rect:?}"
+        );
+        let announcements = rt.take_announcements();
+        assert!(
+            announcements
+                .iter()
+                .any(|(text, kind)| *kind == rune::LiveRegion::Polite
+                    && text.contains("Late Track 100")
+                    && text.contains("Long Album")),
+            "revealed row announces song and album politely: {announcements:?}"
+        );
     }
 
     #[test]
@@ -6305,6 +6399,61 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.state.row_drag.is_none());
+
+        // Touch drags the same grip handle and edge-scrolls; OS touch cancellation delivers a
+        // cancelled drag end, clears the drag state, and stops scrolling without reordering.
+        rt.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 700.0));
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        let (touch_key, touch_rect) = visible_grip(&rt, 100.0, 540.0).expect("touch grip");
+        let touch_current = scroll_y(&rt);
+        let touch_target_y = 540.0;
+        let touch_cy = touch_rect[1] + touch_rect[3] * 0.5;
+        rt.update(|_, tx| {
+            tx.scroll_to_instant_f64(
+                "scroll",
+                0.0,
+                (touch_current - f64::from(touch_target_y - touch_cy)).max(0.0),
+            );
+        });
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        let grip = rt.presented(&touch_key).expect("aligned touch grip").0;
+        let tx_x = grip[0] + grip[2] * 0.5;
+        let tx_y = grip[1] + grip[3] * 0.5;
+        let touch_before = scroll_y(&rt);
+        rt.touch(1, rune::TouchPhase::Started, tx_x, tx_y, 0.0);
+        rt.frame(1.0 / 60.0);
+        rt.touch(1, rune::TouchPhase::Moved, tx_x, 620.0, 0.05);
+        for _ in 0..35 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            scroll_y(&rt) > touch_before + 20.0,
+            "touch hold at bottom edge must auto-scroll: before={touch_before}, now={}",
+            scroll_y(&rt)
+        );
+        assert!(
+            rt.state.row_drag.as_ref().is_some_and(|d| d.armed),
+            "touch drag must arm the row reorder"
+        );
+        let touch_cancelled_y = scroll_y(&rt);
+        rt.touch(1, rune::TouchPhase::Cancelled, tx_x, 620.0, 0.75);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.row_drag.is_none(), "cancelled touch ends the drag");
+        assert!(
+            !rt.state.track_order.contains_key("p.edge"),
+            "cancelled touch drag must not reorder"
+        );
+        for _ in 0..12 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            (scroll_y(&rt) - touch_cancelled_y).abs() < 0.5,
+            "cancelled touch drag must stop auto-scrolling"
+        );
     }
 
     #[test]

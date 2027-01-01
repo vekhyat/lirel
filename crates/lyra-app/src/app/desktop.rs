@@ -5,6 +5,7 @@ use std::time::Duration;
 use lyra_core::Track;
 use rune::{AppHandle, Tx, WindowHandle};
 
+use super::zoom::primary_display_work_area;
 use super::{Lyra, Panel, PendingPlay, WindowFrame, scaled_size};
 use crate::notify::{format_window_title, notice_for, should_notify, window_title_matches};
 use crate::tray::TrayController;
@@ -248,8 +249,23 @@ impl Lyra {
     // ── MiniPlayer, notifications, window title & system tray ───────────────
 
     pub fn set_window_handle(&mut self, wh: WindowHandle) {
+        if let Some((_, area)) = wh
+            .placement()
+            .and_then(|placement| placement.logical_work_area())
+            .filter(|(_, (width, height))| {
+                width.is_finite() && height.is_finite() && *width > 0.0 && *height > 0.0
+            })
+            .or_else(primary_display_work_area)
+        {
+            self.window_work_area = Some(area);
+        }
         if self.mini.active && self.mini.on_top {
             wh.set_always_on_top(true);
+        }
+        if self.window_work_area.is_some() {
+            let min = self.window_min_size();
+            self.window_min_applied = Some(min);
+            wh.set_size_limits(Some(min), None);
         }
         self.window_handle = Some(wh);
     }
@@ -297,6 +313,7 @@ impl Lyra {
                 wh.set_always_on_top(false);
             }
             let min = self.window_min_size();
+            self.window_min_applied = Some(min);
             tx.set_window_size_limits(Some(min), None);
             let cur_scale = tx.scale().max(1.0);
             if let Some((x, y, w, h, maximized)) = self.window {
@@ -346,8 +363,10 @@ impl Lyra {
         self.save_soon();
     }
 
-    fn fit_mini(&self, tx: &mut Tx) {
-        tx.set_window_size_limits(Some(self.window_min_size()), None);
+    fn fit_mini(&mut self, tx: &mut Tx) {
+        let min = self.window_min_size();
+        self.window_min_applied = Some(min);
+        tx.set_window_size_limits(Some(min), None);
         tx.resize_window(scaled_size(self.mini.target_size(), self.zoom_percent));
     }
 

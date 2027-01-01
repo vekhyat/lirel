@@ -796,22 +796,23 @@ pub fn popover(s: &Lyra, m: &OpenMenu, t: Theme) -> El {
 }
 
 /// Edge-scroll speed for a dragged playlist row, in points per second (negative near the
-/// top edge, positive near the bottom edge, 0 in the middle or outside the viewport). Uses the
-/// same edge zone, ramp curve and minimum speed as the playlist viewport's drag auto-scroll.
+/// top edge, positive near the bottom edge, 0 inside the viewport away from either edge). Uses
+/// the same edge zone, ramp curve and minimum speed as the playlist viewport's drag auto-scroll.
+/// A captured pointer can travel slightly outside the window; its Y is clamped to the nearest
+/// edge so the drag keeps scrolling at full edge speed instead of stopping.
 fn row_drag_scroll_speed(pointer: [f32; 2], viewport: (f32, f32)) -> f32 {
     if !(viewport.0 > 0.0 && viewport.1 > 0.0)
         || !pointer[0].is_finite()
         || !pointer[1].is_finite()
         || pointer[0] < 0.0
         || pointer[0] > viewport.0
-        || pointer[1] < 0.0
-        || pointer[1] > viewport.1
     {
         return 0.0;
     }
+    let y = pointer[1].clamp(0.0, viewport.1);
     rune::DragAutoScroll::new(crate::ui::BOTTOM_CLEAR, 720.0)
         .min_speed(90.0)
-        .speed(pointer[1], 0.0, viewport.1)
+        .speed(y, 0.0, viewport.1)
 }
 
 /// The grip that drags playlist row `i` into a new place (`row_h` tall rows).
@@ -822,6 +823,7 @@ pub fn grip(pid: String, track: String, i: usize, row_h: f32, t: Theme) -> El {
         .center()
         .group_opacity(0.0, 1.0)
         .cursor(Cursor::Grab)
+        .touch_drags_at_once()
         .click_slop(REORDER_SLOP)
         .role("button")
         .label(tr!("action.drag_to_reorder"))
@@ -969,14 +971,30 @@ mod tests {
     }
 
     #[test]
-    fn row_drag_edge_scroll_speed_uses_both_edges_and_stays_still_inside() {
+    fn row_drag_edge_scroll_speed_uses_both_edges_and_clamps_captured_pointer() {
         let viewport = (1280.0, 640.0);
         assert_eq!(row_drag_scroll_speed([400.0, 320.0], viewport), 0.0);
         assert_eq!(row_drag_scroll_speed([-1.0, 632.0], viewport), 0.0);
         assert_eq!(row_drag_scroll_speed([1281.0, 632.0], viewport), 0.0);
-        assert_eq!(row_drag_scroll_speed([400.0, -1.0], viewport), 0.0);
-        assert_eq!(row_drag_scroll_speed([400.0, 641.0], viewport), 0.0);
         assert_eq!(row_drag_scroll_speed([400.0, 320.0], (0.0, 640.0)), 0.0);
+        assert_eq!(row_drag_scroll_speed([f32::NAN, 632.0], viewport), 0.0);
+        let top_max = row_drag_scroll_speed([400.0, 0.0], viewport);
+        let bottom_max = row_drag_scroll_speed([400.0, 640.0], viewport);
+        assert_eq!(
+            row_drag_scroll_speed([400.0, -1.0], viewport),
+            top_max,
+            "captured pointer above the window keeps full top-edge speed"
+        );
+        assert_eq!(
+            row_drag_scroll_speed([400.0, 641.0], viewport),
+            bottom_max,
+            "captured pointer below the window keeps full bottom-edge speed"
+        );
+        assert_eq!(
+            row_drag_scroll_speed([400.0, 700.0], viewport),
+            bottom_max,
+            "far below the window clamps to the same bottom-edge speed"
+        );
         let top = row_drag_scroll_speed([400.0, 8.0], viewport);
         let bottom = row_drag_scroll_speed([400.0, 632.0], viewport);
         assert!(

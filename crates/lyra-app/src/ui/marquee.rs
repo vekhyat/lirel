@@ -4,7 +4,8 @@
 //! only overflowing titles receive a linear sideways [`LoopSpec::slide`], and the title
 //! viewport reports its width once per layout change so motion starts and resets only when
 //! the text actually overflows. Fits, paused playback, hidden/unfocused windows and reduce
-//! motion schedule no loop wakeups.
+//! motion (app preference or the effective OS setting from Rune) schedule no loop wakeups and
+//! keep a start-aligned trailing ellipsis instead.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -74,12 +75,26 @@ fn title_hash(title: &str, font: TextStyle) -> u64 {
 
 /// One title viewport. It always measures its laid-out width; a title that overflows while
 /// allowed scrolls as two copies of the text in a seamless loop, then resets on title or
-/// width change because the sliding row's key carries both.
-pub(crate) fn title(s: &Lyra, title: &str, font: TextStyle, color: Color, slot: Slot) -> El {
+/// width change because the sliding row's key carries both. When motion is reduced (by the app
+/// or the OS setting Rune reports) or otherwise disallowed, the title stays static with a
+/// start-aligned trailing ellipsis and mounts no loop.
+pub(crate) fn title(
+    s: &Lyra,
+    title: &str,
+    font: TextStyle,
+    color: Color,
+    slot: Slot,
+    reduced_motion: bool,
+) -> El {
     let index = slot.index();
     let viewport_width = s.marquee_widths[index];
     let text_width = rune::text::advance(title, font);
-    let scroll = should_scroll(text_width, viewport_width, playing(s), s.motion_allowed());
+    let scroll = should_scroll(
+        text_width,
+        viewport_width,
+        playing(s),
+        s.motion_allowed() && !reduced_motion,
+    );
 
     let mut viewport = el()
         .key(format!("marquee-view-{}", slot.key()))
@@ -128,8 +143,11 @@ pub(crate) fn title(s: &Lyra, title: &str, font: TextStyle, color: Color, slot: 
             );
         viewport = viewport.clip_x().child(strip);
     } else {
+        // Standard end truncation keeps the beginning of the title anchored at the start and
+        // places the ellipsis at the trailing edge, matching the paused/static treatment.
         viewport = viewport.child(
             text(title)
+                .key(format!("marquee-static-{}", slot.key()))
                 .font(font)
                 .color(color)
                 .shrink()
