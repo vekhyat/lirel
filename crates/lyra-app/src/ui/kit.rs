@@ -1331,7 +1331,7 @@ impl CardAction {
             Self::Playlist(id) => s.go_from(Page::Playlist(id.clone()), matched),
             Self::Artist(id, art) => s.open_artist_card(id.clone(), matched, art.as_deref()),
             Self::Station(st) => s.open_station((**st).clone()),
-            Self::Track(t) if t.is_music_video => s.open_video(&**t),
+            Self::Track(t) if t.is_music_video => s.open_video(t),
             Self::Track(t) => s.play_tracks(vec![(**t).clone()], Start::Track(0)),
         }
     }
@@ -1356,7 +1356,7 @@ impl CardAction {
             Self::Playlist(id) => s.play_playlist(id, Start::Play),
             Self::Artist(id, _) => s.go(Page::Artist(id.clone())),
             Self::Station(st) => s.open_station((**st).clone()),
-            Self::Track(t) if t.is_music_video => s.open_video(&**t),
+            Self::Track(t) if t.is_music_video => s.open_video(t),
             Self::Track(t) => s.play_tracks(vec![(**t).clone()], Start::Track(0)),
         }
     }

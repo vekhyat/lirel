@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use lyra_core::Track;
-use rune::{Color, Cursor, El, col, row};
+use rune::{Color, Cursor, El, col, el, row};
 
 use crate::app::Lyra;
 use crate::icons;
