@@ -27,6 +27,25 @@ static DECODER: OnceLock<bool> = OnceLock::new();
 const MAX_FILMS: usize = 4;
 const HIDDEN_LINGER: Duration = Duration::from_secs(3);
 const RETRY_DELAY: Duration = Duration::from_secs(60);
+const MAX_SURFACES: usize = 8;
+const MAX_SURFACE_ID: usize = 128;
+
+/// Identifies one mounted surface showing a film. Surfaces are distinct even when they show
+/// the same artwork key, so unmounting one does not pause or release another.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SurfaceToken(String);
+
+impl SurfaceToken {
+    pub(crate) fn new(id: &str) -> Self {
+        Self(id.chars().take(MAX_SURFACE_ID).collect())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SurfaceOwner {
+    token: SurfaceToken,
+    visible: bool,
+}
 
 /// A decoder probe clip. Only Windows and other non-Linux targets need it: Linux always uses
 /// the compiled-in decoder.
@@ -352,10 +371,49 @@ enum State {
 struct Entry {
     key: String,
     state: State,
-    visible: bool,
+    surfaces: Vec<SurfaceOwner>,
     hidden_since: Option<Instant>,
     /// On-disk file behind a ready/failed loop, evicted if decoding fails.
     cache_path: Option<PathBuf>,
+}
+
+impl Entry {
+    fn has_visible_surface(&self) -> bool {
+        self.surfaces.iter().any(|owner| owner.visible)
+    }
+
+    fn remember_surface(&mut self, token: &SurfaceToken, visible: bool) {
+        if let Some(owner) = self.surfaces.iter_mut().find(|owner| &owner.token == token) {
+            owner.visible = visible;
+            return;
+        }
+        if self.surfaces.len() >= MAX_SURFACES {
+            let index = self
+                .surfaces
+                .iter()
+                .position(|owner| !owner.visible)
+                .unwrap_or(0);
+            self.surfaces.remove(index);
+        }
+        self.surfaces.push(SurfaceOwner {
+            token: token.clone(),
+            visible,
+        });
+    }
+
+    fn set_surface_visible(&mut self, token: &SurfaceToken, visible: bool) -> bool {
+        let Some(owner) = self.surfaces.iter_mut().find(|owner| &owner.token == token) else {
+            return false;
+        };
+        owner.visible = visible;
+        true
+    }
+
+    fn forget_surface(&mut self, token: &SurfaceToken) -> bool {
+        let before = self.surfaces.len();
+        self.surfaces.retain(|owner| &owner.token != token);
+        self.surfaces.len() != before
+    }
 }
 
 pub struct Films {
@@ -406,7 +464,7 @@ impl Films {
         self.active = active;
         for entry in &self.entries {
             if let State::Ready(decoder) = &entry.state {
-                decoder.set_active(active && entry.visible);
+                decoder.set_active(active && entry.has_visible_surface());
             }
         }
     }
@@ -417,30 +475,66 @@ impl Films {
             .any(|entry| entry.key == key && matches!(entry.state, State::Loading(_)))
     }
 
-    /// Cancels every in-flight request for `key` without touching a ready loop.
-    pub fn cancel_loading(&mut self, key: &str) -> bool {
-        let before = self.entries.len();
-        self.entries
-            .retain(|entry| !(entry.key == key && matches!(entry.state, State::Loading(_))));
-        self.entries.len() != before
+    /// Registers or shows a surface for `key`. Returns false when no entry exists yet.
+    pub fn show_surface(&mut self, key: &str, token: &SurfaceToken) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|entry| entry.key == key) else {
+            return false;
+        };
+        let was_visible = entry.has_visible_surface();
+        entry.remember_surface(token, true);
+        entry.hidden_since = None;
+        if !was_visible && let State::Ready(decoder) = &entry.state {
+            decoder.set_active(self.active);
+        }
+        true
     }
 
-    /// Tracks whether the layer showing this loop is on screen. Offscreen loading requests are
-    /// cancelled immediately; ready decoders pause and are released after a short linger.
-    pub fn set_visible(&mut self, key: &str, visible: bool) {
-        if !visible && self.cancel_loading(key) {
-            return;
+    /// Hides one surface, keeping the film alive while another surface is still visible.
+    /// Returns true when a linger wakeup should be scheduled.
+    pub fn hide_surface(&mut self, key: &str, token: &SurfaceToken) -> bool {
+        let Some(index) = self.entries.iter().position(|entry| entry.key == key) else {
+            return false;
+        };
+        let was_visible = self.entries[index].has_visible_surface();
+        if !self.entries[index].set_surface_visible(token, false) {
+            return false;
         }
-        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.key == key) {
-            if entry.visible == visible {
-                return;
-            }
-            entry.visible = visible;
-            entry.hidden_since = (!visible).then(Instant::now);
-            if let State::Ready(decoder) = &entry.state {
-                decoder.set_active(self.active && visible);
-            }
+        self.settle_surfaces(index, was_visible)
+    }
+
+    /// Removes one mounted surface, keeping the film alive while another surface remains
+    /// visible. Returns true when a linger wakeup should be scheduled.
+    pub fn remove_surface(&mut self, key: &str, token: &SurfaceToken) -> bool {
+        let Some(index) = self.entries.iter().position(|entry| entry.key == key) else {
+            return false;
+        };
+        let was_visible = self.entries[index].has_visible_surface();
+        if !self.entries[index].forget_surface(token) {
+            return false;
         }
+        self.settle_surfaces(index, was_visible)
+    }
+
+    fn settle_surfaces(&mut self, index: usize, was_visible: bool) -> bool {
+        if self.entries[index].has_visible_surface() {
+            return false;
+        }
+        if matches!(self.entries[index].state, State::Loading(_)) {
+            self.entries.remove(index);
+            return false;
+        }
+        if was_visible {
+            if let State::Ready(decoder) = &self.entries[index].state {
+                decoder.set_active(false);
+            }
+            self.entries[index].hidden_since = Some(Instant::now());
+            return true;
+        }
+        if self.entries[index].hidden_since.is_none() {
+            self.entries[index].hidden_since = Some(Instant::now());
+            return true;
+        }
+        false
     }
 
     /// Reports failed decoders, re-arms failed-download retry timers and releases offscreen
@@ -511,7 +605,7 @@ impl Lyra {
         self.films.entries.push(Entry {
             key: key.clone(),
             state: State::Loading(token),
-            visible: true,
+            surfaces: Vec::new(),
             hidden_since: None,
             cache_path: None,
         });
@@ -530,7 +624,7 @@ impl Lyra {
                 ) else {
                     return false;
                 };
-                let visible = s.films.entries[index].visible;
+                let visible = s.films.entries[index].has_visible_surface();
                 let (state, cache_path) = match result {
                     Ok(Some(path)) => {
                         let state = State::Ready(Decoder::open(path.clone(), motion && visible));
@@ -547,24 +641,23 @@ impl Lyra {
         );
     }
 
-    /// Updates the visibility of a loop's on-screen layer and schedules offscreen cleanup.
-    pub fn set_film_visible(&mut self, key: &str, visible: bool, tx: &mut Tx) {
-        let was_visible = self
-            .films
-            .entries
-            .iter()
-            .find(|entry| entry.key == key)
-            .is_some_and(|entry| entry.visible);
-        self.films.set_visible(key, visible);
-        if was_visible && !visible {
+    pub fn show_film_surface(&mut self, key: &str, token: &SurfaceToken, target: MotionTarget) {
+        if !self.films.show_surface(key, token) {
+            self.want_film(key.to_owned(), target);
+            let _ = self.films.show_surface(key, token);
+        }
+    }
+
+    pub fn hide_film_surface(&mut self, key: &str, token: &SurfaceToken, tx: &mut Tx) {
+        if self.films.hide_surface(key, token) {
             tx.wake_after(HIDDEN_LINGER + Duration::from_millis(50));
         }
     }
 
-    /// Called when a request-only layer scrolls off or unmounts. It cancels a still-loading
-    /// request but never pauses a loop that has already become ready.
-    pub fn cancel_film_loading(&mut self, key: &str) {
-        self.films.cancel_loading(key);
+    pub fn remove_film_surface(&mut self, key: &str, token: &SurfaceToken, tx: &mut Tx) {
+        if self.films.remove_surface(key, token) {
+            tx.wake_after(HIDDEN_LINGER + Duration::from_millis(50));
+        }
     }
 }
 
@@ -637,11 +730,18 @@ mod tests {
     use crate::app::Load;
     use std::sync::mpsc;
 
+    fn owner(token: &SurfaceToken, visible: bool) -> SurfaceOwner {
+        SurfaceOwner {
+            token: token.clone(),
+            visible,
+        }
+    }
+
     fn ready_fake(fake: &Arc<FakeDecoder>, visible: bool) -> Entry {
         Entry {
             key: "cover".into(),
             state: State::Ready(Decoder::Fake(fake.clone())),
-            visible,
+            surfaces: vec![owner(&SurfaceToken::new("test"), visible)],
             hidden_since: None,
             cache_path: None,
         }
@@ -656,28 +756,28 @@ mod tests {
                 Entry {
                     key: "loading".into(),
                     state: State::Loading(token),
-                    visible: true,
+                    surfaces: Vec::new(),
                     hidden_since: None,
                     cache_path: None,
                 },
                 Entry {
                     key: "missing".into(),
                     state: State::Absent,
-                    visible: true,
+                    surfaces: Vec::new(),
                     hidden_since: None,
                     cache_path: None,
                 },
                 Entry {
                     key: "retry".into(),
                     state: State::Failed(Instant::now()),
-                    visible: true,
+                    surfaces: Vec::new(),
                     hidden_since: None,
                     cache_path: None,
                 },
                 Entry {
                     key: "later".into(),
                     state: State::Failed(Instant::now() + RETRY_DELAY),
-                    visible: true,
+                    surfaces: Vec::new(),
                     hidden_since: None,
                     cache_path: None,
                 },
@@ -798,7 +898,7 @@ mod tests {
         app.films.entries.push(Entry {
             key: "later".into(),
             state: State::Failed(Instant::now() + RETRY_DELAY),
-            visible: true,
+            surfaces: vec![],
             hidden_since: None,
             cache_path: None,
         });
@@ -824,7 +924,7 @@ mod tests {
         app.films.entries.push(Entry {
             key: "offline".into(),
             state: State::Absent,
-            visible: true,
+            surfaces: vec![],
             hidden_since: None,
             cache_path: None,
         });
@@ -854,18 +954,19 @@ mod tests {
     #[test]
     fn per_cover_visibility_pauses_and_offscreen_loops_linger_then_release() {
         let fake = Arc::new(FakeDecoder::default());
+        let token = SurfaceToken::new("test");
         let mut films = Films {
             entries: vec![ready_fake(&fake, true)],
             active: true,
         };
-        films.set_visible("cover", false);
+        assert!(films.hide_surface("cover", &token));
         assert!(!fake.playing());
         let mut tx = Tx::default();
         assert!(!films.tick(&mut tx, true), "kept during linger");
-        films.set_visible("cover", true);
+        assert!(films.show_surface("cover", &token));
         assert!(fake.playing());
 
-        films.set_visible("cover", false);
+        assert!(films.hide_surface("cover", &token));
         films.entries[0].hidden_since = Some(Instant::now() - HIDDEN_LINGER * 2);
         assert!(films.tick(&mut tx, true));
         assert!(films.get("cover").is_none(), "released after linger");
@@ -877,7 +978,7 @@ mod tests {
             entries: vec![Entry {
                 key: "cover".into(),
                 state: State::Absent,
-                visible: false,
+                surfaces: vec![owner(&SurfaceToken::new("cover"), false)],
                 hidden_since: Some(Instant::now() - HIDDEN_LINGER * 2),
                 cache_path: None,
             }],
@@ -982,17 +1083,18 @@ mod tests {
     fn loading_requests_cancel_offscreen_and_unmounted_without_touching_ready_films() {
         let token = Arc::new(());
         let weak = Arc::downgrade(&token);
+        let surface = SurfaceToken::new("request");
         let mut films = Films {
             entries: vec![Entry {
                 key: "loading".into(),
                 state: State::Loading(token),
-                visible: true,
+                surfaces: vec![owner(&surface, true)],
                 hidden_since: None,
                 cache_path: None,
             }],
             active: true,
         };
-        films.set_visible("loading", false);
+        films.hide_surface("loading", &surface);
         assert!(films.get("loading").is_none());
         assert!(
             weak.upgrade().is_none(),
@@ -1001,13 +1103,16 @@ mod tests {
 
         let fake = Arc::new(FakeDecoder::default());
         fake.set(true);
-        let mut app = Lyra::new(Backend::mock(), Default::default());
-        app.films.entries.push(ready_fake(&fake, true));
-        app.cancel_film_loading("cover");
-        assert!(app.films.get("cover").is_some());
+        let ready_surface = SurfaceToken::new("ready");
+        let mut films = Films {
+            entries: vec![ready_fake(&fake, true)],
+            active: true,
+        };
+        assert!(!films.remove_surface("cover", &ready_surface));
+        assert!(films.get("cover").is_some());
         assert!(
             fake.playing(),
-            "a ready film is not paused by request cleanup"
+            "a ready film is not paused by unrelated request cleanup"
         );
     }
 
@@ -1021,7 +1126,7 @@ mod tests {
             entries: vec![Entry {
                 key: "cover".into(),
                 state: State::Ready(Decoder::Fake(fake.clone())),
-                visible: true,
+                surfaces: vec![owner(&SurfaceToken::new("test"), true)],
                 hidden_since: None,
                 cache_path: Some(path.clone()),
             }],
@@ -1070,15 +1175,16 @@ mod tests {
         app
     }
 
-    fn seed_ready_film(app: &mut Lyra, key: &str) -> Arc<FakeDecoder> {
+    fn seed_ready_film(app: &mut Lyra, key: &str, surface: &str) -> Arc<FakeDecoder> {
         let fake = Arc::new(FakeDecoder {
             pixels: Some(fixture_pixels()),
             ..Default::default()
         });
+        let token = SurfaceToken::new(surface);
         app.films.entries.push(Entry {
             key: key.into(),
             state: State::Ready(Decoder::Fake(fake.clone())),
-            visible: true,
+            surfaces: vec![owner(&token, true)],
             hidden_since: None,
             cache_path: None,
         });
@@ -1114,7 +1220,11 @@ mod tests {
         let mut app = fixture_app();
         let art = fixture_artwork(0);
         decode_fixture_art(&mut app, 0, &art);
-        let fake = seed_ready_film(&mut app, &art.url_template);
+        let fake = seed_ready_film(
+            &mut app,
+            &art.url_template,
+            &crate::ui::artist::portrait_surface_id("5468295"),
+        );
         app.artists.insert(
             "5468295".into(),
             Load::Ready(lyra_core::Artist {
@@ -1156,7 +1266,7 @@ mod tests {
         let mut app = fixture_app();
         let art = fixture_artwork(10);
         decode_fixture_art(&mut app, 10, &art);
-        let _ = seed_ready_film(&mut app, &art.url_template);
+        let _ = seed_ready_film(&mut app, &art.url_template, "hero-playlist-pl.fixture");
         app.playlists.insert(
             "pl.fixture".into(),
             Load::Ready(lyra_core::Playlist {
@@ -1236,29 +1346,113 @@ mod tests {
         let request_key = format!("want-film-{}", art.url_template);
         assert!(rt.find(&request_key).is_some());
 
-        let token = Arc::new(());
-        let weak = Arc::downgrade(&token);
         let key = art.url_template.clone();
+        let surface = SurfaceToken::new(&crate::ui::artist::portrait_surface_id("5468295"));
+        let update_surface = surface.clone();
         rt.update(move |s, _| {
-            s.films.entries.clear();
-            s.films.entries.push(Entry {
-                key: key.clone(),
-                state: State::Loading(token),
-                visible: true,
-                hidden_since: None,
-                cache_path: None,
-            });
+            s.show_film_surface(
+                &key,
+                &update_surface,
+                MotionTarget::Artist("5468295".into()),
+            );
         });
         rt.frame(0.02);
         assert!(
             rt.state.films.is_loading(&art.url_template),
             "a loading layer stays mounted across unrelated rebuilds"
         );
+        let weak = {
+            let entry = rt
+                .state
+                .films
+                .entries
+                .iter()
+                .find(|entry| entry.key == art.url_template)
+                .expect("loading entry");
+            match &entry.state {
+                State::Loading(token) => Arc::downgrade(token),
+                _ => panic!("expected loading entry"),
+            }
+        };
         rt.update(|s, _| s.go(crate::app::Page::Settings));
         for _ in 0..80 {
             rt.frame(0.02);
         }
         assert!(rt.state.films.get(&art.url_template).is_none());
         assert!(weak.upgrade().is_none());
+    }
+    #[test]
+    fn simultaneous_surfaces_own_ready_and_loading_films_until_the_last_leaves() {
+        let fake = Arc::new(FakeDecoder::default());
+        fake.set(true);
+        let first = SurfaceToken::new("first");
+        let second = SurfaceToken::new("second");
+        let mut films = Films {
+            entries: vec![Entry {
+                key: "cover".into(),
+                state: State::Ready(Decoder::Fake(fake.clone())),
+                surfaces: vec![owner(&first, true), owner(&second, true)],
+                hidden_since: None,
+                cache_path: None,
+            }],
+            active: true,
+        };
+        assert!(!films.hide_surface("cover", &first));
+        assert!(
+            fake.playing(),
+            "second visible surface keeps the loop running"
+        );
+        assert!(films.entries[0].hidden_since.is_none());
+        assert!(!films.remove_surface("cover", &first));
+        assert!(fake.playing());
+        assert!(films.hide_surface("cover", &second));
+        assert!(!fake.playing(), "last visible surface pauses the loop");
+        let mut tx = Tx::default();
+        assert!(!films.tick(&mut tx, true));
+        assert!(films.show_surface("cover", &second));
+        assert!(fake.playing());
+        assert!(films.remove_surface("cover", &second));
+        assert!(!fake.playing());
+        films.entries[0].hidden_since = Some(Instant::now() - HIDDEN_LINGER * 2);
+        assert!(films.tick(&mut tx, true));
+        assert!(films.get("cover").is_none());
+
+        let (first, second) = (SurfaceToken::new("load-a"), SurfaceToken::new("load-b"));
+        let loading = Arc::new(());
+        let weak = Arc::downgrade(&loading);
+        let mut films = Films {
+            entries: vec![Entry {
+                key: "cover".into(),
+                state: State::Loading(loading),
+                surfaces: vec![owner(&first, true), owner(&second, true)],
+                hidden_since: None,
+                cache_path: None,
+            }],
+            active: true,
+        };
+        assert!(!films.remove_surface("cover", &first));
+        assert!(films.is_loading("cover"));
+        assert!(weak.upgrade().is_some());
+        assert!(!films.hide_surface("cover", &second));
+        assert!(films.get("cover").is_none());
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn surface_tokens_are_bounded_per_film() {
+        let fake = Arc::new(FakeDecoder::default());
+        let mut films = Films {
+            entries: vec![ready_fake(&fake, true)],
+            active: true,
+        };
+        for index in 0..MAX_SURFACES * 3 {
+            let token = SurfaceToken::new(&format!("surface-{index}"));
+            assert!(films.show_surface("cover", &token));
+        }
+        assert_eq!(films.entries[0].surfaces.len(), MAX_SURFACES);
+        assert!(
+            films.entries[0].surfaces.iter().any(|owner| owner.token
+                == SurfaceToken::new(&format!("surface-{}", MAX_SURFACES * 3 - 1)))
+        );
     }
 }

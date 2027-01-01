@@ -492,7 +492,7 @@ fn strip_view(s: &Lyra, w: f32, h: f32, drawer_open: bool, t: Theme) -> El {
         .fill(t.glass.rim_top)
         .a11y_hidden();
     let thumb = match &s.now {
-        Some(_) => automix::cover(s, art_side, art_side, 8.0, true, t)
+        Some(_) => automix::cover(s, art_side, art_side, 8.0, true, "mini-strip", t)
             .key("mini-strip-art")
             .shadow(1.0, 4.0, t.shadow_soft),
         None => el()
@@ -745,7 +745,7 @@ fn strip_edge_scrubber(s: &Lyra, t: Theme) -> El {
 // ── Shared MiniPlayer building blocks ────────────────────────────────────────
 
 fn full_bleed_artwork(s: &Lyra, w: f32, h: f32, t: Theme) -> El {
-    automix::cover(s, w, h, 0.0, false, t).key("mini-art")
+    automix::cover(s, w, h, 0.0, false, "mini-square", t).key("mini-art")
 }
 
 fn credit_links(s: &Lyra, tr: &Track, t: Theme) -> El {
