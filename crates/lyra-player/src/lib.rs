@@ -4943,7 +4943,7 @@ mod tests {
         let binaural = lyra_audio::CompletedMeasurement {
             integrated_lufs: -24.0,
             mix: Mix::Binaural,
-            ..atmos
+            ..in_stereo
         };
         assert!(record_completed_if_eligible(&cache, &binaural, true));
         near(Mix::Binaural, 8.0);

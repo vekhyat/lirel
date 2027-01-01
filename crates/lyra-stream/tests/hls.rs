@@ -271,7 +271,7 @@ fn dolby_audio_master_offers_explicit_binaural_and_never_uses_downmix() {
     assert!(
         binaural
             .url
-            .ends_with("P1249516815_A1739659142_audio_en_gr256_mp4a-40-2_bm.m3u8"),
+            .ends_with("P1376860073_A255836699_audio_en_gr256_mp4a-40-2_bm.m3u8"),
         "{}",
         binaural.url
     );
