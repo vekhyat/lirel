@@ -2051,13 +2051,14 @@ fn track_quality(track: &StreamTrack) -> StreamQuality {
     let Some(f) = track.format() else {
         return StreamQuality::default();
     };
+    let binaural = track.is_binaural();
     StreamQuality {
         codec: f.codec.as_str().into(),
         sample_rate: f.sample_rate,
         bit_depth: f.bits.map(u32::from),
         bitrate_kbps: f.bitrate_kbps,
-        channels: None,
-        spatial: false,
+        channels: (f.codec == Codec::Aac && binaural).then_some(2),
+        spatial: binaural,
     }
 }
 
@@ -2088,7 +2089,7 @@ fn stream_quality(
             Codec::DolbyAudio => layout.channels().min(stream.init().channels),
             Codec::Alac | Codec::Aac => 2,
         }),
-        spatial: codec == Codec::Atmos && layout.is_binaural(),
+        spatial: track.is_binaural() || (codec == Codec::Atmos && layout.is_binaural()),
     }
 }
 
@@ -2103,8 +2104,11 @@ fn want_for(quality: QualityPref) -> Want {
 /// Ordered rendition preference list for `pref`, from most preferred to AAC fallback.
 pub(crate) fn wants_for(pref: PlaybackPref) -> Vec<Want> {
     let stereo = want_for(pref.quality);
-    let mut wants = Vec::with_capacity(3);
+    let mut wants = Vec::with_capacity(4);
     if pref.dolby_atmos {
+        if pref.wants_apple_binaural() {
+            wants.push(Want::Binaural);
+        }
         wants.push(Want::Atmos);
         if !pref.skip_dolby_audio {
             wants.push(Want::DolbyAudio);
@@ -2125,6 +2129,7 @@ pub(crate) fn track_want(track: &StreamTrack, pref: PlaybackPref) -> Want {
         Some(Codec::Alac) => Want::Alac {
             hi_res: matches!(pref.quality, QualityPref::HiResLossless),
         },
+        Some(Codec::Aac) if track.is_binaural() => Want::Binaural,
         Some(Codec::Aac) => Want::Aac,
         None => want_for(pref.quality),
     }
@@ -3578,6 +3583,94 @@ mod tests {
     }
 
     #[test]
+    fn apple_binaural_is_gated_by_output_spatial_mode_and_bit_perfect() {
+        let base = PlaybackPref::with_spatial(QualityPref::Lossless, true, SpatialMode::On)
+            .with_apple_binaural(true);
+        assert!(base.wants_apple_binaural() && base.needs_output());
+        assert_eq!(
+            wants_for(base),
+            vec![
+                Want::Binaural,
+                Want::Atmos,
+                Want::DolbyAudio,
+                LOSSLESS,
+                Want::Aac
+            ]
+        );
+        let headphone = PlaybackPref {
+            spatial_only: true,
+            ..base
+        }
+        .for_output(true, false);
+        assert!(headphone.apple_binaural && headphone.dolby_atmos);
+        assert_eq!(
+            wants_for(headphone),
+            vec![Want::Binaural, Want::Atmos, LOSSLESS, Want::Aac]
+        );
+
+        // A 5.1/7.1 sink keeps native Dolby Atmos surround, never the 2-channel binaural mix.
+        let surround = base.for_output(true, true);
+        assert!(!surround.apple_binaural && surround.dolby_atmos);
+        assert_eq!(
+            wants_for(surround),
+            vec![Want::Atmos, Want::DolbyAudio, LOSSLESS, Want::Aac]
+        );
+        // 2-channel speakers with Auto spatial are stereo, not binaural.
+        let speakers = base.for_output(false, false);
+        assert!(!speakers.apple_binaural && speakers.dolby_atmos);
+        assert!(!wants_for(speakers).contains(&Want::Binaural));
+
+        // Spatial Audio Off never picks the pre-rendered binaural rendition.
+        let off = PlaybackPref::with_spatial(QualityPref::Lossless, true, SpatialMode::Off)
+            .with_apple_binaural(true);
+        assert!(!off.wants_apple_binaural() && !off.needs_output());
+        assert!(!off.for_output(true, false).apple_binaural);
+        assert!(!wants_for(off).contains(&Want::Binaural));
+
+        // Bit-perfect bypasses the feature at runtime while keeping saved settings intact.
+        let exact = base.with_bit_perfect(true);
+        assert!(!exact.apple_binaural && !exact.dolby_atmos);
+        assert_eq!(wants_for(exact), vec![LOSSLESS, Want::Aac]);
+        assert!(
+            base.apple_binaural,
+            "the original preference is not mutated"
+        );
+        // Atmospheric fallback for a song without a binaural variant keeps the old order.
+        let fallback = PlaybackPref::with_spatial(QualityPref::High, true, SpatialMode::On)
+            .with_apple_binaural(true);
+        let tries = Arc::new(Mutex::new(Vec::new()));
+        let seen = tries.clone();
+        let track = lookup_with_fallback("1", fallback, &AtomicBool::new(false), |want| {
+            lock(&seen).push(want);
+            match want {
+                Want::Binaural => Err(Error::Engine("no binaural".into())),
+                Want::Atmos => Ok(resolved_track()),
+                _ => Err(Error::Engine("not reached".into())),
+            }
+        })
+        .unwrap();
+        assert!(!track.is_binaural());
+        assert_eq!(*lock(&tries), vec![Want::Binaural, Want::Atmos]);
+
+        // And the pre-rendered track itself reports honest AAC quality with spatial output.
+        let mut binaural = resolved_track();
+        binaural.variant = Selected::Aac(AacVariant {
+            url: "https://cdn.test/binaural.m3u8".into(),
+            bitrate_kbps: 256,
+            binaural: true,
+        });
+        assert_eq!(track_want(&binaural, fallback), Want::Binaural);
+        let quality = track_quality(&binaural);
+        assert_eq!(quality.codec, "aac");
+        assert_eq!(quality.bitrate_kbps, Some(256));
+        assert_eq!(quality.channels, Some(2));
+        assert!(quality.spatial && quality.is_binaural());
+        assert_eq!(quality.channels_label(), Some("Binaural"));
+        assert_eq!(quality.label(), "256 kbps AAC");
+        assert!(!quality.is_atmos());
+    }
+
+    #[test]
     fn volume_and_equalizer_conversion() {
         assert_eq!([0, 50, 100, 200].map(volume_of), [0.0, 0.5, 1.0, 1.0]);
         let mut eq = EqualizerSettings {
@@ -3682,6 +3775,7 @@ mod tests {
         track.aac = Some(AacVariant {
             url: "https://cdn.test/alternate?exp=1500".into(),
             bitrate_kbps: 256,
+            binaural: false,
         });
         recent.insert(key.clone(), &track, now);
         assert!(recent.get(&key, at(379)).is_some() && recent.get(&key, at(380)).is_none());
@@ -3798,6 +3892,7 @@ mod tests {
         aac.variant = Selected::Aac(AacVariant {
             url: String::new(),
             bitrate_kbps: 256,
+            binaural: false,
         });
         let mut renditions = Renditions::new(
             LOSSLESS_PREF,
@@ -4435,6 +4530,7 @@ mod tests {
         aac_track.variant = Selected::Aac(AacVariant {
             url: String::new(),
             bitrate_kbps: 256,
+            binaural: false,
         });
         let aac_copy = aac_track.clone();
         pb.play_resolving(&song(), LOSSLESS_PREF, END, move |_, _, w, _| {

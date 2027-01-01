@@ -36,6 +36,8 @@ pub enum Want {
     Alac { hi_res: bool },
     /// Stereo AAC-LC, 256 kbps on Apple Music.
     Aac,
+    /// Apple's pre-rendered binaural AAC-LC headphone Atmos mix.
+    Binaural,
 }
 
 impl Want {
@@ -109,6 +111,11 @@ impl Selected {
             Selected::Aac(_) => Some(Codec::Aac),
             Selected::File { .. } => None,
         }
+    }
+
+    /// Whether this is Apple's pre-rendered binaural AAC-LC headphone Atmos variant.
+    pub fn is_binaural(&self) -> bool {
+        matches!(self, Selected::Aac(variant) if variant.binaural)
     }
 }
 
@@ -308,7 +315,7 @@ impl Track {
             .iter()
             .copied()
             .filter(|w| match w {
-                Want::Atmos => song.atmos(),
+                Want::Atmos | Want::Binaural => song.atmos(),
                 Want::DolbyAudio => song.dolby_audio(),
                 Want::Alac { .. } => song.lossless(),
                 Want::Aac => true,
@@ -317,6 +324,7 @@ impl Track {
         if eligible.is_empty() {
             return Err(Error::Unavailable(match first_want {
                 Want::Atmos => "this song has no Dolby Atmos version".into(),
+                Want::Binaural => "this song has no binaural Dolby Atmos version".into(),
                 Want::DolbyAudio => "this song has no Dolby Audio version".into(),
                 Want::Alac { .. } => "this song has no lossless version".into(),
                 Want::Aac => "this song has no stereo AAC version".into(),
@@ -391,13 +399,17 @@ impl Track {
         let (_, effective_want, variant) = chosen.ok_or_else(|| {
             Error::Unavailable(match eligible[0] {
                 Want::Atmos => "no Dolby Atmos variant in the master playlist".into(),
+                Want::Binaural => "no binaural AAC variant in the master playlist".into(),
                 Want::DolbyAudio => "no Dolby Audio variant in the master playlist".into(),
                 Want::Alac { .. } => "no ALAC variant in the master playlist".into(),
                 Want::Aac => "no stereo AAC variant in the master playlist".into(),
             })
         })?;
         let media = hls::fetch_media(agent, variant.url())?;
-        let aac = aac.filter(|_| variant.codec().is_some_and(|codec| codec != Codec::Aac));
+        // A plain AAC primary needs no separate fallback; a binaural AAC primary keeps
+        // the plain stereo AAC rendition for adaptive fallback.
+        let plain_aac = matches!(&variant, Selected::Aac(v) if !v.binaural);
+        let aac = aac.filter(|_| !plain_aac);
         Ok((
             Track {
                 song,
@@ -449,6 +461,7 @@ impl Track {
         let variant = Selected::Aac(AacVariant {
             url: url.to_owned(),
             bitrate_kbps: 256,
+            binaural: false,
         });
         let track = Track {
             song,
@@ -459,8 +472,9 @@ impl Track {
         Ok((track, master, Want::Aac))
     }
 
-    /// The same song as stereo AAC, from the master this lossless track came from:
-    /// one media playlist request. [`Error::Unavailable`] without an AAC variant.
+    /// The same song as plain stereo AAC, from the master this lossless or binaural
+    /// track came from: one media playlist request. [`Error::Unavailable`] without
+    /// an AAC variant.
     pub fn aac_alternate(&self, agent: &ureq::Agent) -> Result<Track> {
         let variant = self.aac.clone().ok_or_else(|| {
             Error::Unavailable("no stereo AAC variant in the master playlist".into())
@@ -533,6 +547,11 @@ impl Track {
 
     pub fn codec(&self) -> Option<Codec> {
         self.variant.codec()
+    }
+
+    /// Whether this track is Apple's pre-rendered binaural AAC-LC headphone Atmos mix.
+    pub fn is_binaural(&self) -> bool {
+        self.variant.is_binaural()
     }
 
     /// Codec and labelled format of the chosen variant.
@@ -1429,6 +1448,7 @@ fn select_variant(master: &hls::Master, want: Want) -> Option<Selected> {
         Want::DolbyAudio => master.select_dolby_audio().map(Selected::DolbyAudio),
         Want::Alac { hi_res } => master.select_alac(hi_res).map(Selected::Alac),
         Want::Aac => master.select_aac().map(Selected::Aac),
+        Want::Binaural => master.select_binaural().map(Selected::Aac),
     }
 }
 
@@ -1440,7 +1460,9 @@ fn is_better_variant(candidate: &Selected, current: Option<&Selected>) -> bool {
             c.bitrate_kbps > cur.bitrate_kbps
         }
         (Selected::Alac(c), Some(Selected::Alac(cur))) => (c.rate, c.bits) > (cur.rate, cur.bits),
-        (Selected::Aac(c), Some(Selected::Aac(cur))) => c.bitrate_kbps > cur.bitrate_kbps,
+        (Selected::Aac(c), Some(Selected::Aac(cur))) => {
+            (c.bitrate_kbps, c.binaural) > (cur.bitrate_kbps, cur.binaural)
+        }
         _ => false,
     }
 }
@@ -1844,6 +1866,62 @@ mod tests {
         assert!(is_better_variant(&dev192, Some(&cat48)));
         assert!(!is_better_variant(&dev48, Some(&cat48)));
         assert!(is_better_variant(&cat48, None));
+    }
+
+    #[test]
+    fn binaural_variant_selection_is_explicit_and_keeps_aac_codec() {
+        let master = hls::Master {
+            variants: vec![
+                hls::Variant {
+                    url: "https://cdn/plain.m3u8".into(),
+                    codecs: "mp4a.40.2".into(),
+                    audio_group: "audio-stereo-256".into(),
+                    bandwidth: 300_000,
+                },
+                hls::Variant {
+                    url: "https://cdn/downmix.m3u8".into(),
+                    codecs: "mp4a.40.2".into(),
+                    audio_group: "audio-stereo-256-downmix".into(),
+                    bandwidth: 310_000,
+                },
+                hls::Variant {
+                    url: "https://cdn/binaural-128.m3u8".into(),
+                    codecs: "mp4a.40.2".into(),
+                    audio_group: "audio-stereo-128-binaural".into(),
+                    bandwidth: 150_000,
+                },
+                hls::Variant {
+                    url: "https://cdn/binaural-256.m3u8".into(),
+                    codecs: "mp4a.40.2".into(),
+                    audio_group: "audio-stereo-256-binaural".into(),
+                    bandwidth: 270_000,
+                },
+                hls::Variant {
+                    url: "https://cdn/he-binaural.m3u8".into(),
+                    codecs: "mp4a.40.5".into(),
+                    audio_group: "audio-HE-stereo-64-binaural".into(),
+                    bandwidth: 80_000,
+                },
+            ],
+        };
+        let selected = select_variant(&master, Want::Binaural).expect("binaural");
+        assert_eq!(selected.url(), "https://cdn/binaural-256.m3u8");
+        assert_eq!(selected.codec(), Some(Codec::Aac));
+        assert!(selected.is_binaural());
+        assert!(matches!(selected, Selected::Aac(ref v) if v.bitrate_kbps == 256 && v.binaural));
+        let plain = select_variant(&master, Want::Aac).expect("plain aac");
+        assert_eq!(plain.url(), "https://cdn/plain.m3u8");
+        assert!(!plain.is_binaural());
+        // No explicit binaural group: fallback selection yields none.
+        let no_binaural = hls::Master {
+            variants: vec![hls::Variant {
+                url: "https://cdn/plain.m3u8".into(),
+                codecs: "mp4a.40.2".into(),
+                audio_group: "audio-stereo-256".into(),
+                bandwidth: 300_000,
+            }],
+        };
+        assert_eq!(select_variant(&no_binaural, Want::Binaural), None);
     }
 
     #[test]

@@ -591,6 +591,7 @@ fn codec_name(want: Want) -> &'static str {
         Want::DolbyAudio => "Dolby Audio",
         Want::Alac { .. } => "lossless",
         Want::Aac => "AAC",
+        Want::Binaural => "binaural Atmos AAC",
     }
 }
 
@@ -658,6 +659,7 @@ mod tests {
             aac: Some(lyra_stream::hls::AacVariant {
                 url: "https://example.invalid/aac.m3u8".into(),
                 bitrate_kbps: 256,
+                binaural: false,
             }),
         };
         let normal = Renditions::new(

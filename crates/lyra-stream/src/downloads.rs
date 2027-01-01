@@ -581,7 +581,9 @@ impl Store {
                     Ok(track.clone())
                 }
                 _ => resolve(&song.id).and_then(|(mut track, master)| {
-                    if let Some(saved) = saved.as_ref().filter(|s| s.format() == track.format()) {
+                    if let Some(saved) = saved.as_ref().filter(|s| {
+                        s.format() == track.format() && s.is_binaural() == track.is_binaural()
+                    }) {
                         set_asked_for(&saved_at, wants)?;
                         return Ok(saved.clone());
                     }
@@ -1253,6 +1255,7 @@ mod tests {
             variant: Selected::Aac(AacVariant {
                 url: "https://example.com/media.m3u8".into(),
                 bitrate_kbps: 256,
+                binaural: false,
             }),
             wants: Vec::new(),
             master: Some(Master {
@@ -1992,5 +1995,39 @@ mod tests {
             store.offline_status_at("42", 5_100),
             OfflineStatus::NeedsOnlineKey
         );
+    }
+
+    #[test]
+    fn binaural_receipts_keep_old_receipts_working_and_round_trip() {
+        let (_dir, store, _) = fixture();
+        let pack = store.pack("42");
+        // Fixture receipts were written before binaural existed and omit the field.
+        let old_json = fs::read_to_string(pack.join("song.json")).unwrap();
+        assert!(!old_json.contains("binaural"), "{old_json}");
+        let old = load_pack(&pack).unwrap();
+        assert!(!old.is_binaural());
+        assert_eq!(old.codec(), Some(crate::stream::Codec::Aac));
+        assert!(store.still_has("42", &old));
+
+        let mut receipt = read_receipt(&pack).unwrap();
+        let Selected::Aac(mut variant) = receipt.variant else {
+            panic!("AAC fixture");
+        };
+        variant.binaural = true;
+        receipt.variant = Selected::Aac(variant);
+        atomic_write(&pack.join("song.json"), |file| write_json(file, &receipt)).unwrap();
+        let json = fs::read_to_string(pack.join("song.json")).unwrap();
+        assert!(json.contains(r#""binaural":true"#), "{json}");
+        let binaural = load_pack(&pack).unwrap();
+        assert!(binaural.is_binaural());
+        assert_eq!(binaural.codec(), Some(crate::stream::Codec::Aac));
+        assert!(store.still_has("42", &binaural));
+        let mut plain = binaural.clone();
+        plain.variant = Selected::Aac(AacVariant {
+            url: "https://example.com/media.m3u8".into(),
+            bitrate_kbps: 256,
+            binaural: false,
+        });
+        assert!(!store.still_has("42", &plain));
     }
 }

@@ -179,6 +179,7 @@ fn real_master_selects_aac_256_and_alac() {
         Some(AacVariant {
             url: "https://aod.itunes.apple.com/itunes-assets/x/P1489501435_A1440766128_audio_en_gr256_mp4a-40-2.m3u8".into(),
             bitrate_kbps: 256,
+            binaural: false,
         })
     );
     let alac = m.select_alac(false).unwrap();
@@ -216,6 +217,118 @@ fn real_spatial_master_skips_binaural_downmix_atmos_and_he() {
     .unwrap();
     assert!(aac.url.ends_with("_gr128_mp4a-40-2.m3u8"), "{}", aac.url);
     assert_eq!(aac.bitrate_kbps, 128);
+}
+
+#[test]
+fn real_spatial_master_selects_highest_binaural_aac_lc_stereo() {
+    let m = Master::parse(&url(APPLE_BASE), MASTER_SPATIAL).unwrap();
+    let binaural = m.select_binaural().unwrap();
+    assert!(
+        binaural
+            .url
+            .ends_with("P1249516815_A1739659142_audio_en_gr256_mp4a-40-2_bm.m3u8"),
+        "{}",
+        binaural.url
+    );
+    assert_eq!(binaural.bitrate_kbps, 256);
+    assert!(binaural.binaural && binaural.is_binaural());
+    // The plain stereo selection stays plain and never claims to be binaural.
+    let plain = m.select_aac().unwrap();
+    assert_eq!(plain.bitrate_kbps, 256);
+    assert!(!plain.binaural);
+    assert!(plain.url.ends_with("_gr256_mp4a-40-2.m3u8"));
+
+    // Without the 256 kbps binaural rendition, the 128 kbps binaural one wins;
+    // downmix, plain stereo and HE-AAC binaural variants are never chosen.
+    let without_256: Vec<Variant> = m
+        .variants
+        .iter()
+        .filter(|v| v.audio_group != "audio-stereo-256-binaural")
+        .cloned()
+        .collect();
+    let binaural = Master {
+        variants: without_256,
+    }
+    .select_binaural()
+    .unwrap();
+    assert!(
+        binaural.url.ends_with("_gr128_mp4a-40-2_bm.m3u8"),
+        "{}",
+        binaural.url
+    );
+    assert_eq!(binaural.bitrate_kbps, 128);
+    assert!(binaural.binaural);
+
+    // Same fixture also offers the binaural rendition on a Dolby Audio song.
+    let dolby_audio = Master::parse(&url(APPLE_BASE), MASTER_DOLBY_AUDIO).unwrap();
+    assert_eq!(dolby_audio.select_binaural().unwrap().bitrate_kbps, 256);
+}
+
+#[test]
+fn binaural_selection_rejects_downmix_stereo_he_and_unlabelled() {
+    let pick = |variants: Vec<Variant>| Master { variants }.select_binaural();
+    assert_eq!(
+        pick(vec![
+            variant("he", "mp4a.40.5", "audio-HE-stereo-64-binaural", 90_000),
+            variant("dm", "mp4a.40.2", "audio-stereo-256-downmix", 280_000),
+            variant("plain", "mp4a.40.2", "audio-stereo-256", 280_000),
+            variant("atmos", "ec-3", "audio-atmos-2768", 770_000),
+            variant("ac3", "ac-3", "audio-ac3-448", 450_000),
+            variant("alac", "alac", "audio-alac-stereo-44100-24", 1_600_000),
+            variant(
+                "bin-he-codec",
+                "mp4a.40.5",
+                "audio-stereo-256-binaural",
+                270_000
+            ),
+            variant("bin-mono", "mp4a.40.2", "audio-mono-256-binaural", 270_000),
+            variant("unlabelled", "mp4a.40.2", "", 320_000),
+            variant(
+                "video",
+                "avc1.640028,mp4a.40.2",
+                "audio-stereo-256-binaural",
+                5_000_000
+            ),
+        ]),
+        None
+    );
+    // Highest kbps first, then bandwidth; equal ties keep the first manifest entry.
+    assert_eq!(
+        pick(vec![
+            variant("low", "mp4a.40.2", "audio-stereo-128-binaural", 900_000),
+            variant("first", "mp4a.40.2", "audio-stereo-256-binaural", 260_000),
+            variant("second", "mp4a.40.2", "AUDIO-STEREO-256-BINAURAL", 260_000),
+            variant("faster", "MP4A.40.2", "audio-stereo-256-binaural", 270_000),
+        ]),
+        Some(AacVariant {
+            url: "faster".into(),
+            bitrate_kbps: 256,
+            binaural: true,
+        })
+    );
+    assert_eq!(
+        pick(vec![
+            variant("first", "mp4a.40.2", "audio-stereo-256-binaural", 260_000),
+            variant("second", "mp4a.40.2", "audio-stereo-256-binaural", 260_000),
+        ])
+        .unwrap()
+        .url,
+        "first"
+    );
+}
+
+#[test]
+fn real_spatial_master_selection_is_deterministic() {
+    let base = url(APPLE_BASE);
+    let first = Master::parse(&base, MASTER_SPATIAL).unwrap();
+    for _ in 0..4 {
+        let m = Master::parse(&base, MASTER_SPATIAL).unwrap();
+        assert_eq!(m, first);
+        assert_eq!(m.select_binaural(), first.select_binaural());
+        assert_eq!(m.select_aac(), first.select_aac());
+        assert_eq!(m.select_alac(true), first.select_alac(true));
+        assert_eq!(m.select_atmos(), first.select_atmos());
+    }
 }
 
 #[test]
@@ -349,7 +462,8 @@ fn aac_selection_rules() {
         ]),
         Some(AacVariant {
             url: "c".into(),
-            bitrate_kbps: 256
+            bitrate_kbps: 256,
+            binaural: false
         })
     );
     // Unlabelled ranks below labelled; among unlabelled, bandwidth decides.
@@ -369,7 +483,8 @@ fn aac_selection_rules() {
         ]),
         Some(AacVariant {
             url: "z".into(),
-            bitrate_kbps: 0
+            bitrate_kbps: 0,
+            binaural: false
         })
     );
     // Never: HE-AAC, other groups, Atmos/AC-3, ALAC, muxed video.
@@ -404,7 +519,8 @@ fn aac_from_fixtures_without_groups() {
         m.select_aac(),
         Some(AacVariant {
             url: "https://example.org/hls/audio_320.m3u8".into(),
-            bitrate_kbps: 0
+            bitrate_kbps: 0,
+            binaural: false
         })
     );
     assert_eq!(

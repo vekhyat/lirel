@@ -1531,6 +1531,18 @@ fn quality_card(s: &Lyra, t: Theme) -> El {
                                 )),
                         )
                         .child(spatial),
+                )
+                .child(kit::divider_subtle(t).key("apple-binaural-sep"))
+                .child(
+                    toggle_row(
+                        "apple-binaural-switch",
+                        tr!("settings.apple_binaural"),
+                        tr!("settings.apple_binaural_note"),
+                        s.apple_binaural,
+                        t,
+                        Lyra::toggle_apple_binaural,
+                    )
+                    .key("apple-binaural-row"),
                 ),
         ));
     }

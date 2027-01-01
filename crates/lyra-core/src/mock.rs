@@ -1958,7 +1958,17 @@ impl MockPlayback {
                     || t.output_device.contains("usb")
             }
         };
-        if pref.for_output(spatial, false).dolby_atmos && track.traits.atmos {
+        let output = pref.for_output(spatial, false);
+        if output.dolby_atmos && track.traits.atmos {
+            if output.apple_binaural {
+                return Ok(StreamQuality {
+                    codec: "aac".into(),
+                    bitrate_kbps: Some(256),
+                    channels: Some(2),
+                    spatial: true,
+                    ..Default::default()
+                });
+            }
             return Ok(StreamQuality {
                 codec: "atmos".into(),
                 sample_rate: Some(48_000),

@@ -1409,24 +1409,30 @@ fn aac_seek_keeps_preroll_across_batches_and_detects_a_truncated_tail() {
     file.pop();
     let temp = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(temp.path(), file).unwrap();
-    let mut track = test_track(url::Url::from_file_path(temp.path()).unwrap().into());
-    track.variant = Selected::Aac(AacVariant {
-        url: String::new(),
-        bitrate_kbps: 256,
-    });
-    // 2112 priming + 1024 skipped = 3136, 64 frames into the second batch.
-    let mut stream = AudioStream::open(
-        &lyra_stream::agent(),
-        &track,
-        Soft::default(),
-        1024.0 / 44100.0,
-    )
-    .unwrap();
-    for i in 2..9 {
-        assert_eq!(stream.next_packet().unwrap(), Some(sample(i, 100)));
-        assert_eq!(stream.discard_frames(), 1024 + 64);
+    // Pre-rendered binaural AAC-LC is still AAC: seeking uses the same MDCT preroll.
+    for binaural in [false, true] {
+        let mut track = test_track(url::Url::from_file_path(temp.path()).unwrap().into());
+        track.variant = Selected::Aac(AacVariant {
+            url: String::new(),
+            bitrate_kbps: 256,
+            binaural,
+        });
+        assert_eq!(track.codec(), Some(lyra_stream::stream::Codec::Aac));
+        assert_eq!(track.is_binaural(), binaural);
+        // 2112 priming + 1024 skipped = 3136, 64 frames into the second batch.
+        let mut stream = AudioStream::open(
+            &lyra_stream::agent(),
+            &track,
+            Soft::default(),
+            1024.0 / 44100.0,
+        )
+        .unwrap();
+        for i in 2..9 {
+            assert_eq!(stream.next_packet().unwrap(), Some(sample(i, 100)));
+            assert_eq!(stream.discard_frames(), 1024 + 64);
+        }
+        assert!(matches!(stream.next_packet(), Err(Error::Mp4(_))));
     }
-    assert!(matches!(stream.next_packet(), Err(Error::Mp4(_))));
 }
 
 /// Synthetic encrypted Dolby init ('enca' with the original format in 'frma').
