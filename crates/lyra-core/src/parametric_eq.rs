@@ -739,6 +739,7 @@ mod tests {
             "Title: song\nArtist: x",
             "Filter 1: ON PK Fc x Hz",
             "Filter 1: ON PK Gain 5 dB Q 1",
+            "Filter 1: ON PK Fc 1000 Hz Gain 5 dB Q 0",
             "Preamp: loud dB",
         ] {
             assert_eq!(EqProfile::parse(text), None, "{text}");
@@ -755,7 +756,7 @@ mod tests {
 
     #[test]
     fn profile_parser_clamps_values_and_capacity() {
-        let far = EqProfile::parse("Filter: ON PK Fc 1e9 Hz Gain 900 dB Q 0").expect("profile");
+        let far = EqProfile::parse("Filter: ON PK Fc 1e9 Hz Gain 900 dB Q 0.01").expect("profile");
         let point = far.filters.get(0).unwrap();
         assert_eq!(
             (point.frequency, point.gain, point.q),
@@ -823,33 +824,36 @@ mod tests {
                     gain: -6.0,
                     ..boost
                 };
-                let mut curve = ParamEq::default();
-                assert!(curve.push(boost));
-                let at_centre = parametric_gain_db(&curve, rate, 1_000.0);
-                assert!(
-                    (at_centre - 6.0).abs() < 0.2,
-                    "{kind:?} centre gain {at_centre}"
-                );
-                curve.clear();
-                assert!(curve.push(down));
-                let at_centre = parametric_gain_db(&curve, rate, 1_000.0);
-                assert!(
-                    (at_centre + 6.0).abs() < 0.2,
-                    "{kind:?} centre cut {at_centre}"
-                );
-                // Far from the shelf/bell the response is nearly flat.
-                let far = if matches!(kind, ParamFilterKind::LowShelf) {
-                    10_000.0
-                } else if matches!(kind, ParamFilterKind::HighShelf) {
-                    50.0
-                } else {
-                    20_000.0
-                };
-                assert!(
-                    parametric_gain_db(&curve, rate, far).abs() < 0.5,
-                    "{kind:?} far response {}",
-                    parametric_gain_db(&curve, rate, far)
-                );
+                for (sign, filter) in [(1.0_f32, boost), (-1.0_f32, down)] {
+                    let mut curve = ParamEq::default();
+                    assert!(curve.push(filter));
+                    let midpoint = if kind == ParamFilterKind::Peak {
+                        6.0 * sign
+                    } else {
+                        3.0 * sign
+                    };
+                    let at_centre = parametric_gain_db(&curve, rate, 1_000.0);
+                    assert!(
+                        (at_centre - midpoint).abs() < 0.2,
+                        "{kind:?} centre gain {at_centre}, expected {midpoint}"
+                    );
+                    let low = parametric_gain_db(&curve, rate, 50.0);
+                    let high = parametric_gain_db(&curve, rate, 12_000.0);
+                    let (want_low, want_high) = match kind {
+                        ParamFilterKind::Peak => (0.0, 0.0),
+                        ParamFilterKind::LowShelf => (6.0 * sign, 0.0),
+                        ParamFilterKind::HighShelf => (0.0, 6.0 * sign),
+                        _ => unreachable!(),
+                    };
+                    assert!(
+                        (low - want_low).abs() < 0.5,
+                        "{kind:?} {sign:+} low edge {low}, expected {want_low}"
+                    );
+                    assert!(
+                        (high - want_high).abs() < 0.5,
+                        "{kind:?} {sign:+} high edge {high}, expected {want_high}"
+                    );
+                }
             } else {
                 let filter = ParamFilter {
                     kind,

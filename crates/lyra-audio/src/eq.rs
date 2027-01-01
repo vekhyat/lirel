@@ -1483,7 +1483,9 @@ mod tests {
             }
         });
         let left: Vec<f64> = out
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|frame| f64::from(frame[0]) / FULL_SCALE)
             .collect();
         let bend = left
@@ -1626,7 +1628,9 @@ mod tests {
             _ => {}
         });
         let left: Vec<f64> = out
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|frame| f64::from(frame[0]) / FULL_SCALE)
             .collect();
         let bend = left
