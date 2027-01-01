@@ -2297,6 +2297,7 @@ pub(crate) fn song_row(
     let current = playable && s.now.as_ref().is_some_and(|n| n.id == tr.id);
     let playing = current && s.is_playing();
     let is_album_row = !with_thumb && in_playlist.is_none();
+    let linked = is_album_row && s.linked_album_song.as_deref() == Some(tr.id.as_str());
     let is_popular = is_album_row && s.is_popular_track(tr);
     let is_unplayed = playable && !current && s.play_stats.is_unplayed(tr);
     let row_h = if with_thumb { 48.0 } else { 42.0 };
@@ -2431,6 +2432,16 @@ pub(crate) fn song_row(
     } else {
         r.opacity(0.5)
     }
+    .child_opt(linked.then(|| {
+        pin_fill(el().key(format!("row-linked-{}", tr.id)))
+            .radius(8.0)
+            .fill(if t.dark {
+                Color::WHITE.alpha(0.11)
+            } else {
+                Color::BLACK.alpha(0.075)
+            })
+            .a11y_hidden()
+    }))
     .child_opt(lead);
 
     let dragging_this = drag.is_some_and(|d| d.from == i);
@@ -3804,6 +3815,26 @@ mod tests {
         rt.frame(0.1);
         assert!(rt.state.now.is_none(), "clicking album should not play");
         assert_eq!(rt.state.page, Page::Album("album-0".into()));
+    }
+
+    #[test]
+    fn album_link_highlights_the_named_song_until_navigation() {
+        let mut rt = nav_runtime((1280.0, 800.0), false);
+        rt.update(|s, _| {
+            s.open_linked_album("album-0".into(), Some("170000000000".into()));
+        });
+        settle_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Album("album-0".into()));
+        assert!(
+            rt.find("row-linked-170000000000").is_some(),
+            "album ?i= song should be visibly marked"
+        );
+        assert!(rt.find("row-linked-170000000001").is_none());
+
+        rt.update(|s, _| s.go(Page::Home));
+        settle_nav(&mut rt);
+        assert_eq!(rt.state.linked_album_song, None);
+        assert!(rt.find("row-linked-170000000000").is_none());
     }
 
     #[test]

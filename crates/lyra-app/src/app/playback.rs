@@ -206,10 +206,12 @@ impl Lyra {
         self.start_chosen(EndReason::SkipForward);
     }
 
-    /// Opens a music video in the browser: Lyra has no player for them. What plays goes on.
+    /// Opens an explicit, validated Apple Music video link in the browser: Lyra has no
+    /// player for videos. What plays goes on.
     pub fn open_video(&mut self, video: &Track) {
         let storefront = self.settings.creds.storefront.as_str();
-        self.open_link = crate::ui::menu::song_share_url(storefront, video);
+        self.open_link = crate::ui::menu::song_share_url(storefront, video)
+            .filter(|url| crate::links::validate_music_video_url(url).is_ok());
         self.show_info_toast(if self.open_link.is_some() {
             tr!("toast.video_opening")
         } else {
@@ -1241,6 +1243,12 @@ impl Lyra {
     pub fn tick(&mut self, t: f64, tx: &mut Tx) -> bool {
         self.clock = t;
         self.clock_at = std::time::Instant::now();
+        if self.pending_link_exit_mini {
+            self.pending_link_exit_mini = false;
+            if self.mini.active {
+                self.set_miniplayer(false, tx);
+            }
+        }
         if self.fullscreen != self.fullscreen_was_open {
             if !self.fullscreen {
                 let session = self.fullscreen_session;
@@ -4023,12 +4031,41 @@ mod tests {
         let video = Track {
             id: "77".into(),
             title: "A video".into(),
+            album_id: Some("album-should-not-be-used".into()),
+            album: "Ignored Album".into(),
             is_music_video: true,
             ..Default::default()
         };
         app.open_item(&lyra_core::Item::Track(video), String::new());
         assert_eq!(app.queue.current().unwrap().id, playing);
-        assert!(app.open_link.as_deref().unwrap().contains("77"));
+        let link = app.open_link.as_deref().expect("music video link");
+        assert_eq!(link, "https://music.apple.com/us/music-video/a-video/77");
+        assert_eq!(
+            crate::share::validate_music_video_url(link),
+            Ok(link),
+            "open_video must only queue a validated Apple Music video URL"
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.text.as_str()),
+            Some(tr!("toast.video_opening"))
+        );
+    }
+
+    #[test]
+    fn a_library_only_music_video_does_not_queue_a_browser_link() {
+        let mut app = player();
+        let video = Track {
+            id: "i.77".into(),
+            title: "Private video".into(),
+            is_music_video: true,
+            ..Default::default()
+        };
+        app.open_video(&video);
+        assert_eq!(app.open_link, None);
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.text.as_str()),
+            Some(tr!("toast.video_unsupported"))
+        );
     }
 
     #[test]

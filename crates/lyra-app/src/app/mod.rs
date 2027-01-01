@@ -37,7 +37,9 @@ mod duplicates;
 pub(crate) mod gestures;
 #[cfg(test)]
 mod latency_tests;
+mod links;
 mod lyrics;
+pub(crate) use links::on_open_url;
 pub use lyrics::{Light, Piece, dot_times, pieces};
 mod playback;
 mod playlist_edit;
@@ -382,6 +384,17 @@ pub struct Lyra {
     /// Cached `(artist_id, album_id)` resolved from `catalog.song()` for tracks whose
     /// source endpoint (e.g. library playlists/songs) omitted catalog relationships.
     track_ids: HashMap<String, (Option<String>, Option<String>)>,
+    /// Apple Music links that arrived while startup was still restoring the account.
+    pub(super) links_ready: bool,
+    pub(super) pending_apple_links: VecDeque<crate::links::AppleMusicLink>,
+    /// Song named by an album `?i=` or song link, highlighted in its album track row.
+    pub(crate) linked_album_song: Option<String>,
+    /// Bumped when a link starts and on ordinary navigation, cancelling stale song lookups.
+    link_seq: u64,
+    /// Deferred startup link needs MiniPlayer to close on the next poll.
+    pub(super) pending_link_exit_mini: bool,
+    #[cfg(test)]
+    pub(super) link_window_restores: u32,
     /// Bumped on every navigation so an in-flight track→artist/album lookup cannot hijack a newer page.
     nav_seq: u64,
     lib_artist_nav_seq: u64,
@@ -881,6 +894,13 @@ impl Lyra {
             playlists: HashMap::new(),
             artists: HashMap::new(),
             track_ids: HashMap::new(),
+            links_ready: false,
+            pending_apple_links: VecDeque::new(),
+            linked_album_song: None,
+            link_seq: 0,
+            pending_link_exit_mini: false,
+            #[cfg(test)]
+            link_window_restores: 0,
             nav_seq: 0,
             lib_artist_nav_seq: 0,
             lrus: PageLrus::default(),
@@ -1791,6 +1811,7 @@ impl Lyra {
     fn navigate(&mut self, page: Page, matched: Option<String>, dir: PageTransition) {
         self.nav_seq = self.nav_seq.wrapping_add(1);
         self.lib_artist_nav_seq = self.lib_artist_nav_seq.wrapping_add(1);
+        self.leave_apple_link_context();
         self.fullscreen = false;
         self.sidebar_overlay = false;
         if page == self.page {
@@ -2223,6 +2244,7 @@ impl Lyra {
         if let Some((p, entering_meta)) = pop_history(&mut self.back, &mut self.back_meta) {
             self.nav_seq = self.nav_seq.wrapping_add(1);
             self.lib_artist_nav_seq = self.lib_artist_nav_seq.wrapping_add(1);
+            self.leave_apple_link_context();
             let leaving_meta = self.capture_history_meta();
             let leaving_hero_out =
                 self.is_detail_hero_scrolled_out(&self.page, leaving_meta.scroll_y, true);
@@ -2249,6 +2271,7 @@ impl Lyra {
         if let Some((p, entering_meta)) = pop_history(&mut self.fwd, &mut self.fwd_meta) {
             self.nav_seq = self.nav_seq.wrapping_add(1);
             self.lib_artist_nav_seq = self.lib_artist_nav_seq.wrapping_add(1);
+            self.leave_apple_link_context();
             let leaving_meta = self.capture_history_meta();
             let leaving_hero_out =
                 self.is_detail_hero_scrolled_out(&self.page, leaving_meta.scroll_y, true);
@@ -2277,6 +2300,7 @@ impl Lyra {
         retain_history(&mut self.back, &mut self.back_meta, |p| !drop_page(p));
         retain_history(&mut self.fwd, &mut self.fwd_meta, |p| !drop_page(p));
         if drop_page(&self.page) {
+            self.leave_apple_link_context();
             let leaving_meta = self.capture_history_meta();
             let leaving_hero_out =
                 self.is_detail_hero_scrolled_out(&self.page, leaving_meta.scroll_y, true);
