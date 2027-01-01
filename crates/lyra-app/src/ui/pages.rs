@@ -2,7 +2,9 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::PI;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -499,44 +501,9 @@ where
 {
     let iter = items.into_iter();
     let count = iter.len();
-    let card = if width < 460.0 {
-        card.min(((width - 18.0) / 2.2).max(132.0))
-    } else {
-        card
-    };
+    let card = shelf_card_width(card, width);
     let expanded = expandable && s.expanded_shelf.as_deref() == Some(key);
-    let mut hdr = row().w_full().min_w(0.0).center_y().gap(8.0).child(
-        section_title(title, t)
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .truncate(),
-    );
-    if expandable && count as f32 * (card + 18.0) > width + 18.0 {
-        let id = key.to_owned();
-        let label = if expanded {
-            tr!("action.show_less")
-        } else {
-            tr!("action.see_all")
-        };
-        hdr = hdr.child(
-            row()
-                .key("expand")
-                .gap(3.0)
-                .center_y()
-                .px(6.0)
-                .py(3.0)
-                .radius(5.0)
-                .hover(t.hover)
-                .press(t.press)
-                .role("button")
-                .label(label)
-                .focusable(true)
-                .on_press(move |s: &mut Lyra| s.expanded_shelf = (!expanded).then(|| id.clone()))
-                .child(text(label).font(theme::SMALL).color(t.text2))
-                .child(ic(&icons::CHEVRON_RIGHT, 12.0, t.text3)),
-        );
-    }
+    let hdr = shelf_header(key, title, expandable, expanded, count, card, width, t);
     let body = if expanded {
         grid_iter_scoped(s, "expanded-grid", key, iter, width, true, t)
     } else {
@@ -572,6 +539,198 @@ where
         kit::horizontal_strip("strip-scroll", strip, 20.0)
     };
     rise(col().key(key).w_full().gap(10.0).child(hdr).child(body), i)
+}
+
+fn shelf_card_width(card: f32, width: f32) -> f32 {
+    if width < 460.0 {
+        card.min(((width - 18.0) / 2.2).max(132.0))
+    } else {
+        card
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shelf_header(
+    key: &str,
+    title: &str,
+    expandable: bool,
+    expanded: bool,
+    count: usize,
+    card: f32,
+    width: f32,
+    t: Theme,
+) -> El {
+    let mut hdr = row().w_full().min_w(0.0).center_y().gap(8.0).child(
+        section_title(title, t)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .truncate(),
+    );
+    if expandable && count as f32 * (card + 18.0) > width + 18.0 {
+        let id = key.to_owned();
+        let label = if expanded {
+            tr!("action.show_less")
+        } else {
+            tr!("action.see_all")
+        };
+        hdr = hdr.child(
+            row()
+                .key("expand")
+                .gap(3.0)
+                .center_y()
+                .px(6.0)
+                .py(3.0)
+                .radius(5.0)
+                .hover(t.hover)
+                .press(t.press)
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .on_press(move |s: &mut Lyra| s.expanded_shelf = (!expanded).then(|| id.clone()))
+                .child(text(label).font(theme::SMALL).color(t.text2))
+                .child(ic(&icons::CHEVRON_RIGHT, 12.0, t.text3)),
+        );
+    }
+    hdr
+}
+
+/// Home shelf whose horizontal strip windows its cards. Only cards near the strip viewport are
+/// built, laid out and shaped; horizontal scrolling takes Rune's remount fast path without
+/// rebuilding the page. The expanded grid above remains a separate full layout.
+#[allow(clippy::too_many_arguments)]
+fn home_shelf(
+    s: &Lyra,
+    shelf_index: usize,
+    key: &str,
+    title: &str,
+    items: &[Item],
+    card: f32,
+    width: f32,
+    feature_first_album: bool,
+    t: Theme,
+) -> El {
+    let card = shelf_card_width(card, width);
+    let count = items.len();
+    let expanded = s.expanded_shelf.as_deref() == Some(key);
+    let hdr = shelf_header(key, title, true, expanded, count, card, width, t);
+    let body = if expanded {
+        grid_iter_scoped(
+            s,
+            "expanded-grid",
+            key,
+            items.iter().map(ItemRef::from),
+            width,
+            true,
+            t,
+        )
+    } else if items.is_empty() {
+        let strip = row().key("strip").gap(18.0).pb(8.0).pt(4.0).pr(PAD);
+        kit::horizontal_strip("strip-scroll", strip, 20.0)
+    } else {
+        // Precompute per-index uniqueness for key/action stability and a version covering the
+        // exact row keys (item id + position), so horizontal scroll remounts never rehash rows.
+        let mut seen = HashSet::with_capacity(count);
+        let mut unique = Vec::with_capacity(count);
+        let mut featured_idx = None;
+        let mut hasher = DefaultHasher::new();
+        count.hash(&mut hasher);
+        for (idx, item) in items.iter().enumerate() {
+            let id = item.id();
+            unique.push(!id.trim().is_empty() && seen.insert(id));
+            if feature_first_album && featured_idx.is_none() && matches!(item, Item::Album(_)) {
+                featured_idx = Some(idx);
+            }
+            idx.hash(&mut hasher);
+            id.hash(&mut hasher);
+        }
+        let build_unique: Arc<[bool]> = Arc::from(unique);
+        let version = (
+            crate::i18n::revision(),
+            card.to_bits(),
+            width.to_bits(),
+            featured_idx,
+            hasher.finish(),
+        );
+        let key_unique = Arc::clone(&build_unique);
+        let build_scope = key.to_owned();
+        let key_scope = build_scope.clone();
+        let strip = row()
+            .key("strip")
+            .gap(18.0)
+            .pb(8.0)
+            .pt(4.0)
+            .pr(PAD)
+            .virtual_cols(
+                count,
+                card,
+                move |s: &Lyra, idx| {
+                    let id = s
+                        .home
+                        .ready()
+                        .and_then(|shelves| shelves.get(shelf_index))
+                        .and_then(|sh| sh.items.get(idx))
+                        .map(|item| item.id())
+                        .unwrap_or("");
+                    if featured_idx == Some(idx) {
+                        Cow::Borrowed("featured")
+                    } else if key_unique[idx] {
+                        Cow::Owned(format!("card-{key_scope}-{id}"))
+                    } else {
+                        Cow::Owned(format!("card-{key_scope}-{id}#{idx}"))
+                    }
+                },
+                move |s: &Lyra, idx| {
+                    let Some(item) = s
+                        .home
+                        .ready()
+                        .and_then(|shelves| shelves.get(shelf_index))
+                        .and_then(|sh| sh.items.get(idx))
+                    else {
+                        return el();
+                    };
+                    let it = ItemRef::from(item);
+                    let unique = build_unique.get(idx).copied().unwrap_or(false);
+                    let featured = (featured_idx == Some(idx)).then_some("featured");
+                    let dup_key = (featured.is_none() && !unique)
+                        .then(|| format!("card-{build_scope}-{}#{idx}", it.id()));
+                    let key_override = featured.or(dup_key.as_deref());
+                    let mut card_el = kit::item_card_ref_guarded(
+                        s,
+                        it,
+                        &build_scope,
+                        card,
+                        key_override,
+                        unique,
+                        t,
+                    );
+                    if s.flight_stage_fallback_mount() {
+                        let seq = s.page_seq();
+                        card_el = card_el.on_mount(move |s: &mut Lyra, tx: &mut rune::Tx| {
+                            if let Some(target_y) = s.finish_flight_stage(seq) {
+                                tx.animated();
+                                tx.scroll_to_instant_f64(
+                                    Lyra::scroll_anchor_key(seq),
+                                    0.0,
+                                    target_y,
+                                );
+                            } else {
+                                tx.live_only();
+                            }
+                        });
+                    }
+                    card_el
+                },
+            )
+            .virtual_rows_version(version)
+            .virtual_overscan(1.0, 0.5)
+            .virtual_fill(VirtualFill::Lazy);
+        kit::horizontal_strip("strip-scroll", strip, 20.0)
+    };
+    rise(
+        col().key(key).w_full().gap(10.0).child(hdr).child(body),
+        shelf_index,
+    )
 }
 
 /// Standard expandable horizontal shelf (`card` width, non-featured).
@@ -749,19 +908,20 @@ fn home(s: &Lyra, w: f32, t: Theme) -> El {
         }
         Load::Ready(shelves) => {
             let mut featured_assigned = false;
-            for (i, sh) in shelves.iter().enumerate() {
+            for (shelf_index, sh) in shelves.iter().enumerate() {
                 let feature_here =
                     !featured_assigned && sh.items.iter().any(|it| matches!(it, Item::Album(_)));
                 featured_assigned |= feature_here;
-                c = c.child(shelf(
+                let key = format!("shelf-{}", sh.id);
+                c = c.child(home_shelf(
                     s,
-                    &format!("shelf-{}", sh.id),
+                    shelf_index,
+                    &key,
                     &sh.title,
                     &sh.items,
                     176.0,
                     w,
                     feature_here,
-                    i,
                     t,
                 ));
             }
@@ -6211,5 +6371,298 @@ mod tests {
             !matched_targets.iter().any(|p| p.contains('#')),
             "repeated/blank cards must never hand over: {matched_targets:?}"
         );
+    }
+
+    #[test]
+    fn home_shelves_window_long_strips_and_scroll_horizontally_without_view_rebuilds() {
+        let mut rt = nav_runtime((1280.0, 720.0), false);
+        rt.check_live_only(false);
+        let items = |prefix: &str, count: usize| -> Vec<Item> {
+            (0..count)
+                .map(|i| {
+                    let mut album = lyra_core::mock::album(i % 12);
+                    album.id = format!("{prefix}-{i:03}");
+                    album.title = format!("Album {prefix} {i:03}");
+                    Item::Album(album)
+                })
+                .collect()
+        };
+        rt.update(|s, _| {
+            s.home = Load::Ready(vec![
+                lyra_core::Shelf {
+                    id: "one".into(),
+                    title: "First Long Shelf".into(),
+                    items: items("one", 160),
+                },
+                lyra_core::Shelf {
+                    id: "two".into(),
+                    title: "Second Long Shelf".into(),
+                    items: items("two", 160),
+                },
+            ]);
+        });
+        settle_nav(&mut rt);
+
+        let mounted_cards = |rt: &rune::Runtime<Lyra>| {
+            rt.elements()
+                .into_iter()
+                .filter(|e| {
+                    !e.exiting
+                        && e.key.as_deref().is_some_and(|key| {
+                            key == "featured"
+                                || key.starts_with("card-shelf-one-")
+                                || key.starts_with("card-shelf-two-")
+                        })
+                })
+                .count()
+        };
+        let initial = mounted_cards(&rt);
+        assert!(
+            initial > 0 && initial < 80,
+            "Home must mount only cards near each strip viewport, got {initial} of 320"
+        );
+
+        let first = card_art_rect(&rt, "featured");
+        let second = card_art_rect(&rt, "card-shelf-one-one-001");
+        assert!(
+            (second[0] - first[0] - 194.0).abs() < 1.5,
+            "windowed cards must keep the 176pt card + 18pt gap slot: first={first:?}, second={second:?}"
+        );
+
+        let strip_path = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting
+                    && e.key.as_deref() == Some("strip-scroll")
+                    && e.path.contains("shelf-one")
+            })
+            .expect("first shelf strip")
+            .path;
+        let strip = rt.presented(&strip_path).expect("strip rect").0;
+        let at = (strip[0] + strip[2] * 0.5, strip[1] + 60.0);
+        let rebuilds0 = rt.stats.rebuilds;
+        let remounts0 = rt.stats.remounts;
+        for _ in 0..240 {
+            rt.wheel_event(
+                rune::WheelEvent::new(-80.0, 0.0)
+                    .at(at.0, at.1)
+                    .precise(true),
+            );
+            rt.frame(1.0 / 60.0);
+            if rt
+                .scroll_offset_f64(&strip_path)
+                .is_some_and(|(x, _)| x > 3200.0)
+            {
+                break;
+            }
+        }
+        for _ in 0..120 {
+            if !rt.frame(0.02) {
+                break;
+            }
+        }
+        let scrolled = rt.scroll_offset_f64(&strip_path).expect("scrolled strip").0;
+        assert!(
+            scrolled > 2400.0,
+            "expected the shelf to scroll past its first window, got {scrolled}"
+        );
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds0,
+            "horizontal shelf scrolling must not rebuild the Home view"
+        );
+        assert!(
+            rt.stats.remounts > remounts0,
+            "horizontal shelf scrolling should remount only its window"
+        );
+        assert!(
+            rt.find("card-shelf-one-one-001").is_none(),
+            "cards left behind the visible window must unmount"
+        );
+        let far_key = rt
+            .elements()
+            .into_iter()
+            .find_map(|e| {
+                if e.exiting {
+                    return None;
+                }
+                let key = e.key?;
+                let rect = rt.presented(&e.path)?.0;
+                (key.starts_with("card-shelf-one-one-")
+                    && rect[0] >= strip[0]
+                    && rect[0] + rect[2] <= strip[0] + strip[2])
+                    .then_some(key)
+            })
+            .expect("a far card must be mounted");
+        let expected_id = far_key
+            .strip_prefix("card-shelf-one-")
+            .expect("card key prefix")
+            .to_owned();
+        rt.click(&far_key);
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.page,
+            Page::Album(expected_id),
+            "clicking a lazily mounted shelf card must open its own album"
+        );
+    }
+
+    #[test]
+    fn home_vertical_scroll_with_long_shelves_stays_bounded_and_rebuild_free() {
+        let mut rt = nav_runtime((1280.0, 720.0), false);
+        rt.check_live_only(false);
+        let shelves: Vec<lyra_core::Shelf> = (0..4usize)
+            .map(|shelf| {
+                let items = (0..120usize)
+                    .map(|i| {
+                        let mut album = lyra_core::mock::album((shelf + i) % 12);
+                        album.id = format!("shelf-{shelf}-item-{i:03}");
+                        album.title = format!("Shelf {shelf} Item {i:03}");
+                        Item::Album(album)
+                    })
+                    .collect();
+                lyra_core::Shelf {
+                    id: format!("long-{shelf}"),
+                    title: format!("Long Shelf {shelf}"),
+                    items,
+                }
+            })
+            .collect();
+        rt.update(|s, _| s.home = Load::Ready(shelves));
+        settle_nav(&mut rt);
+        let count_cards = |rt: &rune::Runtime<Lyra>| {
+            rt.elements()
+                .into_iter()
+                .filter(|e| {
+                    !e.exiting
+                        && e.key.as_deref().is_some_and(|key| {
+                            key == "featured"
+                                || (key.starts_with("card-shelf-long-") && key.contains("-item-"))
+                        })
+                })
+                .count()
+        };
+        let before = count_cards(&rt);
+        assert!(
+            before > 0 && before < 160,
+            "Home must window each shelf instead of mounting all 480 cards, got {before}"
+        );
+        let y0 = rt.scroll_offset_f64("scroll").expect("home scroll").1;
+        let rebuilds0 = rt.stats.rebuilds;
+        for _ in 0..90 {
+            rt.wheel_event(
+                rune::WheelEvent::new(0.0, -72.0)
+                    .at(760.0, 360.0)
+                    .precise(true),
+            );
+            rt.frame(1.0 / 120.0);
+        }
+        for _ in 0..120 {
+            if !rt.frame(0.02) {
+                break;
+            }
+        }
+        let y1 = rt.scroll_offset_f64("scroll").expect("scrolled home").1;
+        assert!(
+            y1 > y0 + 200.0,
+            "expected Home to scroll vertically, got {y0} -> {y1}"
+        );
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds0,
+            "vertical Home scrolling must not rebuild the view"
+        );
+        let after = count_cards(&rt);
+        assert!(
+            after > 0 && after < 160,
+            "vertical Home scrolling must keep each shelf windowed, got {after} of 480"
+        );
+    }
+
+    #[test]
+    fn home_windowed_shelves_preserve_featured_and_deduplicated_card_keys() {
+        use lyra_core::Playlist;
+        let mut rt = nav_runtime((1800.0, 800.0), false);
+        rt.update(|s, _| {
+            s.home = Load::Ready(vec![lyra_core::Shelf {
+                id: "dedup".into(),
+                title: "Dedup Home Shelf".into(),
+                items: vec![
+                    Item::Album(Album {
+                        id: "hero".into(),
+                        title: "Featured Home Album".into(),
+                        ..Album::default()
+                    }),
+                    Item::Album(Album {
+                        id: String::new(),
+                        title: "Blank Empty".into(),
+                        ..Album::default()
+                    }),
+                    Item::Album(Album {
+                        id: "   ".into(),
+                        title: "Blank Space".into(),
+                        ..Album::default()
+                    }),
+                    Item::Album(Album {
+                        id: "dup".into(),
+                        title: "First Dup Album".into(),
+                        ..Album::default()
+                    }),
+                    Item::Playlist(Playlist {
+                        id: "dup".into(),
+                        title: "Second Dup Playlist".into(),
+                        ..Playlist::default()
+                    }),
+                    Item::Album(Album {
+                        id: "unique".into(),
+                        title: "Unique Home Album".into(),
+                        ..Album::default()
+                    }),
+                    Item::Album(Album {
+                        id: "dup".into(),
+                        title: "Third Dup Album".into(),
+                        ..Album::default()
+                    }),
+                ],
+            }]);
+        });
+        settle_nav(&mut rt);
+        assert!(
+            rt.duplicate_keys().is_empty(),
+            "Home virtual shelf produced duplicate keys: {:?}",
+            rt.duplicate_keys()
+        );
+        assert!(
+            rt.find("featured").is_some(),
+            "first album must keep its featured flight key"
+        );
+        assert!(
+            rt.find("card-shelf-dedup-dup#4").is_some(),
+            "duplicate card key must include its index"
+        );
+        assert!(
+            rt.find("card-shelf-dedup-dup#6").is_some(),
+            "later duplicate card key must include its index"
+        );
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.text)
+            .collect();
+        for title in [
+            "Featured Home Album",
+            "Blank Empty",
+            "Blank Space",
+            "First Dup Album",
+            "Second Dup Playlist",
+            "Unique Home Album",
+            "Third Dup Album",
+        ] {
+            assert_eq!(
+                texts.iter().filter(|t| t.as_str() == title).count(),
+                1,
+                "expected {title:?} once, texts={texts:?}"
+            );
+        }
     }
 }

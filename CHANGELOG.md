@@ -10,6 +10,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [0.8.2] - 2027-01-01
 
 ### Changed
+- Home builds cards near the visible part of each shelf as you scroll. See All still opens the full grid.
 - Sung words in lyrics rise and stay raised until the line ends, and long held words glow softly letter by letter, as in the Apple Music app.
 - Search matching, lyric highlighting, crossfades and AutoMix blends do less work. Long song lists in Search only draw the rows on screen.
 - Animated covers pause when off screen or the window is not focused, stay playing while still visible during navigation, and stop when replaced.
