@@ -3950,6 +3950,163 @@ mod tests {
     }
 
     #[test]
+    fn mixed_rate_planned_blend_keeps_beat_timing_and_remainder() {
+        const RATE_A: u32 = 44_100;
+        const RATE_B: u32 = 96_000;
+        let a = beat_song(RATE_A, 330.0);
+        let b_native = beat_song(RATE_B, 440.0);
+        let analysis = || {
+            let beats: Vec<f64> = (0..BLEND_SECS * 2).map(|k| k as f64 * 0.5).collect();
+            Arc::new(lyra_core::SongAnalysis {
+                mixable: true,
+                duration: BLEND_SECS as f64,
+                bars: beats.iter().copied().step_by(4).collect(),
+                phrases: beats.iter().copied().step_by(16).collect(),
+                beats,
+                loudness: vec![-10.0; BLEND_SECS * 2],
+                ..Default::default()
+            })
+        };
+        let wav_decoder = |rate: u32, pcm: &[i32]| {
+            let bytes = crate::mixer::tests::wav_32bit_stereo(rate, pcm);
+            Decoder::media(Box::new(std::io::Cursor::new(bytes)), Duration::ZERO, false).unwrap()
+        };
+        let mut expected_b = wav_decoder(RATE_B, &b_native);
+        expected_b.matched_rate(RATE_A).unwrap();
+        let mut resampled_b = Vec::new();
+        while let Some(block) = expected_b.next_pcm().unwrap() {
+            resampled_b.extend_from_slice(block.samples);
+        }
+
+        let duration = Some(Duration::from_secs(BLEND_SECS as u64));
+        let decoder = wav_decoder(RATE_A, &a);
+        let controls = Controls::new(
+            &Output::default(),
+            decoder.format(),
+            Some("a".into()),
+            duration,
+        );
+        controls.queue_next(QueuedTrack {
+            track_id: "b".into(),
+            decoder: wav_decoder(RATE_B, &b_native),
+            mode: TransitionMode::AutoMix,
+            same_album: false,
+            duration,
+            loudness: None,
+            analyses: Some((analysis(), analysis())),
+        });
+        let (writer, mut reader) = RingBuffer::new(BUFFER_SECONDS * RATE_A as usize * 2);
+        let (gains, _gains) = RingBuffer::new(32);
+        let sync = FeedSync::new(false);
+        let mut played: Vec<i32> = Vec::new();
+        thread::scope(|scope| {
+            let feeder = scope.spawn(|| {
+                feed(
+                    decoder,
+                    writer,
+                    gains,
+                    &controls,
+                    Vec::new(),
+                    true,
+                    0,
+                    Some("a".into()),
+                    0,
+                    Duration::ZERO,
+                    duration,
+                    None,
+                    RATE_A,
+                    2,
+                    &sync,
+                )
+            });
+            while !feeder.is_finished() || reader.slots() > 0 {
+                if feeder.is_finished() || reader.slots() > 3 * RATE_A as usize * 2 {
+                    let chunk = reader.read_chunk(reader.slots()).unwrap();
+                    let keep = if feeder.is_finished() {
+                        chunk.len()
+                    } else {
+                        let half = chunk.len() / 2;
+                        half - half % 2
+                    };
+                    let (x, y) = chunk.as_slices();
+                    played.extend(x.iter().chain(y).take(keep));
+                    chunk.commit(keep);
+                    feeder.thread().unpark();
+                } else {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            assert!(matches!(feeder.join().unwrap(), Ok(Fed::End)));
+        });
+
+        let rate = RATE_A as usize;
+        let start = 24 * rate * 2;
+        let end = 40 * rate * 2;
+        assert_eq!(controls.rate.load(Ordering::Acquire), RATE_A);
+        assert!(played[..start] == a[..start], "before the blend");
+        let b_from = 16 * rate * 2;
+        assert_eq!(played.len(), end + resampled_b.len() - b_from);
+        assert_eq!(played[end..], resampled_b[b_from..], "remainder of resampled B");
+        assert!(played[start..end] != a[start..end]);
+        controls
+            .in_flight
+            .submitted
+            .store(32 * u64::from(RATE_A), Ordering::Release);
+        assert_eq!(controls.active_track_id().as_deref(), Some("b"));
+        assert_eq!(controls.clock.lock().unwrap().format.rate, RATE_A);
+        assert_eq!(controls.played(), Duration::from_secs(8));
+    }
+
+    #[test]
+    fn mixed_rate_automix_fallback_uses_target_rate_tempo_analysis() {
+        fn clicks(rate: u32, bpm: f64, secs: usize) -> Vec<i32> {
+            let frames = rate as usize * secs;
+            let period = 60.0 / bpm * f64::from(rate);
+            (0..frames)
+                .flat_map(|i| {
+                    let dt = (i as f64).rem_euclid(period) / f64::from(rate);
+                    let env = (-dt / 0.02).exp();
+                    let x = env * (2.0 * std::f64::consts::PI * 180.0 * dt).sin() * 0.4;
+                    let s = (x * 2_143_000_000.0) as i32;
+                    [s, s]
+                })
+                .collect()
+        }
+        const RATE_A: u32 = 44_100;
+        const RATE_B: u32 = 96_000;
+        let a = clicks(RATE_A, 120.0, 12);
+        let b_native = clicks(RATE_B, 120.0, 12);
+        let wav = |rate: u32, pcm: &[i32]| {
+            let bytes = crate::mixer::tests::wav_32bit_stereo(rate, pcm);
+            Decoder::media(Box::new(std::io::Cursor::new(bytes)), Duration::ZERO, false).unwrap()
+        };
+        let mut b = wav(RATE_B, &b_native);
+        b.matched_rate(RATE_A).unwrap();
+        let mut head = Vec::new();
+        while head.len() / 2 < RATE_A as usize * 12 {
+            let Some(block) = b.next_pcm().unwrap() else {
+                break;
+            };
+            head.extend_from_slice(block.samples);
+        }
+        let plan = crate::automix::plan_transition(
+            &a,
+            12 * RATE_A as usize,
+            &head,
+            RATE_A,
+            Some(12 * RATE_A as usize),
+            2,
+            false,
+        );
+        assert!(plan.beat_matched, "mixed-rate AutoMix was not beat matched");
+        let ta = plan.tempo_a.expect("tempo A");
+        let tb = plan.tempo_b.expect("tempo B");
+        assert!((ta.bpm - 120.0).abs() < 3.0, "tempo A {}", ta.bpm);
+        assert!((tb.bpm - 120.0).abs() < 3.0, "tempo B {}", tb.bpm);
+        assert!(plan.overlap_frames_a >= 3 * RATE_A as usize);
+    }
+
+    #[test]
     fn scheduled_gain_and_partial_final_hop_with_both_processors() {
         let settings = SingAlongSettings {
             enabled: true,

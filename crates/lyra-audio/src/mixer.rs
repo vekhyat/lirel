@@ -781,6 +781,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn same_album_mixed_rates_stay_bit_exact_gapless() {
+        let a_pcm = sine_stereo(44_100, 300.0, 0.3, 44_100);
+        let b_pcm = sine_stereo(96_000, 500.0, 0.3, 96_000);
+        for mode in [
+            TransitionMode::crossfade(2.0, true),
+            TransitionMode::AutoMix,
+        ] {
+            let stitched = stitch_decoders(
+                wav_decoder(44_100, &a_pcm),
+                wav_decoder(96_000, &b_pcm),
+                mode,
+                true,
+                Some(Duration::from_secs(1)),
+            )
+            .unwrap();
+            assert_eq!(stitched.format_a.rate, 44_100);
+            assert_eq!(stitched.format_b.rate, 96_000);
+            assert_eq!(stitched.segment_a, a_pcm);
+            assert_eq!(stitched.segment_b, b_pcm);
+        }
+    }
+
+    #[test]
     fn equal_power_crossfade_preserves_rms_energy_across_uncorrelated_signals() {
         // Orthogonal frequencies (440 Hz and 731 Hz) at equal RMS amplitude 0.4:
         // equal-power cos/sin curves must keep total RMS constant across every window of the fade.
