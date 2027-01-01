@@ -1668,7 +1668,10 @@ impl Catalog for AppleMusic {
             &format!("/v1/catalog/{sf}/search"),
             &[
                 ("term", query),
-                ("types", "songs,albums,artists,playlists,stations"),
+                (
+                    "types",
+                    "songs,albums,artists,playlists,stations,music-videos",
+                ),
                 ("limit", "25"),
                 // As Apple's web player asks. With `topResults`, Apple leaves out most albums,
                 // artists and playlists: 3, 1 and 0 of them for "the end of the world".

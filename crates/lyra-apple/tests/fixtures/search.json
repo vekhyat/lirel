@@ -36,6 +36,25 @@
         }
       ]
     },
+    "musicVideos": {
+      "data": [
+        {
+          "id": "697195999",
+          "type": "music-videos",
+          "attributes": {
+            "playParams": { "id": "697195999", "kind": "musicVideo" },
+            "name": "One More Time",
+            "artistName": "Daft Punk",
+            "durationInMillis": 320000,
+            "artwork": {
+              "url": "https://example.test/video/{w}x{h}mv.jpg",
+              "width": 1920,
+              "height": 1080
+            }
+          }
+        }
+      ]
+    },
     "albums": {
       "data": [
         {

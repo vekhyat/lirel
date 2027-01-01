@@ -165,7 +165,20 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
         }
         MenuTarget::Track { track, playlist } => {
             let mut v = Vec::with_capacity(14);
-            if track.playable() {
+            if track.is_music_video {
+                let can_watch = share::music_video_link(
+                    s.settings.creds.storefront.as_str(),
+                    &track.id,
+                    &track.title,
+                )
+                .is_some();
+                v.push(item_if(
+                    "watch-video",
+                    tr!("action.watch_on_apple_music"),
+                    can_watch,
+                ));
+                v.push(Line::Sep);
+            } else if track.is_playable_song() {
                 let queueable = !s.queue.is_live_station();
                 v.extend([
                     item_if("next", tr!("action.play_next"), queueable),
@@ -186,7 +199,7 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                     s.can_toggle_song_pin(track),
                 ));
             }
-            if track.playable() {
+            if track.is_playable_song() {
                 v.push(item("station", tr!("action.create_station")));
             }
             push_nav_links(s, &mut v, track);
@@ -555,6 +568,7 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
         ("shuffle", MenuTarget::Album(a)) => s.play_album(a, Start::Shuffle),
         ("play", MenuTarget::Playlist(p)) => s.play_playlist(p, Start::Play),
         ("shuffle", MenuTarget::Playlist(p)) => s.play_playlist(p, Start::Shuffle),
+        ("watch-video", MenuTarget::Track { track, .. }) => s.open_video(track),
         ("fav", MenuTarget::Track { track, .. }) => s.toggle_favorite(track),
         ("suggest-less", MenuTarget::Track { track, .. }) => s.suggest_less(track),
         ("add-lib", MenuTarget::Track { track, .. }) => s.add_track_to_library(track),

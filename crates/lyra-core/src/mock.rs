@@ -384,6 +384,25 @@ fn simple_artist(j: usize) -> Artist {
     }
 }
 
+fn mock_artist_videos(i: usize) -> Vec<Track> {
+    let (primary_title, name, _) = ALBUMS[i % ALBUMS.len()];
+    let artist_id = format!("artist-{i}");
+    (0..3)
+        .map(|n| Track {
+            // Numeric catalog ids so the same explicit Apple Music validator serves mock cards.
+            id: format!("{}{:02}", 1_800_000_000 + i * 100, n),
+            title: format!("{} (Video)", SONG_WORDS[(i + n) % SONG_WORDS.len()]),
+            artist: name.into(),
+            album: primary_title.into(),
+            artist_id: Some(artist_id.clone()),
+            duration_ms: 180_000 + n as u64 * 15_000,
+            artwork: art((i + n) % ALBUMS.len()),
+            is_music_video: true,
+            ..Track::default()
+        })
+        .collect()
+}
+
 fn shelf(id: impl Into<String>, title: &str, items: Vec<Item>) -> Shelf {
     Shelf {
         id: id.into(),
@@ -398,7 +417,6 @@ fn mock_artist(i: usize) -> Artist {
     let id = format!("artist-{i}");
     let genre = primary.genre.clone();
     let city = CITIES[i % CITIES.len()];
-    let primary_title = primary.title.clone();
     let word = |k: usize| SONG_WORDS[(i + k) % SONG_WORDS.len()];
     let other_artist = |k: usize| {
         let j = (i + k) % ALBUMS.len();
@@ -490,19 +508,7 @@ fn mock_artist(i: usize) -> Artist {
             ..Playlist::default()
         })
         .collect(),
-        music_videos: (0..3)
-            .map(|n| Track {
-                id: format!("mv-{i}-{n}"),
-                title: format!("{} (Video)", word(n)),
-                artist: name.clone(),
-                album: primary_title.clone(),
-                artist_id: Some(id.clone()),
-                duration_ms: 180_000 + n as u64 * 15_000,
-                artwork: art((i + n) % ALBUMS.len()),
-                is_music_video: true,
-                ..Track::default()
-            })
-            .collect(),
+        music_videos: mock_artist_videos(i),
         similar_artists: (1..5)
             .map(|k| simple_artist((i + k) % ALBUMS.len()))
             .collect(),
@@ -936,6 +942,20 @@ impl Catalog for MockCatalog {
         let matched: Vec<usize> = (0..ALBUMS.len())
             .filter(|&i| contains_ci(ALBUMS[i].0, q) || contains_ci(ALBUMS[i].1, q))
             .collect();
+        let mut music_videos = Vec::new();
+        let mut seen_videos = HashSet::new();
+        for i in 0..ALBUMS.len() {
+            let album_or_artist = matched.contains(&i);
+            for video in mock_artist_videos(i) {
+                if (album_or_artist
+                    || contains_ci(&video.title, q)
+                    || contains_ci(&video.artist, q))
+                    && seen_videos.insert(video.id.clone())
+                {
+                    music_videos.push(video);
+                }
+            }
+        }
         Ok(SearchResults {
             top: matched
                 .first()
@@ -946,6 +966,7 @@ impl Catalog for MockCatalog {
                 .copied()
                 .flat_map(|i| (0..3).map(move |n| album_track(i, n)))
                 .collect(),
+            music_videos,
             albums: matched.iter().copied().map(album_summary).collect(),
             artists: (0..ALBUMS.len())
                 .filter(|&i| contains_ci(ALBUMS[i].1, q))
@@ -2360,6 +2381,11 @@ mod tests {
         assert!(!artist.appears_on.is_empty());
         assert!(!artist.playlists.is_empty());
         assert!(artist.music_videos.iter().all(|t| t.is_music_video));
+        assert!(artist.music_videos.iter().all(|video| !video.id.is_empty()
+            && video.id.bytes().all(|byte| byte.is_ascii_digit())
+            && video.artwork.is_some()
+            && !video.title.is_empty()
+            && !video.artist.is_empty()));
         assert!(!artist.similar_artists.is_empty());
         assert!(artist.bio.is_some());
         assert!(artist.origin.is_some());
@@ -2371,6 +2397,22 @@ mod tests {
         };
         assert!(bare.singles.is_empty());
         assert!(bare.latest_release.is_none());
+    }
+
+    #[test]
+    fn search_exposes_numeric_music_video_previews_separately_from_songs() {
+        let cat = MockCatalog::default();
+        let results = cat.search("Neon Tides").unwrap();
+        assert!(!results.music_videos.is_empty());
+        assert!(results.music_videos.iter().all(|video| {
+            video.is_music_video
+                && !video.is_playable_song()
+                && video.id.bytes().all(|byte| byte.is_ascii_digit())
+                && video.artwork.is_some()
+                && !video.title.is_empty()
+                && video.artist == "Neon Tides"
+        }));
+        assert!(results.songs.iter().all(|track| !track.is_music_video));
     }
 
     fn song(dur: u64) -> Track {

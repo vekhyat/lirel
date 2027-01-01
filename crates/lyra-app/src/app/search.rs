@@ -1087,6 +1087,7 @@ impl Lyra {
             .map(Item::artwork)
             .chain(res.albums.iter().take(10).map(|a| a.artwork.as_ref()))
             .chain(res.songs.iter().take(8).map(|t| t.artwork.as_ref()))
+            .chain(res.music_videos.iter().take(8).map(|v| v.artwork.as_ref()))
             .chain(res.playlists.iter().take(8).map(|p| p.artwork.as_ref()))
             .chain(res.artists.iter().take(8).map(|a| a.artwork.as_ref()))
             .chain(res.stations.iter().take(6).map(|st| st.artwork.as_ref()));
@@ -1098,7 +1099,7 @@ impl Lyra {
         self.prefetch_results_art(&res);
         self.hydrate_song_favorites(res.songs.iter().chain(res.top.iter().filter_map(|item| {
             match item {
-                lyra_core::Item::Track(track) => Some(track),
+                lyra_core::Item::Track(track) if !track.is_music_video => Some(track),
                 _ => None,
             }
         })));

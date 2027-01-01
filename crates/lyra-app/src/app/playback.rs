@@ -178,11 +178,6 @@ impl Lyra {
     // ── Playback ────────────────────────────────────────────────────────────
 
     pub fn play_tracks(&mut self, tracks: Vec<Track>, start: Start) {
-        if let Start::Track(i) = start
-            && let Some(video) = tracks.get(i).filter(|track| track.is_music_video)
-        {
-            return self.open_video(video);
-        }
         self.pending_play = None;
         let prev = (self.status.state != PlayerState::Ended)
             .then(|| {
@@ -210,13 +205,28 @@ impl Lyra {
     /// player for videos. What plays goes on.
     pub fn open_video(&mut self, video: &Track) {
         let storefront = self.settings.creds.storefront.as_str();
-        self.open_link = crate::ui::menu::song_share_url(storefront, video)
+        self.open_link = video
+            .is_music_video
+            .then(|| crate::share::music_video_link(storefront, &video.id, &video.title))
+            .flatten()
             .filter(|url| crate::links::validate_music_video_url(url).is_ok());
         self.show_info_toast(if self.open_link.is_some() {
             tr!("toast.video_opening")
         } else {
             tr!("toast.video_unsupported")
         });
+    }
+
+    /// Consumes the queued browser action after re-validating it on the final open path.
+    /// A tampered or non-Apple URL never reaches the OS opener.
+    pub(crate) fn drain_open_link(&mut self) -> Option<String> {
+        let link = self.open_link.take()?;
+        if crate::share::validate_music_video_external_url(&link).is_ok() {
+            Some(link)
+        } else {
+            self.show_error_toast(tr!("toast.video_unsupported"));
+            None
+        }
     }
 
     /// Plays an album, loading it first when its tracks are not here yet (a card's play
@@ -4333,6 +4343,99 @@ mod tests {
             app.toast.as_ref().map(|toast| toast.text.as_str()),
             Some(tr!("toast.video_unsupported"))
         );
+    }
+
+    #[test]
+    fn generic_playback_and_external_input_never_open_a_video_browser_link() {
+        let mut app = player();
+        app.play_album("album-0", Start::Play);
+        let playing = app.queue.current().unwrap().id.clone();
+        let video = Track {
+            id: "77".into(),
+            title: "A video".into(),
+            is_music_video: true,
+            ..Default::default()
+        };
+        app.play_tracks(vec![video.clone()], Start::Track(0));
+        assert_eq!(app.open_link, None);
+        assert_eq!(app.queue.current().unwrap().id, playing);
+        assert_eq!(
+            app.now.as_ref().map(|track| track.id.as_str()),
+            Some(playing.as_str())
+        );
+
+        let song = Track {
+            id: "audio".into(),
+            title: "Audio".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        };
+        app.play_tracks(vec![video, song], Start::Play);
+        assert_eq!(
+            app.open_link, None,
+            "autoplay must skip videos without a browser"
+        );
+        assert_eq!(app.queue.current().unwrap().id, "audio");
+
+        let page = app.page.clone();
+        let mut tx = rune::Tx::default();
+        app.receive_external_url(
+            "https://music.apple.com/us/music-video/shake-it-off/9",
+            &mut tx,
+        );
+        assert_eq!(app.open_link, None);
+        assert_eq!(app.page, page);
+    }
+
+    #[test]
+    fn hostile_video_ids_and_queued_links_never_reach_the_browser_path() {
+        let mut app = player();
+        for bad in [
+            "i.77",
+            "../77",
+            "77?i=1",
+            "77&x",
+            "https://evil.test/77",
+            "",
+            "  ",
+        ] {
+            let video = Track {
+                id: bad.into(),
+                title: "Hostile".into(),
+                is_music_video: true,
+                ..Default::default()
+            };
+            app.open_video(&video);
+            assert_eq!(app.open_link, None, "{bad}");
+            assert_eq!(
+                app.toast.as_ref().map(|toast| toast.text.as_str()),
+                Some(tr!("toast.video_unsupported")),
+                "{bad}"
+            );
+        }
+        for hostile in [
+            "https://example.test/us/music-video/x/77",
+            "http://music.apple.com/us/music-video/x/77",
+            "https://music.apple.com/us/music-video/x/i.77",
+            "https://music.apple.com/us/album/x/77",
+            "https://music.apple.com/us/music-video/x/77?i=1",
+            "javascript:alert(1)",
+        ] {
+            app.open_link = Some(hostile.into());
+            assert!(app.drain_open_link().is_none(), "{hostile}");
+            assert_eq!(app.open_link, None, "{hostile}");
+        }
+        let good = "https://music.apple.com/us/music-video/x/77";
+        app.open_link = Some(good.into());
+        assert_eq!(app.drain_open_link().as_deref(), Some(good));
+        assert_eq!(app.open_link, None);
+
+        app.open_video(&Track {
+            id: "77".into(),
+            title: "Audio only".into(),
+            ..Default::default()
+        });
+        assert_eq!(app.open_link, None, "audio tracks are not video cards");
     }
 
     #[test]

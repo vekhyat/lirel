@@ -2848,6 +2848,7 @@ impl Lyra {
                 }
             },
             Item::Station(st) => self.open_station(st.clone()),
+            Item::Track(t) if t.is_music_video => self.open_video(t),
             Item::Track(t) => {
                 let t = t.clone();
                 self.play_tracks(vec![t], Start::Track(0));

@@ -31,6 +31,7 @@ mod settings;
 mod smart_playlist;
 mod sound;
 mod support;
+pub(crate) mod videos;
 
 use std::hash::{Hash, Hasher};
 

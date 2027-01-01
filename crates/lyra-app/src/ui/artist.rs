@@ -1162,7 +1162,6 @@ fn studio_albums(artist: &Artist) -> Vec<&Album> {
 
 fn videos(s: &Lyra, artist: &Artist, w: f32, t: Theme) -> El {
     let tile: f32 = if w < 560.0 { 210.0 } else { 248.0 };
-    let h = (tile * 9.0 / 16.0).round();
     let mut strip = row().key("strip").gap(16.0).pt(4.0).pb(8.0).pr(8.0);
     let mut seen = HashSet::with_capacity(artist.music_videos.len());
     for (index, track) in artist.music_videos.iter().enumerate() {
@@ -1171,44 +1170,7 @@ fn videos(s: &Lyra, artist: &Artist, w: f32, t: Theme) -> El {
         } else {
             format!("video-{}-{index}", track.id)
         };
-        strip = strip.child(
-            col()
-                .key(key)
-                .w(tile)
-                .gap(7.0)
-                .hover_group()
-                .role("button")
-                .label(track.title.as_str())
-                .focusable(true)
-                .on_press({
-                    let video = track.clone();
-                    move |s: &mut Lyra| s.open_video(&video)
-                })
-                .child(
-                    el().key("video-art")
-                        .size(tile, h)
-                        .radius(8.0)
-                        .clip_rounded(8.0)
-                        .shadow(3.0, 12.0, t.shadow_soft)
-                        .child(artwork(s, track.artwork.as_ref(), tile, h, 8.0, t))
-                        .child(
-                            el().key("video-mark")
-                                .pin(Some(8.0), None, None, Some(8.0))
-                                .px(6.0)
-                                .py(2.0)
-                                .radius(4.0)
-                                .fill(Color::BLACK.alpha(0.62))
-                                .child(kit::label(tr!("label.video"), theme::TINY, Color::WHITE)),
-                        ),
-                )
-                .child(kit::card_meta(
-                    &track.title,
-                    &track.artist,
-                    tile,
-                    t.text2,
-                    t,
-                )),
-        );
+        strip = strip.child(crate::ui::videos::card(s, track, key, tile, t));
     }
     col()
         .key("artist-videos")
@@ -3808,5 +3770,74 @@ mod tests {
             rt.find("artist-favorite").is_none(),
             "unknown state must not be shown as not favourite"
         );
+    }
+
+    #[test]
+    fn artist_video_card_opens_validated_apple_link_without_interrupting_playback() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        let video = Track {
+            id: "1445892385".into(),
+            title: "Signal (Video)".into(),
+            artist: "Neon Tides".into(),
+            artwork: lyra_core::mock::album(0).artwork,
+            is_music_video: true,
+            ..Default::default()
+        };
+        app.artists.insert(
+            "artist-video".into(),
+            Load::Ready(Artist {
+                id: "artist-video".into(),
+                name: "Neon Tides".into(),
+                music_videos: vec![video.clone()],
+                ..Artist::default()
+            }),
+        );
+        app.go(Page::Artist("artist-video".into()));
+        app.play_album("album-0", Start::Play);
+        let playing = app.queue.current().map(|track| track.id.clone());
+        let now = app.now.as_ref().map(|track| track.id.clone());
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        for _ in 0..80 {
+            if !rt.frame(0.02) {
+                break;
+            }
+        }
+        let key = format!("video-{}", video.id);
+        assert!(
+            rt.find(&key).is_some(),
+            "video card {key} is not discoverable"
+        );
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        for expected in [
+            video.title.as_str(),
+            video.artist.as_str(),
+            "Watch on Apple Music",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?}: {texts:?}"
+            );
+        }
+        rt.click(&key);
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.queue.current().map(|track| track.id.clone()),
+            playing
+        );
+        assert_eq!(rt.state.now.as_ref().map(|track| track.id.clone()), now);
+        let link = rt.state.open_link.as_deref().expect("validated video link");
+        let expected = format!(
+            "https://music.apple.com/us/music-video/{}/{}",
+            crate::share::slug(&video.title),
+            video.id
+        );
+        assert_eq!(link, expected.as_str());
+        assert!(crate::share::validate_music_video_url(link).is_ok());
     }
 }

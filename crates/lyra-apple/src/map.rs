@@ -43,6 +43,7 @@ pub(crate) fn into_search(env: RawSearchEnvelope) -> SearchResults {
     let sections = env.results.unwrap_or(RawSearchSections {
         top_results: env.top_results,
         songs: env.songs,
+        music_videos: env.music_videos,
         albums: env.albums,
         artists: env.artists,
         playlists: env.playlists,
@@ -60,6 +61,13 @@ pub(crate) fn into_search(env: RawSearchEnvelope) -> SearchResults {
             .data
             .into_iter()
             .filter_map(into_track)
+            .filter(|track| !track.is_music_video)
+            .collect(),
+        music_videos: sections
+            .music_videos
+            .data
+            .into_iter()
+            .filter_map(into_video)
             .collect(),
         albums: sections
             .albums
@@ -429,6 +437,15 @@ pub(crate) fn into_artist_albums_and_top_songs(
 
 pub(crate) fn into_track(res: RawResource) -> Option<Track> {
     into_track_in(res, Inherited::default())
+}
+
+fn into_video(res: RawResource) -> Option<Track> {
+    let mut track = into_track(res)?;
+    if track.id.is_empty() || track.title.is_empty() {
+        return None;
+    }
+    track.is_music_video = true;
+    Some(track)
 }
 
 fn into_track_in(res: RawResource, inherited: Inherited<'_>) -> Option<Track> {
@@ -1863,6 +1880,18 @@ mod tests {
         );
         assert_eq!(results.songs[0].artist, "Daft Punk");
         assert!(results.songs[0].playable());
+        assert_eq!(results.music_videos.len(), 1);
+        assert!(results.music_videos[0].is_music_video);
+        assert_eq!(results.music_videos[0].id, "697195999");
+        assert_eq!(results.music_videos[0].title, "One More Time");
+        assert_eq!(results.music_videos[0].artist, "Daft Punk");
+        assert_eq!(
+            results.music_videos[0]
+                .artwork
+                .as_ref()
+                .map(|art| art.url_template.as_str()),
+            Some("https://example.test/video/{w}x{h}mv.jpg")
+        );
         assert_eq!(results.albums[0].title, "Discovery");
         assert_eq!(results.artists[0].genre.as_deref(), Some("Dance"));
         assert_eq!(results.playlists[0].curator, "Apple Music");
@@ -1899,6 +1928,77 @@ mod tests {
         assert_eq!(art.text_color2, None);
         assert_eq!(art.width, 1400);
         assert_eq!(art.height, 1400);
+    }
+
+    #[test]
+    fn search_keeps_music_videos_out_of_songs_and_maps_kebab_sections() {
+        let raw = r#"{
+            "results": {
+                "songs": { "data": [{
+                    "id": "42",
+                    "type": "songs",
+                    "attributes": {
+                        "name": "Not audio",
+                        "artistName": "Video Artist",
+                        "playParams": { "id": "42", "kind": "musicVideo" }
+                    }
+                }] },
+                "music-videos": { "data": [{
+                    "id": "1445892385",
+                    "type": "music-videos",
+                    "attributes": {
+                        "playParams": { "id": "1445892385", "kind": "musicVideo" },
+                        "name": "Clip",
+                        "artistName": "Video Artist",
+                        "artwork": { "url": "https://example.test/clip/{w}x{h}.jpg", "width": 1920, "height": 1080 }
+                    }
+                }, {
+                    "id": "blank",
+                    "type": "music-videos",
+                    "attributes": { "name": "" }
+                }] }
+            }
+        }"#;
+        let results = map_search(&serde_json::from_str(raw).unwrap());
+        assert!(
+            results.songs.is_empty(),
+            "music videos must not become songs"
+        );
+        assert_eq!(results.music_videos.len(), 1);
+        let video = &results.music_videos[0];
+        assert_eq!(video.id, "1445892385");
+        assert_eq!(video.title, "Clip");
+        assert_eq!(video.artist, "Video Artist");
+        assert!(video.is_music_video);
+        assert!(video.artwork.is_some());
+        assert!(!video.is_playable_song());
+    }
+
+    #[test]
+    fn search_top_and_flat_music_video_sections_map_as_videos() {
+        let top: Value = serde_json::from_str(
+            r#"{"results":{"topResults":{"data":[{
+                "id":"1445892385","type":"music-videos",
+                "attributes":{"name":"Clip","artistName":"Video Artist","playParams":{"id":"1445892385","kind":"musicVideo"}}
+            }]}}}"#,
+        )
+        .unwrap();
+        let results = map_search(&top);
+        assert!(
+            matches!(results.top.first(), Some(Item::Track(track)) if track.is_music_video && track.title == "Clip")
+        );
+        let flat: Value = serde_json::from_str(
+            r#"{"musicVideos":{"data":[{
+                "id":"1445892386","type":"music-videos",
+                "attributes":{"name":"Flat Clip","artistName":"Video Artist"}
+            }]}}"#,
+        )
+        .unwrap();
+        let results = map_search(&flat);
+        assert_eq!(results.music_videos.len(), 1);
+        assert_eq!(results.music_videos[0].title, "Flat Clip");
+        assert!(results.music_videos[0].is_music_video);
+        assert!(results.songs.is_empty());
     }
 
     #[test]

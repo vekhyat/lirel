@@ -27,6 +27,7 @@ use crate::ui::kit::{
     section_title,
 };
 use crate::ui::menu::{self, MenuTarget};
+use crate::ui::videos;
 use crate::ui::{BOTTOM_CLEAR, INSET, TOP};
 
 const PAD: f32 = 32.0;
@@ -862,6 +863,13 @@ fn search_filter_pills(
             Some(r.artists.len()),
         ));
     }
+    if !r.music_videos.is_empty() {
+        tabs.push((
+            "search-filter-videos",
+            SearchFilter::Videos,
+            Some(r.music_videos.len()),
+        ));
+    }
     let pl_total = r.playlists.len() + smart_count;
     if pl_total > 0 {
         tabs.push((
@@ -1168,6 +1176,7 @@ fn search_results_body(
         SearchFilter::Songs if r.songs.is_empty() => SearchFilter::All,
         SearchFilter::Albums if r.albums.is_empty() => SearchFilter::All,
         SearchFilter::Artists if r.artists.is_empty() => SearchFilter::All,
+        SearchFilter::Videos if r.music_videos.is_empty() => SearchFilter::All,
         SearchFilter::Playlists if r.playlists.is_empty() && smart_playlists.is_empty() => {
             SearchFilter::All
         }
@@ -1241,6 +1250,20 @@ fn search_results_body(
                     w,
                     idx,
                     t,
+                ));
+                idx += 1;
+            }
+            if !r.music_videos.is_empty() {
+                c = c.child(rise(
+                    videos::shelf(
+                        s,
+                        "res-videos",
+                        tr!("label.music_videos"),
+                        &r.music_videos,
+                        w,
+                        t,
+                    ),
+                    idx,
                 ));
                 idx += 1;
             }
@@ -1329,6 +1352,17 @@ fn search_results_body(
                     true,
                     t,
                 )),
+        ),
+        SearchFilter::Videos => c.child(
+            col()
+                .key("search-all-videos")
+                .w_full()
+                .gap(12.0)
+                .child(section_title(
+                    &tr!("search.count_videos", count = r.music_videos.len()),
+                    t,
+                ))
+                .child(videos::grid(s, "grid-res-videos", &r.music_videos, w, t)),
         ),
         SearchFilter::Playlists => {
             let mut section = col().key("search-all-playlists").w_full().gap(20.0);
@@ -1431,6 +1465,7 @@ fn top_companions_row(s: &Lyra, items: &[&Item], w: f32, t: Theme) -> El {
             Item::Playlist(_) => tr!("label.playlist"),
             Item::Station(st) if st.is_live => tr!("label.live_radio"),
             Item::Station(_) => tr!("label.station"),
+            Item::Track(track) if track.is_music_video => tr!("label.music_video"),
             Item::Track(_) => tr!("label.song"),
         };
         let explicit = match item {
@@ -1746,6 +1781,7 @@ fn play_top_result(s: &mut Lyra, item: &Item, fallback_songs: &[Track]) {
         Item::Album(a) => s.play_album(&a.id, Start::Play),
         Item::Playlist(p) => s.play_playlist(&p.id, Start::Play),
         Item::Station(st) => s.open_station(st.clone()),
+        Item::Track(tr) if tr.is_music_video => s.open_video(tr),
         Item::Track(tr) => s.play_tracks(vec![tr.clone()], Start::Track(0)),
         Item::Artist(a) => {
             if s.artists
@@ -1792,6 +1828,7 @@ fn top_results(s: &Lyra, top: &[Item], songs: &[Track], w: f32, t: Theme) -> El 
             Item::Playlist(_) => tr!("label.playlist"),
             Item::Station(st) if st.is_live => tr!("label.live_radio"),
             Item::Station(_) => tr!("label.station"),
+            Item::Track(track) if track.is_music_video => tr!("label.music_video"),
             Item::Track(_) => tr!("label.song"),
         };
         let in_lib = match first {
@@ -1816,33 +1853,65 @@ fn top_results(s: &Lyra, top: &[Item], songs: &[Track], w: f32, t: Theme) -> El 
         };
         let round = matches!(first, Item::Artist(_));
         let disabled = ItemRef::from(first).disabled();
-        let play_btn = (!disabled).then(|| {
-            let play_item = first.clone();
-            let play_songs: Vec<Track> = songs.iter().take(5).cloned().collect();
-            row()
-                .key("top-card-play")
-                .h(32.0)
-                .px(13.0)
-                .gap(6.0)
-                .center()
-                .radius(16.0)
-                .fill(t.accent)
-                .role("button")
-                .label(tr!("action.play_item", title = first.title()))
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .hover(Color::WHITE.alpha(0.12))
-                .press(Color::BLACK.alpha(0.14))
-                .press_scale(0.95)
-                .motion(theme::SNAP)
-                .on_press(move |s: &mut Lyra| play_top_result(s, &play_item, &play_songs))
-                .child(ic(&icons::PLAY, 11.5, Color::WHITE).offset(0.5, 0.0))
-                .child(
-                    text(tr!("action.play"))
-                        .font(theme::SMALL_STRONG)
-                        .color(Color::WHITE),
-                )
-        });
+        let video_first = match first {
+            Item::Track(track) if track.is_music_video => Some(track.clone()),
+            _ => None,
+        };
+        let play_btn = if let Some(video) = video_first {
+            Some(
+                row()
+                    .key("top-card-watch")
+                    .h(32.0)
+                    .px(13.0)
+                    .gap(6.0)
+                    .center()
+                    .radius(16.0)
+                    .fill(t.accent)
+                    .role("button")
+                    .label(tr!("action.watch_video", title = video.title))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .hover(Color::WHITE.alpha(0.12))
+                    .press(Color::BLACK.alpha(0.14))
+                    .press_scale(0.95)
+                    .motion(theme::SNAP)
+                    .on_press(move |s: &mut Lyra| s.open_video(&video))
+                    .child(ic(&icons::EXTERNAL, 11.5, Color::WHITE))
+                    .child(
+                        text(tr!("action.watch_on_apple_music"))
+                            .font(theme::SMALL_STRONG)
+                            .color(Color::WHITE),
+                    ),
+            )
+        } else {
+            (!disabled).then(|| {
+                let play_item = first.clone();
+                let play_songs: Vec<Track> = songs.iter().take(5).cloned().collect();
+                row()
+                    .key("top-card-play")
+                    .h(32.0)
+                    .px(13.0)
+                    .gap(6.0)
+                    .center()
+                    .radius(16.0)
+                    .fill(t.accent)
+                    .role("button")
+                    .label(tr!("action.play_item", title = first.title()))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .hover(Color::WHITE.alpha(0.12))
+                    .press(Color::BLACK.alpha(0.14))
+                    .press_scale(0.95)
+                    .motion(theme::SNAP)
+                    .on_press(move |s: &mut Lyra| play_top_result(s, &play_item, &play_songs))
+                    .child(ic(&icons::PLAY, 11.5, Color::WHITE).offset(0.5, 0.0))
+                    .child(
+                        text(tr!("action.play"))
+                            .font(theme::SMALL_STRONG)
+                            .color(Color::WHITE),
+                    )
+            })
+        };
         let meta = col()
             .grow(1.0)
             .shrink()
@@ -2426,10 +2495,19 @@ pub(crate) fn song_row(
                 .a11y_hidden()
         }));
     r = if playable {
-        r.hover(t.hover)
-            .press(t.press)
-            .role("button")
-            .on_press(on_press)
+        if tr.is_music_video {
+            let video = tr.clone();
+            r.hover(t.hover)
+                .press(t.press)
+                .role("button")
+                .label(tr!("action.watch_video", title = tr.title))
+                .on_press(move |s: &mut Lyra| s.open_video(&video))
+        } else {
+            r.hover(t.hover)
+                .press(t.press)
+                .role("button")
+                .on_press(on_press)
+        }
     } else {
         r.opacity(0.5)
     }
@@ -6362,5 +6440,67 @@ mod tests {
             !matched_targets.iter().any(|p| p.contains('#')),
             "repeated/blank cards must never hand over: {matched_targets:?}"
         );
+    }
+
+    #[test]
+    fn search_video_cards_are_discoverable_explicit_and_leave_playback_alone() {
+        use rune::{Env, Runtime, TextEdit};
+
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.boot();
+        app.play_album("album-0", Start::Play);
+        let playing = app.queue.current().map(|track| track.id.clone());
+        let now = app.now.as_ref().map(|track| track.id.clone());
+        let video = Track {
+            id: "1445892385".into(),
+            title: "Signal (Video)".into(),
+            artist: "Neon Tides".into(),
+            artwork: lyra_core::mock::album(0).artwork,
+            is_music_video: true,
+            ..Default::default()
+        };
+        app.page = Page::Search;
+        app.query = TextEdit::new("neon");
+        app.results_for = "neon".into();
+        app.results = Load::Ready(lyra_core::SearchResults {
+            top: vec![Item::Track(video.clone())],
+            music_videos: vec![video],
+            ..Default::default()
+        });
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+        assert!(rt.find("res-videos").is_some());
+        assert!(rt.find("search-filter-videos").is_some());
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        for expected in ["Signal (Video)", "Neon Tides", "Watch on Apple Music"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?}: {texts:?}"
+            );
+        }
+
+        rt.click("search-filter-videos");
+        for _ in 0..40 {
+            if !rt.frame(0.02) {
+                break;
+            }
+        }
+        assert_eq!(rt.state.search_filter, SearchFilter::Videos);
+        assert!(rt.find("search-all-videos").is_some());
+        rt.click("video-1445892385");
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.queue.current().map(|track| track.id.clone()),
+            playing
+        );
+        assert_eq!(rt.state.now.as_ref().map(|track| track.id.clone()), now);
+        let link = rt.state.open_link.as_deref().expect("validated video link");
+        assert_eq!(
+            link,
+            "https://music.apple.com/us/music-video/signal-video/1445892385"
+        );
+        assert!(crate::share::validate_music_video_url(link).is_ok());
     }
 }

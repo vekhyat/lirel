@@ -121,6 +121,8 @@
   "action.unpin": "取消置顶",
   "action.unpin_playlist": "取消置顶歌单",
   "action.unpin_song": "取消置顶歌曲",
+  "action.watch_on_apple_music": "在 Apple Music 上观看",
+  "action.watch_video": "在浏览器中通过 Apple Music 观看 {{title}}",
 
   "artist.about": "关于{{artist}}",
   "artist.about_section": "关于",
@@ -605,6 +607,7 @@
   "search.count_playlists": "歌单（{{count}}）",
   "search.count_songs": "歌曲（{{count}}）",
   "search.count_stations": "电台（{{count}}）",
+  "search.count_videos": "音乐视频（{{count}}）",
   "search.filter_results": "筛选搜索结果",
   "search.in_library": "在你的资料库中",
   "search.library_idle": "搜索你的资料库",

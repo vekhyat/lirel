@@ -144,6 +144,7 @@ pub enum SearchFilter {
     Songs,
     Albums,
     Artists,
+    Videos,
     Playlists,
     Stations,
 }
@@ -155,6 +156,7 @@ impl SearchFilter {
             Self::Songs => tr!("label.songs"),
             Self::Albums => tr!("label.albums"),
             Self::Artists => tr!("label.artists"),
+            Self::Videos => tr!("label.music_videos"),
             Self::Playlists => tr!("label.playlists"),
             Self::Stations => tr!("label.stations"),
         }
@@ -196,6 +198,7 @@ impl LibrarySearchResults {
 pub fn results_empty(r: &SearchResults) -> bool {
     r.top.is_empty()
         && r.songs.is_empty()
+        && r.music_videos.is_empty()
         && r.albums.is_empty()
         && r.artists.is_empty()
         && r.playlists.is_empty()
@@ -843,6 +846,21 @@ fn dedupe_stations(stations: Vec<Station>) -> Vec<Station> {
     out
 }
 
+fn dedupe_videos(videos: Vec<Track>) -> Vec<Track> {
+    let mut seen_ids = HashSet::with_capacity(videos.len());
+    let mut out = Vec::with_capacity(videos.len());
+    for mut video in videos {
+        video.is_music_video = true;
+        if video.id.trim().is_empty() || video.title.trim().is_empty() {
+            continue;
+        }
+        if seen_ids.insert(video.id.clone()) {
+            out.push(video);
+        }
+    }
+    out
+}
+
 fn dedupe_items_with(items: Vec<Item>, keep_editions: bool) -> Vec<Item> {
     let artist_has_art: HashSet<String> = items
         .iter()
@@ -1061,7 +1079,17 @@ pub fn refine_catalog_results(
     let norm_q = normalize_query(query);
     let keep_editions = query_names_edition(&norm_q);
 
-    let mut songs = dedupe_songs(raw.songs, keep_editions);
+    let mut raw_songs = Vec::with_capacity(raw.songs.len());
+    let mut raw_videos = raw.music_videos;
+    for track in raw.songs {
+        if track.is_music_video {
+            raw_videos.push(track);
+        } else {
+            raw_songs.push(track);
+        }
+    }
+    let mut songs = dedupe_songs(raw_songs, keep_editions);
+    let mut music_videos = dedupe_videos(raw_videos);
     let mut albums = dedupe_albums(raw.albums, keep_editions);
     let mut artists = dedupe_artists(raw.artists);
     let playlists = dedupe_playlists(raw.playlists);
@@ -1072,6 +1100,7 @@ pub fn refine_catalog_results(
         return SearchResults {
             top,
             songs,
+            music_videos,
             albums,
             artists,
             playlists,
@@ -1101,6 +1130,24 @@ pub fn refine_catalog_results(
                 .then_with(|| a.1.cmp(&b.1))
         });
         songs = scored.into_iter().map(|(_, _, tr)| tr).collect();
+    }
+
+    // Re-rank music videos without mixing them into the audio song list.
+    {
+        let mut scored: Vec<(f32, usize, Track)> = music_videos
+            .into_iter()
+            .enumerate()
+            .map(|(i, video)| {
+                let s = apple_rank_prior(i) + song_lexical_boost(&norm_q, &video);
+                (s, i, video)
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        music_videos = scored.into_iter().map(|(_, _, video)| video).collect();
     }
 
     // Re-rank albums.
@@ -1248,6 +1295,7 @@ pub fn refine_catalog_results(
     SearchResults {
         top,
         songs,
+        music_videos,
         albums,
         artists,
         playlists,
@@ -1401,6 +1449,7 @@ pub fn search_library_indexed(
                 .take(100)
                 .map(|(_, tr)| tr.clone())
                 .collect(),
+            music_videos: Vec::new(),
             albums: scored_albums
                 .into_iter()
                 .take(50)
@@ -2003,6 +2052,26 @@ mod tests {
         let refined = refine_catalog_results("blinding lights", raw, &HashSet::new());
         let ids: Vec<&str> = refined.songs.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, ["2", "3", "4"]);
+    }
+
+    #[test]
+    fn music_videos_stay_separate_from_songs_and_are_deduplicated() {
+        let mut video = mk_track("v1", "Signal (Video)", "Neon Tides", "Midnight Arcade");
+        video.is_music_video = true;
+        let mut duplicate = video.clone();
+        duplicate.is_music_video = false;
+        let song = mk_track("s1", "Signal", "Neon Tides", "Midnight Arcade");
+        let raw = SearchResults {
+            songs: vec![song],
+            music_videos: vec![video, duplicate],
+            ..Default::default()
+        };
+        let refined = refine_catalog_results("Signal", raw, &HashSet::new());
+        assert_eq!(refined.songs.len(), 1);
+        assert_eq!(refined.songs[0].id, "s1");
+        assert_eq!(refined.music_videos.len(), 1);
+        assert_eq!(refined.music_videos[0].id, "v1");
+        assert!(refined.music_videos[0].is_music_video);
     }
 
     #[test]
