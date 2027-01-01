@@ -2,32 +2,87 @@
 
 use std::collections::HashSet;
 
-use lyra_core::{Playlist, PlaylistTrackKind, PlaylistTrackRef, Track};
+use lyra_core::{CreatePlaylistOutcome, Playlist, PlaylistTrackKind, PlaylistTrackRef, Track};
 use serde_json::{Value, json};
 use ureq::http::Method;
 
 use crate::wire::{ApiPage, RawResource};
 use crate::{API_BASE, AppleMusic, encode_segment, map};
 
-/// `POST /v1/me/library/playlists` with the web player's flat `attributes` body, then links
-/// the new playlist to its catalog counterpart and appends its tracks.
+/// `POST /v1/me/library/playlists`. Prefers the original atomic `relationships.tracks`
+/// create body when it works. If the server definitively rejects that body (HTTP 400), it
+/// falls back to the flat `attributes` create followed by linking and appending tracks.
 ///
-/// The create request is sent once and never replayed: if the response is unclear or a later
-/// link/append step fails, retrying creation could duplicate the playlist.
+/// Create requests are never replayed after an uncertain response, and never repeated after a
+/// successful create. Partial track attachment is returned as a typed outcome so callers can
+/// preserve the server playlist and reconcile instead of inviting a duplicate create.
 pub(crate) fn create_library_playlist(
     client: &AppleMusic,
     name: &str,
     description: Option<&str>,
     tracks: &[Track],
 ) -> lyra_core::Result<Playlist> {
+    match create_library_playlist_outcome(client, name, description, tracks)? {
+        CreatePlaylistOutcome::Complete(playlist) => Ok(playlist),
+        CreatePlaylistOutcome::TracksIncomplete { error, .. } => Err(error),
+        CreatePlaylistOutcome::ResponseUnreadable(error) => Err(error),
+    }
+}
+
+pub(crate) fn create_library_playlist_outcome(
+    client: &AppleMusic,
+    name: &str,
+    description: Option<&str>,
+    tracks: &[Track],
+) -> lyra_core::Result<CreatePlaylistOutcome> {
     client.require_user()?;
-    let (url, body) = create_request(name, description)?;
+    let refs = track_refs(tracks);
+    if !refs.is_empty() {
+        let (url, body) = create_request(name, description, Some(tracks))?;
+        match client.post_api(&url, Some(&body)) {
+            Ok(posted) => {
+                let mut playlist = match parse_created_playlist(&posted) {
+                    Ok(playlist) => playlist,
+                    Err(err) => return Ok(CreatePlaylistOutcome::ResponseUnreadable(err)),
+                };
+                link_created_playlist(client, &mut playlist);
+                fill_sent_tracks(&mut playlist, tracks);
+                return Ok(CreatePlaylistOutcome::Complete(playlist));
+            }
+            // A 400 is a definitive rejection before creation, so the flat fallback cannot
+            // duplicate a playlist. Any uncertain error is returned without another create.
+            Err(lyra_core::Error::Network(detail)) if detail == "HTTP 400" => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    let (url, body) = create_request(name, description, None)?;
     let posted = client.post_api(&url, Some(&body))?;
-    let page: ApiPage<RawResource> = serde_json::from_slice(&posted)
+    let mut playlist = match parse_created_playlist(&posted) {
+        Ok(playlist) => playlist,
+        Err(err) => return Ok(CreatePlaylistOutcome::ResponseUnreadable(err)),
+    };
+    link_created_playlist(client, &mut playlist);
+    if !tracks.is_empty() {
+        // The playlist exists now. Never retry the create if appending fails; preserve the
+        // known playlist and let callers reconcile its uncertain tracks.
+        if let Err(error) = add_playlist_tracks(client, &playlist.id, tracks) {
+            return Ok(CreatePlaylistOutcome::TracksIncomplete { playlist, error });
+        }
+        fill_sent_tracks(&mut playlist, tracks);
+    }
+    Ok(CreatePlaylistOutcome::Complete(playlist))
+}
+
+fn parse_created_playlist(posted: &[u8]) -> lyra_core::Result<Playlist> {
+    let page: ApiPage<RawResource> = serde_json::from_slice(posted)
         .map_err(|_| lyra_core::Error::Other("invalid JSON response".into()))?;
-    let mut playlist = playlist_from_create_response(page, tracks)?;
-    // The playlist exists now. A failed catalog link must not turn this into a failed create
-    // that callers retry; pinning retries the link when the playlist is explicitly pinned.
+    playlist_from_create_response(page)
+}
+
+fn link_created_playlist(client: &AppleMusic, playlist: &mut Playlist) {
+    // A failed catalog link must not turn this into a failed create that callers retry;
+    // pinning retries the link when the playlist is explicitly pinned.
     match link_library_playlist_catalog(client, &playlist.id) {
         Ok(()) => playlist.has_catalog = Some(true),
         Err(err) => {
@@ -35,11 +90,16 @@ pub(crate) fn create_library_playlist(
             log::debug!("playlist catalog link unavailable: {err}");
         }
     }
-    if !tracks.is_empty() {
-        // Never retry the create if appending fails; the playlist itself already exists.
-        add_playlist_tracks(client, &playlist.id, tracks)?;
+}
+
+fn fill_sent_tracks(playlist: &mut Playlist, tracks: &[Track]) {
+    if playlist.tracks.is_empty() {
+        playlist.tracks = tracks
+            .iter()
+            .filter(|track| !track.id.trim().is_empty())
+            .cloned()
+            .collect();
     }
-    Ok(playlist)
 }
 
 /// `POST /v1/me/library/playlists/{id}/catalog`. Required so official Apple clients show a
@@ -214,7 +274,11 @@ pub(crate) fn add_playlist_tracks(
     Ok(())
 }
 
-fn create_request(name: &str, description: Option<&str>) -> lyra_core::Result<(String, Value)> {
+fn create_request(
+    name: &str,
+    description: Option<&str>,
+    tracks: Option<&[Track]>,
+) -> lyra_core::Result<(String, Value)> {
     let name = name.trim();
     if name.is_empty() {
         return Err(lyra_core::Error::Other("playlist name is empty".into()));
@@ -223,12 +287,14 @@ fn create_request(name: &str, description: Option<&str>) -> lyra_core::Result<(S
     if let Some(desc) = description.map(str::trim).filter(|t| !t.is_empty()) {
         attributes["description"] = json!(desc);
     }
-    // The web host expects a flat body with `attributes` only: no `data`/`type` wrapper and
-    // no `relationships.tracks`; tracks are appended after creation.
-    Ok((
-        format!("{API_BASE}/v1/me/library/playlists"),
-        json!({ "attributes": attributes }),
-    ))
+    let mut body = json!({ "attributes": attributes });
+    if let Some(tracks) = tracks {
+        let refs = track_refs(tracks);
+        if !refs.is_empty() {
+            body["relationships"] = json!({ "tracks": { "data": refs } });
+        }
+    }
+    Ok((format!("{API_BASE}/v1/me/library/playlists"), body))
 }
 
 /// `None` when every track id is blank: nothing to append, and no request to send.
@@ -267,10 +333,7 @@ fn track_refs(tracks: &[Track]) -> Vec<Value> {
         .collect()
 }
 
-fn playlist_from_create_response(
-    page: ApiPage<RawResource>,
-    tracks: &[Track],
-) -> lyra_core::Result<Playlist> {
+fn playlist_from_create_response(page: ApiPage<RawResource>) -> lyra_core::Result<Playlist> {
     let resource = page
         .data
         .into_iter()
@@ -282,13 +345,6 @@ fn playlist_from_create_response(
         return Err(lyra_core::Error::NotFound);
     }
     playlist.is_library = true;
-    if playlist.tracks.is_empty() {
-        playlist.tracks = tracks
-            .iter()
-            .filter(|track| !track.id.trim().is_empty())
-            .cloned()
-            .collect();
-    }
     Ok(playlist)
 }
 
@@ -315,7 +371,14 @@ mod tests {
 
     #[test]
     fn create_request_matches_the_fixture_and_carries_no_token() {
-        let (url, body) = create_request("Harbour Lights", Some("Night drives")).unwrap();
+        let tracks = [
+            track("907242702", false),
+            track("i.4Xk", false),
+            track("  ", false),
+            track("159468287", true),
+        ];
+        let (url, body) =
+            create_request("Harbour Lights", Some("Night drives"), Some(&tracks)).unwrap();
         let text = fixture_text(&url, &body);
         assert_eq!(
             text,
@@ -332,14 +395,33 @@ mod tests {
                 "attributes": {
                     "name": "Harbour Lights",
                     "description": "Night drives"
+                },
+                "relationships": {
+                    "tracks": {
+                        "data": [
+                            {"id": "907242702", "type": "songs"},
+                            {"id": "i.4Xk", "type": "library-songs"},
+                            {"id": "159468287", "type": "music-videos"}
+                        ]
+                    }
                 }
             })
         );
         assert!(body.get("data").is_none());
-        assert!(body.get("relationships").is_none());
-        let (_, bare) = create_request("  Only Name  ", Some("   ")).unwrap();
+        let (_, flat) = create_request("Harbour Lights", Some("Night drives"), None).unwrap();
+        assert_eq!(
+            flat,
+            json!({
+                "attributes": {
+                    "name": "Harbour Lights",
+                    "description": "Night drives"
+                }
+            })
+        );
+        assert!(flat.get("relationships").is_none());
+        let (_, bare) = create_request("  Only Name  ", Some("   "), None).unwrap();
         assert_eq!(bare, json!({ "attributes": { "name": "Only Name" } }));
-        assert!(create_request("   ", None).is_err());
+        assert!(create_request("   ", None, None).is_err());
     }
 
     #[test]
@@ -369,7 +451,9 @@ mod tests {
             "../tests/fixtures/create_playlist_response.json"
         ))
         .unwrap();
-        let playlist = playlist_from_create_response(page, &[track("907242702", false)]).unwrap();
+        let mut playlist = playlist_from_create_response(page).unwrap();
+        assert!(playlist.tracks.is_empty());
+        fill_sent_tracks(&mut playlist, &[track("907242702", false)]);
         assert_eq!(playlist.id, "p.RB1AAkGsv74Zkl");
         assert_eq!(playlist.title, "Harbour Lights");
         assert_eq!(playlist.description.as_deref(), Some("Night drives"));
@@ -380,7 +464,7 @@ mod tests {
         assert_eq!(playlist.tracks.len(), 1);
         assert_eq!(playlist.tracks[0].id, "907242702");
         assert!(matches!(
-            playlist_from_create_response(ApiPage::default(), &[]),
+            playlist_from_create_response(ApiPage::default()),
             Err(lyra_core::Error::NotFound)
         ));
     }

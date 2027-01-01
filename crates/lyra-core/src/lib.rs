@@ -1612,6 +1612,23 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// What actually happened when creating a library playlist.
+///
+/// A server may create the playlist before its tracks are attached. Callers can therefore
+/// preserve the known playlist and reconcile its tracks instead of reporting a total failure
+/// and inviting a duplicate create.
+#[derive(Debug)]
+pub enum CreatePlaylistOutcome {
+    /// The playlist and all requested tracks were created successfully.
+    Complete(Playlist),
+    /// The playlist exists on the server, but its tracks were not added or could not be
+    /// confirmed. Callers should preserve and reconcile this playlist, never recreate it.
+    TracksIncomplete { playlist: Playlist, error: Error },
+    /// The server accepted the create request (2xx) but its response could not be read, so
+    /// the playlist may exist without a known id. Callers should refresh instead of resubmitting.
+    ResponseUnreadable(Error),
+}
+
 /// One catalog resource `POST /v1/me/library` can add.
 ///
 /// Apple documents songs, albums, playlists, and music videos. Artists are not
@@ -1856,6 +1873,17 @@ pub trait Catalog: Send + Sync {
         Err(Error::Other(
             "this catalog cannot create library playlists".into(),
         ))
+    }
+    /// Creates a library playlist while preserving partial/uncertain server success.
+    /// Catalogs that create atomically only need to implement [`Self::create_library_playlist`].
+    fn create_library_playlist_outcome(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        tracks: &[Track],
+    ) -> Result<CreatePlaylistOutcome> {
+        self.create_library_playlist(name, description, tracks)
+            .map(CreatePlaylistOutcome::Complete)
     }
     /// `POST /v1/me/library/playlists/{id}/tracks`. Append-only: Apple adds the
     /// tracks at the end and does not reorder.

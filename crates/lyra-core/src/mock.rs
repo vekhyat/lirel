@@ -550,6 +550,10 @@ pub const FAIL_PLAYLIST_PIN: &str = "fail-pin";
 pub const FAIL_PLAYLIST_PIN_PENDING: &str = "fail-pin-pending";
 /// Mock playlist title whose catalog link fails deterministically.
 pub const FAIL_PLAYLIST_LINK: &str = "fail-link";
+/// Mock playlist title that is created on the server but reports unconfirmed tracks.
+pub const CREATE_TRACKS_INCOMPLETE: &str = "create-tracks-incomplete";
+/// Mock playlist title whose create succeeds on the server but returns an unreadable response.
+pub const CREATE_RESPONSE_UNREADABLE: &str = "create-response-unreadable";
 /// Mock library song ID whose pin write fails deterministically.
 pub const FAIL_SONG_PIN: &str = "i.fail-pin";
 /// Mock library song ID whose pin write is accepted (202) but never appears on refresh.
@@ -1328,6 +1332,31 @@ impl Catalog for MockCatalog {
         };
         edits.created.insert(0, pl.clone());
         Ok(pl)
+    }
+
+    fn create_library_playlist_outcome(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        tracks: &[Track],
+    ) -> Result<CreatePlaylistOutcome> {
+        let name = name.trim();
+        if name == CREATE_RESPONSE_UNREADABLE {
+            // The server created the playlist, but the response was unreadable.
+            Catalog::create_library_playlist(self, name, description, tracks)?;
+            return Ok(CreatePlaylistOutcome::ResponseUnreadable(Error::Other(
+                "invalid JSON response".into(),
+            )));
+        }
+        if name == CREATE_TRACKS_INCOMPLETE {
+            let playlist = Catalog::create_library_playlist(self, name, description, &[])?;
+            return Ok(CreatePlaylistOutcome::TracksIncomplete {
+                playlist,
+                error: Error::NotConfirmed,
+            });
+        }
+        Catalog::create_library_playlist(self, name, description, tracks)
+            .map(CreatePlaylistOutcome::Complete)
     }
 
     fn add_playlist_tracks(&self, id: &str, tracks: &[Track]) -> Result<()> {

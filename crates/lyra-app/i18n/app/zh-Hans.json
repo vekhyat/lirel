@@ -573,6 +573,8 @@
   "playlist.confirmed_only": "Apple Music 仅确认了“{{title}}”中 {{total}} 首歌曲里的 {{confirmed}} 首：{{error}}",
   "playlist.create_failed": "无法创建歌单",
   "playlist.create_failed_now": "目前无法创建歌单。",
+  "playlist.create_response_uncertain": "Apple Music 已受理创建“{{title}}”，但无法读取响应。已刷新资料库，未再次创建。",
+  "playlist.created_tracks_uncertain": "已在 Apple Music 创建“{{title}}”，但无法确认其中的歌曲：{{error}}",
   "playlist.edit_failed": "无法编辑歌单",
   "playlist.name": "歌单名称",
   "playlist.no_id": "新歌单没有 ID",

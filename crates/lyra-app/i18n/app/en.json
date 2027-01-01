@@ -597,6 +597,8 @@
   "playlist.confirmed_only": "Apple Music confirmed only {{confirmed}} of {{total}} songs in “{{title}}”: {{error}}",
   "playlist.create_failed": "Could not create playlist",
   "playlist.create_failed_now": "Could not create playlist right now.",
+  "playlist.create_response_uncertain": "Apple Music accepted creating “{{title}}”, but its response couldn’t be read. Refreshed the library instead of creating it again.",
+  "playlist.created_tracks_uncertain": "Created “{{title}}” in Apple Music, but its songs couldn’t be confirmed: {{error}}",
   "playlist.edit_failed": "Could not edit playlist",
   "playlist.name": "Playlist Name",
   "playlist.no_id": "the new playlist had no id",
