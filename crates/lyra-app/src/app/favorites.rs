@@ -747,7 +747,7 @@ mod tests {
         assert_eq!(app.favorite_state(&song), FavoriteState::Favorite);
 
         app.sign_out();
-        app.deferred_spawns.remove(0)(&mut app);
+        app.deferred_spawns.pop().unwrap()(&mut app);
         let toast_before = app.toast.clone();
         stale(&mut app);
 
@@ -827,7 +827,7 @@ mod tests {
         let stale = app.deferred_spawns.remove(0);
         assert!(app.is_suggest_less_pending(&song));
         app.sign_out();
-        app.deferred_spawns.remove(0)(&mut app);
+        app.deferred_spawns.pop().unwrap()(&mut app);
         let toast_before = app.toast.clone();
         stale(&mut app);
         assert_eq!(app.toast, toast_before);
@@ -946,7 +946,7 @@ mod tests {
         app.toggle_artist_favorite(id);
         let stale_callback = app.deferred_spawns.remove(0);
         app.sign_out();
-        app.deferred_spawns.remove(0)(&mut app);
+        app.deferred_spawns.pop().unwrap()(&mut app);
         let toast_before = app.toast.clone();
         stale_callback(&mut app);
         assert_eq!(app.toast, toast_before);

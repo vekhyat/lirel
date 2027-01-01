@@ -3758,9 +3758,11 @@ mod tests {
             lyra_core::FavoriteState::NotFavorite
         );
 
-        if let Some(Load::Ready(artist)) = rt.state.artists.get_mut("artist-2") {
-            artist.favorite = lyra_core::FavoriteState::Unknown;
-        }
+        rt.update(|s, _| {
+            if let Some(Load::Ready(artist)) = s.artists.get_mut("artist-2") {
+                artist.favorite = lyra_core::FavoriteState::Unknown;
+            }
+        });
         rt.frame(0.1);
         assert!(
             rt.find("artist-favorite").is_none(),
