@@ -16,7 +16,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Animated covers pause when off screen or the window is not focused, stay playing while still visible during navigation, and stop when replaced.
 - Linux releases now publish only `Lirel` packages. The installer selects the `Lirel` tarball from `SHA256SUMS` and still installs older releases named `Lyra`.
 - The Arch and CachyOS package in this repository is now `lirel-bin` and conflicts with the unrelated AUR package named `lyra-bin`. The packaging guide explains how to switch.
-- Sound Check now saves a separate measurement for each Dolby Atmos rendering: stereo, binaural, 5.1 and 7.1, so a level measured for one rendering is not used for another. Old Atmos measurements that did not record the rendering are measured again; other saved levels are kept. Sound Check metadata also stays with each play across a change in quality or a repeated song.
+- With Sound Check off, Lirel can reduce volume jumps on repeat plays of Dolby Atmos songs. It applies a fixed adjustment when it has a measurement for your output and a reference level for the song. Loud peaks can limit the boost.
+- Lirel measures Dolby Atmos separately for stereo, binaural, 5.1 and 7.1. It discards older Atmos measurements that lack an output layout and keeps other saved levels. Sound Check metadata follows the correct recording through quality changes and repeats.
 
 ### Fixed
 - Fixed an intermittent startup crash on X11 by updating the window toolkit.
@@ -25,9 +26,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Artist pages show Top Songs and the latest release as soon as they arrive. The rest of the page and the albums follow without moving the songs already on screen.
 - If the rest of an artist page fails to load, a Try Again button reloads it without hiding the songs.
 - Search results no longer wait for slow suggestions from earlier in your typing. Picking a suggestion lets a search that has not shown results yet finish. A new set of song results for the same query replaces the old rows.
-- Opening or closing Now Playing and moving synced lyrics draw less.
-- In the Immersive layout, the artwork fades out just before the lyrics while keeping its framing, instead of fading at the middle of the window.
-- Switching songs keeps song row thumbnails in place instead of stretching them.
+- Lirel redraws less of the screen when you open or close Now Playing and as synced lyrics move.
+- In Immersive, the artwork fades softly just before the lyrics and keeps its framing.
+- Song thumbnails keep their size when the playing track changes.
 
 ## [0.8.1] - 2026-12-31
 

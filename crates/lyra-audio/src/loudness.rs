@@ -406,9 +406,12 @@ impl GainNormalizer {
 
     /// Sound Check glides between songs. Fixed matches change at the exact rendition boundary.
     pub(crate) fn next_song(&mut self, gain_db: f32, mix_db: f32) {
+        // A prepared blend already contains both tracks. Preserve its continuous gain
+        // envelope if Sound Check changed while those samples were queued.
+        let in_blend = self.mix_gain != 1.0 || mix_db != 0.0;
         self.set(self.enabled, gain_db);
         self.mix_gain = 10.0_f64.powf(f64::from(mix_db) / 20.0);
-        if self.linear {
+        if self.linear && !in_blend {
             // A previous Atmos boost could clip the first samples of a louder stereo song.
             self.current_gain = self.song_gain * self.mix_gain;
         }

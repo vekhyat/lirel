@@ -117,6 +117,11 @@ To set the right sample rate for your DAC, follow the lossless audio guide for
   5.1 and 7.1 surround on a multichannel receiver. It also plays the 5.1 mix of songs
   that Apple Music has in Dolby Audio instead. For stereo headphones, turn on
   Headphone Spatial Audio (Beta), which renders 7.1.4 Atmos on two channels.
+  With Sound Check off, Lirel can reduce volume jumps on repeat plays of Atmos
+  songs. It needs a previous measurement for that output layout and a reference
+  level for the song. The adjustment is fixed to preserve dynamics, and the
+  measured peaks limit how much Lirel can raise the volume. Bit-perfect playback
+  bypasses this adjustment.
 - **Gapless, crossfade and AutoMix.** Live albums and DJ sets play with no silence
   between tracks. You can also set a crossfade, or try AutoMix (Beta), which matches
   the beats of two songs as one fades into the other.

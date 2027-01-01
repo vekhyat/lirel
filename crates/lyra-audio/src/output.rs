@@ -3907,6 +3907,8 @@ mod tests {
         // Without a match, Sound Check off stays a true bypass.
         let plain = Controls::new(&Output::default(), fmt, None, None);
         assert_eq!(plain.effective_loudness(), (false, 0.0));
+        assert!(!plain.loudness_linear());
+        assert_eq!(plain.loudness_update_for_rt(), (false, 0.0, None, false));
 
         // Bit-perfect clears and ignores the fixed match.
         let bit_perfect = Output {

@@ -1178,7 +1178,7 @@ impl Controls {
 
     /// Whether rendered gains are fixed, peak-bounded matches (kept strictly linear).
     pub(crate) fn loudness_linear(&self) -> bool {
-        !self.bit_perfect && !lock(&self.loudness_norm).enabled
+        !self.bit_perfect && !self.loudness_norm_enabled() && self.has_fixed_match()
     }
 
     pub(crate) fn loudness_norm_enabled(&self) -> bool {
@@ -1235,7 +1235,7 @@ impl Controls {
         let settings = *lock(&self.loudness_norm);
         let bit_perfect = self.bit_perfect;
         let enabled = self.loudness_processing();
-        let linear = !bit_perfect && !settings.enabled;
+        let linear = enabled && !settings.enabled;
         let mut gain_db = if bit_perfect {
             0.0
         } else if settings.enabled {
