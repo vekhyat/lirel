@@ -18,6 +18,7 @@ mod lyrics;
 mod map;
 mod pins;
 mod playlists;
+mod profile;
 mod radio;
 mod text;
 mod token;
@@ -2235,6 +2236,14 @@ impl Catalog for AppleMusic {
 
     fn delete_library_playlist(&self, id: &str) -> lyra_core::Result<()> {
         playlists::delete_library_playlist(self, id)
+    }
+
+    fn supports_account_profile(&self) -> bool {
+        true
+    }
+
+    fn account_profile(&self) -> lyra_core::Result<lyra_core::AccountProfile> {
+        profile::account_profile(self)
     }
 
     fn supports_playlist_folders(&self) -> bool {
@@ -4587,6 +4596,182 @@ mod network_and_cache_tests {
         let signed_out = AppleMusic::new(Credentials::default());
         assert!(matches!(
             signed_out.library_playlist_folders(),
+            Err(lyra_core::Error::Unauthorized)
+        ));
+    }
+
+    #[test]
+    fn account_profile_reads_exact_wire_routes_and_keeps_missing_distinct() {
+        let account = serde_json::json!({
+            "data": [{"id":"me","type":"user","attributes":{
+                "avatarArtwork": {
+                    "url":"https://cdn.example/avatar/{w}x{h}{c}.{f}",
+                    "width":640,"height":640
+                }
+            }}],
+            "meta": {"subscription": {"active": true, "storefront": "it"}}
+        })
+        .to_string();
+        let social = serde_json::json!({
+            "data": [{"attributes": {"name":"  Ada  ", "handle":" adalovelace "}}]
+        })
+        .to_string();
+        let server = FakeAmp::start(move |method, path, _| {
+            if method == "GET"
+                && path.starts_with("/v1/me/account?")
+                && path.contains("meta=subscription")
+            {
+                Some((200, account.clone()))
+            } else if method == "GET" && path == "/v1/me/social/profile" {
+                Some((200, social.clone()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let profile = client.account_profile().unwrap();
+        assert_eq!(profile.display_name.as_deref(), Some("Ada"));
+        assert_eq!(profile.handle.as_deref(), Some("adalovelace"));
+        assert_eq!(profile.subscription, lyra_core::AccountSubscription::Active);
+        assert_eq!(profile.storefront.as_deref(), Some("it"));
+        let avatar = profile.avatar.expect("https avatar");
+        assert_eq!(avatar.url(80), "https://cdn.example/avatar/80x80cc.jpg");
+        assert_eq!((avatar.width, avatar.height), (640, 640));
+        let paths = server.paths.lock().unwrap().clone();
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].1.starts_with("/v1/me/account?"));
+        assert!(paths[0].1.contains("meta=subscription"));
+        assert_eq!(paths[1].1, "/v1/me/social/profile");
+
+        // Missing subscription metadata and explicit false are different answers.
+        let missing = serde_json::json!({"data": [{"attributes": {}}]}).to_string();
+        let missing_server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/me/account?") {
+                Some((200, missing.clone()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&missing_server.base, "us");
+        let profile = client.account_profile().unwrap();
+        assert_eq!(
+            profile.subscription,
+            lyra_core::AccountSubscription::Unknown
+        );
+        assert_eq!(profile.display_name, None);
+        assert_eq!(profile.avatar, None);
+
+        let inactive = serde_json::json!({
+            "data": [{"attributes": {}}],
+            "meta": {"subscription": {"active": false, "storefront": "gb"}}
+        })
+        .to_string();
+        let inactive_server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/me/account?") {
+                Some((200, inactive.clone()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&inactive_server.base, "us");
+        let profile = client.account_profile().unwrap();
+        assert_eq!(
+            profile.subscription,
+            lyra_core::AccountSubscription::Inactive
+        );
+        assert_eq!(profile.storefront.as_deref(), Some("gb"));
+    }
+
+    #[test]
+    fn account_profile_partial_malformed_failure_and_private_avatar_rules() {
+        // Partial: account succeeds, social is absent, https social artwork is the fallback.
+        let account = serde_json::json!({"data": [{"attributes": {}}]}).to_string();
+        let social = serde_json::json!({
+            "data": [{"attributes": {
+                "name":"Grace",
+                "artwork":{"url":"https://social.example/pic/{w}x{h}.jpg"}
+            }}]
+        })
+        .to_string();
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/me/account?") {
+                Some((200, account.clone()))
+            } else if path == "/v1/me/social/profile" {
+                Some((200, social.clone()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let profile = client.account_profile().unwrap();
+        assert_eq!(profile.display_name.as_deref(), Some("Grace"));
+        assert!(profile.avatar.is_some());
+
+        // Account-only partial with social failure and unusable/http avatar is still honest.
+        let partial = serde_json::json!({
+            "data": [{"attributes": {
+                "avatarArtwork": {"url":"http://insecure.example/a.jpg"}
+            }}]
+        })
+        .to_string();
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/me/account?") {
+                Some((200, partial.clone()))
+            } else {
+                Some((500, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let profile = client.account_profile().unwrap();
+        assert_eq!(profile.display_name, None);
+        assert_eq!(
+            profile.subscription,
+            lyra_core::AccountSubscription::Unknown
+        );
+        assert_eq!(profile.avatar, None);
+
+        // Malformed account JSON shapes fail before touching social/profile.
+        let malformed = FakeAmp::start(|_, path, _| {
+            if path.starts_with("/v1/me/account?") {
+                Some((200, r#"{"data":"oops"}"#.into()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&malformed.base, "us");
+        assert!(matches!(
+            client.account_profile(),
+            Err(lyra_core::Error::Other(_))
+        ));
+        assert_eq!(malformed.count_matching("/v1/me/social/profile"), 0);
+
+        let invalid = FakeAmp::start(|_, path, _| {
+            if path.starts_with("/v1/me/account?") {
+                Some((200, "{not json".into()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&invalid.base, "us");
+        assert!(client.account_profile().is_err());
+
+        // Server failure and session expiry are exposed, not turned into empty data.
+        let failed = FakeAmp::start(|_, _, _| Some((500, "{}".into())));
+        let client = test_client(&failed.base, "us");
+        assert!(matches!(
+            client.account_profile(),
+            Err(lyra_core::Error::Network(_))
+        ));
+        let expired = FakeAmp::start(|_, _, _| Some((401, "{}".into())));
+        let client = test_client(&expired.base, "us");
+        assert!(matches!(
+            client.account_profile(),
+            Err(lyra_core::Error::SessionExpired | lyra_core::Error::Unauthorized)
+        ));
+
+        let signed_out = AppleMusic::new(Credentials::default());
+        assert!(matches!(
+            signed_out.account_profile(),
             Err(lyra_core::Error::Unauthorized)
         ));
     }

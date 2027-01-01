@@ -577,6 +577,8 @@ struct LibraryEdits {
     deleted_playlists: HashSet<String>,
     folders: Vec<PlaylistFolder>,
     fail_folders: bool,
+    profile: AccountProfile,
+    fail_profile: bool,
     pins: Vec<LibraryPin>,
     next_pin_position: u64,
     song_favorites: HashMap<String, FavoriteState>,
@@ -800,6 +802,16 @@ impl MockCatalog {
     /// Makes the mock folder read fail deterministically.
     pub fn set_playlist_folders_failure(&self, fail: bool) {
         self.edits().fail_folders = fail;
+    }
+
+    /// Replaces the mock account profile returned by the catalog.
+    pub fn set_account_profile(&self, profile: AccountProfile) {
+        self.edits().profile = profile;
+    }
+
+    /// Makes the mock account profile read fail deterministically.
+    pub fn set_account_profile_failure(&self, fail: bool) {
+        self.edits().fail_profile = fail;
     }
 
     /// How many times pin state was read from this mock catalog.
@@ -1357,6 +1369,18 @@ impl Catalog for MockCatalog {
             .pins
             .retain(|pin| !(pin.kind == LibraryPinKind::Playlist && pin.id == id));
         Ok(())
+    }
+
+    fn supports_account_profile(&self) -> bool {
+        true
+    }
+
+    fn account_profile(&self) -> Result<AccountProfile> {
+        let edits = self.edits();
+        if edits.fail_profile {
+            return Err(Error::Other("mock account profile failed".into()));
+        }
+        Ok(edits.profile.clone())
     }
 
     fn supports_playlist_folders(&self) -> bool {

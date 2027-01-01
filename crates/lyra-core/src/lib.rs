@@ -416,6 +416,41 @@ pub struct PlaylistFolder {
     pub playlists: Vec<String>,
 }
 
+/// Known account subscription state, preserving a missing/unreadable value separately.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccountSubscription {
+    /// Apple did not report a usable `meta.subscription.active` value.
+    #[default]
+    Unknown,
+    Active,
+    Inactive,
+}
+
+impl AccountSubscription {
+    pub fn is_known(self) -> bool {
+        self != Self::Unknown
+    }
+
+    pub fn is_active(self) -> bool {
+        self == Self::Active
+    }
+}
+
+/// Signed-in account details returned by Apple's account and social profile endpoints.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AccountProfile {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub handle: Option<String>,
+    #[serde(default)]
+    pub subscription: AccountSubscription,
+    #[serde(default)]
+    pub storefront: Option<String>,
+    #[serde(default)]
+    pub avatar: Option<Artwork>,
+}
+
 /// Apple resource type used when replacing a library playlist's complete track list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PlaylistTrackKind {
@@ -1772,6 +1807,18 @@ pub trait Catalog: Send + Sync {
     fn delete_library_playlist(&self, _id: &str) -> Result<()> {
         Err(Error::Other(
             "this catalog cannot delete library playlists".into(),
+        ))
+    }
+
+    /// Whether this catalog can read the signed-in account's profile details.
+    fn supports_account_profile(&self) -> bool {
+        false
+    }
+
+    /// Account photo, display name, handle and subscription state from Apple.
+    fn account_profile(&self) -> Result<AccountProfile> {
+        Err(Error::Other(
+            "this catalog cannot read the account profile".into(),
         ))
     }
 

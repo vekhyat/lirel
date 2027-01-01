@@ -32,6 +32,16 @@ pub const FULLSCREEN: u32 = 1600;
 pub const ARTIST_MAX: u32 = 2880;
 const BANNER_MAX: u32 = 4320;
 const ARTIST_PREFIX: &str = "artist:";
+/// Account avatars use their own cache namespace, never shared with artists or covers.
+pub const ACCOUNT_AVATAR_PREFIX: &str = "account:";
+
+pub fn account_avatar_key(epoch: u64, art: &Artwork) -> String {
+    format!("{ACCOUNT_AVATAR_PREFIX}{epoch}:{}", art.url_template)
+}
+
+pub fn is_account_avatar_key(key: &str) -> bool {
+    key.starts_with(ACCOUNT_AVATAR_PREFIX)
+}
 
 fn artist_bounds(side: u32) -> (u32, u32) {
     // Both boxes cap RGBA memory at the same 6,635,520 pixels, even
@@ -203,6 +213,13 @@ impl ArtDeliveryQueue {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.wake_scheduled = false;
         std::mem::take(&mut s.pending)
+    }
+
+    /// Drops pending completions whose cache key has `prefix` (used on sign-out/account switch).
+    pub fn discard_prefix(&self, prefix: &str) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.pending
+            .retain(|(template, _, _)| !template.starts_with(prefix));
     }
 }
 
@@ -417,6 +434,23 @@ impl ArtCache {
         self.map.get(&art.url_template)?.best()
     }
 
+    /// The best decoded image for an explicitly namespaced cache key.
+    pub fn get_key(&self, key: &str) -> Option<&Art> {
+        self.map.get(key)?.best()
+    }
+
+    /// Forgets one cache key and releases its decoded image memory immediately.
+    pub fn forget_key(&mut self, key: &str) -> bool {
+        let Some(removed) = self.map.remove(key) else {
+            return false;
+        };
+        if removed.in_lru {
+            self.lru_entries = self.lru_entries.saturating_sub(1);
+        }
+        self.bytes = self.bytes.saturating_sub(removed.bytes());
+        true
+    }
+
     fn artist_target_side(art: &Artwork, has_image: bool, display_px: f32) -> u32 {
         if !has_image || display_px <= LARGE as f32 {
             LARGE
@@ -624,6 +658,15 @@ fn default_disk_cache() -> Option<&'static DiskArtCache> {
     CACHE
         .get_or_init(|| disk_cache_dir().map(|dir| DiskArtCache::new(dir, DISK_CACHE_MAX_BYTES)))
         .as_ref()
+}
+
+/// Removes one cache key's persisted variants (used when clearing account avatars).
+pub(crate) fn forget_disk_art(template: &str) {
+    if let Some(cache) = default_disk_cache() {
+        for side in [THUMB, SMALL, LARGE, FULLSCREEN, ARTIST_MAX, BANNER_MAX] {
+            let _ = fs::remove_file(cache.entry_path(template, side));
+        }
+    }
 }
 
 fn read_cached_image_file(path: &Path) -> Option<Vec<u8>> {
@@ -1943,6 +1986,35 @@ mod tests {
             cache.map["cover"].slot(SizeTier::Large),
             Slot::Ready(_)
         ));
+    }
+
+    #[test]
+    fn account_avatar_cache_keys_are_isolated_and_forgettable() {
+        let art = Artwork {
+            url_template: "https://cdn.example/avatar/{w}x{h}cc.jpg".into(),
+            width: 640,
+            height: 640,
+            ..Artwork::default()
+        };
+        let first = account_avatar_key(1, &art);
+        let second = account_avatar_key(2, &art);
+        assert_ne!(first, second);
+        assert_ne!(first, art.url_template);
+        assert!(is_account_avatar_key(&first));
+        assert!(!is_account_avatar_key(&art.url_template));
+        let mut cache = ArtCache::default();
+        assert!(cache.claim(&first, SMALL));
+        cache.finish(first.clone(), SMALL, dummy(4));
+        assert!(cache.claim(&art.url_template, SMALL));
+        cache.finish(art.url_template.clone(), SMALL, dummy(4));
+        assert!(cache.get_key(&first).is_some());
+        assert!(cache.get_key(&art.url_template).is_some());
+        assert!(cache.forget_key(&first));
+        assert!(cache.get_key(&first).is_none());
+        assert!(
+            cache.get_key(&art.url_template).is_some(),
+            "forgetting an account avatar must not evict ordinary artwork"
+        );
     }
 
     #[test]

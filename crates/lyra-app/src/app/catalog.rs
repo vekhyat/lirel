@@ -2199,7 +2199,16 @@ impl Lyra {
 
     /// Takes in the covers that finished loading. True when any of them changes the view.
     pub fn drain_art(&mut self) -> bool {
-        self.art.finish_batch(self.art_queue.drain()) > 0
+        let items: Vec<_> = self
+            .art_queue
+            .drain()
+            .into_iter()
+            .filter(|(template, _, _)| {
+                !crate::art::is_account_avatar_key(template)
+                    || self.account_avatar_keys.contains(template)
+            })
+            .collect();
+        self.art.finish_batch(items) > 0
     }
 
     pub fn want_art(&mut self, art: Option<&lyra_core::Artwork>, px: u32) {
@@ -2214,7 +2223,7 @@ impl Lyra {
         self.request_image(&crate::art::artist_key(art), px, || art.url_for_size(w, h));
     }
 
-    fn request_image(&mut self, key: &str, px: u32, url: impl FnOnce() -> String) {
+    pub(super) fn request_image(&mut self, key: &str, px: u32, url: impl FnOnce() -> String) {
         if (!self.sync && self.handle.is_none()) || !self.art.claim(key, px) {
             return;
         }

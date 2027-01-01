@@ -48,6 +48,7 @@ mod playlist_edit;
 mod playlist_save;
 mod playlists;
 mod prefs;
+mod profile;
 mod scrobble;
 mod search;
 mod smart_playlists;
@@ -417,6 +418,12 @@ pub struct Lyra {
     pub(crate) lib_view_cache: RefCell<LibraryViewCache>,
     pub(crate) playlist_order_cache: RefCell<playlists::PlaylistOrderCache>,
     pub pinned_playlists: Vec<String>,
+    /// Signed-in account photo, display name and subscription details.
+    pub account_profile: Load<lyra_core::AccountProfile>,
+    account_profile_seq: u64,
+    account_avatar_epoch: u64,
+    pub(super) account_avatar_keys: HashSet<String>,
+    pub account_profile_revision: u64,
     /// Read-only nested Apple Music playlist folders, or a flat fallback when unavailable.
     pub playlist_folders: Load<Vec<lyra_core::PlaylistFolder>>,
     pub open_playlist_folders: HashSet<String>,
@@ -939,6 +946,11 @@ impl Lyra {
             lib_view_cache: RefCell::new(LibraryViewCache::default()),
             playlist_order_cache: RefCell::new(playlists::PlaylistOrderCache::default()),
             pinned_playlists: saved.pinned_playlists.clone(),
+            account_profile: Load::Idle,
+            account_profile_seq: 0,
+            account_avatar_epoch: 0,
+            account_avatar_keys: HashSet::new(),
+            account_profile_revision: 0,
             playlist_folders: Load::Idle,
             open_playlist_folders: HashSet::new(),
             playlist_folder_seq: 0,
