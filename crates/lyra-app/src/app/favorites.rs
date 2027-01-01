@@ -549,7 +549,7 @@ impl Lyra {
 
     /// Uses only a verified catalog relationship ID from the library artist, never an inferred
     /// or library-scoped ID.
-    fn hydrate_library_artists_favorites(&mut self) {
+    pub(super) fn hydrate_library_artists_favorites(&mut self) {
         if self.offline_mode || !self.can_spawn() || !self.rating_account_available() {
             return;
         }

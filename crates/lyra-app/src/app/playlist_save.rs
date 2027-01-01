@@ -698,7 +698,8 @@ mod tests {
         app.offer_rest(list, &Error::NotConfirmed);
         app.add_rest_of_playlist(&id);
 
-        let at_apple = track_ids(&app.be.catalog.playlist(&id).unwrap().tracks);
+        let server = app.be.catalog.playlist(&id).unwrap();
+        let at_apple = track_ids(&server.tracks);
         assert_eq!(at_apple, ["b", "a", "a"]);
         let on_screen = track_ids(&app.playlists[&id].ready().unwrap().tracks);
         assert_eq!(

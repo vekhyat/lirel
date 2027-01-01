@@ -684,7 +684,7 @@ fn playlist_row(
     row
 }
 
-fn preview_drag_order<'a>(s: &Lyra, rows: &mut Vec<&'a Playlist>) {
+fn preview_drag_order(s: &Lyra, rows: &mut Vec<&Playlist>) {
     let Some(drag) = s.playlist_drag.as_ref() else {
         return;
     };

@@ -922,7 +922,11 @@ mod tests {
         app.pinned_playlists.clear();
         app.playlist_order = vec!["pl-4".into(), "pl-3".into(), "pl-2".into()];
         app.move_playlist("pl-4", 1);
-        assert_eq!(app.playlist_order, ["pl-3", "pl-4", "pl-2"]);
+        assert_eq!(
+            app.playlist_order,
+            ["pl-3", "pl-4", "pl-2", "pl-0", "pl-1", "pl-fav"]
+        );
+        assert_eq!(mock.playlist_pin_moves(), moves);
 
         let local = std::sync::Arc::new(lyra_core::mock::MockCatalog::default());
         local.set_library_pins_supported(false);
