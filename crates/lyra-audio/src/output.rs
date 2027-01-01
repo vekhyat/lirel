@@ -3211,7 +3211,7 @@ mod tests {
         let (writer, mut reader) = RingBuffer::new(BUFFER_SECONDS * RATE_A as usize * 2);
         let (gains, _gain_rx) = RingBuffer::new(32);
         let sync = FeedSync::new(false);
-        let mut played = Vec::new();
+        let mut played: Vec<i32> = Vec::new();
         let mut queued_c = false;
         thread::scope(|scope| {
             let feeder = scope.spawn(|| {
