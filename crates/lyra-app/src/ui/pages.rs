@@ -6102,14 +6102,17 @@ mod tests {
         let target_y = 540.0;
         let grip_cy = grip_rect[1] + grip_rect[3] * 0.5;
         rt.update(|_, tx| {
+            // Content moves up as the scroll offset grows, so subtract the delta needed to
+            // move this grip down into the bottom edge zone.
             tx.scroll_to_instant_f64(
                 "scroll",
                 0.0,
-                (current + f64::from(target_y - grip_cy)).max(0.0),
+                (current - f64::from(target_y - grip_cy)).max(0.0),
             );
         });
-        rt.frame(0.016);
-        rt.frame(0.016);
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
         let grip = rt.presented(&grip_key).expect("aligned grip").0;
         let gx = grip[0] + grip[2] * 0.5;
         let gy = grip[1] + grip[3] * 0.5;
