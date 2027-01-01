@@ -77,17 +77,11 @@ fn menu_lines(pinned: bool, index: usize, len: usize, can_delete: bool) -> Vec<L
 
 fn section_place(s: &Lyra, id: &str) -> (usize, usize) {
     let want_pinned = s.is_playlist_pinned(id);
-    let mut index = None;
-    let mut count = 0usize;
-    for p in s.ordered_playlists() {
-        if s.is_playlist_pinned(&p.id) == want_pinned {
-            if p.id == id {
-                index = Some(count);
-            }
-            count += 1;
-        }
+    let ids = s.playlist_section_ids(want_pinned);
+    match ids.iter().position(|p| p == id) {
+        Some(i) => (i, ids.len()),
+        None => (0, 1),
     }
-    index.map_or((0, 1), |i| (i, count))
 }
 
 fn apply_menu(s: &mut Lyra, id: &str, action: &str) {
@@ -276,6 +270,8 @@ pub(super) fn sections(s: &Lyra, selection: &mut ActiveSelection, t: Theme) -> O
             rest_rows.push(p);
         }
     }
+    preview_drag_order(s, &mut pinned_rows);
+    preview_drag_order(s, &mut rest_rows);
     // Keep Pins and Playlists rows in one column so pinning, unpinning, and menu reordering glide
     // smoothly on the sidebar's inherited layout spring without per-row matched-geometry overhead.
     let mut list = col().key("sec-pl-block").w_full().gap(1.0);
@@ -688,6 +684,24 @@ fn playlist_row(
     row
 }
 
+fn preview_drag_order<'a>(s: &Lyra, rows: &mut Vec<&'a Playlist>) {
+    let Some(drag) = s.playlist_drag.as_ref() else {
+        return;
+    };
+    if drag.applied == 0 {
+        return;
+    }
+    let Some(from) = rows.iter().position(|p| p.id == drag.id) else {
+        return;
+    };
+    let to = (drag.origin + drag.applied).clamp(0, rows.len().saturating_sub(1) as i32) as usize;
+    if from == to || to > rows.len() - 1 {
+        return;
+    }
+    let row = rows.remove(from);
+    rows.insert(to, row);
+}
+
 fn drag_row(s: &mut Lyra, id: &str, index: usize, len: usize, d: &mut Drag, tx: &mut Tx) {
     match d.phase {
         Phase::Down => {
@@ -699,33 +713,25 @@ fn drag_row(s: &mut Lyra, id: &str, index: usize, len: usize, d: &mut Drag, tx: 
             });
         }
         Phase::Move => {
-            let (moved, delta) = {
-                let Some(drag) = s.playlist_drag.as_mut().filter(|drag| drag.id == id) else {
-                    return;
-                };
-                drag.dy = d.dy;
-                if !is_drag_armed(drag) {
-                    return;
-                }
-                tx.instant();
-                let max = len.saturating_sub(1) as i32;
-                let steps = ((d.dy / STRIDE).round() as i32).clamp(-drag.origin, max - drag.origin);
-                let delta = steps - drag.applied;
-                if delta == 0 {
-                    return;
-                }
-                drag.applied = steps;
-                (drag.id.clone(), delta)
+            let Some(drag) = s.playlist_drag.as_mut().filter(|drag| drag.id == id) else {
+                return;
             };
-            s.move_playlist(&moved, delta);
+            drag.dy = d.dy;
+            if !is_drag_armed(drag) {
+                return;
+            }
+            tx.instant();
+            let max = len.saturating_sub(1) as i32;
+            // Preview the target slot without mutating pins, playlist order, or the server.
+            drag.applied = ((d.dy / STRIDE).round() as i32).clamp(-drag.origin, max - drag.origin);
         }
         Phase::Up => {
             if let Some(drag) = s.playlist_drag.take() {
                 if is_drag_armed(&drag) {
                     tx.instant();
                 }
-                if d.cancelled() && drag.applied != 0 {
-                    s.move_playlist(&drag.id, -drag.applied);
+                if !d.cancelled() && drag.applied != 0 {
+                    s.move_playlist(&drag.id, drag.applied);
                 }
             }
         }
@@ -1041,6 +1047,170 @@ mod tests {
         } else {
             rt.click(&format!("pl-menu-{action}"));
         }
+    }
+
+    #[test]
+    fn pinned_playlist_drag_previews_and_commits_one_final_move_or_cancels_without_write() {
+        use std::sync::Arc;
+
+        use crate::app::{Load, Saved};
+        use crate::backend::Backend;
+        use lyra_core::Catalog;
+        use lyra_core::mock::MockCatalog;
+        use rune::{Env, Runtime};
+
+        let mock = Arc::new(MockCatalog::default());
+        let mut be = Backend::mock();
+        be.catalog = mock.clone();
+        let mut app = Lyra::new(be, Saved::default());
+        app.sync = true;
+        app.boot();
+        app.lib_playlists = Load::Ready(mock.library_playlists().unwrap());
+        app.toggle_playlist_pin("pl-0");
+        app.toggle_playlist_pin("pl-1");
+        app.toggle_playlist_pin("pl-2");
+        assert_eq!(app.pinned_playlists, ["pl-0", "pl-1", "pl-2"]);
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+        let before = rt.state.pinned_playlists.clone();
+        let writes = mock.playlist_pin_moves();
+        let start = rt.presented("nav-pl-pl-2").expect("pl-2").0;
+        let (cx, cy) = (start[0] + 40.0, start[1] + start[3] * 0.5);
+        rt.pointer_down(cx, cy);
+        rt.frame(0.016);
+        for dy in [-STRIDE - 4.0, -STRIDE * 2.0 - 4.0] {
+            rt.pointer_move(cx, cy + dy);
+            rt.frame(0.016);
+            assert_eq!(
+                rt.state.pinned_playlists, before,
+                "crossing a slot during drag must only preview"
+            );
+            assert_eq!(
+                mock.playlist_pin_moves(),
+                writes,
+                "no server write before release"
+            );
+        }
+        assert!(
+            rt.state
+                .playlist_drag
+                .as_ref()
+                .is_some_and(|d| d.applied == -2)
+        );
+        // Preview places the dragged row above the other two pinned rows.
+        let preview_2 = rt.presented("nav-pl-pl-2").expect("preview pl-2").0;
+        let preview_0 = rt.presented("nav-pl-pl-0").expect("preview pl-0").0;
+        assert!(preview_2[1] < preview_0[1]);
+
+        rt.pointer_up(cx, cy - STRIDE * 2.0 - 4.0);
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+        assert!(rt.state.playlist_drag.is_none());
+        assert_eq!(
+            mock.playlist_pin_moves(),
+            writes + 1,
+            "a multi-slot drag commits one final account move"
+        );
+        assert_eq!(rt.state.pinned_playlists, ["pl-2", "pl-0", "pl-1"]);
+        assert_eq!(
+            mock.library_pins()
+                .unwrap()
+                .iter()
+                .filter(|p| p.kind == lyra_core::LibraryPinKind::Playlist)
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["pl-2", "pl-0", "pl-1"]
+        );
+
+        // Cancelling a multi-slot drag writes nothing and restores the original order.
+        let moves = mock.playlist_pin_moves();
+        let before = rt.state.pinned_playlists.clone();
+        let start = rt.presented("nav-pl-pl-0").expect("pl-0").0;
+        let (cx, cy) = (start[0] + 40.0, start[1] + start[3] * 0.5);
+        rt.pointer_down(cx, cy);
+        rt.frame(0.016);
+        for dy in [STRIDE + 4.0, STRIDE * 2.0 + 4.0] {
+            rt.pointer_move(cx, cy + dy);
+            rt.frame(0.016);
+        }
+        assert_eq!(mock.playlist_pin_moves(), moves);
+        rt.cancel_pointer();
+        for _ in 0..20 {
+            rt.frame(0.02);
+        }
+        assert!(rt.state.playlist_drag.is_none());
+        assert_eq!(
+            mock.playlist_pin_moves(),
+            moves,
+            "cancel must not write a rollback move"
+        );
+        assert_eq!(rt.state.pinned_playlists, before);
+    }
+
+    #[test]
+    fn unfiled_playlist_drag_and_menu_skip_hidden_folder_slots() {
+        use crate::app::{Load, Saved};
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.lib_playlists = Load::Ready(
+            [("a", "Alpha"), ("f", "Filed"), ("b", "Beta")]
+                .map(|(id, title)| Playlist {
+                    id: id.into(),
+                    title: title.into(),
+                    is_library: true,
+                    ..Playlist::default()
+                })
+                .to_vec(),
+        );
+        app.playlist_folders = Load::Ready(vec![PlaylistFolder {
+            id: "folder".into(),
+            name: "Folder".into(),
+            parent: None,
+            playlists: vec!["f".into()],
+        }]);
+        assert_eq!(section_place(&app, "b"), (1, 2));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+        let start_a = rt.presented("nav-pl-a").expect("alpha").0;
+        let start_b = rt.presented("nav-pl-b").expect("beta").0;
+        let (cx, cy) = (start_b[0] + 40.0, start_b[1] + start_b[3] * 0.5);
+        rt.pointer_down(cx, cy);
+        rt.frame(0.016);
+        rt.pointer_move(cx, cy - STRIDE - 4.0);
+        rt.frame(0.016);
+        // The dragged row moves above A without using the hidden filed slot.
+        let dragged_b = rt.presented("nav-pl-b").expect("dragged beta").0;
+        let dragged_a = rt.presented("nav-pl-a").expect("dragged alpha").0;
+        assert!(dragged_b[1] < dragged_a[1]);
+        rt.pointer_up(cx, cy - STRIDE - 4.0);
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+        assert_eq!(rt.state.playlist_section_ids(false), ["b", "a"]);
+        assert_eq!(
+            rt.state
+                .ordered_playlists()
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "f", "a"],
+            "hidden filed playlist keeps its slot"
+        );
+        let dropped_b = rt.presented("nav-pl-b").expect("beta").0;
+        assert!(dropped_b[1] < start_b[1] && (dropped_b[1] - start_a[1]).abs() < 2.0);
     }
 
     #[test]

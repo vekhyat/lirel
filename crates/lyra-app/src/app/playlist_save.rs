@@ -396,7 +396,15 @@ impl Lyra {
                         }
                         s.offer_rest(list, &err);
                     }
-                    None => s.show_toast(tr!("playlist.added_rest", title = title)),
+                    None => {
+                        s.show_toast(tr!("playlist.added_rest", title = title));
+                        // The fresh server snapshot is authoritative; reload it so a different
+                        // server-side order replaces the locally appended requested order.
+                        if !s.offline_mode && s.playlists.contains_key(&id) {
+                            s.playlists.remove(&id);
+                            s.load_playlist(&id);
+                        }
+                    }
                 }
                 true
             },
@@ -668,6 +676,35 @@ mod tests {
         let at_apple = s.be.catalog.playlist(&id).unwrap().tracks;
         assert_eq!(on_screen.len(), 250);
         assert!(at_apple.iter().map(|t| t.id.as_str()).eq(on_screen));
+    }
+
+    #[test]
+    fn recovery_refreshes_the_displayed_playlist_from_the_authoritative_server_order() {
+        let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+        app.sync = true;
+        app.boot();
+        let wanted = vec![named("a"), named("a"), named("b")];
+        let list = created_incomplete(&app.be, &wanted);
+        let id = list.id.clone();
+        // Apple already has b before a, unlike the requested order.
+        app.be
+            .catalog
+            .add_playlist_tracks(&id, &[named("b"), named("a")])
+            .unwrap();
+        // The create response's playlist is on screen with no tracks yet.
+        let mut displayed = app.be.catalog.playlist(&id).unwrap();
+        displayed.tracks.clear();
+        app.playlists.insert(id.clone(), Load::Ready(displayed));
+        app.offer_rest(list, &Error::NotConfirmed);
+        app.add_rest_of_playlist(&id);
+
+        let at_apple = track_ids(&app.be.catalog.playlist(&id).unwrap().tracks);
+        assert_eq!(at_apple, ["b", "a", "a"]);
+        let on_screen = track_ids(&app.playlists[&id].ready().unwrap().tracks);
+        assert_eq!(
+            on_screen, at_apple,
+            "recovery must show Apple's actual order, not the requested append order"
+        );
     }
 
     #[test]

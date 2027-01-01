@@ -253,10 +253,11 @@ impl Lyra {
                 self.show_info_toast(tr!("toast.pins_offline"));
                 return;
             }
-            if self.can_spawn() && (self.be.mock || self.settings.creds.signed_in()) {
-                self.toggle_server_playlist_pin(id);
+            if !self.uses_server_pins() || !self.can_spawn() {
                 return;
             }
+            self.toggle_server_playlist_pin(id);
+            return;
         }
         if self.is_playlist_pinned(id) {
             self.pinned_playlists.retain(|p| p != id);
@@ -280,22 +281,43 @@ impl Lyra {
                     self.show_info_toast(tr!("toast.pins_offline"));
                     return;
                 }
-                if self.can_spawn() && (self.be.mock || self.settings.creds.signed_in()) {
-                    self.move_server_playlist_pin(id, delta);
+                if !self.uses_server_pins() || !self.can_spawn() {
                     return;
                 }
+                self.move_server_playlist_pin(id, delta);
+                return;
             }
             if shift_id(&mut self.pinned_playlists, id, delta) {
                 self.save_soon();
             }
             return;
         }
-        let mut rest = self.rest_ids();
+        let mut rest = self.playlist_section_ids(false);
         if !rest.iter().any(|p| p == id) || !shift_id(&mut rest, id, delta) {
             return;
         }
-        self.write_rest_order(&rest);
+        self.write_visible_rest_order(&rest);
         self.save_soon();
+    }
+
+    /// Playlist ids shown in a sidebar section (pins, or unfiled unpinned playlists) in display
+    /// order. Playlists filed in folders keep their hidden slots when visible rows move.
+    pub fn playlist_section_ids(&self, pinned: bool) -> Vec<String> {
+        let filed: HashSet<&str> = if !pinned && self.playlist_folders_shown() {
+            self.filed_playlist_ids()
+        } else {
+            HashSet::new()
+        };
+        self.ordered_playlists()
+            .into_iter()
+            .filter(|p| self.is_playlist_pinned(&p.id) == pinned)
+            .filter(|p| !filed.contains(p.id.as_str()))
+            .map(|p| p.id.clone())
+            .collect()
+    }
+
+    fn playlist_folders_shown(&self) -> bool {
+        self.lib_playlists.ready().is_some() && self.has_playlist_folders()
     }
 
     /// Library playlists in sidebar order: pins first, then the user order, then any
@@ -355,6 +377,33 @@ impl Lyra {
             }
         }
         out
+    }
+
+    /// Applies `visible` order to the shown unpinned rows while leaving hidden folder-filed
+    /// playlists (and any other hidden entries) in their existing slots.
+    fn write_visible_rest_order(&mut self, visible: &[String]) {
+        let current = self.rest_ids();
+        let visible_set: HashSet<&str> = visible.iter().map(String::as_str).collect();
+        let mut next_visible = visible.iter();
+        let mut full = Vec::with_capacity(current.len().max(visible.len()));
+        let mut placed = HashSet::new();
+        for id in current {
+            if visible_set.contains(id.as_str()) {
+                if let Some(next) = next_visible.next()
+                    && placed.insert(next.clone())
+                {
+                    full.push(next.clone());
+                }
+            } else if placed.insert(id.clone()) {
+                full.push(id);
+            }
+        }
+        for id in next_visible {
+            if placed.insert(id.clone()) {
+                full.push(id.clone());
+            }
+        }
+        self.write_rest_order(&full);
     }
 
     /// Writes the unpinned sequence back into `playlist_order`, keeping pin slots.
@@ -562,6 +611,37 @@ mod tests {
         assert_eq!(ids(&s), ["c", "a", "b"]);
         s.move_playlist("c", -1);
         assert_eq!(s.pinned_playlists, ["c", "a"]);
+    }
+
+    #[test]
+    fn moving_unfiled_playlists_skips_hidden_filed_slots() {
+        use lyra_core::PlaylistFolder;
+
+        let mut s = with_playlists(&[
+            ("a", "Alpha"),
+            ("f", "Filed"),
+            ("b", "Beta"),
+            ("g", "Filed Again"),
+            ("c", "Gamma"),
+        ]);
+        s.playlist_folders = Load::Ready(vec![PlaylistFolder {
+            id: "folder".into(),
+            name: "Folder".into(),
+            parent: None,
+            playlists: vec!["f".into(), "g".into()],
+        }]);
+        assert_eq!(s.playlist_section_ids(false), ["a", "b", "c"]);
+        assert_eq!(ids(&s), ["a", "f", "b", "g", "c"]);
+
+        // Moving up skips the hidden filed slot: visible a b c -> a c b, filed slots stay put.
+        s.move_playlist("c", -1);
+        assert_eq!(s.playlist_section_ids(false), ["a", "c", "b"]);
+        assert_eq!(ids(&s), ["a", "f", "c", "g", "b"]);
+
+        // A multi-slot move reorders only visible rows and leaves both filed slots intact.
+        s.move_playlist("b", -2);
+        assert_eq!(s.playlist_section_ids(false), ["b", "a", "c"]);
+        assert_eq!(ids(&s), ["b", "f", "a", "g", "c"]);
     }
 
     #[test]
