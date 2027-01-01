@@ -399,8 +399,7 @@ impl Prebuffer {
         let handoff = decoder.handoff();
         let loudness =
             resolve_known_loudness(&self.loudness_cache, &id, mix, layout, opened.sound_check);
-        let loudness_match =
-            resolve_loudness_match(&self.loudness_cache, &id, mix, layout, opened.sound_check);
+        let loudness_match = resolve_loudness_match(&self.loudness_cache, &id, mix, layout);
         decoder.set_loudness_match(loudness_match);
         let live_update = LiveUpdate {
             want: opened.want,

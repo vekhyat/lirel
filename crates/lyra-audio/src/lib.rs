@@ -444,6 +444,8 @@ impl Queued {
 /// during seamless playback.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompletedMeasurement {
+    /// The same meter covered this rendition from the beginning through natural EOF.
+    pub complete: bool,
     pub track_id: String,
     pub integrated_lufs: f32,
     pub peak: f32,
@@ -1250,9 +1252,7 @@ impl Controls {
         let submitted = self.in_flight.submitted.load(Ordering::Acquire);
         let mix = clock
             .mix_change
-            .filter(|(_, loudness, _, _, loudness_match)| {
-                loudness.is_some() || loudness_match.is_some() || !settings.enabled
-            })
+            .filter(|(_, loudness, ..)| loudness.is_some() || !settings.enabled)
             .map(|(at_frame, loudness, _, _, loudness_match)| (at_frame, loudness, loudness_match));
         let tracks = clock
             .boundaries
@@ -1385,6 +1385,7 @@ impl Controls {
         meta: MeasurementMeta,
         start_offset: Duration,
         duration: Option<Duration>,
+        complete: bool,
     ) {
         let Some(id) = track_id.filter(|id| !id.is_empty()) else {
             return;
@@ -1397,6 +1398,7 @@ impl Controls {
             return;
         }
         lock(&self.completed_measurements).push(CompletedMeasurement {
+            complete,
             track_id: id.to_owned(),
             integrated_lufs,
             peak: meter.peak(),

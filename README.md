@@ -118,8 +118,8 @@ To set the right sample rate for your DAC, follow the lossless audio guide for
   that Apple Music has in Dolby Audio instead. For stereo headphones, turn on
   Headphone Spatial Audio (Beta), which renders 7.1.4 Atmos on two channels.
   With Sound Check off, Lirel can reduce volume jumps on repeat plays of Atmos
-  songs. It needs a previous measurement for that output layout and a reference
-  level for the song. The adjustment is fixed to preserve dynamics, and the
+  songs. It needs complete measurements of the same song in stereo and in
+  Atmos on your current output layout. The adjustment is fixed to preserve dynamics, and the
   measured peaks limit how much Lirel can raise the volume. Bit-perfect playback
   bypasses this adjustment.
 - **Gapless, crossfade and AutoMix.** Live albums and DJ sets play with no silence

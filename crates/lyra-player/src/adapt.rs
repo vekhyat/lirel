@@ -449,13 +449,8 @@ impl Supervisor {
             layout,
             sound_check,
         );
-        let loudness_match = resolve_loudness_match(
-            &ctx.loudness_cache,
-            &ctx.current_meta.id,
-            mix,
-            layout,
-            sound_check,
-        );
+        let loudness_match =
+            resolve_loudness_match(&ctx.loudness_cache, &ctx.current_meta.id, mix, layout);
         let before = ctx.decoded.switches();
         ctx.decoded.offer(
             decoder

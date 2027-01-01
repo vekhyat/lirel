@@ -853,6 +853,14 @@ mod tests {
     fn leaving_a_fixed_match_returns_to_unity_on_the_first_stereo_frame() {
         let mut gain = GainNormalizer::new(TEST_RATE, true, 6.0);
         gain.set_linear(true);
+        gain.next_song(2.0, 0.0);
+        let mut reference = GainNormalizer::new(TEST_RATE, true, 2.0);
+        reference.set_linear(true);
+        let quiet = [500_000_000, -500_000_000];
+        assert_eq!(
+            gain.process_stereo_frame(quiet),
+            reference.process_stereo_frame(quiet)
+        );
         gain.next_song(0.0, 0.0);
         let frame = [1_900_000_000, -1_900_000_000];
         assert_eq!(gain.process_stereo_frame(frame), frame);

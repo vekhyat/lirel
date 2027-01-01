@@ -16,10 +16,11 @@ use serde::{Deserialize, Serialize};
 /// Maximum number of track loudness measurements retained on disk.
 pub const DEFAULT_CAPACITY: usize = 5_000;
 /// On-disk schema version. v0/v1 could contain partial-seek snippets, v2 did not say which mix of
-/// a song it measured, and v3 kept one level for every Atmos rendering (stereo downmix, binaural,
-/// discrete 5.1/7.1). v3 loads keeping its unambiguous entries but drops those ambiguous Atmos
-/// entries; older versions are ignored and rebuilt.
-pub const CACHE_SCHEMA_VERSION: u32 = 4;
+/// a song it measured, v3 kept one level for every Atmos rendering (stereo downmix, binaural,
+/// discrete 5.1/7.1), and v4 did not record whether a measurement covered the whole track from
+/// its start to natural EOF. v3 loads keeping its unambiguous entries, v4 loads keeping all
+/// entries, and both clear completion provenance; older versions are ignored and rebuilt.
+pub const CACHE_SCHEMA_VERSION: u32 = 5;
 
 /// The key of one of a song's mixes and render layouts. Dolby Atmos renders to different channel
 /// layouts with levels that can differ, so each gets its own entry; other mixes keep their
@@ -60,6 +61,10 @@ pub struct LoudnessEntry {
     /// Fraction of track duration covered by this measurement (`0.0..=1.0`).
     #[serde(default = "default_coverage")]
     pub coverage: f32,
+    /// Whether this measurement was proven to span the entire track from its start to natural
+    /// EOF. Missing or legacy evidence defaults to `false`.
+    #[serde(default)]
+    pub complete: bool,
     /// Monotonic access tick used for LRU eviction.
     #[serde(default)]
     pub last_used: u64,
@@ -209,15 +214,33 @@ impl LoudnessCache {
         let loaded = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<CacheFile>(&bytes) {
                 Ok(file) if file.version == CACHE_SCHEMA_VERSION => file.entries,
+                Ok(file) if file.version == 4 => {
+                    migrated = true;
+                    log::info!(
+                        "migrating loudness cache schema v4 to v{}: clearing unproven completion flags",
+                        CACHE_SCHEMA_VERSION
+                    );
+                    file.entries
+                        .into_iter()
+                        .map(|(id, mut entry)| {
+                            entry.complete = false;
+                            (id, entry)
+                        })
+                        .collect()
+                }
                 Ok(file) if file.version == 3 => {
                     migrated = true;
                     log::info!(
-                        "migrating loudness cache schema v3 to v{}: keeping other mixes and dropping ambiguous Atmos entries",
+                        "migrating loudness cache schema v3 to v{}: keeping other mixes, dropping ambiguous Atmos entries, and clearing unproven completion flags",
                         CACHE_SCHEMA_VERSION
                     );
                     file.entries
                         .into_iter()
                         .filter(|(id, _)| !legacy_ambiguous_atmos_key(id))
+                        .map(|(id, mut entry)| {
+                            entry.complete = false;
+                            (id, entry)
+                        })
                         .collect()
                 }
                 Ok(file) => {
@@ -262,6 +285,7 @@ impl LoudnessCache {
                         integrated_lufs: entry.integrated_lufs,
                         peak: entry.peak.clamp(0.0, 4.0),
                         coverage,
+                        complete: entry.complete,
                         last_used: entry.last_used,
                     },
                 );
@@ -282,6 +306,11 @@ impl LoudnessCache {
     /// Returns the stored coverage ratio (`0.0..=1.0`) for `track_id`, if present.
     pub fn coverage(&self, track_id: &str) -> Option<f32> {
         self.entries.get(track_id).map(|e| e.coverage)
+    }
+
+    /// Whether `track_id` has a persisted, explicitly proven full-track measurement.
+    pub fn is_complete(&self, track_id: &str) -> bool {
+        self.entries.get(track_id).is_some_and(|e| e.complete)
     }
 
     /// Returns whether `track_id` already has a cached measurement without mutating LRU order.
@@ -310,7 +339,8 @@ impl LoudnessCache {
 
     /// Records or updates `(integrated_lufs, peak)` with its measured duration coverage ratio
     /// (`0.0..=1.0`). Never overwrites an existing higher-coverage measurement with a lower-coverage
-    /// snippet. Returns `true` if the measurement was accepted.
+    /// snippet. This entry has no completion provenance. Returns `true` if the measurement was
+    /// accepted.
     pub fn record_with_coverage(
         &mut self,
         track_id: impl Into<String>,
@@ -318,15 +348,34 @@ impl LoudnessCache {
         peak: f32,
         coverage: f32,
     ) -> bool {
+        self.record_with_provenance(track_id, integrated_lufs, peak, coverage, false)
+    }
+
+    /// Records or updates `(integrated_lufs, peak)` with its measured coverage and explicit
+    /// completion provenance. Callers may set `complete` only after proving the measurement
+    /// started at zero and covered the whole track to natural EOF. A proven complete measurement
+    /// always supersedes an incomplete one, while an incomplete measurement can never downgrade a
+    /// complete one. Returns `true` if the measurement was accepted.
+    pub(crate) fn record_with_provenance(
+        &mut self,
+        track_id: impl Into<String>,
+        integrated_lufs: f32,
+        peak: f32,
+        coverage: f32,
+        complete: bool,
+    ) -> bool {
         let id = track_id.into();
         if id.is_empty() || !valid_measurement(integrated_lufs, peak) || !coverage.is_finite() {
             return false;
         }
         let coverage = coverage.clamp(0.0, 1.0);
-        if let Some(existing) = self.entries.get(&id)
-            && existing.coverage > coverage + 1e-3
-        {
-            return false;
+        if let Some(existing) = self.entries.get(&id) {
+            if existing.complete && !complete {
+                return false;
+            }
+            if existing.complete == complete && existing.coverage > coverage + 1e-3 {
+                return false;
+            }
         }
         self.clock = self.clock.saturating_add(1);
         self.entries.insert(
@@ -335,6 +384,7 @@ impl LoudnessCache {
                 integrated_lufs,
                 peak: peak.clamp(0.0, 4.0),
                 coverage,
+                complete,
                 last_used: self.clock,
             },
         );
@@ -429,7 +479,7 @@ mod tests {
 
         let mut cache = LoudnessCache::open(path.clone());
         assert!(cache.is_empty());
-        assert!(cache.record("track-1", -14.2, 0.98));
+        assert!(cache.record_with_provenance("track-1", -14.2, 0.98, 0.98, true));
         assert!(cache.record("track-2", -19.5, 0.65));
         assert!(!cache.record("", -14.0, 0.5));
         assert!(!cache.record("nan", f32::NAN, 0.5));
@@ -455,15 +505,17 @@ mod tests {
         let mut reloaded = LoudnessCache::open(path.clone());
         assert!(
             !reloaded.is_dirty(),
-            "clean v4 load must not require a save"
+            "clean v5 load must not require a save"
         );
         assert_eq!(reloaded.len(), 2);
         let (l1, p1) = reloaded.get("track-1").expect("track-1 present");
         assert!((l1 - (-14.2)).abs() < 1e-4);
         assert!((p1 - 0.98).abs() < 1e-4);
+        assert!(reloaded.is_complete("track-1"));
         let (l2, p2) = reloaded.get("track-2").expect("track-2 present");
         assert!((l2 - (-19.5)).abs() < 1e-4);
         assert!((p2 - 0.65).abs() < 1e-4);
+        assert!(!reloaded.is_complete("track-2"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -515,8 +567,8 @@ mod tests {
 
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(
-            raw.contains("\"version\":4"),
-            "saved cache must include version: 4: {raw}"
+            raw.contains("\"version\":5"),
+            "saved cache must include version: 5: {raw}"
         );
 
         let mut reloaded = LoudnessCache::open(path);
@@ -537,6 +589,30 @@ mod tests {
         // Full 1.00 coverage can refine 0.98.
         assert!(cache.record_with_coverage("t1", -14.3, 0.92, 1.0));
         assert_eq!(cache.get("t1"), Some((-14.3, 0.92)));
+        // Ordinary entries never acquire completion provenance from coverage alone.
+        assert!(!cache.is_complete("t1"));
+    }
+
+    #[test]
+    fn complete_provenance_supersedes_incomplete_and_is_never_downgraded() {
+        let mut cache = LoudnessCache::in_memory();
+        // Incomplete entry with full-looking coverage (e.g. legacy or unknown duration).
+        assert!(cache.record_with_coverage("t1", -14.0, 0.9, 1.0));
+        assert!(!cache.is_complete("t1"));
+        // A proven complete measurement supersedes it even with lower coverage.
+        assert!(cache.record_with_provenance("t1", -13.5, 0.92, 0.99, true));
+        assert!(cache.is_complete("t1"));
+        assert_eq!(cache.get("t1"), Some((-13.5, 0.92)));
+        assert!((cache.coverage("t1").unwrap() - 0.99).abs() < 1e-4);
+        // Incomplete entries cannot replace a complete one, even with higher coverage.
+        assert!(!cache.record_with_coverage("t1", -28.0, 0.2, 1.0));
+        assert!(!cache.record_with_provenance("t1", -28.0, 0.2, 1.0, false));
+        assert_eq!(cache.get("t1"), Some((-13.5, 0.92)));
+        assert!(cache.is_complete("t1"));
+        // A later complete measurement with higher coverage can still refine it.
+        assert!(cache.record_with_provenance("t1", -13.2, 0.93, 1.0, true));
+        assert_eq!(cache.get("t1"), Some((-13.2, 0.93)));
+        assert!(cache.is_complete("t1"));
     }
 
     #[test]
@@ -621,9 +697,56 @@ mod tests {
         assert!(cache.record(key("1", Mix::Atmos, ChannelLayout::Surround51), -16.0, 0.85));
         cache.save().unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(raw.contains("\"version\":4"), "{raw}");
+        assert!(raw.contains("\"version\":5"), "{raw}");
         assert!(!raw.contains("\"1:atmos\""), "{raw}");
         assert!(raw.contains("1:atmos:5.1"), "{raw}");
+        assert!(!cache.is_complete("1"));
+        assert!(!cache.is_complete(&key("1", Mix::Atmos, ChannelLayout::Surround51)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v4_cache_loads_entries_without_trusting_completion_and_persists_v5() {
+        let dir = temp_cache_dir("v4-migrate");
+        let path = dir.join("loudness-cache.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = r#"{
+            "version": 4,
+            "entries": {
+                "1": {"integrated_lufs": -14.0, "peak": 0.9, "coverage": 0.98, "complete": true, "last_used": 1},
+                "1:atmos:5.1": {"integrated_lufs": -20.0, "peak": 0.4, "coverage": 1.0, "complete": true, "last_used": 2}
+            }
+        }"#;
+        std::fs::write(&path, legacy).unwrap();
+
+        let mut cache = LoudnessCache::open(path.clone());
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get("1"), Some((-14.0, 0.9)));
+        assert_eq!(cache.get("1:atmos:5.1"), Some((-20.0, 0.4)));
+        assert!(!cache.is_complete("1"));
+        assert!(!cache.is_complete("1:atmos:5.1"));
+        assert!(
+            cache.is_dirty(),
+            "v4 migration must persist completion provenance"
+        );
+
+        cache.save().expect("save migrated cache");
+        assert!(!cache.is_dirty());
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"version\":5"), "{raw}");
+        assert!(raw.contains("\"complete\":false"), "{raw}");
+        assert!(!raw.contains("\"complete\":true"), "{raw}");
+
+        let mut reloaded = LoudnessCache::open(path);
+        assert!(
+            !reloaded.is_dirty(),
+            "clean v5 reload must not require a save"
+        );
+        assert_eq!(reloaded.len(), 2);
+        assert_eq!(reloaded.get("1"), Some((-14.0, 0.9)));
+        assert!(!reloaded.is_complete("1"));
+        assert!(!reloaded.is_complete("1:atmos:5.1"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -661,17 +784,18 @@ mod tests {
         assert!(!cache.is_dirty());
 
         let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(raw.contains("\"version\":4"), "{raw}");
+        assert!(raw.contains("\"version\":5"), "{raw}");
         assert!(!raw.contains("\"1:atmos\""), "{raw}");
         assert!(raw.contains("\"1:dolby-audio\""), "{raw}");
 
         let mut reloaded = LoudnessCache::open(path);
         assert!(
             !reloaded.is_dirty(),
-            "clean v4 reload must not require a save"
+            "clean v5 reload must not require a save"
         );
         assert_eq!(reloaded.len(), 2);
         assert_eq!(reloaded.get("1"), Some((-14.0, 0.9)));
+        assert!(!reloaded.is_complete("1"));
         assert!(!reloaded.contains("1:atmos"));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -699,17 +823,18 @@ mod tests {
         assert!(!cache.lock().unwrap().is_dirty());
 
         let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(raw.contains("\"version\":4"), "{raw}");
+        assert!(raw.contains("\"version\":5"), "{raw}");
         assert!(!raw.contains("\"1:atmos\""), "{raw}");
         assert!(raw.contains("\"1:dolby-audio\""), "{raw}");
 
         let mut reloaded = LoudnessCache::open(path);
         assert!(
             !reloaded.is_dirty(),
-            "clean v4 reload must not require a save"
+            "clean v5 reload must not require a save"
         );
         assert_eq!(reloaded.len(), 2);
         assert_eq!(reloaded.get("1:dolby-audio"), Some((-18.0, 0.7)));
+        assert!(!reloaded.is_complete("1:dolby-audio"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

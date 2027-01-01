@@ -254,10 +254,14 @@ pub(crate) fn resolve_known_loudness(
     })
 }
 
-/// A cached measurement is only used for fixed Atmos matching when it was saved over a reliable
-/// share of the track, never a short seek snippet.
+/// A cached measurement is only used for fixed Atmos matching when it was explicitly proven to
+/// cover the full track, not merely when a legacy coverage value looks high.
 fn reliable_measurement(cache: &mut LoudnessCache, key: &str) -> Option<(f32, f32)> {
-    if cache.coverage(key).is_some_and(|c| c >= MIN_CACHE_COVERAGE) {
+    if cache.is_complete(key)
+        && cache
+            .coverage(key)
+            .is_some_and(|c| c >= FULL_TRACK_MIN_COVERAGE)
+    {
         cache.get(key)
     } else {
         None
@@ -265,15 +269,15 @@ fn reliable_measurement(cache: &mut LoudnessCache, key: &str) -> Option<(f32, f3
 }
 
 /// Resolves a fixed, peak-bounded level match for an Atmos rendition, relative to the same
-/// track's stereo master level. The reference comes from the cached stereo measurement, or
-/// from trustworthy Apple `iTunNORM` metadata. The rendition's own render-specific measurement
-/// is required, so a first play never gets a blind boost.
+/// track's stereo master level. Both the rendition's render-specific measurement and the
+/// same-id stereo reference must be proven full-track measurements; Apple `iTunNORM` metadata
+/// is never used as a fallback here. The rendition's own measurement is required, so a first
+/// play never gets a blind boost.
 pub(crate) fn resolve_loudness_match(
     cache: &Mutex<LoudnessCache>,
     track_id: &str,
     mix: Mix,
     layout: ChannelLayout,
-    sound_check: Option<SoundCheck>,
 ) -> Option<LoudnessMatch> {
     if mix != Mix::Atmos {
         return None;
@@ -281,24 +285,22 @@ pub(crate) fn resolve_loudness_match(
     let mut cache = lock(cache);
     let (render_lufs, render_peak) =
         reliable_measurement(&mut cache, &loudness_cache::key(track_id, mix, layout))?;
-    let reference_lufs = reliable_measurement(
+    let (reference_lufs, _) = reliable_measurement(
         &mut cache,
         &loudness_cache::key(track_id, Mix::Stereo, ChannelLayout::Stereo),
-    )
-    .map(|(lufs, _)| lufs)
-    .or_else(|| {
-        let sc = sound_check?;
-        (sc.gain_db.is_finite() && (-18.0..=12.0).contains(&sc.gain_db))
-            .then_some(lyra_core::DEFAULT_TARGET_LUFS - sc.gain_db)
-    })?;
+    )?;
     let gain_db = lyra_audio::compute_match_gain_db(render_lufs, Some(render_peak), reference_lufs);
     gain_db.is_finite().then_some(LoudnessMatch { gain_db })
 }
 
 /// Maximum playback start offset (`2 s`) eligible to save a live loudness measurement to cache.
 const MAX_CACHE_START_OFFSET: Duration = Duration::from_millis(2_000);
-/// Minimum track duration fraction (`90%`) required to persist a live loudness measurement.
+/// Minimum track duration fraction (`90%`) required to persist an ordinary live loudness
+/// measurement.
 const MIN_CACHE_COVERAGE: f32 = 0.90;
+/// Minimum track duration fraction (`99%`) required to prove a measurement covers the whole
+/// track for fixed Atmos matching.
+const FULL_TRACK_MIN_COVERAGE: f32 = 0.99;
 
 /// Evaluates whether a live EBU R128 loudness measurement is eligible to be persisted to
 /// [`LoudnessCache`] and returns its coverage fraction (`0.0..=1.0`).
@@ -358,6 +360,7 @@ pub(crate) fn record_measurement_if_eligible(
         return false;
     };
     let key = loudness_cache::key(track_id, mix, layout);
+    // Active/live measurements never carry completion provenance, even when playback finishes.
     lock(cache).record_with_coverage(key, integrated_lufs, peak, coverage)
 }
 
@@ -365,19 +368,21 @@ pub(crate) fn record_completed_if_eligible(
     cache: &Mutex<LoudnessCache>,
     m: &lyra_audio::CompletedMeasurement,
 ) -> bool {
-    record_measurement_if_eligible(
-        cache,
-        &m.track_id,
-        m.mix,
-        m.layout,
-        m.integrated_lufs,
-        m.peak,
+    let Some(coverage) = eligible_loudness_coverage(
         m.start_offset,
         m.measured_secs,
         m.duration.unwrap_or(Duration::ZERO),
-        true,
+        m.complete,
         m.has_sound_check,
-    )
+    ) else {
+        return false;
+    };
+    let complete = m.complete
+        && m.start_offset.is_zero()
+        && m.duration.is_some_and(|d| !d.is_zero())
+        && coverage >= FULL_TRACK_MIN_COVERAGE;
+    let key = loudness_cache::key(&m.track_id, m.mix, m.layout);
+    lock(cache).record_with_provenance(key, m.integrated_lufs, m.peak, coverage, complete)
 }
 
 /// Metadata consumed by `Current::sync_transition` when PipeWire crosses into Track B.
@@ -1279,8 +1284,7 @@ impl NativePlayback {
         let layout = decoder.layout();
         let known_loudness =
             resolve_known_loudness(&self.loudness_cache, id, mix, layout, sound_check);
-        let loudness_match =
-            resolve_loudness_match(&self.loudness_cache, id, mix, layout, sound_check);
+        let loudness_match = resolve_loudness_match(&self.loudness_cache, id, mix, layout);
         decoder.set_loudness_match(loudness_match);
         // Start only once every retired player is gone. New players retire only under the
         // state lock, so none can start retiring while this one starts.
@@ -4848,6 +4852,7 @@ mod tests {
             has_sound_check: true,
             start_offset: Duration::ZERO,
             duration: Some(Duration::from_secs(200)),
+            complete: true,
         };
         assert!(record_completed_if_eligible(&cache, &atmos));
         // Apple says the stereo master is 8 dB too loud.
@@ -4904,11 +4909,11 @@ mod tests {
             NativePlayback::with_parts(None, None, false, LoudnessCache::open(path.clone()));
         wait_until("v3 loudness cache migration to persist", || {
             !lock(&playback.loudness_cache).is_dirty()
-                && std::fs::read_to_string(&path).is_ok_and(|raw| raw.contains("\"version\":4"))
+                && std::fs::read_to_string(&path).is_ok_and(|raw| raw.contains("\"version\":5"))
         });
 
         let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(raw.contains("\"version\":4"), "{raw}");
+        assert!(raw.contains("\"version\":5"), "{raw}");
         assert!(!raw.contains("\"1:atmos\""), "{raw}");
         assert!(raw.contains("\"1\""), "{raw}");
         assert!(raw.contains("\"1:dolby-audio\""), "{raw}");
@@ -4916,10 +4921,11 @@ mod tests {
         let mut reloaded = LoudnessCache::open(path);
         assert!(
             !reloaded.is_dirty(),
-            "clean migrated v4 reload must not need saving"
+            "clean migrated v5 reload must not need saving"
         );
         assert_eq!(reloaded.get("1"), Some((-14.0, 0.9)));
         assert_eq!(reloaded.get("1:dolby-audio"), Some((-18.0, 0.7)));
+        assert!(!reloaded.is_complete("1"));
         assert!(!reloaded.contains("1:atmos"));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -4960,6 +4966,7 @@ mod tests {
                 has_sound_check: false,
                 start_offset: Duration::ZERO,
                 duration: Some(Duration::from_secs(200)),
+                complete: true,
             };
             assert!(record_completed_if_eligible(&cache, &m));
         }
@@ -5000,71 +5007,76 @@ mod tests {
         );
     }
 
+    fn completed_measurement(
+        track_id: &str,
+        integrated_lufs: f32,
+        peak: f32,
+        mix: Mix,
+        layout: ChannelLayout,
+    ) -> lyra_audio::CompletedMeasurement {
+        lyra_audio::CompletedMeasurement {
+            track_id: track_id.into(),
+            integrated_lufs,
+            peak,
+            measured_secs: 200.0,
+            mix,
+            layout,
+            has_sound_check: false,
+            start_offset: Duration::ZERO,
+            duration: Some(Duration::from_secs(200)),
+            complete: true,
+        }
+    }
+
     #[test]
     fn atmos_match_gain_uses_reliable_layout_measurement_and_stereo_reference() {
         let cache = Mutex::new(LoudnessCache::in_memory());
-        let apple = Some(SoundCheck {
-            gain_db: -4.0,
-            peak: Some(0.95),
-        });
         // No render-specific measurement yet: never a blind boost from stereo/metadata alone.
         assert!(
-            resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Surround51, apple)
-                .is_none()
+            resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Surround51).is_none()
         );
-        assert!(lock(&cache).record_with_coverage(
-            loudness_cache::key("1", Mix::Stereo, ChannelLayout::Stereo),
-            -14.0,
-            0.8,
-            0.98,
+        assert!(record_completed_if_eligible(
+            &cache,
+            &completed_measurement("1", -14.0, 0.8, Mix::Stereo, ChannelLayout::Stereo),
         ));
         assert!(
-            resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Surround51, apple)
-                .is_none()
+            resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Surround51).is_none()
+        );
+
+        // A 0.97 partial render is cached for Sound Check but never trusted for fixed matching.
+        let partial = lyra_audio::CompletedMeasurement {
+            measured_secs: 194.0,
+            ..completed_measurement("1", -20.0, 0.25, Mix::Atmos, ChannelLayout::Surround51)
+        };
+        assert!(record_completed_if_eligible(&cache, &partial));
+        assert!(
+            resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Surround51).is_none()
         );
 
         // Measured 5.1 Atmos is 6 dB quieter than the song's stereo master.
-        assert!(lock(&cache).record_with_coverage(
-            loudness_cache::key("1", Mix::Atmos, ChannelLayout::Surround51),
-            -20.0,
-            0.25,
-            0.97,
+        assert!(record_completed_if_eligible(
+            &cache,
+            &completed_measurement("1", -20.0, 0.25, Mix::Atmos, ChannelLayout::Surround51),
         ));
-        let matched =
-            resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Surround51, apple)
-                .expect("measured render and stereo reference match");
+        let matched = resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Surround51)
+            .expect("measured render and stereo reference match");
         assert!((matched.gain_db - 6.0).abs() < 0.01, "{matched:?}");
         // Other Atmos renderings stay isolated until measured themselves.
-        assert!(
-            resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Binaural, apple)
-                .is_none()
-        );
+        assert!(resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Binaural).is_none());
         // Other mixes are never matched by this Atmos path.
+        assert!(resolve_loudness_match(&cache, "1", Mix::Stereo, ChannelLayout::Stereo).is_none());
         assert!(
-            resolve_loudness_match(&cache, "1", Mix::Stereo, ChannelLayout::Stereo, apple)
+            resolve_loudness_match(&cache, "1", Mix::DolbyAudio, ChannelLayout::Surround51)
                 .is_none()
-        );
-        assert!(
-            resolve_loudness_match(
-                &cache,
-                "1",
-                Mix::DolbyAudio,
-                ChannelLayout::Surround51,
-                apple
-            )
-            .is_none()
         );
 
         // Peak headroom limits a quiet, high-peak render instead of boosting blindly.
-        assert!(lock(&cache).record_with_coverage(
-            loudness_cache::key("1", Mix::Atmos, ChannelLayout::Surround71),
-            -22.0,
-            0.8,
-            0.96,
+        assert!(record_completed_if_eligible(
+            &cache,
+            &completed_measurement("1", -22.0, 0.8, Mix::Atmos, ChannelLayout::Surround71),
         ));
-        let limited =
-            resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Surround71, apple)
-                .expect("measured render clamp");
+        let limited = resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Surround71)
+            .expect("measured render clamp");
         assert!(
             limited.gain_db > 0.5 && limited.gain_db < 1.0,
             "{limited:?}"
@@ -5072,56 +5084,167 @@ mod tests {
     }
 
     #[test]
-    fn atmos_match_gain_uses_trusted_metadata_reference_and_rejects_partial_cache() {
+    fn atmos_match_ignores_metadata_and_requires_complete_stereo_reference() {
         let cache = Mutex::new(LoudnessCache::in_memory());
-        assert!(lock(&cache).record_with_coverage(
-            loudness_cache::key("1", Mix::Atmos, ChannelLayout::Binaural),
-            -18.0,
-            0.2,
-            0.97,
+        assert!(record_completed_if_eligible(
+            &cache,
+            &completed_measurement("1", -18.0, 0.2, Mix::Atmos, ChannelLayout::Binaural),
         ));
-        // Metadata gain -4 dB implies -12 LUFS reference; +6 dB matches comfortably.
-        let apple = Some(SoundCheck {
-            gain_db: -4.0,
-            peak: Some(0.9),
-        });
-        let matched =
-            resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Binaural, apple)
-                .expect("metadata reference");
-        assert!((matched.gain_db - 6.0).abs() < 0.01, "{matched:?}");
-        assert!(
-            resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Binaural, None)
-                .is_none()
-        );
+        // An Atmos measurement alone cannot establish the stereo reference.
+        assert!(resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Binaural).is_none());
 
-        // A cached stereo measurement is preferred over metadata as the reference.
-        assert!(lock(&cache).record_with_coverage(
-            loudness_cache::key("1", Mix::Stereo, ChannelLayout::Stereo),
-            -14.0,
-            0.8,
-            0.95,
-        ));
-        let from_stereo =
-            resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Binaural, apple)
-                .expect("stereo cache reference");
-        assert!((from_stereo.gain_db - 4.0).abs() < 0.01, "{from_stereo:?}");
+        // A 0.97 stereo reference is cached for Sound Check but not trusted for fixed matching.
+        let partial_stereo = lyra_audio::CompletedMeasurement {
+            measured_secs: 194.0,
+            ..completed_measurement("1", -14.0, 0.8, Mix::Stereo, ChannelLayout::Stereo)
+        };
+        assert!(record_completed_if_eligible(&cache, &partial_stereo));
+        assert!(resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Binaural).is_none());
 
-        // Partial/seek snippets are not reliable enough for fixed matching.
-        assert!(lock(&cache).record_with_coverage(
-            loudness_cache::key("2", Mix::Stereo, ChannelLayout::Stereo),
+        // A complete same-id stereo reference enables fixed matching.
+        assert!(record_completed_if_eligible(
+            &cache,
+            &completed_measurement("1", -14.0, 0.8, Mix::Stereo, ChannelLayout::Stereo),
+        ));
+        let matched = resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Binaural)
+            .expect("complete stereo cache reference");
+        assert!((matched.gain_db - 4.0).abs() < 0.01, "{matched:?}");
+
+        // Unproven completion and near-start seeks never feed fixed matching.
+        let unproven = lyra_audio::CompletedMeasurement {
+            complete: false,
+            ..completed_measurement("2", -18.0, 0.2, Mix::Atmos, ChannelLayout::Binaural)
+        };
+        assert!(record_completed_if_eligible(&cache, &unproven));
+        assert!(record_completed_if_eligible(
+            &cache,
+            &completed_measurement("2", -14.0, 0.8, Mix::Stereo, ChannelLayout::Stereo),
+        ));
+        assert!(resolve_loudness_match(&cache, "2", Mix::Atmos, ChannelLayout::Binaural).is_none());
+
+        let near_start = lyra_audio::CompletedMeasurement {
+            start_offset: Duration::from_millis(500),
+            measured_secs: 199.5,
+            ..completed_measurement("3", -18.0, 0.2, Mix::Atmos, ChannelLayout::Binaural)
+        };
+        assert!(record_completed_if_eligible(&cache, &near_start));
+        assert!(record_completed_if_eligible(
+            &cache,
+            &completed_measurement("3", -14.0, 0.8, Mix::Stereo, ChannelLayout::Stereo),
+        ));
+        assert!(resolve_loudness_match(&cache, "3", Mix::Atmos, ChannelLayout::Binaural).is_none());
+    }
+
+    #[test]
+    fn complete_provenance_requires_zero_start_complete_flag_and_full_coverage() {
+        let cache = Mutex::new(LoudnessCache::in_memory());
+        let dur = Duration::from_secs(200);
+        let base = || completed_measurement("t", -14.0, 0.9, Mix::Stereo, ChannelLayout::Stereo);
+
+        assert!(record_completed_if_eligible(&cache, &base()));
+        assert!(lock(&cache).is_complete("t"));
+
+        // Active measurements never carry completion provenance, even at EOF/full coverage.
+        assert!(record_measurement_if_eligible(
+            &cache,
+            "active",
+            Mix::Stereo,
+            ChannelLayout::Stereo,
             -14.0,
-            0.8,
-            0.95,
+            0.9,
+            Duration::ZERO,
+            200.0,
+            dur,
+            true,
+            false,
         ));
-        assert!(lock(&cache).record_with_coverage(
-            loudness_cache::key("2", Mix::Atmos, ChannelLayout::Stereo),
-            -20.0,
-            0.2,
-            0.4,
+        assert!(lock(&cache).contains("active"));
+        assert!(!lock(&cache).is_complete("active"));
+
+        // A 0.97 partial is ordinary-cache eligible but never complete.
+        let partial = lyra_audio::CompletedMeasurement {
+            track_id: "partial".into(),
+            measured_secs: 194.0,
+            ..base()
+        };
+        assert!(record_completed_if_eligible(&cache, &partial));
+        assert!(!lock(&cache).is_complete("partial"));
+
+        // A near-start seek rounds to near-full coverage but is not zero-start provenance.
+        let seeked = lyra_audio::CompletedMeasurement {
+            track_id: "seeked".into(),
+            start_offset: Duration::from_millis(500),
+            measured_secs: 199.5,
+            ..base()
+        };
+        assert!(record_completed_if_eligible(&cache, &seeked));
+        assert!(!lock(&cache).is_complete("seeked"));
+
+        // Without the audio-side completion flag, full coverage is still unproven.
+        let unproven = lyra_audio::CompletedMeasurement {
+            track_id: "unproven".into(),
+            complete: false,
+            ..base()
+        };
+        assert!(record_completed_if_eligible(&cache, &unproven));
+        assert!(!lock(&cache).is_complete("unproven"));
+
+        // Unknown duration cannot prove full-track coverage.
+        let unknown = lyra_audio::CompletedMeasurement {
+            track_id: "unknown".into(),
+            duration: None,
+            ..base()
+        };
+        assert!(record_completed_if_eligible(&cache, &unknown));
+        assert!(!lock(&cache).is_complete("unknown"));
+
+        // Truncated EOF with only 75% of samples is not even ordinary-cache eligible.
+        let truncated = lyra_audio::CompletedMeasurement {
+            track_id: "truncated".into(),
+            measured_secs: 150.0,
+            ..base()
+        };
+        assert!(!record_completed_if_eligible(&cache, &truncated));
+        assert!(!lock(&cache).contains("truncated"));
+
+        // A proven complete measurement supersedes incomplete entries even at lower coverage.
+        let complete_after_partial = lyra_audio::CompletedMeasurement {
+            track_id: "partial".into(),
+            measured_secs: 198.0,
+            complete: true,
+            ..base()
+        };
+        assert!(record_completed_if_eligible(
+            &cache,
+            &complete_after_partial
         ));
-        assert!(
-            resolve_loudness_match(&cache, "2", Mix::Atmos, ChannelLayout::Stereo, apple).is_none()
-        );
+        assert!(lock(&cache).is_complete("partial"));
+
+        let complete_after_seek = lyra_audio::CompletedMeasurement {
+            track_id: "seeked".into(),
+            measured_secs: 198.0,
+            complete: true,
+            ..base()
+        };
+        assert!(record_completed_if_eligible(&cache, &complete_after_seek));
+        assert!(lock(&cache).is_complete("seeked"));
+
+        // An active/live write can never downgrade a proven complete entry.
+        assert!(!record_measurement_if_eligible(
+            &cache,
+            "t",
+            Mix::Stereo,
+            ChannelLayout::Stereo,
+            -30.0,
+            0.1,
+            Duration::ZERO,
+            200.0,
+            dur,
+            true,
+            false,
+        ));
+        assert_eq!(lock(&cache).get("t"), Some((-14.0, 0.9)));
+        assert!(lock(&cache).is_complete("t"));
     }
 
     #[test]
@@ -5136,6 +5259,7 @@ mod tests {
             has_sound_check: true,
             start_offset: Duration::ZERO,
             duration: None,
+            complete: true,
         };
         let cache = Mutex::new(LoudnessCache::in_memory());
         // Unknown duration + Sound Check metadata: a 1 s snippet is not accepted.
@@ -5271,6 +5395,7 @@ mod tests {
             has_sound_check: false,
             start_offset: Duration::from_secs(165),
             duration: Some(dur),
+            complete: true,
         };
         assert!(!record_completed_if_eligible(&cache, &seeked_completed));
         assert!(!lock(&cache).contains("seamless-seeked"));
@@ -5286,9 +5411,11 @@ mod tests {
             has_sound_check: false,
             start_offset: Duration::ZERO,
             duration: Some(dur),
+            complete: true,
         };
         assert!(record_completed_if_eligible(&cache, &full_completed));
         assert_eq!(lock(&cache).get("seamless-full"), Some((-13.5, 0.97)));
+        assert!(lock(&cache).is_complete("seamless-full"));
     }
 
     #[test]

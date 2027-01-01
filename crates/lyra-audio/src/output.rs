@@ -689,10 +689,7 @@ fn feed(
                 next_meter_publish = meter_publish_step;
                 let at_frame = segment_produced + (tail_a.len() / ch) as u64;
                 // Without a known level the meter takes over once the mix is heard.
-                if block.loudness.is_some()
-                    || block.loudness_match.is_some()
-                    || !controls.loudness_norm_enabled()
-                {
+                if block.loudness.is_some() || !controls.loudness_norm_enabled() {
                     let _ = gain_sched_tx.push(ScheduledGain {
                         at_frame,
                         mix_db: 0.0,
@@ -831,6 +828,11 @@ fn feed(
             );
         }
         // A song left early is only over once the blend with the next one is ready.
+        // AutoMix can leave early, and a layout change resets only the meter. Neither
+        // reading establishes a peak bound for the entire rendition.
+        let complete = planned.is_none()
+            && current_start_offset.is_zero()
+            && meter.measured_frames() == track_frames_so_far;
         let record = |meter: &LoudnessMeter| {
             controls.record_completed_measurement(
                 current_track_id.as_deref(),
@@ -842,6 +844,7 @@ fn feed(
                 },
                 current_start_offset,
                 current_duration,
+                complete,
             );
         };
         if planned.is_none() {
@@ -2663,6 +2666,14 @@ mod tests {
         decoder: Decoder,
         controls: &Controls,
     ) -> (Fed, Consumer<i32>, Consumer<ScheduledGain>) {
+        feed_short_from(decoder, controls, Duration::ZERO)
+    }
+
+    fn feed_short_from(
+        decoder: Decoder,
+        controls: &Controls,
+        start: Duration,
+    ) -> (Fed, Consumer<i32>, Consumer<ScheduledGain>) {
         let rate = decoder.format().rate;
         let (writer, reader) = RingBuffer::new(BUFFER_SECONDS * rate as usize * 2);
         let (gains, gain_rx) = RingBuffer::new(32);
@@ -2676,7 +2687,7 @@ mod tests {
             0,
             Some("a".into()),
             0,
-            Duration::ZERO,
+            start,
             None,
             None,
             rate,
@@ -2935,6 +2946,7 @@ mod tests {
         let measured = controls.take_completed_measurements();
         assert_eq!(measured.len(), 1);
         assert_eq!(measured[0].mix, Mix::Atmos);
+        assert!(!measured[0].complete);
         assert!(measured[0].measured_secs < 0.6, "{measured:?}");
     }
 
@@ -3262,6 +3274,42 @@ mod tests {
         controls.finish(&Ok(()));
         assert_eq!(controls.transition_seq(), 1);
         assert_eq!(controls.active_track_id().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn sound_check_leaves_an_unknown_mix_to_the_meter_even_with_a_fixed_match() {
+        let controls = one_second_on_bluetooth();
+        controls.set_loudness_norm(true, -16.0);
+        controls.push_mix_change(
+            u64::MAX - 1,
+            None,
+            Mix::Atmos,
+            crate::ChannelLayout::Stereo,
+            Some(crate::LoudnessMatch { gain_db: 3.0 }),
+        );
+        assert_eq!(controls.loudness_update_for_rt(), (true, 0.0, None, false));
+        controls.set_loudness_norm(false, -16.0);
+        assert_eq!(
+            controls.loudness_update_for_rt(),
+            (true, 0.0, Some(3.0), true)
+        );
+    }
+
+    #[test]
+    fn only_a_full_uninterrupted_decode_certifies_the_peak() {
+        for start in [Duration::ZERO, Duration::from_millis(250)] {
+            let song = tone(48_000, 4);
+            let output = Output {
+                start_offset: start,
+                ..Output::default()
+            };
+            let controls = Controls::new(&output, song.format(), Some("a".into()), None);
+            let (fed, _, _) = feed_short_from(song, &controls, start);
+            assert!(matches!(fed, Fed::End));
+            let measured = controls.take_completed_measurements();
+            assert_eq!(measured.len(), 1);
+            assert_eq!(measured[0].complete, start.is_zero());
+        }
     }
 
     #[test]

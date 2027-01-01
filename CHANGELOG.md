@@ -16,7 +16,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Animated covers pause when off screen or the window is not focused, stay playing while still visible during navigation, and stop when replaced.
 - Linux releases now publish only `Lirel` packages. The installer selects the `Lirel` tarball from `SHA256SUMS` and still installs older releases named `Lyra`.
 - The Arch and CachyOS package in this repository is now `lirel-bin` and conflicts with the unrelated AUR package named `lyra-bin`. The packaging guide explains how to switch.
-- With Sound Check off, Lirel can reduce volume jumps on repeat plays of Dolby Atmos songs. It applies a fixed adjustment when it has a measurement for your output and a reference level for the song. Loud peaks can limit the boost.
+- With Sound Check off, Lirel can reduce volume jumps on repeat plays of Dolby Atmos songs. It applies a fixed adjustment once it has measured the same song in full, both in stereo and in Atmos on your current output layout. Loud peaks can limit the boost.
 - Lirel measures Dolby Atmos separately for stereo, binaural, 5.1 and 7.1. It discards older Atmos measurements that lack an output layout and keeps other saved levels. Sound Check metadata follows the correct recording through quality changes and repeats.
 
 ### Fixed
