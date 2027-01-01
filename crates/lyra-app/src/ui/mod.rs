@@ -2067,6 +2067,9 @@ mod tests {
         let mut app = Lyra::new(Backend::mock(), Saved::default());
         app.sync = true;
         app.boot();
+        // Text visits count the whole window. Keep the main pane static so lazy
+        // Home cards cannot change that count between the cold and cached frames.
+        app.home = crate::app::Load::Ready(Vec::new());
         if let crate::app::Load::Ready(list) = &mut app.lib_playlists {
             for i in 10..30 {
                 list.push(lyra_core::Playlist {
@@ -2080,8 +2083,6 @@ mod tests {
         let mut rt = Runtime::new(app, view, (1440.0, 900.0), Env::default());
         rt.verify_memos(rune::memo::MemoVerifyMode::STRICT);
         rt.frame(0.0);
-        // Capture the cold layout before Home's lazy shelves remount. Later frames
-        // can reuse individual text layouts even on a sidebar memo miss.
         let initial_text_visited = rt.stats.layout_text_visited_nodes;
         for _ in 0..30 {
             rt.frame(0.02);
