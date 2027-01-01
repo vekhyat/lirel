@@ -953,4 +953,67 @@ mod tests {
         assert!(app.artists.is_empty());
         assert!(app.artist_favorite_pending.is_empty());
     }
+
+    #[test]
+    fn a_hydration_reply_from_the_old_account_is_dropped_after_session_expiry() {
+        let mut app = app();
+        let song = track("601");
+        app.be.catalog.set_song_favorite("601", true).unwrap();
+        app.sync = false;
+        app.defer_spawns = true;
+        app.settings.account = crate::app::AccountUi::SignedIn {
+            storefront: "us".into(),
+        };
+        app.hydrate_song_favorites(std::iter::once(&song));
+        assert_eq!(app.deferred_spawns.len(), 1);
+        assert!(app.expire_session());
+        app.deferred_spawns.remove(0)(&mut app);
+        assert_eq!(app.favorite_state(&song), FavoriteState::Unknown);
+        assert!(!app.favorites.contains("601"));
+    }
+
+    #[test]
+    fn a_hydration_reply_is_dropped_as_soon_as_sign_out_begins() {
+        let mut app = app();
+        let song = track("602");
+        app.be.catalog.set_song_favorite("602", true).unwrap();
+        app.sync = false;
+        app.defer_spawns = true;
+        app.hydrate_song_favorites(std::iter::once(&song));
+        assert_eq!(app.deferred_spawns.len(), 1);
+        app.sign_out();
+        let hydration = app.deferred_spawns.remove(0);
+        hydration(&mut app);
+        assert_eq!(app.favorite_state(&song), FavoriteState::Unknown);
+        assert!(!app.favorites.contains("602"));
+    }
+
+    #[test]
+    fn a_newer_hydration_does_not_discard_an_earlier_disjoint_reply() {
+        let mut app = app();
+        let first = track("701");
+        let second = track("702");
+        app.be.catalog.set_song_favorite("701", true).unwrap();
+        app.sync = false;
+        app.defer_spawns = true;
+        app.hydrate_song_favorites(std::iter::once(&first));
+        app.hydrate_song_favorites(std::iter::once(&second));
+        assert_eq!(app.deferred_spawns.len(), 2);
+        let earlier = app.deferred_spawns.remove(0);
+        let later = app.deferred_spawns.remove(0);
+        earlier(&mut app);
+        later(&mut app);
+        assert_eq!(app.favorite_state(&first), FavoriteState::Favorite);
+        assert_eq!(app.favorite_state(&second), FavoriteState::NotFavorite);
+    }
+
+    #[test]
+    fn starting_a_track_hydrates_the_now_playing_favorite_state() {
+        let mut app = app();
+        let song = track("801");
+        app.be.catalog.set_song_favorite("801", true).unwrap();
+        app.play_tracks(vec![song], crate::queue::Start::Track(0));
+        let now = app.now.as_ref().expect("a playing track");
+        assert_eq!(app.favorite_state(now), FavoriteState::Favorite);
+    }
 }
