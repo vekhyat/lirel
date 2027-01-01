@@ -133,22 +133,33 @@ fn blend(a: &SongAnalysis, b: &SongAnalysis, earliest: f64) -> Option<MixPlan> {
         let reach_end = opening_bar + PHRASE_REACH_SECS;
         let first_heard = starts_at(b) - 0.05;
         // Consider the next song's phrases within reach, with bars as fallback.
-        let mut entries: Vec<f64> = b
+        let mut entries: Vec<(f64, bool)> = b
             .phrases
             .iter()
             .copied()
             .filter(|&t| t >= first_heard && t <= reach_end + 1e-6)
+            .map(|t| (t, true))
             .collect();
         entries.extend(
             b.bars[opening..]
                 .iter()
                 .copied()
-                .take_while(|&entry| entry <= reach_end + 1e-6),
+                .take_while(|&entry| entry <= reach_end + 1e-6)
+                .map(|t| (t, false)),
         );
-        entries.sort_by(f64::total_cmp);
-        entries.dedup_by(|a, b| (*a - *b).abs() < 0.03);
-        let mut pick: Option<(f64, Vec<Moment>)> = None;
-        for &entry in &entries {
+        entries.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut deduped: Vec<(f64, bool)> = Vec::with_capacity(entries.len());
+        for (time, is_phrase) in entries {
+            if let Some(last) = deduped.last_mut()
+                && (last.0 - time).abs() < 0.03
+            {
+                last.1 |= is_phrase;
+            } else {
+                deduped.push((time, is_phrase));
+            }
+        }
+        let mut pick: Option<(f64, bool, Vec<Moment>)> = None;
+        for (entry, is_phrase) in deduped {
             for grid in aligned_candidates(a, b, entry, bars, earliest, end) {
                 let length = grid[grid.len() - 1].at;
                 if !(MIN_SECS..=MAX_SECS).contains(&length) {
@@ -157,26 +168,21 @@ fn blend(a: &SongAnalysis, b: &SongAnalysis, earliest: f64) -> Option<MixPlan> {
                 let voices = clash(a, b, &grid);
                 let better = match &pick {
                     None => true,
-                    Some((best_voices, best_grid)) => {
+                    Some((best_voices, best_is_phrase, best_grid)) => {
                         let best_len = best_grid[best_grid.len() - 1].at;
                         voices < *best_voices - 0.1
                             || (*best_voices > MAX_CLASH
                                 && voices <= *best_voices + 0.02
                                 && length < best_len - 1e-6)
+                            || (!*best_is_phrase && is_phrase && voices <= *best_voices + 1e-9)
                     }
                 };
                 if better {
-                    pick = Some((voices, grid));
+                    pick = Some((voices, is_phrase, grid));
                 }
-                if pick.as_ref().is_some_and(|(v, _)| *v < 0.05) {
-                    break;
-                }
-            }
-            if pick.as_ref().is_some_and(|(v, _)| *v < 0.05) {
-                break;
             }
         }
-        let Some((voices, grid)) = pick else {
+        let Some((voices, _, grid)) = pick else {
             continue;
         };
         let length = grid[grid.len() - 1].at;
@@ -685,11 +691,12 @@ mod tests {
     fn the_voices_are_kept_apart_when_a_bar_nearby_allows_it() {
         let (mut a, mut b) = (song(120.0, 200.0, 0.0), song(120.0, 200.0, 0.0));
         a.vocals = vec![(0.0, 200.0)];
-        // Sings for its first two bars, then plays on alone.
+        // Sings for its first two bars, then plays on alone. The 8 s phrase and
+        // 4 s bar are both vocal-free, so the phrase entry is preferred.
         b.vocals = vec![(0.0, 4.0), (60.0, 90.0)];
         let plan = mix(&a, &b, 100.0);
         assert_eq!(clash(&a, &b, &plan.grid), 0.0);
-        assert_eq!(plan.first().to, 4.0);
+        assert_eq!(plan.first().to, 8.0);
     }
 
     #[test]
@@ -761,12 +768,12 @@ mod tests {
     }
 
     #[test]
-    fn b_entry_phrases_within_reach_are_considered_before_bars() {
+    fn b_entry_phrases_within_reach_are_preferred_over_equal_clash_bars() {
         let (mut a, mut b) = (song(120.0, 200.0, 0.0), song(120.0, 200.0, 0.0));
         a.vocals = vec![(0.0, 200.0)];
-        b.vocals = vec![(0.0, 3.0)];
-        // Make the 3 s phrase the first viable vocal-free entry, with no 2 s bar candidate.
-        b.bars.retain(|&bar| bar != 2.0);
+        b.vocals = vec![(0.0, 2.0)];
+        // The 2 s bar is vocal-free and earlier, but the 3 s phrase has the same
+        // clash and is preferred.
         b.phrases.push(3.0);
         let plan = mix(&a, &b, 100.0);
         assert_eq!(plan.first().to, 3.0);
