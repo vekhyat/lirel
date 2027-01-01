@@ -31,6 +31,7 @@ mod duplicates;
 mod icons;
 mod keep_awake;
 mod keys;
+mod links;
 mod motion;
 mod notify;
 mod play_stats;
@@ -75,6 +76,10 @@ fn main() {
     }
 
     rune::set_app_id(lyra_core::DESKTOP_ID);
+    // Only arguments on these schemes are forwarded as links by Rune's single-instance IPC.
+    // `https` is included for `--open https://music.apple.com/...`; it is not registered
+    // as an operating-system handler here.
+    rune::url_schemes(links::URL_SCHEMES);
     let headless = rune::is_headless();
     let extra = rune::extra_args();
     let mock =
@@ -174,11 +179,10 @@ fn main() {
         .on_placement(on_placement)
         .on_frame_landed(on_frame_landed)
         .on_focus(on_focus)
+        .on_open_url(app::on_open_url)
         // A second launch. Rune shows a hidden window; one that is only covered needs this.
-        .on_reopen(|s, _, _| {
-            if let Some(window) = &s.window_handle {
-                window.focus();
-            }
+        .on_reopen(|s, _, tx| {
+            s.bring_window_forward(tx);
             false
         })
         // Covers handle.quit(), tx.quit() and the last window closing before _exit.

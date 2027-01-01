@@ -919,6 +919,7 @@ impl Lyra {
                 s.configure_history();
                 s.settings.restored = true;
                 if s.offline_mode {
+                    s.finish_apple_link_startup();
                     return true;
                 }
                 // Signed out still needs the developer token applied before charts load.
@@ -928,6 +929,7 @@ impl Lyra {
                     s.refresh_startup_catalog();
                 }
                 s.maybe_auto_link();
+                s.finish_apple_link_startup();
                 true
             },
         );

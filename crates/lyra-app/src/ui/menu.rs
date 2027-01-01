@@ -578,14 +578,18 @@ pub fn open(s: &mut Lyra, tx: &mut Tx, target: MenuTarget, anchor: String) {
 }
 
 pub fn song_share_url(storefront: &str, track: &Track) -> Option<String> {
-    share::song_link(
+    let url = share::song_link(
         storefront,
         &track.id,
         &track.title,
         track.album_id.as_deref(),
         &track.album,
         track.is_music_video,
-    )
+    )?;
+    if track.is_music_video {
+        share::validate_music_video_url(&url).ok()?;
+    }
+    Some(url)
 }
 
 fn share_url(s: &Lyra, target: &MenuTarget) -> Option<String> {

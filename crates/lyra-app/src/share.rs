@@ -96,6 +96,33 @@ pub fn playlist_link(storefront_raw: &str, id: &str, title: &str) -> Option<Stri
     resource_link(storefront_raw, "playlist", id, title)
 }
 
+/// An explicit, validated HTTPS `music.apple.com` music-video URL.
+///
+/// This is the only browser URL built for music videos: the catalog id must be a public
+/// numeric id (library `i.` ids are rejected) and the result must pass
+/// [`crate::links::validate_music_video_url`].
+pub fn music_video_link(storefront_raw: &str, id: &str, title: &str) -> Option<String> {
+    let id = crate::links::catalog_numeric_id(id)?;
+    let mut url = format!(
+        "https://music.apple.com/{}/music-video/",
+        storefront(storefront_raw)
+    );
+    let slug = slug(title);
+    if !slug.is_empty() {
+        url.push_str(&slug);
+        url.push('/');
+    }
+    url.push_str(&encode_segment(&id));
+    crate::links::validate_music_video_url(&url).ok()?;
+    Some(url)
+}
+
+/// Validates an external Apple Music music-video link before it reaches the browser
+/// opener. Generic HTTPS validation in [`validate_external_url`] is unchanged.
+pub fn validate_music_video_url(url: &str) -> Result<&str, &'static str> {
+    crate::links::validate_music_video_url(url)
+}
+
 /// A song, or a music video when `music_video` is set.
 ///
 /// A song that belongs to an album uses the album URL with `?i={songId}`.
@@ -113,7 +140,7 @@ pub fn song_link(
         return None;
     }
     if music_video {
-        return resource_link(storefront_raw, "music-video", song_id, song_title);
+        return music_video_link(storefront_raw, song_id, song_title);
     }
     if let Some(album_id) = album_id.map(str::trim).filter(|id| is_public(id)) {
         let slug_source = if album_title.trim().is_empty() {
@@ -218,6 +245,42 @@ mod tests {
         assert_eq!(
             playlist_link("in", "pl.abc", "Today's Hits").as_deref(),
             Some("https://music.apple.com/in/playlist/today-s-hits/pl.abc")
+        );
+    }
+
+    #[test]
+    fn music_video_links_are_explicit_and_https_validated() {
+        let url = music_video_link("us", "9", "Shake It Off").expect("music video link");
+        assert_eq!(url, "https://music.apple.com/us/music-video/shake-it-off/9");
+        assert_eq!(validate_music_video_url(&url), Ok(url.as_str()));
+        assert_eq!(
+            song_link("GB", "9", "Shake It Off", Some("144"), "1989", true).as_deref(),
+            Some("https://music.apple.com/gb/music-video/shake-it-off/9")
+        );
+        assert_eq!(
+            music_video_link("", " 9 ", "  ").as_deref(),
+            Some("https://music.apple.com/us/music-video/9")
+        );
+        // Library-only ids and non-numeric junk have no explicit public video URL.
+        for bad in ["i.9", "l.9", "p.9", "r.9", "", "  ", "9&x", "../9", "id9"] {
+            assert_eq!(music_video_link("us", bad, "Video"), None, "{bad}");
+        }
+        for bad in [
+            "http://music.apple.com/us/music-video/shake-it-off/9",
+            "https://example.test/us/music-video/shake-it-off/9",
+            "https://music.apple.com/us/album/1989/144?i=9",
+            "https://music.apple.com/us/music-video/shake-it-off/9?i=1",
+            "https://music.apple.com/us/music-video/shake-it-off/i.9",
+            "https://music.apple.com/us/music-video/../9",
+            "https://user@music.apple.com/us/music-video/shake-it-off/9",
+        ] {
+            assert!(validate_music_video_url(bad).is_err(), "{bad}");
+        }
+        // The generic external URL validator stays permissive about non-Apple HTTPS hosts.
+        assert!(validate_external_url("https://example.test/video").is_ok());
+        assert_eq!(
+            song_link("us", "9", "Signal", Some("1"), "Album", false).as_deref(),
+            Some("https://music.apple.com/us/album/album/1?i=9")
         );
     }
 
