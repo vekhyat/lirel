@@ -1350,6 +1350,49 @@ mod tests {
             );
         }
 
+        // A scaled 1280x680 logical work area caps the 200% minimum height to fit while
+        // preserving full zoom and keeping the compact shell controls reachable.
+        let mut bounded = Lyra::new(
+            Backend::mock(),
+            Saved {
+                zoom_percent: 200,
+                ..Saved::default()
+            },
+        );
+        bounded.sync = true;
+        bounded.now = Some(zoom_test_track());
+        let mut tx = Tx::default();
+        bounded.set_window_work_area(Some((1280.0, 680.0)), &mut tx);
+        let bounded_min = bounded.window_min_size();
+        assert_eq!(bounded_min, (840.0, 680.0));
+        assert!(bounded_min.0 <= 1280.0 && bounded_min.1 <= 680.0);
+        let mut rt = Runtime::new(bounded, view, bounded_min, Env::default());
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.zoom(),
+            2.0,
+            "work-area cap must not reduce interface zoom"
+        );
+        assert_eq!(rt.viewport(), (420.0, 340.0));
+        for key in [
+            "player",
+            "bar-meta",
+            "play-pause",
+            "toggle-sidebar",
+            "top-search",
+        ] {
+            let [x, y, w, h] = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("missing {key} at work-area-capped 200% zoom"))
+                .0;
+            assert!(
+                x >= -0.5 && y >= -0.5 && x + w <= 420.5 && y + h <= 340.5,
+                "{key} outside work-area-capped 420x340 view: {:?}",
+                [x, y, w, h]
+            );
+        }
+
         // MiniPlayer keeps its designed view size by scaling the window with zoom.
         let mut mini = Lyra::new(
             Backend::mock(),
@@ -1461,6 +1504,41 @@ mod tests {
         rt.update(|s, _| s.reduce_motion = false);
         rt.frame(0.1);
         assert!(marquee_key(&rt).is_some());
+
+        // Rune's effective OS reduced-motion setting also stops the loop and leaves a
+        // start-aligned ellipsis, just like the app preference.
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.1);
+        assert!(
+            marquee_key(&rt).is_none(),
+            "OS reduced motion must stop the marquee loop"
+        );
+        let static_title = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("marquee-static-bar"))
+            .expect("reduced-motion title uses the static ellipsis path");
+        assert!(static_title.truncate && static_title.text_cut);
+        let shown = rt
+            .element_details("marquee-static-bar")
+            .and_then(|d| d.displayed_text().map(str::to_owned))
+            .expect("static title displayed text");
+        assert!(
+            shown.starts_with("An Extremely"),
+            "start-aligned title must keep its beginning, got {shown:?}"
+        );
+        assert!(
+            shown.ends_with('…'),
+            "start-aligned overflow must end with an ellipsis, got {shown:?}"
+        );
+        settle(&mut rt);
+        assert!(!rt.animating(), "OS reduced motion leaves no active frames");
+        rt.set_system_reduced_motion(false);
+        rt.frame(0.1);
+        assert!(
+            marquee_key(&rt).is_some(),
+            "clearing OS reduced motion resumes the loop"
+        );
 
         // A fitting title never mounts the loop or requests animation frames.
         rt.update(|s, _| {

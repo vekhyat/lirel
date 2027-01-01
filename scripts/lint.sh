@@ -42,6 +42,9 @@ check sh scripts/test-apprun.sh
 section "Installer release selection and checksums"
 check bash scripts/test-install.sh
 
+section "Apple Music link packaging"
+check bash scripts/test-apple-links-packaging.sh
+
 section "Android linker runs on older processors"
 check bash scripts/check-cpu.sh android
 

@@ -929,7 +929,7 @@ fn title_row(
     t: Theme,
 ) -> El {
     let title_el = match marquee {
-        Some((s, slot)) => crate::ui::marquee::title(s, title, font, color, slot),
+        Some((s, slot)) => crate::ui::marquee::title(s, title, font, color, slot, t.reduced_motion),
         None => label(title, font, color).shrink().min_w(0.0).truncate(),
     };
     row()

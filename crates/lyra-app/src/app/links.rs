@@ -62,6 +62,7 @@ impl Lyra {
         if crate::ui::first_run::shows(self) {
             self.dismiss_setup();
         }
+        self.clear_link_overlays();
         for link in pending {
             self.route_apple_link(link);
         }
@@ -74,6 +75,45 @@ impl Lyra {
         if crate::ui::first_run::shows(self) {
             self.dismiss_setup();
         }
+        self.clear_link_overlays();
+        self.cancel_gestures(tx);
+        tx.cancel_pointer();
+    }
+
+    /// Drops transient UI that belonged to the previous view before a valid external link
+    /// navigates. This only dismisses overlays and gestures; it never confirms a pending
+    /// confirmation (such as playlist deletion) or performs any destructive action.
+    fn clear_link_overlays(&mut self) {
+        self.menu = None;
+        self.playlist_menu = None;
+        self.sort_menu = None;
+        self.playlist_sort_open = false;
+        self.output_picker_open = false;
+        self.quality_popover_open = false;
+        self.lyrics_options_open = false;
+        self.font_menu = None;
+        self.eq_open = false;
+        self.eq_preset_menu_open = false;
+        self.eq_drag = None;
+        self.upi_open = false;
+        if self.asks_for_support() {
+            self.close_support_prompt();
+        }
+        self.info_sheet = None;
+        self.duplicates = None;
+        self.delete_playlist_prompt = None;
+        self.add_playlist = None;
+        self.new_playlist = None;
+        self.smart_playlist_editor = None;
+        self.row_drag = None;
+        self.row_drag_settle = None;
+        self.queue_drag = None;
+        self.playlist_drag = None;
+        self.artwork_flights = None;
+        self.sidebar_overlay = false;
+        self.search_focused = false;
+        self.suggestion_cursor = None;
+        self.toast = None;
     }
 
     /// Shows, restores and activates the existing window for a link. `AppHandle::open`
@@ -97,10 +137,12 @@ impl Lyra {
             AppleMusicLink::Album { id, song } => self.open_linked_album(id, song),
             AppleMusicLink::Playlist(id) => {
                 self.linked_album_song = None;
+                self.linked_album_reveal = false;
                 self.go(Page::Playlist(id));
             }
             AppleMusicLink::Artist(id) => {
                 self.linked_album_song = None;
+                self.linked_album_reveal = false;
                 self.go(Page::Artist(id));
             }
             AppleMusicLink::Song(id) => self.open_apple_song(id),
@@ -111,12 +153,15 @@ impl Lyra {
     /// a song link). Ordinary navigation clears the marker.
     pub(crate) fn open_linked_album(&mut self, album_id: String, song: Option<String>) {
         self.linked_album_song = None;
+        self.linked_album_reveal = false;
         self.go(Page::Album(album_id));
+        self.linked_album_reveal = song.is_some();
         self.linked_album_song = song;
     }
 
     fn open_apple_song(&mut self, id: String) {
         self.linked_album_song = None;
+        self.linked_album_reveal = false;
         if let Some(album) = self
             .track_ids
             .get(&id)
@@ -166,6 +211,7 @@ impl Lyra {
     pub(crate) fn leave_apple_link_context(&mut self) {
         self.link_seq = self.link_seq.wrapping_add(1);
         self.linked_album_song = None;
+        self.linked_album_reveal = false;
     }
 }
 
@@ -344,6 +390,146 @@ mod tests {
         let toast = app.toast.as_ref().expect("offline toast");
         assert_eq!(toast.kind, ToastKind::Error);
         assert_eq!(toast.text, tr!("toast.link_offline"));
+    }
+
+    #[test]
+    fn valid_external_link_dismisses_stale_overlays_without_confirming_deletion() {
+        use crate::app::RowDrag;
+        use crate::ui::add_playlist::AddPlaylistMenu;
+        use crate::ui::menu::{MenuTarget, OpenMenu, QueueDrag};
+        use crate::ui::new_playlist::NewPlaylistEditor;
+
+        let mut app = ready_app();
+        let made = app
+            .be
+            .catalog
+            .create_library_playlist(
+                "Keep me",
+                None,
+                &[lyra_core::Track {
+                    id: "keep".into(),
+                    title: "Keep".into(),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        let id = made.id.clone();
+        app.load_library_playlists();
+        app.load_playlist(&id);
+        app.go(Page::Playlist(id.clone()));
+        app.open_delete_playlist(&id);
+        assert!(app.delete_playlist_prompt.is_some());
+        app.lib_songs = crate::app::Load::Ready(vec![lyra_core::Track {
+            id: "dup".into(),
+            title: "Duplicate".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            ..Default::default()
+        }]);
+        app.open_library_duplicates();
+        assert!(app.duplicates.is_some());
+
+        app.menu = Some(OpenMenu {
+            target: MenuTarget::Playlist(id.clone()),
+            anchor: "pl-menu".into(),
+        });
+        app.playlist_menu = Some(crate::app::PlaylistMenu {
+            id: id.clone(),
+            anchor: "pl-menu".into(),
+        });
+        app.new_playlist = Some(NewPlaylistEditor {
+            name: rune::TextEdit::new("Draft"),
+            description: rune::TextEdit::new(""),
+            tracks: Vec::new(),
+        });
+        app.add_playlist = Some(AddPlaylistMenu {
+            anchor: "add-pl".into(),
+            tracks: Vec::new(),
+        });
+        app.smart_playlist_editor = Some(crate::app::SmartPlaylistEditor::new_empty());
+        app.info_sheet = Some(crate::app::TrackInfoSheet {
+            track: lyra_core::Track::default(),
+            loading: true,
+            album_tracks: None,
+            album_copyright: None,
+        });
+        app.row_drag = Some(RowDrag {
+            playlist: id.clone(),
+            tracks: std::rc::Rc::from([String::from("keep")]),
+            from: 0,
+            to: 0,
+            dy: 0.0,
+            start_scroll_y: 0.0,
+            armed: true,
+            auto_scroll_at: 0.0,
+        });
+        app.queue_drag = Some(QueueDrag {
+            dy: 0.0,
+            from: 0,
+            to: 0,
+            id: "keep".into(),
+        });
+        app.playlist_drag = Some(crate::app::PlaylistDrag {
+            id: id.clone(),
+            origin: 0,
+            applied: 0,
+            dy: 10.0,
+        });
+        app.sort_menu = Some(crate::app::LibTab::Songs);
+        app.playlist_sort_open = true;
+        app.output_picker_open = true;
+        app.quality_popover_open = true;
+        app.lyrics_options_open = true;
+        app.eq_open = true;
+        app.eq_preset_menu_open = true;
+        app.eq_drag = Some((1.0, 2.0, true));
+        app.upi_open = true;
+        app.sidebar_overlay = true;
+        app.fullscreen = true;
+        app.search_focused = true;
+        app.suggestion_cursor = Some(1);
+        app.artwork_flights = Some(std::collections::HashSet::from([String::from("flight")]));
+
+        let mut tx = Tx::default();
+        app.receive_external_url("https://music.apple.com/us/album/midnight/42?i=77", &mut tx);
+
+        assert_eq!(app.page, Page::Album("42".into()));
+        assert_eq!(app.linked_album_song.as_deref(), Some("77"));
+        assert!(app.menu.is_none());
+        assert!(app.playlist_menu.is_none());
+        assert!(app.delete_playlist_prompt.is_none());
+        assert!(app.new_playlist.is_none());
+        assert!(app.add_playlist.is_none());
+        assert!(app.smart_playlist_editor.is_none());
+        assert!(app.info_sheet.is_none());
+        assert!(app.duplicates.is_none());
+        assert!(app.row_drag.is_none());
+        assert!(app.row_drag_settle.is_none());
+        assert!(app.queue_drag.is_none());
+        assert!(app.playlist_drag.is_none());
+        assert!(app.sort_menu.is_none());
+        assert!(!app.playlist_sort_open);
+        assert!(!app.output_picker_open);
+        assert!(!app.quality_popover_open);
+        assert!(!app.lyrics_options_open);
+        assert!(!app.eq_open);
+        assert!(!app.eq_preset_menu_open);
+        assert!(app.eq_drag.is_none());
+        assert!(!app.upi_open);
+        assert!(!app.sidebar_overlay);
+        assert!(!app.fullscreen);
+        assert!(!app.search_focused);
+        assert!(app.suggestion_cursor.is_none());
+        assert!(app.artwork_flights.is_none());
+        assert!(app.toast.is_none());
+        assert!(
+            app.playlists.contains_key(&id),
+            "clearing a delete confirmation must not delete the playlist"
+        );
+        assert!(
+            !app.is_playlist_write_pending(&id),
+            "link routing must not start a playlist delete write"
+        );
     }
 
     #[test]

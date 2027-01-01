@@ -41,18 +41,100 @@ pub(crate) fn window_min_size(mini: Option<MiniStyle>, zoom_percent: u16) -> (f3
     }
 }
 
+/// The zoomed minimum capped to the logical work area of the display the window is on.
+/// Zoom itself stays at the user's full percentage; only the minimum window size is capped
+/// so a small or scaled display (for example a logical 1280×680 work area at 200% zoom) can
+/// still fit the window and keep its controls reachable.
+pub(crate) fn window_min_size_in_work_area(
+    mini: Option<MiniStyle>,
+    zoom_percent: u16,
+    work_area: Option<(f32, f32)>,
+) -> (f32, f32) {
+    let requested = window_min_size(mini, zoom_percent);
+    match work_area {
+        Some((width, height))
+            if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 =>
+        {
+            (requested.0.min(width), requested.1.min(height))
+        }
+        _ => requested,
+    }
+}
+
+fn valid_work_area(work_area: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    work_area.filter(|(width, height)| {
+        width.is_finite() && height.is_finite() && *width > 0.0 && *height > 0.0
+    })
+}
+
+/// Logical work area of the primary display as a fallback for hosts that do not yet report a
+/// placement work area when the window handle first arrives. `Display::work_area` is in the
+/// display's physical desktop pixels, while the app's window sizes are logical points.
+pub(crate) fn primary_display_work_area() -> Option<(f32, f32)> {
+    let displays = rune::displays();
+    let display = displays
+        .iter()
+        .find(|d| d.primary)
+        .or_else(|| displays.first())?;
+    let ((_, _), (width, height)) = display.work_area();
+    let scale = if display.scale.is_finite() && display.scale > 0.0 {
+        display.scale as f32
+    } else {
+        1.0
+    };
+    valid_work_area(Some((width as f32 / scale, height as f32 / scale)))
+}
+
 impl Lyra {
     /// The current interface zoom factor, 1.0 at 100%.
     pub fn zoom_scale(&self) -> f32 {
         zoom_scale(self.zoom_percent)
     }
 
-    /// Minimum window content size for the current zoom and compact mode.
+    /// Minimum window content size for the current zoom, compact mode and display work area.
     pub fn window_min_size(&self) -> (f32, f32) {
-        window_min_size(
+        window_min_size_in_work_area(
             self.mini.active.then_some(self.mini.style),
             self.zoom_percent,
+            self.window_work_area,
         )
+    }
+
+    /// Updates the logical work area of the current display and reapplies the zoom limits when
+    /// it changes (monitor move, resolution/scale change, or work-area change).
+    pub(crate) fn set_window_work_area(&mut self, work_area: Option<(f32, f32)>, tx: &mut Tx) {
+        let area = valid_work_area(work_area);
+        if self.window_work_area == area {
+            return;
+        }
+        self.window_work_area = area;
+        self.apply_zoom_window_limits(tx);
+    }
+
+    /// Applies the zoom minimum/limits once the display work area is known. Cheap when nothing
+    /// changed; called from the first poll after the window handle/placement arrives.
+    pub(crate) fn sync_zoom_window_limits(&mut self, tx: &mut Tx) {
+        if self.window_work_area.is_none() && self.window_handle.is_some() {
+            if let Some(area) = self
+                .window_handle
+                .as_ref()
+                .and_then(|handle| handle.placement())
+                .and_then(|placement| placement.logical_work_area())
+                .and_then(|(_, size)| valid_work_area(Some(size)))
+                .or_else(primary_display_work_area)
+            {
+                self.window_work_area = Some(area);
+            }
+            if self.window_work_area.is_none() {
+                // Wait for the first placement/display report rather than briefly imposing an
+                // uncapped minimum that may not fit the screen.
+                return;
+            }
+        }
+        let min = self.window_min_size();
+        if self.window_min_applied != Some(min) {
+            self.apply_zoom_window_limits(tx);
+        }
     }
 
     /// Sets interface zoom to `percent`, clamped to 80%–200%, persists it, and keeps the
@@ -90,8 +172,9 @@ impl Lyra {
         );
     }
 
-    fn apply_zoom_window_limits(&self, tx: &mut Tx) {
+    fn apply_zoom_window_limits(&mut self, tx: &mut Tx) {
         let min = self.window_min_size();
+        self.window_min_applied = Some(min);
         tx.set_window_size_limits(Some(min), None);
         if self.mini.active {
             tx.resize_window(scaled_size(self.mini.target_size(), self.zoom_percent));
@@ -112,8 +195,15 @@ impl Lyra {
         else {
             return;
         };
-        if current.0 + 0.5 < min.0 || current.1 + 0.5 < min.1 {
-            tx.resize_window_instant((current.0.max(min.0), current.1.max(min.1)));
+        let max = self
+            .window_work_area
+            .unwrap_or((f32::INFINITY, f32::INFINITY));
+        let target = (
+            current.0.max(min.0).min(max.0),
+            current.1.max(min.1).min(max.1),
+        );
+        if (target.0 - current.0).abs() > 0.5 || (target.1 - current.1).abs() > 0.5 {
+            tx.resize_window_instant(target);
         }
     }
 }
@@ -155,5 +245,33 @@ mod tests {
             }
         }
         assert_eq!(window_min_size(None, 100), (560.0, 520.0));
+    }
+
+    #[test]
+    fn zoomed_minimum_fits_scaled_work_area_without_reducing_zoom() {
+        // A 2x display with a 2560x1360 physical work area exposes 1280x680 logical points.
+        let work_area = Some((1280.0, 680.0));
+        assert_eq!(zoom_scale(200), 2.0);
+        let (w, h) = window_min_size_in_work_area(None, 200, work_area);
+        assert_eq!((w, h), (840.0, 680.0));
+        assert!(w <= 1280.0 && h <= 680.0, "minimum must fit the work area");
+        assert!(
+            h / zoom_scale(200) >= 340.0,
+            "capped height keeps a workable 420x340 view at 200%"
+        );
+        // Unknown or invalid work areas keep the requested minimum.
+        assert_eq!(
+            window_min_size_in_work_area(None, 200, None),
+            (840.0, 720.0)
+        );
+        assert_eq!(
+            window_min_size_in_work_area(None, 200, Some((0.0, 680.0))),
+            (840.0, 720.0)
+        );
+        // MiniPlayer minima also cannot exceed the work area.
+        for style in [MiniStyle::Square, MiniStyle::Strip] {
+            let (w, h) = window_min_size_in_work_area(Some(style), 200, Some((480.0, 400.0)));
+            assert!(w <= 480.0 && h <= 400.0, "{style:?}: {w}x{h}");
+        }
     }
 }

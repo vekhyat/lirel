@@ -1074,6 +1074,64 @@ impl Lyra {
         }
     }
 
+    /// Reveals and focuses the track named by an album `?i=` or song link once its album has
+    /// loaded. The row may be far beyond the album page's mounted virtual window; the virtual
+    /// list scroll request materializes it, focus makes it the keyboard/assistive target, and a
+    /// polite announcement says which song and album are being shown.
+    fn follow_linked_album_song(&mut self, tx: &mut Tx) -> bool {
+        if !self.linked_album_reveal {
+            return false;
+        }
+        if !self.render_active() || !tx.window_visible() {
+            return false;
+        }
+        let Some(song) = self.linked_album_song.clone() else {
+            self.linked_album_reveal = false;
+            return false;
+        };
+        let Page::Album(id) = &self.page else {
+            self.linked_album_reveal = false;
+            return false;
+        };
+        let target = match self.albums.get(id) {
+            Some(Load::Ready(album)) => album
+                .tracks
+                .iter()
+                .enumerate()
+                .find(|(_, track)| track.id == song)
+                .map(|(index, track)| {
+                    (
+                        format!("{}-{}", track.id, index),
+                        format!("row-{}-{}", track.id, index),
+                        track.title.clone(),
+                        album.title.clone(),
+                    )
+                }),
+            Some(Load::Failed(_)) => None,
+            _ => return false,
+        };
+        let Some((row_key, focus_key, song_title, album_title)) = target else {
+            self.linked_album_reveal = false;
+            return false;
+        };
+        if self.reduce_motion {
+            tx.scroll_center_in_instant("scroll", row_key);
+        } else {
+            tx.scroll_center_in("scroll", row_key);
+        }
+        tx.focus_when_shown_in("scroll", focus_key, true);
+        tx.announce(
+            tr!(
+                "toast.link_song_revealed",
+                song = song_title,
+                album = album_title
+            ),
+            rune::LiveRegion::Polite,
+        );
+        self.linked_album_reveal = false;
+        true
+    }
+
     /// Scrolls the playing row to the centre once it is in the tree.
     fn follow_current_row(&mut self, tx: &mut Tx) -> bool {
         if !self.reveal_current || !self.render_active() {
@@ -1282,11 +1340,11 @@ impl Lyra {
                 tx.wake_after(Duration::from_millis(16));
             }
         }
-        let mut changed = if rendering {
-            self.follow_current_row(tx)
-        } else {
-            false
-        };
+        let mut changed = false;
+        if rendering {
+            changed |= self.follow_linked_album_song(tx);
+            changed |= self.follow_current_row(tx);
+        }
         if rendering && self.fullscreen_fallback_at > 0.0 {
             if t >= self.fullscreen_fallback_at {
                 self.fullscreen_fallback_at = 0.0;
