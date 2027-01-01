@@ -1545,14 +1545,20 @@ impl Lyra {
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&be)));
             self.deferred_spawns.push(Box::new(move |s: &mut Lyra| {
                 let changed = s.apply_job(name, out, apply);
-                s.dirty |= changed;
+                // Background completions still update state while hidden; showing the window
+                // marks it dirty and rebuilds, so they must not request a hidden repaint.
+                if s.render_active() {
+                    s.dirty |= changed;
+                }
             }));
             return;
         }
         if self.sync {
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&be)));
             let changed = self.apply_job(name, out, apply);
-            self.dirty |= changed;
+            if self.render_active() {
+                self.dirty |= changed;
+            }
             return;
         }
         let Some(handle) = self.handle.clone() else {
@@ -1564,7 +1570,7 @@ impl Lyra {
                 let shown = s.shown();
                 let changed = s.apply_job(name, out, apply);
                 s.animate_since(shown, tx);
-                changed
+                changed && s.render_active() && tx.window_visible()
             });
         }) {
             log::warn!("could not start {name}: {e}");

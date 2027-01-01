@@ -933,6 +933,47 @@ mod tests {
     }
 
     #[test]
+    fn hidden_window_background_retry_advances_ended_queue_without_repaint_request() {
+        let (mut app, catalog) = station_player();
+        *catalog.failing.lock().unwrap() = true;
+        app.clock = 10.0;
+        app.play_tracks(vec![song("seed", "Seed", "Seeder")], Start::Track(0));
+        app.status.state = PlayerState::Ended;
+        app.recommendations.advance_pending = true;
+        assert_eq!(app.recommendations.retry_at, 15.0);
+        assert_eq!(app.now.as_ref().map(|t| t.id.as_str()), Some("seed"));
+
+        *catalog.failing.lock().unwrap() = false;
+        app.set_window_visible(false, &mut Tx::default());
+        app.dirty = false;
+
+        // Before the retry is due, a hidden poll keeps its background timer armed but reports no
+        // visual change.
+        let mut tx = Tx::default();
+        assert!(!app.tick(14.0, &mut tx));
+        assert_eq!(app.now.as_ref().map(|t| t.id.as_str()), Some("seed"));
+        assert!(!app.dirty);
+
+        // When due, the retry refills the ended queue and starts the next AutoPlay track even
+        // while hidden, still without requesting a repaint.
+        let mut tx = Tx::default();
+        assert!(!app.tick(15.0, &mut tx));
+        assert_ne!(
+            app.now.as_ref().map(|t| t.id.as_str()),
+            Some("seed"),
+            "background retry must advance a queue that ran out at the end of a song"
+        );
+        assert!(
+            catalog.requests().first().copied() == Some((0, TARGET)),
+            "background playback-end recovery must fetch AutoPlay picks"
+        );
+        assert!(
+            !app.dirty,
+            "background playback-end recovery must not request a hidden visual repaint"
+        );
+    }
+
+    #[test]
     fn an_expired_session_is_reported_when_autoplay_fails() {
         let mut app = waiting(song("now", "Now", "A"), Vec::new());
         app.settings.creds.developer_token = "dev".into();
