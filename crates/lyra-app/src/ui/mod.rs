@@ -2098,6 +2098,17 @@ mod tests {
             sidebar_nodes >= 40 && sidebar_visible_text >= 20,
             "expected populated sidebar subtree, got nodes={sidebar_nodes}, visible_text={sidebar_visible_text}"
         );
+        // Home can finish settling with only a virtual shelf remount. Compare two
+        // full view rebuilds, invalidating the sidebar only in the control frame.
+        rt.update(|s, _| {
+            s.volume = 0.41;
+            let crate::app::Load::Ready(list) = &mut s.lib_playlists else {
+                panic!("expected mock playlists");
+            };
+            list.last_mut().unwrap().title = "Memo Playlist 30".into();
+        });
+        rt.frame(0.016);
+        assert!(rt.frame_cache_counts().memo_misses >= 1);
         let initial_text_visited = rt.stats.layout_text_visited_nodes;
         let rest_x = rt.presented("sidebar").expect("sidebar").0[0];
         let rebuilds0 = rt.stats.rebuilds;
