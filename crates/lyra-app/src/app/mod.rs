@@ -625,6 +625,8 @@ pub struct Lyra {
     /// Drawer / MiniPlayer lyric viewport width & height, in logical points, from its layout.
     drawer_lyric_w: f32,
     drawer_lyric_h: f32,
+    /// Last laid-out marquee title viewport widths, indexed by [`crate::ui::marquee::Slot`].
+    pub(crate) marquee_widths: [f32; 4],
     pub lyric_hand: crate::ui::lyrics::HandScroll,
     pub art: ArtCache,
     pub(super) art_loader: ArtLoader,
@@ -1046,6 +1048,7 @@ impl Lyra {
             lyrics_prep: std::cell::Cell::new(false),
             drawer_lyric_w: 0.0,
             drawer_lyric_h: 0.0,
+            marquee_widths: [0.0; 4],
             lyric_hand: crate::ui::lyrics::HandScroll::new(),
             art: ArtCache::default(),
             art_loader: ArtLoader::new(saved.offline_mode),

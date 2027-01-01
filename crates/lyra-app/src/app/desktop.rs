@@ -437,7 +437,11 @@ impl Lyra {
     /// Applies a native focus transition. Losing focus cancels gestures and pauses cover
     /// decoders; regaining focus resumes them only when the window is also visible.
     pub fn set_window_focused(&mut self, focused: bool, tx: &mut Tx) {
-        self.window_focused = focused;
+        if self.window_focused != focused {
+            self.window_focused = focused;
+            // Focus drives continuous-motion gates such as marquee titles.
+            self.dirty = true;
+        }
         if !focused {
             self.cancel_gestures(tx);
         }

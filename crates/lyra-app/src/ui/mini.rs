@@ -10,6 +10,7 @@ use crate::icons;
 use crate::queue::Repeat;
 use crate::theme::{self, Theme};
 use crate::ui::kit::{self, ChildOpt, Tint, button_box, flex_col, glass, ic, icon_btn, pin_fill};
+use crate::ui::marquee::Slot as MarqueeSlot;
 use crate::ui::menu::{self, MenuTarget};
 use crate::ui::player::{
     PANEL_SWITCH_SLIDE, PANEL_TITLE_SLIDE, backdrop_over, bar_favorite_btn_sized, clock_label,
@@ -694,7 +695,9 @@ fn strip_meta_block(s: &Lyra, t: Theme) -> El {
         .gap(2.0)
         .child(automix::handover(
             s,
-            kit::title_with_explicit(
+            kit::title_with_explicit_marquee(
+                s,
+                MarqueeSlot::MiniStrip,
                 &tr.title,
                 theme::BODY_STRONG,
                 t.text,
@@ -780,7 +783,9 @@ fn track_meta_block(s: &Lyra, t: Theme) -> El {
         .gap(2.0)
         .child(automix::handover(
             s,
-            kit::title_with_explicit(
+            kit::title_with_explicit_marquee(
+                s,
+                MarqueeSlot::MiniSquare,
                 &tr.title,
                 theme::BODY_STRONG,
                 t.text,
