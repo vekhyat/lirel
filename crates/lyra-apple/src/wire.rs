@@ -371,6 +371,7 @@ wire_struct!(
         pub is_live: bool = "de_bool",
         pub is_group: bool = "de_bool",
         pub can_edit: bool = "de_bool",
+        pub has_catalog: Option<bool> = "de_opt_bool",
         pub in_favorites: Option<bool> = "de_opt_bool",
         #[serde(alias = "popular")]
         pub is_popular: bool = "de_bool",

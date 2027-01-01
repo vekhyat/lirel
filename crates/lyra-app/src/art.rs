@@ -36,7 +36,14 @@ const ARTIST_PREFIX: &str = "artist:";
 pub const ACCOUNT_AVATAR_PREFIX: &str = "account:";
 
 pub fn account_avatar_key(epoch: u64, art: &Artwork) -> String {
-    format!("{ACCOUNT_AVATAR_PREFIX}{epoch}:{}", art.url_template)
+    let digest = Sha256::digest(art.url_template.as_bytes());
+    let hex = crate::setup::hex(digest.as_slice());
+    format!("{ACCOUNT_AVATAR_PREFIX}{epoch}:{hex}")
+}
+
+/// Account avatars stay in memory only: never read or write them in the persistent cache.
+fn disk_cache_eligible(template: &str) -> bool {
+    !is_account_avatar_key(template)
 }
 
 pub fn is_account_avatar_key(key: &str) -> bool {
@@ -1502,12 +1509,15 @@ pub fn fetch(
         }
         return decode(&be.catalog.image(url).ok()?);
     }
-    if let Some(bytes) = local_artwork_bytes(be, template, check_downloads)
+    if disk_cache_eligible(template)
+        && let Some(bytes) = local_artwork_bytes(be, template, check_downloads)
         && let Some(decoded) = decode(&bytes)
     {
         return Some(decoded);
     }
-    let disk = default_disk_cache();
+    let disk = disk_cache_eligible(template)
+        .then(default_disk_cache)
+        .flatten();
     if let Some(cache) = disk
         && let Some(bytes) = cache.read(template, side)
         && let Some(decoded) = decode(&bytes)
@@ -1697,8 +1707,9 @@ mod tests {
     use rune::Pixels;
 
     use super::{
-        ArtCache, ArtDeliveryQueue, CAP, Decoded, DiskArtCache, FULLSCREEN, LARGE, SMALL, SizeTier,
-        Slot, THUMB, account_avatar_key, art_side, is_account_avatar_key,
+        ACCOUNT_AVATAR_PREFIX, ArtCache, ArtDeliveryQueue, CAP, Decoded, DiskArtCache, FULLSCREEN,
+        LARGE, SMALL, SizeTier, Slot, THUMB, account_avatar_key, art_side, disk_cache_eligible,
+        is_account_avatar_key,
     };
     use crate::theme::Palette;
 
@@ -2053,6 +2064,26 @@ mod tests {
         assert_ne!(first, art.url_template);
         assert!(is_account_avatar_key(&first));
         assert!(!is_account_avatar_key(&art.url_template));
+        assert!(!first.contains("https://"));
+        assert!(!first.contains("cdn.example"));
+        assert!(!first.contains("avatar"));
+        let hex = first
+            .strip_prefix(ACCOUNT_AVATAR_PREFIX)
+            .and_then(|rest| rest.split_once(':'))
+            .map(|(_, hash)| hash)
+            .expect("epoch and digest");
+        assert_eq!(
+            hex.len(),
+            64,
+            "avatar URL is represented by a SHA-256 digest"
+        );
+        assert!(
+            hex.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        assert!(!disk_cache_eligible(&first));
+        assert!(disk_cache_eligible(&art.url_template));
+        assert!(disk_cache_eligible(&super::artist_key(&art)));
         let mut cache = ArtCache::default();
         assert!(cache.claim(&first, SMALL));
         cache.finish(first.clone(), SMALL, dummy(4));

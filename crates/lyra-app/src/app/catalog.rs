@@ -2205,6 +2205,23 @@ impl Lyra {
         }
     }
 
+    /// Accepts an asynchronous artwork completion. Account avatars are only accepted while
+    /// their account generation is still current, so a late worker cannot restore logged-out
+    /// profile state.
+    pub(super) fn push_art_completion(
+        &mut self,
+        template: String,
+        side: u32,
+        decoded: Option<crate::art::Decoded>,
+    ) -> bool {
+        if crate::art::is_account_avatar_key(&template)
+            && !self.account_avatar_keys.contains(&template)
+        {
+            return false;
+        }
+        self.art_queue.push(template, side, decoded)
+    }
+
     /// Takes in the covers that finished loading. True when any of them changes the view.
     pub fn drain_art(&mut self) -> bool {
         let items: Vec<_> = self
@@ -2264,7 +2281,7 @@ impl Lyra {
                 .enqueue(req, Some(self.be.clone()), move |tpl, side, decoded| {
                     // Covers that arrive together are shown together, in one redraw.
                     handle.update_if(move |s, tx| {
-                        let first = s.art_queue.push(tpl, side, decoded);
+                        let first = s.push_art_completion(tpl, side, decoded);
                         if side >= crate::art::LARGE {
                             tx.wake_after(Duration::ZERO);
                         } else if first {

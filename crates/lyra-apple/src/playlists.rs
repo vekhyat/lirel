@@ -9,7 +9,11 @@ use ureq::http::Method;
 use crate::wire::{ApiPage, RawResource};
 use crate::{API_BASE, AppleMusic, encode_segment, map};
 
-/// `POST /v1/me/library/playlists`. Description and tracks are omitted when empty.
+/// `POST /v1/me/library/playlists` with the web player's flat `attributes` body, then links
+/// the new playlist to its catalog counterpart and appends its tracks.
+///
+/// The create request is sent once and never replayed: if the response is unclear or a later
+/// link/append step fails, retrying creation could duplicate the playlist.
 pub(crate) fn create_library_playlist(
     client: &AppleMusic,
     name: &str,
@@ -17,11 +21,44 @@ pub(crate) fn create_library_playlist(
     tracks: &[Track],
 ) -> lyra_core::Result<Playlist> {
     client.require_user()?;
-    let (url, body) = create_request(name, description, tracks)?;
+    let (url, body) = create_request(name, description)?;
     let posted = client.post_api(&url, Some(&body))?;
     let page: ApiPage<RawResource> = serde_json::from_slice(&posted)
         .map_err(|_| lyra_core::Error::Other("invalid JSON response".into()))?;
-    playlist_from_create_response(page, tracks)
+    let mut playlist = playlist_from_create_response(page, tracks)?;
+    // The playlist exists now. A failed catalog link must not turn this into a failed create
+    // that callers retry; pinning retries the link when the playlist is explicitly pinned.
+    match link_library_playlist_catalog(client, &playlist.id) {
+        Ok(()) => playlist.has_catalog = Some(true),
+        Err(err) => {
+            playlist.has_catalog = Some(false);
+            log::debug!("playlist catalog link unavailable: {err}");
+        }
+    }
+    if !tracks.is_empty() {
+        // Never retry the create if appending fails; the playlist itself already exists.
+        add_playlist_tracks(client, &playlist.id, tracks)?;
+    }
+    Ok(playlist)
+}
+
+/// `POST /v1/me/library/playlists/{id}/catalog`. Required so official Apple clients show a
+/// newly created playlist's pin on other devices.
+pub(crate) fn link_library_playlist_catalog(
+    client: &AppleMusic,
+    id: &str,
+) -> lyra_core::Result<()> {
+    client.require_user()?;
+    let id = id.trim();
+    if id.is_empty() {
+        return Err(lyra_core::Error::NotFound);
+    }
+    let url = format!(
+        "{API_BASE}/v1/me/library/playlists/{}/catalog",
+        encode_segment(id)
+    );
+    client.post_api(&url, Some(&json!({})))?;
+    Ok(())
 }
 
 /// Fresh, complete paged playlist snapshot for a full-list rewrite.
@@ -177,11 +214,7 @@ pub(crate) fn add_playlist_tracks(
     Ok(())
 }
 
-fn create_request(
-    name: &str,
-    description: Option<&str>,
-    tracks: &[Track],
-) -> lyra_core::Result<(String, Value)> {
+fn create_request(name: &str, description: Option<&str>) -> lyra_core::Result<(String, Value)> {
     let name = name.trim();
     if name.is_empty() {
         return Err(lyra_core::Error::Other("playlist name is empty".into()));
@@ -190,12 +223,12 @@ fn create_request(
     if let Some(desc) = description.map(str::trim).filter(|t| !t.is_empty()) {
         attributes["description"] = json!(desc);
     }
-    let mut body = json!({ "attributes": attributes });
-    let refs = track_refs(tracks);
-    if !refs.is_empty() {
-        body["relationships"] = json!({ "tracks": { "data": refs } });
-    }
-    Ok((format!("{API_BASE}/v1/me/library/playlists"), body))
+    // The web host expects a flat body with `attributes` only: no `data`/`type` wrapper and
+    // no `relationships.tracks`; tracks are appended after creation.
+    Ok((
+        format!("{API_BASE}/v1/me/library/playlists"),
+        json!({ "attributes": attributes }),
+    ))
 }
 
 /// `None` when every track id is blank: nothing to append, and no request to send.
@@ -282,17 +315,7 @@ mod tests {
 
     #[test]
     fn create_request_matches_the_fixture_and_carries_no_token() {
-        let (url, body) = create_request(
-            "Harbour Lights",
-            Some("Night drives"),
-            &[
-                track("907242702", false),
-                track("i.4Xk", false),
-                track("  ", false),
-                track("159468287", true),
-            ],
-        )
-        .unwrap();
+        let (url, body) = create_request("Harbour Lights", Some("Night drives")).unwrap();
         let text = fixture_text(&url, &body);
         assert_eq!(
             text,
@@ -303,9 +326,20 @@ mod tests {
                 && !text.contains("Media-User-Token")
                 && !text.to_lowercase().contains("token")
         );
-        let (_, bare) = create_request("  Only Name  ", Some("   "), &[]).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "attributes": {
+                    "name": "Harbour Lights",
+                    "description": "Night drives"
+                }
+            })
+        );
+        assert!(body.get("data").is_none());
+        assert!(body.get("relationships").is_none());
+        let (_, bare) = create_request("  Only Name  ", Some("   ")).unwrap();
         assert_eq!(bare, json!({ "attributes": { "name": "Only Name" } }));
-        assert!(create_request("   ", None, &[]).is_err());
+        assert!(create_request("   ", None).is_err());
     }
 
     #[test]
@@ -341,6 +375,7 @@ mod tests {
         assert_eq!(playlist.description.as_deref(), Some("Night drives"));
         assert!(playlist.is_library);
         assert!(playlist.can_edit);
+        assert_eq!(playlist.has_catalog, Some(false));
         assert_eq!(playlist.date_added.as_deref(), Some("2021-09-30T13:28:29Z"));
         assert_eq!(playlist.tracks.len(), 1);
         assert_eq!(playlist.tracks[0].id, "907242702");
@@ -361,6 +396,10 @@ mod tests {
             add_playlist_tracks(&signed_out, "p.1", &[track("1", false)]),
             Err(lyra_core::Error::Unauthorized)
         ));
+        assert!(matches!(
+            link_library_playlist_catalog(&signed_out, "p.1"),
+            Err(lyra_core::Error::Unauthorized)
+        ));
 
         let signed_in = AppleMusic::new(Credentials {
             developer_token: "dev-token".into(),
@@ -370,6 +409,10 @@ mod tests {
         let missing = create_library_playlist(&signed_in, "  ", None, &[]).unwrap_err();
         assert!(missing.to_string().contains("name"));
         assert!(!missing.to_string().contains("user-token"));
+        assert!(matches!(
+            link_library_playlist_catalog(&signed_in, "  "),
+            Err(lyra_core::Error::NotFound)
+        ));
         add_playlist_tracks(&signed_in, "p.1", &[]).unwrap();
     }
 

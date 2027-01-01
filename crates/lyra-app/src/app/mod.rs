@@ -453,6 +453,8 @@ pub struct Lyra {
     playlist_folder_revision: u64,
     /// `positionUUID` for each pinned playlist, used to move pins on the account.
     pub(super) playlist_pin_positions: HashMap<String, String>,
+    /// Playlists this session already ensured are linked to their catalog counterpart.
+    catalog_linked_playlists: HashSet<String>,
     playlist_pin_pending: Option<pins::PendingPlaylistPin>,
     playlist_pin_seq: u64,
     pin_hydrate_seq: u64,
@@ -850,10 +852,15 @@ fn write_queued(name: &'static str, file: StateFile) {
 }
 
 impl Lyra {
-    pub fn new(be: Backend, saved: Saved) -> Self {
+    pub fn new(be: Backend, mut saved: Saved) -> Self {
         // Catalog retries sleep. This constructor runs on the UI thread.
         #[cfg(feature = "real")]
         lyra_apple::forbid_retries_on_this_thread();
+        // Server-backed playlist pins belong to the signed-in account. Never show or keep a
+        // previous session's saved pins before hydration, even if hydration later fails.
+        if be.catalog.supports_library_pins() {
+            saved.pinned_playlists.clear();
+        }
         let startup = startup::Snapshots::new(!be.mock);
         let mut loaded = startup.load_all();
         let mut hidden_duplicates = if be.mock || rune::is_headless() {
@@ -1001,6 +1008,7 @@ impl Lyra {
             playlist_folder_seq: 0,
             playlist_folder_revision: 0,
             playlist_pin_positions: HashMap::new(),
+            catalog_linked_playlists: HashSet::new(),
             playlist_pin_pending: None,
             playlist_pin_seq: 0,
             pin_hydrate_seq: 0,

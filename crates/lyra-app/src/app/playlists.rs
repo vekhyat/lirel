@@ -579,7 +579,12 @@ mod tests {
         assert!(bare.pinned_playlists.is_empty());
         assert!(bare.playlist_order.is_empty());
 
-        let mut s = Lyra::new(Backend::mock(), saved);
+        // Local-only catalogs keep saved pins across restarts.
+        let mock = std::sync::Arc::new(lyra_core::mock::MockCatalog::default());
+        mock.set_library_pins_supported(false);
+        let mut be = Backend::mock();
+        be.catalog = mock;
+        let mut s = Lyra::new(be, saved.clone());
         s.sync = true;
         s.lib_playlists = Load::Ready(vec![
             sample_playlist("a", "Alpha"),
@@ -589,6 +594,18 @@ mod tests {
         ]);
         assert!(s.is_playlist_pinned("b"));
         assert_eq!(ids(&s), ["b", "c", "a", "d"]);
+
+        // Server-backed account pins are never restored from disk before hydration.
+        let mut s = Lyra::new(Backend::mock(), saved);
+        s.sync = true;
+        s.lib_playlists = Load::Ready(vec![
+            sample_playlist("a", "Alpha"),
+            sample_playlist("b", "Beta"),
+            sample_playlist("c", "Gamma"),
+            sample_playlist("d", "Delta"),
+        ]);
+        assert!(!s.is_playlist_pinned("b"));
+        assert_eq!(ids(&s), ["c", "a", "b", "d"]);
     }
 
     #[test]
