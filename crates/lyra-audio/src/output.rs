@@ -3155,12 +3155,18 @@ mod tests {
             assert!(b_offset.is_zero());
             assert_eq!(next.decoder.format().rate, RATE_B);
             assert_eq!(next.decoder.format().channels, 2);
+            // `hear` returns the left channel only; compare it to Track A's
+            // left channel, then verify Track B's untouched interleaved PCM.
             let played = hear(&controls, reader, gain_rx, |_| {});
-            assert_eq!(played, a_pcm);
+            let a_left: Vec<i32> = a_pcm.iter().step_by(2).copied().collect();
+            assert!(a_pcm.chunks_exact(2).all(|frame| frame[0] == -frame[1]));
+            assert_eq!(played.len(), a_left.len());
+            assert_eq!(played, a_left);
             let mut remaining = Vec::new();
             while let Some(block) = next.decoder.next_pcm().unwrap() {
                 remaining.extend_from_slice(block.samples);
             }
+            assert_eq!(remaining.len(), b_pcm.len());
             assert_eq!(remaining, b_pcm);
         }
     }
