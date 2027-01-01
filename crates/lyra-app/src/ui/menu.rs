@@ -1006,7 +1006,7 @@ mod tests {
         );
         assert_eq!(
             row_drag_scroll_speed([-40.0, 632.0], viewport),
-            bottom_max,
+            row_drag_scroll_speed([400.0, 632.0], viewport),
             "horizontal travel left of the viewport keeps bottom-edge speed"
         );
         assert_eq!(

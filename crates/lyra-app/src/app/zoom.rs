@@ -140,6 +140,7 @@ impl Lyra {
     /// Updates the logical work area of the current display and reapplies the zoom limits.
     /// Even when the area is unchanged, fitting still runs so an oversized window can be
     /// brought back inside the display after a placement report.
+    #[cfg(test)]
     pub(crate) fn set_window_work_area(&mut self, work_area: Option<(f32, f32)>, tx: &mut Tx) {
         self.window_work_area = valid_work_area(work_area);
         self.apply_zoom_window_limits(tx);
