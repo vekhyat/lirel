@@ -249,12 +249,13 @@ impl Lyra {
     // ── MiniPlayer, notifications, window title & system tray ───────────────
 
     pub fn set_window_handle(&mut self, wh: WindowHandle) {
-        if let Some((_, area)) = wh
+        if let Some(area) = wh
             .placement()
             .and_then(|placement| placement.logical_work_area())
             .filter(|(_, (width, height))| {
                 width.is_finite() && height.is_finite() && *width > 0.0 && *height > 0.0
             })
+            .map(|(_, size)| size)
             .or_else(primary_display_work_area)
         {
             self.window_work_area = Some(area);

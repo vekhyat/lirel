@@ -2043,7 +2043,7 @@ mod tests {
         app.sync = true;
         app.boot();
         app.go(Page::Settings);
-        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 3200.0), Env::default());
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 4200.0), Env::default());
         rt.frame(0.0);
         rt.frame(0.5);
         assert!(!rt.state.discord_presence);

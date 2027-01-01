@@ -3927,7 +3927,7 @@ mod tests {
                 artist: "Neon Tides".into(),
                 album: "Long Album".into(),
                 duration_ms: 180_000,
-                track_number: Some((i + 1) as u16),
+                track_number: Some((i + 1) as u32),
                 ..Default::default()
             })
             .collect();

@@ -73,9 +73,10 @@ pub use scrobble::{LastFmState, LastFmStatus};
 pub use smart_playlists::{RulePicker, SmartPlaylistEditor, SmartRuleDraft};
 pub use sound::TrackInfoSheet;
 pub use updates::UpdateUi;
+#[cfg(test)]
+pub(crate) use zoom::window_min_size;
 pub(crate) use zoom::{
     DEFAULT_ZOOM_PERCENT, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, clamp_zoom_percent, scaled_size,
-    window_min_size,
 };
 
 // ── Navigation ───────────────────────────────────────────────────────────────

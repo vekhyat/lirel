@@ -1362,7 +1362,7 @@ mod tests {
         );
         bounded.sync = true;
         bounded.now = Some(zoom_test_track());
-        let mut tx = Tx::default();
+        let mut tx = rune::Tx::default();
         bounded.set_window_work_area(Some((1280.0, 680.0)), &mut tx);
         let bounded_min = bounded.window_min_size();
         assert_eq!(bounded_min, (840.0, 680.0));
