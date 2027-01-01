@@ -2801,6 +2801,37 @@ mod tests {
     }
 
     #[test]
+    fn hidden_window_keeps_autoplay_retry_alive_with_status_polling() {
+        let mut app = player();
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
+        let seq = app.play_seq;
+        app.on_status(
+            seq,
+            Ok(PlayerStatus {
+                state: PlayerState::Playing,
+                duration: Duration::from_secs(180),
+                track_id: Some("a".into()),
+                ..Default::default()
+            }),
+        );
+        app.sync = false;
+        app.status_in_flight = false;
+        app.status_wake = true;
+        let mut tx = Tx::default();
+        app.set_window_visible(false, &mut tx);
+        app.tick(10.0, &mut tx);
+        assert!(
+            app.status_in_flight && !app.status_wake,
+            "hidden window still dispatches status polling"
+        );
+        assert!(
+            app.recommendations.loading,
+            "hiding the window must not stop background AutoPlay retry"
+        );
+        app.sync = true;
+    }
+
+    #[test]
     fn hidden_window_pauses_toast_and_fullscreen_timers_until_shown() {
         use rune::{Env, Runtime};
 
