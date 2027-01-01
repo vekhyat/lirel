@@ -1157,7 +1157,7 @@ mod tests {
 
         // Switching/signing out clears server pins, their positions, and pending optimistic
         // restores promptly, while preserving local order and download collections.
-        let (mut app, mock) = app_with_mock();
+        let (mut app, _) = app_with_mock();
         app.playlist_order = vec!["pl-4".into(), "pl-2".into()];
         app.toggle_playlist_pin("pl-0");
         app.toggle_playlist_pin("pl-1");
