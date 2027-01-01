@@ -102,9 +102,19 @@ pub(crate) fn title(
         .min_w(0.0)
         .on_layout_tx(move |s: &mut Lyra, rect: [f32; 4], tx: &mut Tx| {
             let width = rect[2].max(0.0);
-            if (s.marquee_widths[index] - width).abs() > 0.5 {
-                s.marquee_widths[index] = width;
-            } else {
+            let previous = s.marquee_widths[index];
+            if (previous - width).abs() <= 0.5 {
+                tx.live_only();
+                return;
+            }
+            let allowed = s.motion_allowed() && !reduced_motion;
+            let was_scrolling = should_scroll(text_width, previous, playing(s), allowed);
+            let will_scroll = should_scroll(text_width, width, playing(s), allowed);
+            s.marquee_widths[index] = width;
+            // A fitting title stays on the same static text node, so recording its viewport
+            // width needs no follow-up view commit. Overflow transitions and width changes
+            // while a loop is mounted still rebuild to start, stop, or reset the strip.
+            if !was_scrolling && !will_scroll {
                 tx.live_only();
             }
         });

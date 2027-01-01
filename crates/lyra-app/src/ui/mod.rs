@@ -1551,6 +1551,38 @@ mod tests {
     }
 
     #[test]
+    fn fitting_title_measurement_does_not_rebuild_the_view() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.home = crate::app::Load::Ready(Vec::new());
+        app.status.state = PlayerState::Playing;
+        app.now = Some(Track {
+            title: "Short".into(),
+            ..zoom_test_track()
+        });
+        let mut rt = Runtime::new(app, view, (1000.0, 760.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.marquee_widths[0] > 0.5,
+            "the fitting title reports its measured viewport width"
+        );
+        let rebuilds = rt.stats.rebuilds;
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds,
+            "a fitting title's layout report must not schedule another view commit"
+        );
+        assert!(rt.elements().into_iter().all(|e| {
+            e.key
+                .as_deref()
+                .is_none_or(|key| !key.starts_with("marquee-bar-"))
+        }));
+    }
+
+    #[test]
     fn marquee_mounts_in_fullscreen_and_both_miniplayer_layouts() {
         let long = "An Extremely Long Song Title That Cannot Fit In Any Now Playing Surface At All";
         for (slot, fullscreen, mini, size) in [
