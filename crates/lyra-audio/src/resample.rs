@@ -158,7 +158,7 @@ impl RateMatch {
             let frac = remainder as f64 / self.target_rate as f64;
             let phase = frac * PHASES as f64;
             let row = (phase.floor() as usize).min(PHASES - 1);
-            let part = (phase - row as f64) as f64;
+            let part = phase - row as f64;
             let lower = row * TAPS;
             let upper = (row + 1) * TAPS;
             let mut weights = [0.0f64; TAPS];
@@ -367,7 +367,9 @@ mod tests {
                 "{from}->{to}: rms {rms}"
             );
             let crossings = output[2_000..output.len() - 2_000]
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .filter(|frame| frame[0] <= 0 && frame[1] >= 0)
                 .count();
             let seconds = (expected_frames - 4_000) as f64 / f64::from(to);
