@@ -86,6 +86,32 @@ impl Lyra {
         }
     }
 
+    pub fn toggle_apple_binaural(&mut self) {
+        self.apple_binaural = !self.apple_binaural;
+        self.save_soon();
+        self.prefetch();
+        if self.dolby_atmos {
+            self.reopen_for_new_sound();
+        }
+    }
+
+    /// Alias for [`Self::toggle_apple_binaural`].
+    pub fn toggle_binaural_atmos(&mut self) {
+        self.toggle_apple_binaural();
+    }
+
+    pub fn set_apple_binaural(&mut self, enabled: bool) {
+        if self.apple_binaural == enabled {
+            return;
+        }
+        self.apple_binaural = enabled;
+        self.save_soon();
+        self.prefetch();
+        if self.dolby_atmos {
+            self.reopen_for_new_sound();
+        }
+    }
+
     // ── Audio output, transitions, equalizer & Get Info ─────────────────────
 
     pub fn toggle_bit_perfect(&mut self) {
@@ -825,6 +851,56 @@ mod tests {
         s.toggle_dolby_atmos();
         assert!(!s.dolby_atmos);
         assert!(s.quality.as_ref().unwrap().is_lossless());
+    }
+
+    #[test]
+    fn toggle_apple_binaural_reopens_headphone_atmos_and_respects_spatial_off() {
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        s.pref = QualityPref::Lossless;
+        let mut atmos_track = Track {
+            id: "atmos-binaural".into(),
+            title: "Spatial Song".into(),
+            duration_ms: 180_000,
+            ..Track::default()
+        };
+        atmos_track.traits.atmos = true;
+        atmos_track.traits.lossless = true;
+        s.play_tracks(vec![atmos_track], crate::queue::Start::Track(0));
+        s.toggle_dolby_atmos();
+        s.set_spatial_audio(SpatialMode::On);
+        assert!(s.quality.as_ref().unwrap().is_atmos());
+        assert!(s.quality.as_ref().unwrap().spatial);
+
+        s.toggle_apple_binaural();
+        assert!(s.apple_binaural);
+        assert!(s.playback_pref().apple_binaural);
+        let q = s.quality.as_ref().unwrap();
+        assert_eq!(q.codec, "aac");
+        assert_eq!(q.bitrate_kbps, Some(256));
+        assert!(q.spatial && q.is_binaural());
+        assert_eq!(q.channels_label(), Some("Binaural"));
+        assert!(!q.is_atmos());
+
+        // Spatial Off falls back to the existing native Atmos path (downmixed stereo).
+        s.set_spatial_audio(SpatialMode::Off);
+        let q = s.quality.as_ref().unwrap();
+        assert!(q.is_atmos() && !q.spatial);
+
+        // On again resumes Apple's binaural mix; turning it off restores local HRTF.
+        s.set_spatial_audio(SpatialMode::On);
+        assert!(s.quality.as_ref().unwrap().is_binaural());
+        s.toggle_apple_binaural();
+        assert!(!s.apple_binaural);
+        assert!(s.quality.as_ref().unwrap().is_atmos());
+        assert!(s.quality.as_ref().unwrap().spatial);
+
+        // Bit-perfect output bypasses the feature without changing the saved toggle.
+        s.toggle_apple_binaural();
+        assert!(s.apple_binaural && s.playback_pref().apple_binaural);
+        let exact = s.playback_pref().with_bit_perfect(true);
+        assert!(!exact.apple_binaural && !exact.dolby_atmos);
+        assert!(s.apple_binaural);
     }
 
     #[test]

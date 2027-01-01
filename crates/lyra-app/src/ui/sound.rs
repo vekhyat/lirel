@@ -2152,6 +2152,39 @@ mod tests {
     }
 
     #[test]
+    fn apple_binaural_setting_reveals_with_atmos_and_toggles() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Settings);
+        let mut rt = Runtime::new(app, crate::ui::view, (1120.0, 2800.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..60 {
+            rt.frame(0.02);
+        }
+        assert!(rt.find("apple-binaural-switch").is_none());
+
+        rt.click("dolby-atmos-switch");
+        rt.frame(0.2);
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+        assert!(rt.find("apple-binaural-switch").is_some());
+        assert_eq!(
+            rt.state.playback_pref().apple_binaural,
+            rt.state.apple_binaural
+        );
+        rt.click("apple-binaural-switch");
+        rt.frame(0.2);
+        assert!(rt.state.apple_binaural);
+        assert!(rt.state.playback_pref().apple_binaural);
+        rt.click("apple-binaural-switch");
+        rt.frame(0.2);
+        assert!(!rt.state.apple_binaural);
+        assert!(!rt.state.playback_pref().apple_binaural);
+    }
+
+    #[test]
     fn conditional_settings_detail_panels_reveal_smoothly_and_respect_reduce_motion() {
         let mut app = Lyra::new(Backend::mock(), Saved::default());
         app.sync = true;

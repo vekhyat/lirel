@@ -149,6 +149,10 @@ pub struct Saved {
     pub atmos_spatial_only: bool,
     /// Binaural 7.1.4 HRTF rendering for Dolby Atmos on 2-channel outputs.
     pub spatial_audio: SpatialMode,
+    /// Prefer Apple's pre-rendered binaural AAC-LC headphone Atmos mix when Spatial Audio
+    /// is on, the output is 2-channel, and bit-perfect audio is off.
+    #[serde(default, alias = "prefer_binaural", alias = "binaural_atmos")]
+    pub apple_binaural: bool,
     pub sidebar_open: bool,
     pub media_cache_gib: u32,
     /// Maximum side length in pixels. Zero keeps still covers.
@@ -256,6 +260,7 @@ impl Default for Saved {
             dolby_atmos: false,
             atmos_spatial_only: false,
             spatial_audio: SpatialMode::Auto,
+            apple_binaural: false,
             sidebar_open: true,
             media_cache_gib: 2,
             animated_artwork_px: 0,
@@ -337,6 +342,7 @@ impl Lyra {
             dolby_atmos: self.dolby_atmos,
             atmos_spatial_only: self.atmos_spatial_only,
             spatial_audio: self.spatial_audio,
+            apple_binaural: self.apple_binaural,
             sidebar_open: self.sidebar_open,
             media_cache_gib: self.media_cache_gib,
             animated_artwork_px: self.animated_artwork_px,
@@ -472,6 +478,15 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         dolby_atmos: field!(dolby_atmos),
         atmos_spatial_only: field!(atmos_spatial_only),
         spatial_audio: field!(spatial_audio),
+        apple_binaural: json_field(
+            value,
+            "apple_binaural",
+            json_field(
+                value,
+                "prefer_binaural",
+                json_field(value, "binaural_atmos", fb.apple_binaural),
+            ),
+        ),
         sidebar_open: field!(sidebar_open),
         media_cache_gib: field!(media_cache_gib).min(10),
         animated_artwork_px: match field!(animated_artwork_px) {
@@ -811,6 +826,39 @@ mod tests {
         let back = saved_from_value(&serde_json::to_value(saved).unwrap());
         assert!(back.dolby_atmos && back.atmos_spatial_only);
         assert_eq!(back.spatial_audio, SpatialMode::On);
+    }
+
+    #[test]
+    fn apple_binaural_defaults_off_and_round_trips() {
+        assert!(!saved_from_value(&serde_json::json!({})).apple_binaural);
+        assert!(!saved_from_value(&serde_json::json!({"apple_binaural": "yes"})).apple_binaural);
+        for (key, value) in [
+            (
+                "apple_binaural",
+                serde_json::json!({"apple_binaural": true}),
+            ),
+            (
+                "prefer_binaural",
+                serde_json::json!({"prefer_binaural": true}),
+            ),
+            (
+                "binaural_atmos",
+                serde_json::json!({"binaural_atmos": true}),
+            ),
+        ] {
+            assert!(saved_from_value(&value).apple_binaural, "{key}");
+        }
+        let saved = Saved {
+            apple_binaural: true,
+            dolby_atmos: true,
+            spatial_audio: SpatialMode::On,
+            ..Saved::default()
+        };
+        let back = saved_from_value(&serde_json::to_value(&saved).unwrap());
+        assert!(back.apple_binaural && back.dolby_atmos);
+        assert_eq!(back.spatial_audio, SpatialMode::On);
+        let bare: Saved = serde_json::from_str(r#"{"volume":0.5}"#).unwrap();
+        assert!(!bare.apple_binaural);
     }
 
     #[test]

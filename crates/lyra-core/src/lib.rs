@@ -1019,6 +1019,11 @@ pub struct PlaybackPref {
     /// Ask for Dolby Atmos only while it plays in surround or as binaural Spatial Audio.
     #[serde(default)]
     pub spatial_only: bool,
+    /// On 2-channel spatial outputs, play Apple's pre-rendered binaural AAC-LC headphone
+    /// Atmos mix instead of decoding Dolby Atmos and rendering HRTF locally. Ignored with
+    /// Spatial Audio off, bit-perfect output, and on multichannel surround outputs.
+    #[serde(default, alias = "prefer_binaural", alias = "binaural_atmos")]
+    pub apple_binaural: bool,
     /// Leave out Dolby Audio, which the output would only mix to stereo: there is no binaural
     /// rendering of it. Set by [`Self::for_output`].
     #[serde(skip)]
@@ -1033,6 +1038,7 @@ impl PlaybackPref {
             dolby_atmos,
             spatial: SpatialMode::Auto,
             spatial_only: false,
+            apple_binaural: false,
             skip_dolby_audio: false,
         }
     }
@@ -1048,8 +1054,33 @@ impl PlaybackPref {
             dolby_atmos,
             spatial,
             spatial_only: false,
+            apple_binaural: false,
             skip_dolby_audio: false,
         }
+    }
+
+    /// Prefer Apple's pre-rendered binaural AAC-LC headphone Atmos mix when eligible.
+    pub const fn with_apple_binaural(mut self, enabled: bool) -> Self {
+        self.apple_binaural = enabled && !self.bit_perfect;
+        self
+    }
+
+    /// Alias for [`Self::with_apple_binaural`].
+    pub const fn with_binaural(self, enabled: bool) -> Self {
+        self.with_apple_binaural(enabled)
+    }
+
+    /// Alias for [`Self::with_apple_binaural`].
+    pub const fn with_pre_rendered_binaural(self, enabled: bool) -> Self {
+        self.with_apple_binaural(enabled)
+    }
+
+    /// Whether this preference asks for Apple's pre-rendered binaural headphone mix.
+    pub const fn wants_apple_binaural(self) -> bool {
+        self.apple_binaural
+            && self.dolby_atmos
+            && !self.bit_perfect
+            && !matches!(self.spatial, SpatialMode::Off)
     }
 
     /// Use the unprocessed stereo rendition at its native PCM format.
@@ -1059,13 +1090,14 @@ impl PlaybackPref {
             self.dolby_atmos = false;
             self.spatial = SpatialMode::Off;
             self.spatial_only = false;
+            self.apple_binaural = false;
         }
         self
     }
 
     /// Whether what to ask for depends on the output.
     pub const fn needs_output(self) -> bool {
-        self.dolby_atmos && self.spatial_only
+        self.wants_apple_binaural() || (self.dolby_atmos && self.spatial_only)
     }
 
     /// What to ask for on an output. It plays Atmos in `surround`, as binaural Spatial Audio
@@ -1073,6 +1105,11 @@ impl PlaybackPref {
     pub const fn for_output(mut self, spatial: bool, surround: bool) -> Self {
         self.dolby_atmos &= spatial || !self.spatial_only;
         self.skip_dolby_audio = self.dolby_atmos && self.spatial_only && !surround;
+        self.apple_binaural &= self.dolby_atmos
+            && !self.bit_perfect
+            && !matches!(self.spatial, SpatialMode::Off)
+            && spatial
+            && !surround;
         self.spatial_only = false;
         self
     }
@@ -1105,7 +1142,8 @@ pub struct StreamQuality {
     /// Output channel count when known (e.g. 2 for stereo, 6 for 5.1, 8 for 7.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<u8>,
-    /// True when Dolby Atmos is rendered through a 3D binaural HRTF for headphones.
+    /// True when the sound is binaural for headphones: Dolby Atmos rendered through a 3D
+    /// HRTF locally, or Apple's pre-rendered binaural AAC-LC headphone mix.
     #[serde(default, skip_serializing_if = "is_false")]
     pub spatial: bool,
 }
@@ -1125,8 +1163,12 @@ impl StreamQuality {
     pub fn is_dolby(&self) -> bool {
         self.is_atmos() || self.is_dolby_audio()
     }
+    /// Whether this is Apple's pre-rendered binaural AAC-LC headphone mix.
+    pub fn is_binaural(&self) -> bool {
+        self.spatial && self.codec.eq_ignore_ascii_case("aac")
+    }
     /// Short human label for [`Self::channels`], e.g. `"5.1"`, `"7.1"`, `"Stereo"`,
-    /// `"Atmos → Stereo"`, or `"7.1.4 → Binaural"`.
+    /// `"Binaural"`, `"Atmos → Stereo"`, or `"7.1.4 → Binaural"`.
     pub fn channels_label(&self) -> Option<&'static str> {
         if self.is_atmos() {
             if self.spatial {
@@ -1141,6 +1183,9 @@ impl StreamQuality {
         }
         if self.is_dolby_audio() && self.channels == Some(2) {
             return Some("Dolby Audio → Stereo");
+        }
+        if self.is_binaural() {
+            return Some("Binaural");
         }
         match self.channels {
             Some(1) => Some("Mono"),
@@ -2675,6 +2720,60 @@ mod tests {
             Some("Dolby Audio → Stereo")
         );
         assert_eq!(atmos_71.label(), "Dolby Atmos 7.1");
+
+        let binaural_aac = StreamQuality {
+            codec: "aac".into(),
+            bitrate_kbps: Some(256),
+            channels: Some(2),
+            spatial: true,
+            ..Default::default()
+        };
+        assert!(binaural_aac.is_binaural() && !binaural_aac.is_atmos());
+        assert_eq!(binaural_aac.label(), "256 kbps AAC");
+        assert_eq!(binaural_aac.channels_label(), Some("Binaural"));
+        let plain_aac = StreamQuality {
+            codec: "aac".into(),
+            bitrate_kbps: Some(256),
+            channels: Some(2),
+            ..Default::default()
+        };
+        assert!(!plain_aac.is_binaural());
+        assert_eq!(plain_aac.channels_label(), Some("Stereo"));
+    }
+
+    #[test]
+    fn apple_binaural_preference_is_typed_default_off_and_output_gated() {
+        let bare: PlaybackPref = serde_json::from_str(r#"{"quality":"Lossless"}"#).unwrap();
+        assert!(!bare.apple_binaural);
+        let pref = PlaybackPref::with_spatial(QualityPref::Lossless, true, SpatialMode::On)
+            .with_apple_binaural(true);
+        assert!(pref.wants_apple_binaural() && pref.needs_output());
+        let headphone = pref.for_output(true, false);
+        assert!(headphone.apple_binaural && headphone.dolby_atmos);
+        let surround = pref.for_output(true, true);
+        assert!(!surround.apple_binaural && surround.dolby_atmos);
+        let speakers = pref.for_output(false, false);
+        assert!(!speakers.apple_binaural && speakers.dolby_atmos);
+        let off = PlaybackPref {
+            spatial: SpatialMode::Off,
+            ..pref
+        };
+        assert!(!off.wants_apple_binaural());
+        assert!(!off.for_output(true, false).apple_binaural);
+        let exact = pref.with_bit_perfect(true);
+        assert!(exact.bit_perfect && !exact.apple_binaural);
+        assert!(!exact.wants_apple_binaural());
+        let json = serde_json::to_string(&pref).unwrap();
+        assert!(json.contains(r#""apple_binaural":true"#), "{json}");
+        let back: PlaybackPref = serde_json::from_str(&json).unwrap();
+        assert!(back.apple_binaural);
+        for alias in [
+            r#"{"quality":"Lossless","prefer_binaural":true}"#,
+            r#"{"quality":"Lossless","binaural_atmos":true}"#,
+        ] {
+            let parsed: PlaybackPref = serde_json::from_str(alias).unwrap();
+            assert!(parsed.apple_binaural, "{alias}");
+        }
     }
 
     #[test]

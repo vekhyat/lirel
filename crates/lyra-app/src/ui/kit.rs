@@ -724,6 +724,7 @@ pub fn channels_label(q: &StreamQuality) -> Option<&'static str> {
         "Stereo" => tr!("sound.stereo"),
         "Atmos → Stereo" => tr!("sound.atmos_stereo"),
         "7.1.4 → Binaural" => tr!("sound.atmos_binaural"),
+        "Binaural" => tr!("sound.binaural"),
         "Dolby Audio → Stereo" => tr!("sound.dolby_audio_stereo"),
         layout => layout,
     })

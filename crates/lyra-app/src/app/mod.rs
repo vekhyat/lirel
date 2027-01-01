@@ -549,6 +549,7 @@ pub struct Lyra {
     pub dolby_atmos: bool,
     pub atmos_spatial_only: bool,
     pub spatial_audio: SpatialMode,
+    pub apple_binaural: bool,
     pub progress: Progress,
     /// The AutoMix overlap being heard, while it lasts.
     pub mix: Option<crate::automix::Mix>,
@@ -1045,6 +1046,7 @@ impl Lyra {
             dolby_atmos: saved.dolby_atmos,
             atmos_spatial_only: saved.atmos_spatial_only,
             spatial_audio: saved.spatial_audio,
+            apple_binaural: saved.apple_binaural,
             progress: Progress::default(),
             mix: None,
             mix_stale: false,
@@ -1226,6 +1228,7 @@ impl Lyra {
     pub fn playback_pref(&self) -> PlaybackPref {
         PlaybackPref {
             spatial_only: self.atmos_spatial_only,
+            apple_binaural: self.apple_binaural,
             ..PlaybackPref::with_spatial(self.pref, self.dolby_atmos, self.spatial_audio)
         }
         .with_bit_perfect(self.bit_perfect_enabled())
