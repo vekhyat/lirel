@@ -4946,11 +4946,41 @@ mod tests {
             ..in_stereo
         };
         assert!(record_completed_if_eligible(&cache, &binaural, true));
-        near(Mix::Binaural, 8.0);
+        // A 0.5 (-6.02 dBFS) peak limits the wanted +8 dB boost to the -1 dBFS ceiling:
+        // -1 - 20*log10(0.5) = 5.0206 dB.
+        near(Mix::Binaural, 5.0206);
         near(Mix::Stereo, -8.0);
         near(Mix::Atmos, 2.0);
+        assert_eq!(lock(&cache).get("1:atmos"), Some((-18.0, 0.5)));
+        assert_eq!(lock(&cache).get("1:dolby-audio-stereo"), Some((-20.0, 0.5)));
+        assert_eq!(lock(&cache).get("1:dolby-audio"), None);
         assert_eq!(lock(&cache).get("1:binaural"), Some((-24.0, 0.5)));
         assert_eq!(lock(&cache).get("1"), None);
+
+        // With a realistic low peak the same +8 dB binaural mixed gain is uncapped, and
+        // another mix keeps its own uncapped gain and cache key.
+        let low_binaural = lyra_audio::CompletedMeasurement {
+            track_id: "3".into(),
+            integrated_lufs: -24.0,
+            peak: 0.1,
+            mix: Mix::Binaural,
+            ..binaural
+        };
+        assert!(record_completed_if_eligible(&cache, &low_binaural, true));
+        let uncapped = resolve_known_loudness(&cache, "3", Mix::Binaural, None).unwrap();
+        assert!((uncapped.gain_db(-16.0) - 8.0).abs() < 0.01);
+        let low_stereo = lyra_audio::CompletedMeasurement {
+            integrated_lufs: -20.0,
+            peak: 0.1,
+            mix: Mix::Stereo,
+            ..low_binaural
+        };
+        assert!(record_completed_if_eligible(&cache, &low_stereo, true));
+        let stereo_uncapped = resolve_known_loudness(&cache, "3", Mix::Stereo, None).unwrap();
+        assert!((stereo_uncapped.gain_db(-16.0) - 4.0).abs() < 0.01);
+        assert_eq!(lock(&cache).get("3:binaural"), Some((-24.0, 0.1)));
+        assert_eq!(lock(&cache).get("3"), Some((-20.0, 0.1)));
+        assert_eq!(lock(&cache).get("3:atmos"), None);
 
         // A stereo measurement does not populate the binaural key, and binaural has no
         // stale stereo cache hit before its own measurement or iTunNORM.
