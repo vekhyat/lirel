@@ -88,7 +88,7 @@ impl Lyra {
     /// Lets the envelope fall in, and opens it a moment later. True when it does either.
     pub fn tick_support(&mut self, t: f64, tx: &mut Tx) -> bool {
         // A window in the tray or minimized shows it once it is back.
-        if !tx.window_visible() {
+        if !self.render_active() || !tx.window_visible() {
             return false;
         }
         self.note_support_prompt();

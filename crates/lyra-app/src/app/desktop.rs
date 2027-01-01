@@ -401,6 +401,51 @@ impl Lyra {
         }
     }
 
+    /// Whether render-only work may run (lyrics layout preparation, transition timers,
+    /// toast expiry, progress-bar steps and scroll reveals). Rune refuses to draw and
+    /// stops its own motion while a window is hidden, minimized or fully covered; this
+    /// gate keeps Lyra's own visual timers asleep during the same period.
+    pub fn render_active(&self) -> bool {
+        self.window_visible
+    }
+
+    /// Whether continuous visual motion may run: the window must be visible and focused,
+    /// and reduce motion must be off. Animated-cover decoders and future marquee/hero
+    /// loops gate on this; audio playback and background work do not.
+    pub fn motion_allowed(&self) -> bool {
+        self.window_visible && self.window_focused && !self.reduce_motion
+    }
+
+    /// Applies the host's real visibility (hidden, minimized or fully occluded) from
+    /// Rune's `on_visibility` hook. Hidden windows cancel in-progress gestures and pause
+    /// cover decoders; showing resumes them only while still focused and not reducing
+    /// motion, and arms a poll to restore any deferred visual timers or transitions.
+    pub fn set_window_visible(&mut self, visible: bool, tx: &mut Tx) {
+        let changed = self.window_visible != visible;
+        self.window_visible = visible;
+        if !visible {
+            self.cancel_gestures(tx);
+        } else if changed {
+            self.dirty = true;
+            tx.wake_after(Duration::ZERO);
+        }
+        let motion = self.motion_allowed();
+        self.films.set_active(motion);
+        self.sync_lyrics_display_awake(tx);
+    }
+
+    /// Applies a native focus transition. Losing focus cancels gestures and pauses cover
+    /// decoders; regaining focus resumes them only when the window is also visible.
+    pub fn set_window_focused(&mut self, focused: bool, tx: &mut Tx) {
+        self.window_focused = focused;
+        if !focused {
+            self.cancel_gestures(tx);
+        }
+        let motion = self.motion_allowed();
+        self.films.set_active(motion);
+        self.sync_lyrics_display_awake(tx);
+    }
+
     pub fn sync_desktop(&mut self, tx: &mut Tx) {
         if !window_title_matches(&self.last_window_title, self.now.as_ref()) {
             let title = format_window_title(self.now.as_ref());
@@ -415,6 +460,7 @@ impl Lyra {
 
     pub fn sync_lyrics_display_awake(&mut self, tx: &mut Tx) {
         let want = !self.sync
+            && self.window_visible
             && tx.window_visible()
             && self.fullscreen
             && !self.mini.active

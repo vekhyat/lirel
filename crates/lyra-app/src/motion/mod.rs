@@ -51,19 +51,98 @@ pub(crate) fn decoder_available() -> Option<bool> {
     }))
 }
 
+enum Decoder {
+    Player(Player),
+    #[cfg(test)]
+    Fake(Arc<FakeDecoder>),
+}
+
+impl Decoder {
+    fn play(&self) {
+        match self {
+            Decoder::Player(player) => player.play(),
+            #[cfg(test)]
+            Decoder::Fake(player) => player.set(true),
+        }
+    }
+
+    fn pause(&self) {
+        match self {
+            Decoder::Player(player) => player.pause(),
+            #[cfg(test)]
+            Decoder::Fake(player) => player.set(false),
+        }
+    }
+
+    fn failed(&self) -> bool {
+        match self {
+            Decoder::Player(player) => matches!(player.state(), PlayerState::Failed(_)),
+            #[cfg(test)]
+            Decoder::Fake(_) => false,
+        }
+    }
+
+    fn player(&self) -> Option<&Player> {
+        match self {
+            Decoder::Player(player) => Some(player),
+            #[cfg(test)]
+            Decoder::Fake(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct FakeDecoder {
+    calls: std::sync::Mutex<Vec<&'static str>>,
+    playing: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl FakeDecoder {
+    fn set(&self, playing: bool) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(if playing { "play" } else { "pause" });
+        self.playing
+            .store(playing, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn calls(&self) -> Vec<&'static str> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn playing(&self) -> bool {
+        self.playing.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 enum State {
     Loading(Arc<()>),
     Absent,
     Failed(Instant),
-    Ready(Player),
+    Ready(Decoder),
 }
 
-#[derive(Default)]
-pub struct Films(Vec<(String, State)>);
+pub struct Films {
+    entries: Vec<(String, State)>,
+    /// Last motion gate applied to ready decoders (window visible+focused, reduce motion off).
+    active: bool,
+}
+
+impl Default for Films {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            active: true,
+        }
+    }
+}
 
 impl Films {
     pub fn reset(&mut self) {
-        self.0.clear();
+        self.entries.clear();
     }
 
     pub fn decoder_missing(&self) -> bool {
@@ -71,32 +150,43 @@ impl Films {
     }
 
     pub fn get(&self, key: &str) -> Option<Option<&Player>> {
-        let (_, state) = self.0.iter().find(|(k, _)| k == key)?;
+        let (_, state) = self.entries.iter().find(|(k, _)| k == key)?;
         Some(match state {
-            State::Ready(player) => Some(player),
+            State::Ready(decoder) => decoder.player(),
             _ => None,
         })
     }
 
-    pub fn focus(&self, focused: bool) {
-        for (_, state) in &self.0 {
-            if let State::Ready(player) = state {
-                if focused {
-                    player.play()
+    /// Pauses or resumes every ready decoder when the visibility/focus/reduced-motion
+    /// gate changes. Repeated notifications at the same gate do nothing.
+    pub fn set_active(&mut self, active: bool) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        for (_, state) in &self.entries {
+            if let State::Ready(decoder) = state {
+                if active {
+                    decoder.play();
                 } else {
-                    player.pause()
+                    decoder.pause();
                 }
             }
         }
     }
 
-    pub fn tick(&mut self, tx: &mut Tx) -> bool {
+    /// Reports failed decoders and re-arms failed-download retry timers. While the window
+    /// is hidden, both render-only retry work and its wakeups stay asleep until shown.
+    pub fn tick(&mut self, tx: &mut Tx, rendering: bool) -> bool {
+        if !rendering {
+            return false;
+        }
         let now = Instant::now();
-        let before = self.0.len();
+        let before = self.entries.len();
         let mut failed = false;
-        self.0.retain_mut(|(_, state)| {
-            if let State::Ready(player) = state
-                && matches!(player.state(), PlayerState::Failed(_))
+        self.entries.retain_mut(|(_, state)| {
+            if let State::Ready(decoder) = state
+                && decoder.failed()
             {
                 failed = true;
                 *state = State::Failed(now + Duration::from_secs(60));
@@ -109,7 +199,7 @@ impl Films {
             }
             true
         });
-        failed || self.0.len() != before
+        failed || self.entries.len() != before
     }
 }
 
@@ -128,15 +218,17 @@ impl Lyra {
         if !self.can_animate(&song) || self.films.get(&key).is_some() {
             return;
         }
-        if self.films.0.len() == 4 {
-            self.films.0.remove(0);
+        if self.films.entries.len() == 4 {
+            self.films.entries.remove(0);
         }
         // Dropping the slot cancels subsequent requests and invalidates late completions,
         // even when the same cover is immediately requested again.
         let token = Arc::new(());
         let job = Arc::downgrade(&token);
         let completion = job.clone();
-        self.films.0.push((key.clone(), State::Loading(token)));
+        self.films
+            .entries
+            .push((key.clone(), State::Loading(token)));
         let side = self.animated_artwork_px;
         let offline = self.offline_mode;
         self.spawn(
@@ -146,7 +238,8 @@ impl Lyra {
                 let Some(token) = completion.upgrade() else {
                     return false;
                 };
-                let Some((_, state)) = s.films.0.iter_mut().find(
+                let motion = s.motion_allowed();
+                let Some((_, state)) = s.films.entries.iter_mut().find(
                     |(_, state)| matches!(state, State::Loading(slot) if Arc::ptr_eq(slot, &token)),
                 ) else {
                     return false;
@@ -155,14 +248,17 @@ impl Lyra {
                     Ok(Some(path)) => {
                         let player = Player::video_only(path);
                         player.set_looping(true);
-                        if s.window_focused {
+                        // A decoder that finishes loading while hidden or unfocused stays
+                        // paused; the visibility/focus gate resumes it when seen again.
+                        if motion {
                             player.play();
                         }
-                        State::Ready(player)
+                        State::Ready(Decoder::Player(player))
                     }
                     Ok(None) => State::Absent,
                     Err(()) => State::Failed(Instant::now() + Duration::from_secs(60)),
                 };
+                s.films.active = motion;
                 true
             },
         );
@@ -223,24 +319,127 @@ mod tests {
     fn only_failed_requests_expire_and_reset_cancels_inflight_work() {
         let token = Arc::new(());
         let job = Arc::downgrade(&token);
-        let mut films = Films(vec![
-            ("loading".into(), State::Loading(token)),
-            ("missing".into(), State::Absent),
-            ("retry".into(), State::Failed(Instant::now())),
-            (
-                "later".into(),
-                State::Failed(Instant::now() + Duration::from_secs(60)),
-            ),
-        ]);
-        assert!(films.tick(&mut Tx::default()));
+        let mut films = Films {
+            entries: vec![
+                ("loading".into(), State::Loading(token)),
+                ("missing".into(), State::Absent),
+                ("retry".into(), State::Failed(Instant::now())),
+                (
+                    "later".into(),
+                    State::Failed(Instant::now() + Duration::from_secs(60)),
+                ),
+            ],
+            active: true,
+        };
+        let mut tx = Tx::default();
+        assert!(!films.tick(&mut tx, false));
+        assert!(films.get("retry").is_some(), "hidden keeps retry asleep");
+        assert!(films.tick(&mut tx, true));
         assert!(films.get("retry").is_none());
         for key in ["loading", "missing", "later"] {
             assert!(matches!(films.get(key), Some(None)));
         }
-        assert!(!films.tick(&mut Tx::default()));
+        assert!(!films.tick(&mut tx, true));
         films.reset();
         assert!(job.upgrade().is_none());
         assert!(films.get("missing").is_none());
+    }
+
+    #[test]
+    fn decoders_pause_for_hidden_or_unfocused_windows_and_resume_when_seen() {
+        let fake = Arc::new(FakeDecoder::default());
+        let mut app = Lyra::new(Backend::mock(), Default::default());
+        app.sync = true;
+        app.films
+            .entries
+            .push(("cover".into(), State::Ready(Decoder::Fake(fake.clone()))));
+        let mut tx = Tx::default();
+        let active = app.motion_allowed();
+        app.films.set_active(active);
+
+        // Hidden (minimized/occluded) pauses even a focused window.
+        app.set_window_visible(false, &mut tx);
+        assert_eq!(fake.calls(), ["pause"]);
+        assert!(!fake.playing());
+
+        // Focus notifications while hidden must not resume the decoder.
+        app.set_window_focused(false, &mut tx);
+        app.set_window_focused(true, &mut tx);
+        assert_eq!(fake.calls(), ["pause"]);
+
+        // Showing resumes only when focus is present.
+        app.set_window_visible(true, &mut tx);
+        assert_eq!(fake.calls(), ["pause", "play"]);
+        assert!(fake.playing());
+        app.set_window_focused(false, &mut tx);
+        assert_eq!(fake.calls(), ["pause", "play", "pause"]);
+        app.set_window_visible(false, &mut tx);
+        app.set_window_visible(true, &mut tx);
+        assert_eq!(
+            fake.calls(),
+            ["pause", "play", "pause"],
+            "still unfocused after showing"
+        );
+        app.set_window_focused(true, &mut tx);
+        assert_eq!(fake.calls(), ["pause", "play", "pause", "play"]);
+
+        // Reduce motion blocks the shared motion gate even when visible and focused.
+        app.be.mock = false;
+        app.animated_artwork_px = 486;
+        assert!(app.can_animate("123"));
+        app.reduce_motion = true;
+        assert!(!app.motion_allowed());
+        assert!(!app.can_animate("123"));
+        app.reduce_motion = false;
+        assert!(app.motion_allowed());
+        assert!(app.can_animate("123"));
+    }
+
+    #[test]
+    fn visibility_gate_keeps_reduced_motion_still() {
+        let mut app = Lyra::new(Backend::mock(), Default::default());
+        app.reduce_motion = true;
+        app.window_visible = true;
+        app.window_focused = true;
+        assert!(app.render_active());
+        assert!(!app.motion_allowed());
+        app.reduce_motion = false;
+        app.window_visible = false;
+        assert!(!app.render_active());
+        assert!(!app.motion_allowed());
+        app.window_visible = true;
+        app.window_focused = false;
+        assert!(
+            app.render_active(),
+            "unfocused visible windows still render"
+        );
+        assert!(!app.motion_allowed(), "but continuous motion pauses");
+        app.window_focused = true;
+        assert!(app.motion_allowed());
+    }
+
+    #[test]
+    fn failed_retry_timer_sleeps_while_hidden() {
+        use rune::{Env, Runtime, el};
+
+        let mut app = Lyra::new(Backend::mock(), Default::default());
+        app.sync = true;
+        app.films.entries.push((
+            "later".into(),
+            State::Failed(Instant::now() + Duration::from_secs(60)),
+        ));
+        app.set_window_visible(false, &mut Tx::default());
+        let mut rt = Runtime::new(app, |_, _| el(), (400.0, 300.0), Env::default());
+        rt.poll = Some(|s, _, tx| s.films.tick(tx, s.render_active()));
+        rt.frame(0.0);
+        assert_eq!(rt.next_wake(), None, "hidden retry timer must not wake");
+        rt.state.set_window_visible(true, &mut Tx::default());
+        rt.frame(0.0);
+        assert!(
+            rt.next_wake()
+                .is_some_and(|wait| wait > Duration::from_secs(50)),
+            "visible retry timer is armed again"
+        );
     }
 
     #[test]
@@ -248,7 +447,7 @@ mod tests {
         let mut app = Lyra::new(Backend::mock(), Default::default());
         app.sync = true;
         app.toggle_offline_mode();
-        app.films.0.push(("offline".into(), State::Absent));
+        app.films.entries.push(("offline".into(), State::Absent));
         app.toggle_offline_mode();
         assert!(app.films.get("offline").is_none());
     }

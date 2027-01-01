@@ -1074,7 +1074,7 @@ impl Lyra {
 
     /// Scrolls the playing row to the centre once it is in the tree.
     fn follow_current_row(&mut self, tx: &mut Tx) -> bool {
-        if !self.reveal_current {
+        if !self.reveal_current || !self.render_active() {
             return false;
         }
         if let Some(key) = self.current_row_key() {
@@ -1243,6 +1243,10 @@ impl Lyra {
     pub fn tick(&mut self, t: f64, tx: &mut Tx) -> bool {
         self.clock = t;
         self.clock_at = std::time::Instant::now();
+        // Rune stops drawing hidden/minimized/occluded windows, but `poll` and due timers
+        // still run. Gate app-owned visual timers and render prep here while keeping audio
+        // status polling, history/scrobbling, downloads, updates and DRM restore running.
+        let rendering = self.render_active() && tx.window_visible();
         if self.pending_link_exit_mini {
             self.pending_link_exit_mini = false;
             if self.mini.active {
@@ -1269,15 +1273,19 @@ impl Lyra {
             }
             self.fullscreen_was_open = self.fullscreen;
         }
-        if self.lyrics_prep.get() {
+        if rendering && self.lyrics_prep.get() {
             if crate::ui::lyrics::prepare_big(self, std::time::Duration::from_millis(2)) {
                 self.lyrics_prep.set(false);
             } else {
                 tx.wake_after(Duration::from_millis(16));
             }
         }
-        let mut changed = self.follow_current_row(tx);
-        if self.fullscreen_fallback_at > 0.0 {
+        let mut changed = if rendering {
+            self.follow_current_row(tx)
+        } else {
+            false
+        };
+        if rendering && self.fullscreen_fallback_at > 0.0 {
             if t >= self.fullscreen_fallback_at {
                 self.fullscreen_fallback_at = 0.0;
                 let mut finished = false;
@@ -1300,7 +1308,7 @@ impl Lyra {
             }
         }
         changed |= self.retry_recommendations(tx);
-        if let Some(at) = self.fullscreen_detail_at {
+        if rendering && let Some(at) = self.fullscreen_detail_at {
             if !self.fullscreen || t >= at {
                 self.fullscreen_detail_at = None;
                 changed |= self.fullscreen;
@@ -1309,7 +1317,7 @@ impl Lyra {
             }
         }
         // Redraw the setup progress bar while the libraries download.
-        if self.settings.installing {
+        if rendering && self.settings.installing {
             tx.wake_after(Duration::from_millis(150));
             changed = true;
         }
@@ -1318,7 +1326,7 @@ impl Lyra {
         {
             tx.wake_after(wake);
         }
-        if let Some(toast) = &self.toast {
+        if rendering && let Some(toast) = &self.toast {
             if toast.until <= t {
                 self.toast = None;
                 changed = true;
@@ -1336,14 +1344,21 @@ impl Lyra {
             if poll_due && !self.sync && !self.status_in_flight {
                 self.poll_status(t);
             }
-            self.progress.tick(t);
-            if !self.lyrics_on_screen() {
+            if rendering {
+                self.progress.tick(t);
+            }
+            if !(rendering && self.lyrics_on_screen()) {
                 // Hidden line changes need no view commits. Recompute from the
                 // current playhead when the lyrics panel opens again.
                 self.lyric_line = None;
                 self.lyric_glide = None;
                 self.lyric_fill_ms = None;
-                if let Some(delay) = self.playing_wake(t, interval) {
+                let delay = if rendering {
+                    self.playing_wake(t, interval)
+                } else {
+                    self.status_wake(t, interval)
+                };
+                if let Some(delay) = delay {
                     tx.wake_after(delay);
                 }
                 return changed;
@@ -1388,15 +1403,20 @@ impl Lyra {
         changed
     }
 
+    /// Wakeup for the hidden-window background status poll only (no visual progress steps).
+    fn status_wake(&self, t: f64, interval: f64) -> Option<Duration> {
+        if !matches!(
+            self.status.state,
+            PlayerState::Playing | PlayerState::Loading
+        ) {
+            return None;
+        }
+        (!self.sync).then(|| Duration::from_secs_f64((interval - (t - self.last_status)).max(0.05)))
+    }
+
     fn playing_wake(&self, t: f64, interval: f64) -> Option<Duration> {
-        let playing = match self.status.state {
-            PlayerState::Playing => true,
-            PlayerState::Loading => false,
-            _ => return None,
-        };
-        let status = (!self.sync)
-            .then(|| Duration::from_secs_f64((interval - (t - self.last_status)).max(0.05)));
-        if !playing {
+        let status = self.status_wake(t, interval);
+        if self.status.state != PlayerState::Playing {
             return status;
         }
         self.progress
@@ -2687,6 +2707,160 @@ mod tests {
         app.load_artist("artist-0");
         app.play_artist_top_songs("artist-0", false, Start::Play);
         assert!(app.now.is_some());
+    }
+
+    #[test]
+    fn hidden_window_defers_render_timers_while_keeping_status_polling() {
+        use rune::{Env, Runtime};
+        struct NoSave(Runtime<Lyra>);
+        impl Drop for NoSave {
+            fn drop(&mut self) {
+                self.0.state.sync = true;
+                self.0.state.prefs_save_at = None;
+            }
+        }
+
+        let mut app = player();
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
+        let seq = app.play_seq;
+        app.on_status(
+            seq,
+            Ok(PlayerStatus {
+                state: PlayerState::Playing,
+                duration: Duration::from_secs(180),
+                track_id: Some("a".into()),
+                ..Default::default()
+            }),
+        );
+        app.status_in_flight = true;
+        app.sync = false;
+        app.be.mock = false; // 1 s status polls instead of mock's 0.25 s
+        app.last_status = 0.0;
+        app.settings.installing = true;
+        app.lyrics_prep.set(true);
+        app.set_window_visible(false, &mut Tx::default());
+
+        let mut rt = NoSave(Runtime::new(
+            app,
+            |_, _| rune::el(),
+            (500.0, 400.0),
+            Env::default(),
+        ));
+        rt.0.poll = Some(|s, t, tx| s.tick(t, tx));
+        rt.0.frame(0.0);
+        assert!(
+            rt.0.state.lyrics_prep.get(),
+            "hidden window defers lyric layout work"
+        );
+        let wait = rt.0.next_wake().expect("status poll wake remains armed");
+        assert!(
+            wait >= Duration::from_millis(900) && wait <= Duration::from_millis(1100),
+            "hidden wake must be the 1 s status poll, not the 16/150/500 ms render timers: {wait:?}"
+        );
+
+        rt.0.state.set_window_visible(true, &mut Tx::default());
+        rt.0.frame(0.0);
+        assert!(
+            !rt.0.state.lyrics_prep.get(),
+            "visible window resumes lyric layout work"
+        );
+        let wait =
+            rt.0.next_wake()
+                .expect("visible setup progress redraw wake armed");
+        assert!(
+            wait <= Duration::from_millis(200),
+            "visible setup redraw resumes at 150 ms: {wait:?}"
+        );
+    }
+
+    #[test]
+    fn hidden_window_still_dispatches_status_polls() {
+        let mut app = player();
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
+        let seq = app.play_seq;
+        app.on_status(
+            seq,
+            Ok(PlayerStatus {
+                state: PlayerState::Playing,
+                duration: Duration::from_secs(180),
+                track_id: Some("a".into()),
+                ..Default::default()
+            }),
+        );
+        app.sync = false;
+        app.status_in_flight = false;
+        app.status_wake = true;
+        let mut tx = Tx::default();
+        app.set_window_visible(false, &mut tx);
+        assert!(!app.tick(10.0, &mut tx));
+        assert!(
+            app.status_in_flight && !app.status_wake,
+            "hidden window must still dispatch the one-shot status poll"
+        );
+        app.sync = true;
+    }
+
+    #[test]
+    fn hidden_window_pauses_toast_and_fullscreen_timers_until_shown() {
+        use rune::{Env, Runtime};
+
+        let mut app = player();
+        app.fullscreen = true;
+        app.fullscreen_was_open = true;
+        app.fullscreen_covered = false;
+        app.fullscreen_landed = false;
+        app.fullscreen_fallback_at = 0.5;
+        app.fullscreen_detail_at = Some(0.4);
+        app.show_info_toast("hello");
+        app.set_window_visible(false, &mut Tx::default());
+
+        let mut rt = Runtime::new(app, |_, _| rune::el(), (500.0, 400.0), Env::default());
+        rt.poll = Some(|s, t, tx| s.tick(t, tx));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.next_wake(),
+            None,
+            "hidden visual timers schedule nothing"
+        );
+        assert!(rt.state.toast.is_some(), "toast expiry paused while hidden");
+        assert_eq!(
+            rt.state.fullscreen_fallback_at, 0.5,
+            "fullscreen fallback paused while hidden"
+        );
+        assert_eq!(rt.state.fullscreen_detail_at, Some(0.4));
+
+        // Showing past the deadlines settles them on the first visible poll and re-arms toast.
+        rt.state.set_window_visible(true, &mut Tx::default());
+        rt.frame(0.6);
+        assert_eq!(rt.state.fullscreen_fallback_at, 0.0);
+        assert!(rt.state.fullscreen_covered);
+        assert!(rt.state.fullscreen_landed);
+        assert_eq!(rt.state.fullscreen_detail_at, None);
+        assert!(rt.state.toast.is_some());
+        let wait = rt.next_wake().expect("toast deadline re-armed when shown");
+        assert!(
+            wait > Duration::from_secs(1),
+            "visible wake is the remaining toast time: {wait:?}"
+        );
+
+        rt.frame(2.1);
+        assert!(
+            rt.state.toast.is_none(),
+            "overdue toast clears once visible"
+        );
+    }
+
+    #[test]
+    fn hidden_window_keeps_scroll_reveal_pending_until_shown() {
+        let mut app = player();
+        app.reveal_current = true;
+        let mut tx = Tx::default();
+        app.set_window_visible(false, &mut tx);
+        assert!(!app.follow_current_row(&mut tx));
+        assert!(
+            app.reveal_current,
+            "hidden window must keep the pending row reveal"
+        );
     }
 
     #[test]
