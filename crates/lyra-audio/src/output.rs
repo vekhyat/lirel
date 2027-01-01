@@ -1430,6 +1430,22 @@ fn connect_pipewire() -> Result<(
 }
 
 #[cfg(unix)]
+fn set_rate_properties(props: &mut PropertiesBox, output: &Output, rate: u32, allowed: bool) {
+    let strict = output.strict_rate || output.exclusive;
+    if !output.keeps_rate {
+        // A suggestion lets the session manager switch idle, capable devices.
+        // The graph's allowed rates do not describe the actual output device.
+        props.insert("node.rate", format!("1/{rate}"));
+        if strict && allowed {
+            props.insert("node.force-rate", rate.to_string());
+        }
+    }
+    if strict {
+        props.insert("resample.disable", "true");
+    }
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn render_stream(
     rate: u32,
@@ -1466,8 +1482,9 @@ fn render_stream(
     *lock(&controls.wake_tx) = Some(wake_tx);
     let _wake_guard = ResetOnDrop(&controls.wake_tx);
     let strict_rate = output.strict_rate || output.exclusive;
-    // Otherwise an app that already plays keeps the device at its rate, and the song is resampled.
-    let native = !output.keeps_rate && rates::allowed(&mainloop, &ctrl_core, rate)?;
+    // Only strict playback needs to force the native graph rate. Shared playback
+    // lets PipeWire negotiate the graph rate and resample when the sink needs it.
+    let allowed = strict_rate && !output.keeps_rate && rates::allowed(&mainloop, &ctrl_core, rate)?;
     let mut props = properties! {
         "application.name" => "Lirel",
         "node.name" => NODE_NAME,
@@ -1484,15 +1501,7 @@ fn render_stream(
     if channels == 2 {
         props.insert("stream.dont-remix", "true");
     }
-    if !output.keeps_rate {
-        props.insert("node.rate", format!("1/{rate}"));
-        if native {
-            props.insert("node.force-rate", rate.to_string());
-        }
-    }
-    if strict_rate {
-        props.insert("resample.disable", "true");
-    }
+    set_rate_properties(&mut props, &output, rate, allowed);
     if let Some(target) = output.target.as_deref() {
         if target.is_empty() || target.contains('\0') {
             return Err(Error::Output("invalid target".into()));
@@ -2180,6 +2189,61 @@ fn format_pod(rate: u32, channels: u8, surround_rear_51: bool) -> Result<Vec<u8>
 mod tests {
     use super::*;
     use crate::Mix;
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_output_suggests_but_never_forces_the_graph_rate() {
+        for target in [None, Some("fixed-48k-speakers".into())] {
+            let output = Output {
+                target,
+                ..Output::default()
+            };
+            for allowed in [false, true] {
+                let mut props = PropertiesBox::new();
+                set_rate_properties(&mut props, &output, 44_100, allowed);
+                assert_eq!(props.get("node.rate"), Some("1/44100"));
+                assert_eq!(props.get("node.force-rate"), None);
+                assert_eq!(props.get("resample.disable"), None);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strict_output_keeps_its_rate_and_resampling_contract() {
+        for output in [
+            Output {
+                strict_rate: true,
+                ..Output::default()
+            },
+            Output {
+                exclusive: true,
+                ..Output::default()
+            },
+        ] {
+            for allowed in [false, true] {
+                let mut props = PropertiesBox::new();
+                set_rate_properties(&mut props, &output, 96_000, allowed);
+                assert_eq!(props.get("node.rate"), Some("1/96000"));
+                assert_eq!(props.get("node.force-rate"), allowed.then_some("96000"));
+                assert_eq!(props.get("resample.disable"), Some("true"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notification_output_leaves_the_graph_rate_alone() {
+        let output = Output {
+            keeps_rate: true,
+            ..Output::default()
+        };
+        let mut props = PropertiesBox::new();
+        set_rate_properties(&mut props, &output, 44_100, true);
+        assert_eq!(props.get("node.rate"), None);
+        assert_eq!(props.get("node.force-rate"), None);
+        assert_eq!(props.get("resample.disable"), None);
+    }
 
     #[test]
     fn bit_perfect_device_failures_are_output_errors() {

@@ -38,12 +38,13 @@ The default output is selected at track start when no target is specified.
 `--check` only decodes. The library provides pause, resume, stop and wait.
 Dropping the player stops playback and joins the two workers.
 
-The player requests the source rate, disables stream resampling and remixing,
-and does no software gain or EQ. It never forces the system clock. If a device
-is busy or incompatible the stream can fail. Exclusive mode requests a private
-link and never falls back to shared mode. A matching rate alone cannot establish
-bit-perfect hardware output. System volume, effects, and the sink can still
-change samples.
+Shared playback suggests the source rate without forcing the graph clock;
+PipeWire can resample for fixed-rate or busy devices. Strict-rate playback
+disables stream resampling, requests the native graph rate when it is allowed,
+and fails if the actual rate differs. Exclusive mode additionally requests a
+private link and never falls back to shared mode. A matching rate alone cannot
+establish bit-perfect hardware output. System volume, effects, and the sink can
+still change samples.
 
 ## Verify
 
