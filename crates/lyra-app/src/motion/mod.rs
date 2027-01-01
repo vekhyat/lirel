@@ -639,6 +639,7 @@ fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::Load;
     use std::sync::mpsc;
 
     fn ready_fake(fake: &Arc<FakeDecoder>, visible: bool) -> Entry {
@@ -1043,5 +1044,221 @@ mod tests {
             films.entries.first().map(|entry| &entry.state),
             Some(State::Failed(_))
         ));
+    }
+
+    fn fixture_pixels() -> rune::Pixels {
+        rune::Pixels::from_rgba(
+            2,
+            2,
+            vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ],
+        )
+    }
+
+    fn fixture_app() -> Lyra {
+        let mut app = Lyra::new(Backend::mock(), Default::default());
+        app.sync = true;
+        app.boot();
+        app.be.mock = false;
+        app.animated_artwork_px = 486;
+        app.media_cache_gib = 1;
+        app.reduce_motion = false;
+        app.window_visible = true;
+        app.window_focused = true;
+        app
+    }
+
+    fn seed_ready_film(app: &mut Lyra, key: &str) -> Arc<FakeDecoder> {
+        let fake = Arc::new(FakeDecoder {
+            pixels: Some(fixture_pixels()),
+            ..Default::default()
+        });
+        app.films.entries.push(Entry {
+            key: key.into(),
+            state: State::Ready(Decoder::Fake(fake.clone())),
+            visible: true,
+            hidden_since: None,
+            cache_path: None,
+        });
+        fake
+    }
+
+    fn fixture_artwork(index: usize) -> lyra_core::Artwork {
+        lyra_core::Artwork {
+            url_template: format!("fixture-art-{index}"),
+            width: 600,
+            height: 600,
+            ..Default::default()
+        }
+    }
+
+    fn decode_fixture_art(app: &mut Lyra, index: usize, art: &lyra_core::Artwork) {
+        let mock = Backend::mock();
+        let url = format!("mock://art/{index}/600x600");
+        let decoded = crate::art::fetch(
+            &mock,
+            &art.url_template,
+            &url,
+            crate::art::LARGE,
+            false,
+            false,
+        )
+        .expect("deterministic mock artwork");
+        app.art
+            .finish(art.url_template.clone(), crate::art::LARGE, Some(decoded));
+    }
+
+    fn fixture_artist_page() -> (Lyra, lyra_core::Artwork, Arc<FakeDecoder>) {
+        let mut app = fixture_app();
+        let art = fixture_artwork(0);
+        decode_fixture_art(&mut app, 0, &art);
+        let fake = seed_ready_film(&mut app, &art.url_template);
+        app.artists.insert(
+            "5468295".into(),
+            Load::Ready(lyra_core::Artist {
+                id: "5468295".into(),
+                name: "Fixture Artist".into(),
+                artwork: Some(art.clone()),
+                banner: None,
+                ..lyra_core::Artist::default()
+            }),
+        );
+        app.page = crate::app::Page::Artist("5468295".into());
+        (app, art, fake)
+    }
+
+    #[test]
+    fn ready_artist_portrait_renders_the_animated_layer_in_the_real_ui() {
+        let (app, art, _) = fixture_artist_page();
+        let mut rt =
+            rune::Runtime::new(app, crate::ui::view, (1440.0, 900.0), rune::Env::default());
+        rt.frame(0.0);
+        for _ in 0..4 {
+            rt.frame(0.02);
+        }
+        let key = format!("film-{}", art.url_template);
+        assert!(
+            rt.find(&key).is_some(),
+            "ready artist portrait film layer must render"
+        );
+        let (rect, _) = rt.presented(&key).expect("presented artist film layer");
+        assert!(rect[2] > 0.0 && rect[3] > 0.0);
+        assert!(
+            rt.find(&format!("want-film-{}", art.url_template))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ready_catalog_playlist_cover_renders_the_animated_layer_in_the_real_ui() {
+        let mut app = fixture_app();
+        let art = fixture_artwork(10);
+        decode_fixture_art(&mut app, 10, &art);
+        let _ = seed_ready_film(&mut app, &art.url_template);
+        app.playlists.insert(
+            "pl.fixture".into(),
+            Load::Ready(lyra_core::Playlist {
+                id: "pl.fixture".into(),
+                title: "Fixture Mix".into(),
+                curator: "Editorial".into(),
+                artwork: Some(art.clone()),
+                is_library: false,
+                in_library: false,
+                ..lyra_core::Playlist::default()
+            }),
+        );
+        app.page = crate::app::Page::Playlist("pl.fixture".into());
+        let mut rt =
+            rune::Runtime::new(app, crate::ui::view, (1440.0, 900.0), rune::Env::default());
+        rt.frame(0.0);
+        for _ in 0..4 {
+            rt.frame(0.02);
+        }
+        let key = format!("film-{}", art.url_template);
+        assert!(
+            rt.find(&key).is_some(),
+            "ready catalog playlist film layer must render"
+        );
+        let (rect, _) = rt.presented(&key).expect("presented playlist film layer");
+        assert!(rect[2] > 0.0 && rect[3] > 0.0);
+    }
+
+    #[test]
+    fn navigating_away_unmounts_and_pauses_then_releases_a_ready_film() {
+        let (app, art, fake) = fixture_artist_page();
+        fake.set(true);
+        let mut rt =
+            rune::Runtime::new(app, crate::ui::view, (1440.0, 900.0), rune::Env::default());
+        rt.frame(0.0);
+        assert!(fake.playing());
+        rt.update(|s, _| s.go(crate::app::Page::Settings));
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        assert!(
+            !fake.playing(),
+            "on_unmount must pause a ready film after real navigation"
+        );
+        assert!(
+            rt.state
+                .films
+                .entries
+                .iter()
+                .find(|entry| entry.key == art.url_template)
+                .is_some_and(|entry| entry.hidden_since.is_some())
+        );
+        rt.update(|s, tx| {
+            if let Some(entry) = s
+                .films
+                .entries
+                .iter_mut()
+                .find(|entry| entry.key == art.url_template)
+            {
+                entry.hidden_since = Some(Instant::now() - HIDDEN_LINGER * 2);
+            }
+            let _ = s.films.tick(tx, true);
+        });
+        assert!(
+            rt.state.films.get(&art.url_template).is_none(),
+            "offscreen film is released after its linger"
+        );
+    }
+    #[test]
+    fn unmounting_a_loading_request_layer_cancels_stale_loading() {
+        let (mut app, art, _) = fixture_artist_page();
+        app.films.entries.clear();
+        app.sync = false;
+        let mut rt =
+            rune::Runtime::new(app, crate::ui::view, (1440.0, 900.0), rune::Env::default());
+        rt.frame(0.0);
+        rt.update(|s, _| s.films.entries.clear());
+        rt.frame(0.02);
+        let request_key = format!("want-film-{}", art.url_template);
+        assert!(rt.find(&request_key).is_some());
+
+        let token = Arc::new(());
+        let weak = Arc::downgrade(&token);
+        let key = art.url_template.clone();
+        rt.update(move |s, _| {
+            s.films.entries.push(Entry {
+                key: key.clone(),
+                state: State::Loading(token),
+                visible: true,
+                hidden_since: None,
+                cache_path: None,
+            });
+        });
+        rt.frame(0.02);
+        assert!(
+            rt.state.films.is_loading(&art.url_template),
+            "a loading layer stays mounted across unrelated rebuilds"
+        );
+        rt.update(|s, _| s.go(crate::app::Page::Settings));
+        for _ in 0..80 {
+            rt.frame(0.02);
+        }
+        assert!(rt.state.films.get(&art.url_template).is_none());
+        assert!(weak.upgrade().is_none());
     }
 }
