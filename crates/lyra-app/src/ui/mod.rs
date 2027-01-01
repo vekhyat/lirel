@@ -98,6 +98,7 @@ fn shell_layout(width: f32, open: bool, overlay_open: bool) -> ShellLayout {
 }
 
 pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
+    cx.zoom(s.zoom_scale());
     if s.reduce_motion {
         cx.reduced_motion(true);
     }
@@ -1240,7 +1241,129 @@ mod tests {
     use super::*;
     use crate::app::Saved;
     use crate::backend::Backend;
+    use lyra_core::Track;
     use rune::{Env, Runtime};
+
+    fn zoom_test_track() -> Track {
+        Track {
+            id: "t1".into(),
+            title: "Signal".into(),
+            artist: "Neon Tides".into(),
+            album: "Midnight Arcade".into(),
+            artist_id: Some("artist-2".into()),
+            album_id: Some("album-0".into()),
+            duration_ms: 180_000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn global_zoom_drives_cx_zoom_hit_testing_and_compact_fullscreen_modes() {
+        let saved = Saved {
+            zoom_percent: 200,
+            ..Saved::default()
+        };
+        let mut app = Lyra::new(Backend::mock(), saved);
+        app.sync = true;
+        app.now = Some(zoom_test_track());
+        let mut rt = Runtime::new(app, view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.zoom(), 2.0);
+        assert_eq!(rt.window_viewport(), (1440.0, 900.0));
+        assert_eq!(rt.viewport(), (720.0, 450.0));
+        assert_eq!(rt.state.window_size.get(), (720.0, 450.0));
+
+        // Hit testing at 200% reaches the links inside the scaled player bar.
+        rt.click("bar-artist-link");
+        rt.frame(0.1);
+        assert_eq!(rt.state.page, Page::Artist("artist-2".into()));
+
+        rt.update(|s, tx| s.set_zoom_percent(100, tx));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.zoom(), 1.0);
+        assert_eq!(rt.viewport(), (1440.0, 900.0));
+
+        // High-DPI scale multiplies zoom, and full-screen controls stay hit-testable.
+        let mut dpi = Lyra::new(
+            Backend::mock(),
+            Saved {
+                zoom_percent: 125,
+                ..Saved::default()
+            },
+        );
+        dpi.sync = true;
+        dpi.fullscreen = true;
+        dpi.now = Some(zoom_test_track());
+        let mut rt = Runtime::new(dpi, view, (1440.0, 900.0), Env::new(true, 1.5));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.zoom(), 1.25);
+        assert!((rt.env().scale - 1.875).abs() < 1e-4);
+        assert!(rt.find("fs-artist-link").is_some());
+        rt.click("fs-artist-link");
+        rt.frame(0.1);
+        assert!(!rt.state.fullscreen);
+        assert_eq!(rt.state.page, Page::Artist("artist-2".into()));
+
+        // At the minimum window size and 200% zoom, the shell keeps a usable 420x360 view.
+        let min = crate::app::window_min_size(None, 200);
+        assert_eq!(min, (840.0, 720.0));
+        let mut compact = Lyra::new(
+            Backend::mock(),
+            Saved {
+                zoom_percent: 200,
+                ..Saved::default()
+            },
+        );
+        compact.sync = true;
+        compact.now = Some(zoom_test_track());
+        let mut rt = Runtime::new(compact, view, min, Env::default());
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.viewport(), (420.0, 360.0));
+        for key in [
+            "player",
+            "bar-meta",
+            "play-pause",
+            "toggle-sidebar",
+            "top-search",
+        ] {
+            let [x, y, w, h] = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("missing {key} at compact 200% zoom"))
+                .0;
+            assert!(
+                x >= -0.5 && y >= -0.5 && x + w <= 420.5 && y + h <= 360.5,
+                "{key} outside compact 420x360 view: {:?}",
+                [x, y, w, h]
+            );
+        }
+
+        // MiniPlayer keeps its designed view size by scaling the window with zoom.
+        let mut mini = Lyra::new(
+            Backend::mock(),
+            Saved {
+                zoom_percent: 200,
+                miniplayer: true,
+                ..Saved::default()
+            },
+        );
+        mini.sync = true;
+        mini.now = Some(zoom_test_track());
+        let mut rt = Runtime::new(
+            mini,
+            view,
+            crate::app::scaled_size(ui::mini::SQUARE_SIZE, 200),
+            Env::default(),
+        );
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.zoom(), 2.0);
+        assert_eq!(rt.viewport(), ui::mini::SQUARE_SIZE);
+        assert!(rt.find("mini-square").is_some());
+    }
 
     #[cfg(windows)]
     #[test]

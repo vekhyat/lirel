@@ -54,6 +54,7 @@ mod startup;
 mod station;
 pub mod support;
 mod updates;
+mod zoom;
 
 pub use account::{AccountUi, DrmUi, SettingsState};
 pub(crate) use catalog::has_audio_traits;
@@ -67,6 +68,10 @@ pub use scrobble::{LastFmState, LastFmStatus};
 pub use smart_playlists::{RulePicker, SmartPlaylistEditor, SmartRuleDraft};
 pub use sound::TrackInfoSheet;
 pub use updates::UpdateUi;
+pub(crate) use zoom::{
+    DEFAULT_ZOOM_PERCENT, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, clamp_zoom_percent, scaled_size,
+    window_min_size, zoom_scale,
+};
 
 // ── Navigation ───────────────────────────────────────────────────────────────
 
@@ -735,6 +740,8 @@ pub struct Lyra {
     pub window_focused: bool,
     /// Whether the host reports the window visible (not minimized, hidden or fully covered).
     pub window_visible: bool,
+    /// Interface zoom percentage, 80–200 (100 default), persisted in saved preferences.
+    pub zoom_percent: u16,
     /// Compact MiniPlayer state (square artwork or strip, always-on-top, drawer).
     pub mini: MiniState,
     /// Desktop track-change notifications toggle (off by default).
@@ -1130,6 +1137,7 @@ impl Lyra {
             window_handle: None,
             window_focused: true,
             window_visible: true,
+            zoom_percent: clamp_zoom_percent(saved.zoom_percent),
             notifier: Notifier::default(),
             last_notified_track: None,
             last_window_title: "Lirel".into(),

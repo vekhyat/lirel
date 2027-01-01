@@ -5,7 +5,8 @@ use rune::{Anim, Color, El, Shadow, Transition, col, el, row, secret_input, text
 
 use super::pages::page_header;
 use crate::app::{
-    AccountUi, Appearance, DrmUi, FullscreenLayout, Load, Lyra, PlaybarStyle, SidebarLogo, UpdateUi,
+    AccountUi, Appearance, DrmUi, FullscreenLayout, Load, Lyra, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT,
+    PlaybarStyle, SidebarLogo, UpdateUi,
 };
 use crate::icons;
 use crate::theme::{self, Theme};
@@ -423,6 +424,65 @@ fn compact_secondary_btn(key: &str, title: &str, t: Theme) -> El {
         .press_scale(0.97)
         .motion(theme::SNAP)
         .child(kit::label(title, theme::SMALL_STRONG, t.text))
+}
+
+fn zoom_button(key: &str, glyph: &str, label: &str, enabled: bool, t: Theme) -> El {
+    kit::button_box(key, 30.0, 32.0, 8.0, label)
+        .fill(t.control)
+        .border(1.0, t.sep)
+        .hover(if enabled { t.hover } else { Color::TRANSPARENT })
+        .press(if enabled { t.press } else { Color::TRANSPARENT })
+        .press_scale(0.97)
+        .motion(theme::SNAP)
+        .disabled(!enabled)
+        .opacity(if enabled { 1.0 } else { 0.45 })
+        .child(kit::label(glyph, theme::BODY_STRONG, t.text))
+}
+
+fn zoom_row(s: &Lyra, t: Theme) -> El {
+    let control = row()
+        .key("zoom-control")
+        .gap(6.0)
+        .center_y()
+        .child(
+            zoom_button(
+                "zoom-out",
+                "−",
+                tr!("settings.zoom_out"),
+                s.zoom_percent > MIN_ZOOM_PERCENT,
+                t,
+            )
+            .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.zoom_out(tx)),
+        )
+        .child(el().key("zoom-value").w(52.0).center().child(kit::label(
+            tr!("settings.zoom_value", percent = s.zoom_percent),
+            theme::NUM,
+            t.text,
+        )))
+        .child(
+            zoom_button(
+                "zoom-in",
+                "+",
+                tr!("settings.zoom_in"),
+                s.zoom_percent < MAX_ZOOM_PERCENT,
+                t,
+            )
+            .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.zoom_in(tx)),
+        )
+        .child(
+            compact_secondary_btn("zoom-reset", tr!("action.reset"), t)
+                .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.reset_zoom(tx)),
+        );
+    col()
+        .key("zoom-row")
+        .w_full()
+        .gap(4.0)
+        .child(setting_row(tr!("settings.zoom"), control, t))
+        .child(kit::label_wrap(
+            tr!("settings.zoom_note"),
+            theme::SMALL,
+            t.text3,
+        ))
 }
 
 fn palette_preview_dot(bg: Color, surface: Color, accent: Color, t: Theme) -> El {
@@ -1199,6 +1259,7 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
     }
     sections.extend([
         accent_color_section(s, t),
+        zoom_row(s, t),
         playbar_row,
         fullscreen_row,
         setting_row(tr!("settings.logo"), logos, t),
@@ -2355,5 +2416,31 @@ mod tests {
             (rm_pill[1] - hires_row[1]).abs() < 1.0,
             "Reduce Motion must skip quality pill flight: rm={rm_pill:?}, dest={hires_row:?}"
         );
+    }
+
+    #[test]
+    fn zoom_controls_change_and_reset_zoom_from_settings() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Settings);
+        let mut rt = Runtime::new(app, crate::ui::view, (1200.0, 2800.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.2);
+        assert_eq!(rt.state.zoom_percent, 100);
+        rt.click("zoom-in");
+        rt.frame(0.1);
+        assert_eq!(rt.state.zoom_percent, 110);
+        assert_eq!(rt.zoom(), 1.1);
+        rt.click("zoom-out");
+        rt.frame(0.1);
+        assert_eq!(rt.state.zoom_percent, 100);
+        rt.click("zoom-out");
+        rt.frame(0.1);
+        assert_eq!(rt.state.zoom_percent, 90);
+        rt.click("zoom-reset");
+        rt.frame(0.1);
+        assert_eq!(rt.state.zoom_percent, 100);
+        assert_eq!(rt.zoom(), 1.0);
     }
 }

@@ -5,7 +5,7 @@ use std::time::Duration;
 use lyra_core::Track;
 use rune::{AppHandle, Tx, WindowHandle};
 
-use super::{Lyra, Panel, PendingPlay, WindowFrame};
+use super::{Lyra, Panel, PendingPlay, WindowFrame, scaled_size};
 use crate::notify::{format_window_title, notice_for, should_notify, window_title_matches};
 use crate::tray::TrayController;
 use crate::ui::mini::MiniStyle;
@@ -295,7 +295,8 @@ impl Lyra {
             if let Some(wh) = &self.window_handle {
                 wh.set_always_on_top(false);
             }
-            tx.set_window_size_limits(Some((560.0, 520.0)), None);
+            let min = self.window_min_size();
+            tx.set_window_size_limits(Some(min), None);
             let cur_scale = tx.scale().max(1.0);
             if let Some((x, y, w, h, maximized)) = self.window {
                 let live_offset = || {
@@ -328,8 +329,8 @@ impl Lyra {
                 };
                 // The smallest size is in points of the display that the window goes back to.
                 let there = self.window_scale.unwrap_or(scale).max(1.0) / scale;
-                let lw = (w as f32 / scale).max(560.0 * there);
-                let lh = (h as f32 / scale).max(520.0 * there);
+                let lw = (w as f32 / scale).max(min.0 * there);
+                let lh = (h as f32 / scale).max(min.1 * there);
                 tx.set_window_frame([(x + dx) as f32 / scale, (y + dy) as f32 / scale, lw, lh]);
                 if maximized {
                     // Rune clears `WS_MAXIMIZE` when a frame request runs in the same turn, so
@@ -345,8 +346,8 @@ impl Lyra {
     }
 
     fn fit_mini(&self, tx: &mut Tx) {
-        tx.set_window_size_limits(Some(self.mini.style.min_size()), None);
-        tx.resize_window(self.mini.target_size());
+        tx.set_window_size_limits(Some(self.window_min_size()), None);
+        tx.resize_window(scaled_size(self.mini.target_size(), self.zoom_percent));
     }
 
     pub fn set_mini_style(&mut self, style: MiniStyle, tx: &mut Tx) {
@@ -380,7 +381,7 @@ impl Lyra {
         if self.mini.panel != next {
             self.mini.panel = next;
             if self.mini.active {
-                tx.resize_window(self.mini.target_size());
+                tx.resize_window(scaled_size(self.mini.target_size(), self.zoom_percent));
             }
         }
     }
