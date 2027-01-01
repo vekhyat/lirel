@@ -339,7 +339,10 @@ mod tests {
         let temp = tempdir().unwrap();
         let path = temp.path().join("state").join("crash.log");
         let log = CrashLog::new(path.clone());
-        log.record(Some(("crates/lyra-app/src/app/mod.rs", 42, 7)))
+        // Tests use independent write locks so parallel tests in other temp directories
+        // cannot make this writer observe production contention and skip a record.
+        let write = Mutex::new(());
+        log.record_locked(Some(("crates/lyra-app/src/app/mod.rs", 42, 7)), &write)
             .unwrap();
         let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.contains("event=panic time="));
@@ -355,7 +358,7 @@ mod tests {
         assert_eq!(lines.len(), 1);
 
         // A panic-style absolute location still yields only `unknown`.
-        log.record(Some(("/home/alice/private/secret.rs", 9, 1)))
+        log.record_locked(Some(("/home/alice/private/secret.rs", 9, 1)), &write)
             .unwrap();
         let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.contains("location=unknown\n"));
@@ -367,8 +370,9 @@ mod tests {
         let temp = tempdir().unwrap();
         let path = temp.path().join("crash.log");
         let log = CrashLog::with_limits(path.clone(), 160, 2);
+        let write = Mutex::new(());
         for index in 0..40 {
-            log.record(Some(("crates/lyra-app/src/crash.rs", index, 1)))
+            log.record_locked(Some(("crates/lyra-app/src/crash.rs", index, 1)), &write)
                 .unwrap();
         }
         let size = |path: &Path| fs::metadata(path).map_or(0, |meta| meta.len());
@@ -398,7 +402,8 @@ mod tests {
         let path = temp.path().join("crash.log");
         fs::write(&path, vec![b'x'; 4096]).unwrap();
         let log = CrashLog::with_limits(path.clone(), 160, 2);
-        log.record(sample_location()).unwrap();
+        let write = Mutex::new(());
+        log.record_locked(sample_location(), &write).unwrap();
         assert!(fs::metadata(&path).unwrap().len() <= 160);
         assert!(
             !log.backup(1).exists(),
@@ -409,17 +414,21 @@ mod tests {
     #[test]
     fn write_failures_return_errors_without_panicking() {
         let temp = tempdir().unwrap();
+        let write = Mutex::new(());
         // The path itself is a directory.
         let as_directory = temp.path().join("crash.log");
         fs::create_dir(&as_directory).unwrap();
-        let error = CrashLog::new(as_directory).record(sample_location());
+        let error = CrashLog::new(as_directory).record_locked(sample_location(), &write);
         assert!(error.is_err(), "directory must be rejected");
 
         // A parent path that is a regular file cannot hold the log.
         let parent_file = temp.path().join("state");
         fs::write(&parent_file, b"not a directory").unwrap();
         let log = CrashLog::new(parent_file.join("crash.log"));
-        assert!(log.record(sample_location()).is_err(), "bad parent");
+        assert!(
+            log.record_locked(sample_location(), &write).is_err(),
+            "bad parent"
+        );
     }
 
     #[test]
@@ -454,7 +463,8 @@ mod tests {
         let folder = temp.path().join("private");
         let path = folder.join("crash.log");
         let log = CrashLog::with_limits(path.clone(), 160, 2);
-        log.record(sample_location()).unwrap();
+        let write = Mutex::new(());
+        log.record_locked(sample_location(), &write).unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&folder), 0o700);
         assert_eq!(mode(&path), 0o600);
@@ -462,7 +472,7 @@ mod tests {
         // A pre-existing loose file is tightened before writing; rotations stay private.
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         for index in 0..20 {
-            log.record(Some(("crates/lyra-app/src/crash.rs", index, 1)))
+            log.record_locked(Some(("crates/lyra-app/src/crash.rs", index, 1)), &write)
                 .unwrap();
         }
         assert_eq!(mode(&path), 0o600);
@@ -479,8 +489,9 @@ mod tests {
     fn non_unix_platform_writes_the_log_without_unix_mode_calls() {
         let temp = tempdir().unwrap();
         let path = temp.path().join("crash.log");
+        let write = Mutex::new(());
         CrashLog::new(path.clone())
-            .record(sample_location())
+            .record_locked(sample_location(), &write)
             .unwrap();
         let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.contains(&format!("os={}", std::env::consts::OS)));
