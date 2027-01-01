@@ -818,6 +818,9 @@ mod tests {
         let tracks = &lyra.playlists["pl-0"].ready().unwrap().tracks;
         assert_eq!(tracks.len(), before + 1);
         assert_eq!(tracks.last().unwrap().id, "99");
+        let server = lyra.be.catalog.playlist("pl-0").unwrap().tracks;
+        assert_eq!(server.len(), before + 1);
+        assert_eq!(server.last().unwrap().id, "99");
 
         lyra.load_playlist("pl-3");
         let curated = lyra.playlists["pl-3"].ready().unwrap().tracks.len();
@@ -836,6 +839,9 @@ mod tests {
         assert!(tracks.iter().all(|track| track.id != "fail-track"));
         let toast = lyra.toast.as_ref().expect("a failed add says so");
         assert!(toast.text.starts_with("Could not add to playlist"));
+        let server = lyra.be.catalog.playlist("pl-0").unwrap().tracks;
+        assert_eq!(server.len(), before + 1);
+        assert!(server.iter().all(|track| track.id != "fail-track"));
     }
 
     #[test]
@@ -848,6 +854,23 @@ mod tests {
         assert!(count > 1);
         lyra.move_playlist_track("pl-0", 0, count - 1);
         assert!(!lyra.has_custom_order("pl-0"));
+        let moved_ids: Vec<_> = lyra.playlists["pl-0"]
+            .ready()
+            .unwrap()
+            .tracks
+            .iter()
+            .map(|t| t.id.clone())
+            .collect();
+        let server_ids: Vec<_> = lyra
+            .be
+            .catalog
+            .playlist("pl-0")
+            .unwrap()
+            .tracks
+            .iter()
+            .map(|t| t.id.clone())
+            .collect();
+        assert_eq!(server_ids, moved_ids, "reorder persists on the server");
         lyra.add_tracks_to_playlist("pl-0", vec![song("77")]);
         let shown = &lyra.playlists["pl-0"].ready().unwrap().tracks;
         assert_eq!(shown.last().unwrap().id, "77");
@@ -1121,7 +1144,12 @@ mod tests {
         let stale = lyra.deferred_spawns.remove(0);
         lyra.sign_out();
         assert!(!lyra.is_playlist_write_pending(&id));
-        lyra.deferred_spawns.remove(0)(&mut lyra);
+        // Sign-out queues the player stop and the account sign-out (whose apply reloads the
+        // account); drain and apply both in order before delivering the stale edit completion.
+        let signout = std::mem::take(&mut lyra.deferred_spawns);
+        for callback in signout {
+            callback(&mut lyra);
+        }
         let toast_before = lyra.toast.clone();
         stale(&mut lyra);
         assert_eq!(lyra.toast, toast_before);

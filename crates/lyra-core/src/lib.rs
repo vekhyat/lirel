@@ -2406,10 +2406,10 @@ mod tests {
             &expected,
             &[a.clone(), b.clone(), a.clone(), a.clone()]
         ));
-        assert!(!playlist_rewrite_preserves_contents(
-            &expected,
-            &[a.clone(), a.clone()]
-        ));
+        assert!(
+            playlist_rewrite_preserves_contents(&expected, &[a.clone(), a.clone()]),
+            "removing one existing occurrence is allowed"
+        );
         let mut library_a = a.clone();
         library_a.kind = PlaylistTrackKind::LibrarySong;
         library_a.id = "i.a".into();

@@ -345,7 +345,8 @@ fn drop_playlist_row(
     assert!(rt.state.row_drag.is_none());
     let tracks = &rt.state.playlists[&id].ready().unwrap().tracks;
     let shown: Vec<String> = tracks.iter().map(|t| t.title.clone()).collect();
-    let server: Vec<String> = rt
+    let local_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+    let server_ids: Vec<String> = rt
         .state
         .be
         .catalog
@@ -353,9 +354,11 @@ fn drop_playlist_row(
         .unwrap()
         .tracks
         .iter()
-        .map(|t| t.title.clone())
+        .map(|t| t.id.clone())
         .collect();
-    let saved = shown == server;
+    // Copies of a song share one resource identity, so persistence compares the exact
+    // server ID sequence rather than distinct row titles.
+    let saved = local_ids == server_ids;
     (shown, saved)
 }
 

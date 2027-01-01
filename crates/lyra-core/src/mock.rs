@@ -1079,11 +1079,11 @@ impl Catalog for MockCatalog {
         let mut pl = if id == "pl-fav" {
             favorite_songs()
         } else {
-            playlist(
-                id.trim_start_matches("pl-")
-                    .parse()
-                    .map_err(|_| Error::NotFound)?,
-            )
+            let i = id
+                .trim_start_matches("pl-")
+                .parse()
+                .map_err(|_| Error::NotFound)?;
+            library_playlist(i)
         };
         if let Some(tracks) = edits.playlist_tracks.get(id) {
             pl.tracks = tracks.clone();
