@@ -32,6 +32,10 @@ const PREAMP_UP_SECS: f64 = 0.030;
 const WARMUP_SECS: f64 = 0.035;
 /// Glides this close to their target in dB land on it.
 const SETTLED_DB: f64 = 1e-6;
+/// Remaining band travel small enough to release a held preamp goal. The automatic preamp steps
+/// in 0.1 dB, while the upward preamp smoother decays more slowly than this residual band error,
+/// so the held attenuation still covers the tiny remainder and the transition settles promptly.
+const PREAMP_RELEASE_DB: f64 = 1e-3;
 /// Filter states below this are inaudible. Zeroing them keeps silence from decaying into
 /// denormals, which are slow to compute with.
 const TINY: f64 = 1e-20;
@@ -110,6 +114,10 @@ impl Glide {
 
     fn settled(&self) -> bool {
         self.now == self.target
+    }
+
+    fn near(&self, tolerance: f64) -> bool {
+        (self.target - self.now).abs() <= tolerance
     }
 
     #[inline(always)]
@@ -507,6 +515,16 @@ impl EqFilter {
             || self.warmup > 0
     }
 
+    fn curves_settled_for_preamp(&self) -> bool {
+        self.pending_target.is_none()
+            && !(self.param_on && self.param_mix < 1.0)
+            && self.warmup == 0
+            && (!self.graphic_on
+                || self.bands[..self.usable_len]
+                    .iter()
+                    .all(|b| b.gain_db.near(PREAMP_RELEASE_DB)))
+    }
+
     fn aim_preamp(&mut self, target_preamp: f64, auto_preamp: bool, target_needed: f64) {
         self.preamp_desired_db = target_preamp;
         self.preamp_auto = auto_preamp;
@@ -868,7 +886,7 @@ impl EqFilter {
         if self.graphic_on && self.graphic_bands_flat() && self.param_on {
             self.graphic_on = false;
         }
-        if !self.curves_gliding() && self.preamp_db.target != self.preamp_desired_db {
+        if self.curves_settled_for_preamp() && self.preamp_db.target != self.preamp_desired_db {
             self.set_preamp_goal(
                 self.preamp_desired_db,
                 self.preamp_auto,

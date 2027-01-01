@@ -1209,7 +1209,8 @@ pub fn playback_card(s: &Lyra, t: Theme) -> El {
 pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
     let sheet_w = (win_w - 24.0).clamp(220.0, 628.0);
     let sheet_inner_w = (sheet_w - 44.0).max(120.0);
-    let mode_w = sheet_inner_w.min(196.0).max(120.0);
+    let mode_w = sheet_inner_w.clamp(120.0, 196.0);
+    let compact_preset = sheet_inner_w < 360.0;
     let sheet_h = (win_h - 48.0).max(200.0);
     let scroll_h = (sheet_h - 44.0 - 32.0 - 16.0).max(80.0);
     let eq = &s.equalizer;
@@ -1266,10 +1267,9 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
         ))
         .child(eq_mode_segmented(eq.mode, mode_w, t));
 
-    let preset_btn = row()
+    let mut preset_btn = row()
         .key("eq-preset-btn")
         .h(32.0)
-        .w(196.0)
         .px(12.0)
         .gap(8.0)
         .center_y()
@@ -1281,36 +1281,64 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
         .focusable(true)
         .hover(t.hover)
         .press(t.press)
-        .on_press(|s: &mut Lyra| s.eq_preset_menu_open = !s.eq_preset_menu_open)
+        .on_press(|s: &mut Lyra| s.eq_preset_menu_open = !s.eq_preset_menu_open);
+    preset_btn = if compact_preset {
+        preset_btn.grow(1.0).shrink().min_w(0.0)
+    } else {
+        preset_btn.w(196.0)
+    };
+    let preset_btn = preset_btn
         .child(
             kit::label(preset_label(eq.preset), theme::BODY_STRONG, t.text)
                 .grow(1.0)
+                .shrink()
+                .min_w(0.0)
                 .truncate(),
         )
         .child(ic(&icons::CHEVRON_DOWN, 12.0, t.text2));
-    let preset_row = row()
-        .key("eq-preset-row")
-        .w_full()
+    let reset_btn = secondary_btn("eq-reset", None, tr!("action.reset"), t)
         .h(32.0)
-        .center_y()
-        .gap(10.0)
-        .child(kit::label(
-            tr!("sound.preset"),
-            theme::SMALL_STRONG,
-            t.text2,
-        ))
-        .child(preset_btn)
-        .child(el().grow(1.0))
-        .child(
-            secondary_btn("eq-reset", None, tr!("action.reset"), t)
-                .h(32.0)
-                .px(14.0)
-                .radius(8.0)
-                .on_press(|s: &mut Lyra| s.reset_equalizer()),
-        );
+        .px(if compact_preset { 10.0 } else { 14.0 })
+        .radius(8.0)
+        .on_press(|s: &mut Lyra| s.reset_equalizer());
+    let preset_row = if compact_preset {
+        col()
+            .key("eq-preset-row")
+            .w_full()
+            .gap(8.0)
+            .child(kit::label(
+                tr!("sound.preset"),
+                theme::SMALL_STRONG,
+                t.text2,
+            ))
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(preset_btn)
+                    .child(reset_btn),
+            )
+    } else {
+        row()
+            .key("eq-preset-row")
+            .w_full()
+            .h(32.0)
+            .center_y()
+            .gap(10.0)
+            .child(kit::label(
+                tr!("sound.preset"),
+                theme::SMALL_STRONG,
+                t.text2,
+            ))
+            .child(preset_btn)
+            .child(el().grow(1.0))
+            .child(reset_btn)
+    };
     let track_h = (win_h - 346.0).clamp(100.0, 156.0);
     let mid_y = track_h / 2.0;
-    let fader_w = ((sheet_w - 44.0 - 28.0 - 44.0 - 12.0 - 24.0) / 11.0).clamp(24.0, 40.0);
+    let fader_w = ((sheet_w - 44.0 - 28.0 - 44.0 - 12.0 - 24.0) / 11.0).clamp(32.0, 40.0);
+    let faders_w = (sheet_inner_w - 72.0).max(11.0 * fader_w + 12.0 + 11.0 * 2.0);
     let zero_line_c = if t.dark {
         Color::WHITE.alpha(0.15)
     } else {
@@ -1330,7 +1358,7 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
     let eq_dragging = s.eq_drag.is_some();
     let mut faders = row()
         .key("eq-fader-row")
-        .w_full()
+        .w(faders_w)
         .gap(2.0)
         .items_start()
         .child(eq_fader(
@@ -1364,31 +1392,37 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
         ));
     }
     let fader_stage = el()
-        .key("eq-fader-stage")
+        .key("eq-fader-scroll")
         .grow(1.0)
         .min_w(0.0)
+        .scroll_x()
+        .scroll_margin(8.0)
         .child(
-            el().key("eq-max-line")
-                .pin(Some(6.0), Some(7.0), Some(6.0), None)
-                .h(t.hair)
-                .fill(t.sep_subtle)
-                .a11y_hidden(),
-        )
-        .child(
-            el().key("eq-zero-line")
-                .pin(Some(2.0), Some(mid_y - 0.5), Some(4.0), None)
-                .h(1.0)
-                .fill(zero_line_c)
-                .a11y_hidden(),
-        )
-        .child(
-            el().key("eq-min-line")
-                .pin(Some(6.0), Some(track_h - 7.0), Some(6.0), None)
-                .h(t.hair)
-                .fill(t.sep_subtle)
-                .a11y_hidden(),
-        )
-        .child(faders);
+            el().key("eq-fader-stage")
+                .w(faders_w)
+                .child(
+                    el().key("eq-max-line")
+                        .pin(Some(6.0), Some(7.0), Some(6.0), None)
+                        .h(t.hair)
+                        .fill(t.sep_subtle)
+                        .a11y_hidden(),
+                )
+                .child(
+                    el().key("eq-zero-line")
+                        .pin(Some(2.0), Some(mid_y - 0.5), Some(4.0), None)
+                        .h(1.0)
+                        .fill(zero_line_c)
+                        .a11y_hidden(),
+                )
+                .child(
+                    el().key("eq-min-line")
+                        .pin(Some(6.0), Some(track_h - 7.0), Some(6.0), None)
+                        .h(t.hair)
+                        .fill(t.sep_subtle)
+                        .a11y_hidden(),
+                )
+                .child(faders),
+        );
     let sliders = row()
         .key("eq-sliders")
         .w_full()
@@ -1456,7 +1490,7 @@ pub fn equalizer_sheet(s: &Lyra, win_w: f32, win_h: f32, t: Theme) -> El {
             stick_bottom: false,
         })
         .scroll_edge_fade(16.0)
-        .scroll_margin(12.0)
+        .scroll_margin(8.0)
         .child(kit::divider_subtle(t))
         .child(mode_row)
         .child(if eq.mode == EqualizerMode::Parametric {
@@ -1842,7 +1876,7 @@ fn eq_parametric_body(s: &Lyra, sheet_w: f32, t: Theme) -> El {
             );
         }
         let enabled = filter.enabled;
-        let editor = col()
+        col()
             .key("eq-param-editor")
             .w_full()
             .gap(8.0)
@@ -1922,8 +1956,7 @@ fn eq_parametric_body(s: &Lyra, sheet_w: f32, t: Theme) -> El {
                 ParamField::Q,
                 control_w,
                 t,
-            ));
-        editor
+            ))
     });
 
     let deck = el()
@@ -3550,6 +3583,137 @@ mod tests {
             assert_ne!(
                 before, after,
                 "{win_w}x{win_h}@{scale}: focused slider stopped responding after scroll"
+            );
+        }
+    }
+
+    #[test]
+    fn graphic_modal_controls_fit_and_fader_strip_scrolls_in_ultra_narrow_modal() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.open_equalizer();
+
+        let (win_w, win_h, scale) = (280.0_f32, 260.0_f32, 2.0_f32);
+        let mut rt = Runtime::new(app, crate::ui::view, (win_w, win_h), Env::new(true, scale));
+        rt.on_key = Some(crate::keys::on_key);
+        rt.frame(0.0);
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+        let sheet = rt.presented("eq-sheet").expect("eq-sheet").0;
+        assert!(
+            sheet[0] >= -0.5
+                && sheet[1] >= -0.5
+                && sheet[0] + sheet[2] <= win_w + 0.5
+                && sheet[1] + sheet[3] <= win_h + 0.5,
+            "graphic sheet {sheet:?} spills outside {win_w}x{win_h}"
+        );
+
+        // Responsive preset controls stay inside the narrow sheet and remain reachable.
+        for key in ["eq-preset-btn", "eq-reset"] {
+            rt.update(|_, tx| {
+                tx.scroll_into_view(key);
+                tx.instant();
+                tx.focus(key, true);
+            });
+            for _ in 0..4 {
+                rt.frame(0.02);
+            }
+            assert!(
+                rt.elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .is_some_and(|e| e.focused),
+                "{key} not reachable/focused"
+            );
+            let rect = rt.presented(key).expect("preset control presented").0;
+            let scroll = rt.presented("eq-scroll").expect("eq-scroll").0;
+            assert!(
+                rect[0] >= sheet[0] - 1.0
+                    && rect[0] + rect[2] <= sheet[0] + sheet[2] + 1.0
+                    && rect[1] >= scroll[1] - 1.0
+                    && rect[1] + rect[3] <= scroll[1] + scroll[3] + 1.0,
+                "{key} {rect:?} is clipped outside sheet/scroll {sheet:?} / {scroll:?}"
+            );
+        }
+
+        // The fader strip has a real horizontal scroll path at this width.
+        rt.update(|_, tx| {
+            tx.scroll_into_view("eq-preamp");
+            tx.instant();
+            tx.focus("eq-preamp", true);
+        });
+        for _ in 0..4 {
+            rt.frame(0.02);
+        }
+        let max_x = rt
+            .scroll_max_f64("eq-fader-scroll")
+            .expect("fader scroll range")
+            .0;
+        assert!(
+            max_x > 20.0,
+            "narrow graphic fader strip must overflow into horizontal scroll, max={max_x}"
+        );
+        let fader_vp = rt.presented("eq-fader-scroll").expect("fader viewport").0;
+        let outer = rt.presented("eq-scroll").expect("eq-scroll").0;
+        let top = fader_vp[1].max(outer[1]) + 4.0;
+        let bottom = (fader_vp[1] + fader_vp[3]).min(outer[1] + outer[3]) - 4.0;
+        assert!(
+            bottom > top,
+            "fader viewport is not visible inside the modal body"
+        );
+        let at = (fader_vp[0] + fader_vp[2] * 0.5, (top + bottom) * 0.5);
+        rt.wheel_event(
+            rune::WheelEvent::new(-120.0, 0.0)
+                .at(at.0, at.1)
+                .precise(false)
+                .notch(true),
+        );
+        for _ in 0..20 {
+            rt.frame(0.02);
+        }
+        let moved_x = rt
+            .scroll_offset_f64("eq-fader-scroll")
+            .expect("fader scroll offset")
+            .0;
+        assert!(
+            moved_x > 0.0,
+            "horizontal wheel did not move the fader strip ({moved_x})"
+        );
+
+        // Every fader can be revealed, focused and fully shown without clipping.
+        let mut keys = vec!["eq-preamp".to_string()];
+        for index in 0..lyra_core::EQ_BANDS_HZ.len() {
+            keys.push(format!("eq-band-{index}"));
+        }
+        for key in keys {
+            rt.update(|_, tx| {
+                tx.scroll_into_view(key.clone());
+                tx.instant();
+                tx.focus(key.clone(), true);
+            });
+            for _ in 0..4 {
+                rt.frame(0.02);
+            }
+            let element = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key.as_str()))
+                .unwrap_or_else(|| panic!("missing {key}"));
+            assert!(element.focused, "{key} lost focus");
+            let rect = rt
+                .presented(&key)
+                .unwrap_or_else(|| panic!("{key} not presented"))
+                .0;
+            let viewport = rt.presented("eq-fader-scroll").expect("fader viewport").0;
+            let body = rt.presented("eq-scroll").expect("eq-scroll").0;
+            assert!(
+                rect[0] >= viewport[0] - 1.0
+                    && rect[0] + rect[2] <= viewport[0] + viewport[2] + 1.0
+                    && rect[1] >= body[1] - 1.0
+                    && rect[1] + rect[3] <= body[1] + body[3] + 1.0,
+                "{key} {rect:?} clipped outside fader viewport {viewport:?} / body {body:?}"
             );
         }
     }
