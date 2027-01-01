@@ -1273,8 +1273,7 @@ impl Catalog for MockCatalog {
             }
             return Err(Error::Conflict);
         }
-        if current != expected || !lyra_core::playlist_rewrite_preserves_contents(expected, desired)
-        {
+        if current != expected || !crate::playlist_rewrite_preserves_contents(expected, desired) {
             return Err(Error::Conflict);
         }
         self.replace_library_playlist_tracks(id, desired)
