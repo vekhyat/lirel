@@ -56,7 +56,7 @@ impl RateMatch {
             input_eof: false,
             output: Vec::with_capacity(MAX_OUTPUT_FRAMES * channels),
         };
-        converter.rebuild_table();
+        converter.rebuild_table()?;
         Ok(converter)
     }
 
@@ -114,8 +114,12 @@ impl RateMatch {
             return Err(Error::Source("channel layout changed during rate matching"));
         }
         if source_rate != self.source_rate {
+            let previous = self.source_rate;
             self.source_rate = source_rate;
-            self.rebuild_table();
+            if let Err(e) = self.rebuild_table() {
+                self.source_rate = previous;
+                return Err(e);
+            }
         }
         self.history.clear();
         self.history_base = 0;
@@ -215,48 +219,60 @@ impl RateMatch {
         self.drop_before(base.saturating_sub(HALF_TAPS as u64 - 1));
     }
 
-    fn rebuild_table(&mut self) {
+    fn rebuild_table(&mut self) -> Result<()> {
         let cutoff = (f64::from(self.target_rate) / f64::from(self.source_rate)).min(1.0);
-        self.table.clear();
-        self.table.reserve((PHASES + 1) * TAPS);
+        let mut table = Vec::with_capacity((PHASES + 1) * TAPS);
         for phase in 0..=PHASES {
             let frac = phase as f64 / PHASES as f64;
             let mut row = [0.0f64; TAPS];
-            let mut sum = 0.0f64;
             for (index, value) in row.iter_mut().enumerate() {
                 let t = frac + HALF_TAPS as f64 - 1.0 - index as f64;
                 let u = t / HALF_TAPS as f64;
-                let window = if u.abs() < 1.0 {
-                    0.358_75 - 0.488_29 * (std::f64::consts::TAU * u).cos()
-                        + 0.141_28 * (2.0 * std::f64::consts::TAU * u).cos()
-                        - 0.011_68 * (3.0 * std::f64::consts::TAU * u).cos()
-                } else {
-                    0.0
-                };
+                let window = blackman_harris(u);
                 let x = cutoff * t;
                 let sinc = if x.abs() < 1e-12 {
                     1.0
                 } else {
                     (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
                 };
-                let weight = cutoff * sinc * window;
-                *value = weight;
-                sum += weight;
+                *value = cutoff * sinc * window;
             }
-            if sum.abs() > 1e-12 {
-                for value in row {
-                    self.table.push((value / sum) as f32);
-                }
-            } else {
-                // Degenerate cutoff: keep the closest sample (never expected for
-                // supported rates, but keeps the table length invariant).
-                for index in 0..TAPS {
-                    let center = index as isize - (HALF_TAPS as isize - 1);
-                    self.table.push(if center == 0 { 1.0 } else { 0.0 });
-                }
-            }
+            let normalized = normalize_row(row)?;
+            table.extend_from_slice(&normalized);
         }
+        self.table = table;
+        Ok(())
     }
+}
+
+/// Symmetric Blackman-Harris window over `u` in `[-1, 1]`, centred at 0.
+/// The standard form is defined on `x = (u + 1) / 2` in `[0, 1]`.
+fn blackman_harris(u: f64) -> f64 {
+    if !u.is_finite() || u.abs() >= 1.0 {
+        return 0.0;
+    }
+    let x = (u + 1.0) * 0.5;
+    let angle = std::f64::consts::TAU * x;
+    0.358_75 - 0.488_29 * angle.cos() + 0.141_28 * (2.0 * angle).cos()
+        - 0.011_68 * (3.0 * angle).cos()
+}
+
+/// Normalizes one kernel row, rejecting a degenerate or numerically unstable
+/// row instead of silently amplifying near-zero weights.
+fn normalize_row(row: [f64; TAPS]) -> Result<[f32; TAPS]> {
+    let gain: f64 = row.iter().sum();
+    if !gain.is_finite() || gain <= 0.05 {
+        return Err(Error::Source("invalid rate-match interpolation kernel"));
+    }
+    let mut normalized = [0.0f32; TAPS];
+    for (slot, value) in normalized.iter_mut().zip(row) {
+        let weight = value / gain;
+        if !weight.is_finite() || weight.abs() > 4.0 {
+            return Err(Error::Source("unstable rate-match interpolation kernel"));
+        }
+        *slot = weight as f32;
+    }
+    Ok(normalized)
 }
 
 fn validate(source_rate: u32, target_rate: u32, channels: usize) -> Result<()> {
@@ -366,19 +382,130 @@ mod tests {
                 (rms - 0.5 / std::f64::consts::SQRT_2).abs() < 0.02,
                 "{from}->{to}: rms {rms}"
             );
-            let crossings = output[2_000..output.len() - 2_000]
-                .as_chunks::<2>()
-                .0
+            // Count rising zero crossings across consecutive frames of one
+            // channel, not across the left and right samples of one frame.
+            let left: Vec<i32> = output[2_000..output.len() - 2_000]
                 .iter()
-                .filter(|frame| frame[0] <= 0 && frame[1] >= 0)
+                .step_by(2)
+                .copied()
+                .collect();
+            let crossings = left
+                .windows(2)
+                .filter(|pair| pair[0] <= 0 && pair[1] > 0)
                 .count();
-            let seconds = (expected_frames - 4_000) as f64 / f64::from(to);
+            let seconds = (left.len() - 1) as f64 / f64::from(to);
             let heard = crossings as f64 / seconds;
             assert!(
                 (heard - hz).abs() < 3.0,
                 "{from}->{to}: {heard} Hz for {hz}"
             );
         }
+    }
+
+    #[test]
+    fn kernel_window_is_centred_and_vanishes_at_endpoints() {
+        assert!((blackman_harris(0.0) - 1.0).abs() < 1e-12);
+        assert_eq!(blackman_harris(1.0), 0.0);
+        assert_eq!(blackman_harris(-1.0), 0.0);
+        assert_eq!(blackman_harris(1.01), 0.0);
+        assert_eq!(blackman_harris(f64::NAN), 0.0);
+        assert!(blackman_harris(0.0) > blackman_harris(0.25));
+        assert!(blackman_harris(0.25) > blackman_harris(0.5));
+        assert!(blackman_harris(0.5) > blackman_harris(0.75));
+        assert!(blackman_harris(0.75) > blackman_harris(0.99));
+        assert!((blackman_harris(0.25) - blackman_harris(-0.25)).abs() < 1e-12);
+        assert!((blackman_harris(0.5) - blackman_harris(-0.5)).abs() < 1e-12);
+        assert!(blackman_harris(0.99) >= 0.0);
+    }
+
+    #[test]
+    fn phase_table_is_normalized_symmetric_and_continuous() {
+        for (from, to) in [
+            (96_000u32, 44_100u32),
+            (44_100, 96_000),
+            (48_000, 44_100),
+            (44_100, 48_000),
+        ] {
+            let converter = RateMatch::new(from, to, 2).unwrap();
+            assert_eq!(converter.table.len(), (PHASES + 1) * TAPS);
+            let rows = converter.table.as_chunks::<TAPS>().0;
+            assert_eq!(rows.len(), PHASES + 1);
+            for row in rows {
+                assert!(row.iter().all(|w| w.is_finite()));
+                let gain: f64 = row.iter().map(|&w| f64::from(w)).sum();
+                assert!((gain - 1.0).abs() < 1e-3, "{from}->{to}: row gain {gain}");
+                let peak = row
+                    .iter()
+                    .map(|&w| f64::from(w).abs())
+                    .fold(0.0f64, f64::max);
+                assert!(peak <= 2.0, "{from}->{to}: row peak {peak}");
+            }
+            for pair in rows.windows(2) {
+                let step = pair[0]
+                    .iter()
+                    .zip(&pair[1])
+                    .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs())
+                    .fold(0.0f64, f64::max);
+                assert!(step < 0.25, "{from}->{to}: phase step {step}");
+            }
+        }
+        // For an upsampling kernel, the fractional phase 1 row is the phase 0
+        // row shifted by one tap.
+        let converter = RateMatch::new(48_000, 96_000, 2).unwrap();
+        let first = &converter.table[..TAPS];
+        let last = &converter.table[PHASES * TAPS..];
+        assert!(first[TAPS - 1].abs() < 1e-5);
+        assert!(last[0].abs() < 1e-5);
+        for index in 1..TAPS {
+            assert!((last[index] - first[index - 1]).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn resampling_stays_within_headroom() {
+        for (from, to, hz) in [
+            (44_100u32, 96_000u32, 1_000.0f64),
+            (96_000, 44_100, 440.0),
+            (48_000, 44_100, 330.0),
+            (44_100, 48_000, 523.25),
+        ] {
+            let input = tone(from, hz, from as usize * 2);
+            let output = convert(from, to, &input, 1_024);
+            let peak = output[2_000..output.len() - 2_000]
+                .iter()
+                .map(|&sample| (f64::from(sample) / FULL_SCALE).abs())
+                .fold(0.0f64, f64::max);
+            assert!(
+                (0.49..=0.52).contains(&peak),
+                "{from}->{to}: peak {peak} for a 0.5 full-scale tone"
+            );
+        }
+    }
+
+    #[test]
+    fn normalization_rejects_degenerate_kernels() {
+        assert!(normalize_row([0.0; TAPS]).is_err());
+        let mut tiny = [0.0; TAPS];
+        tiny[HALF_TAPS] = 1e-6;
+        assert!(normalize_row(tiny).is_err());
+        let mut nan = [0.0; TAPS];
+        nan[HALF_TAPS] = f64::NAN;
+        assert!(normalize_row(nan).is_err());
+        let mut cancelling = [0.0; TAPS];
+        cancelling[HALF_TAPS] = 1.0;
+        cancelling[HALF_TAPS + 1] = -1.0;
+        assert!(normalize_row(cancelling).is_err());
+        let mut impulse = [0.0; TAPS];
+        impulse[HALF_TAPS] = 1.0;
+        let row = normalize_row(impulse).unwrap();
+        assert_eq!(row[HALF_TAPS], 1.0);
+        assert!(
+            row.iter()
+                .enumerate()
+                .all(|(i, &w)| i == HALF_TAPS || w == 0.0)
+        );
+        assert!(RateMatch::new(0, 44_100, 2).is_err());
+        assert!(RateMatch::new(44_100, 96_000, 0).is_err());
     }
 
     #[test]
