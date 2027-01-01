@@ -17,6 +17,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Artist pages show Top Songs and the latest release as soon as they arrive. The rest of the page and the albums follow without moving the songs already on screen.
 - If the rest of an artist page fails to load, a Try Again button reloads it without hiding the songs.
 - Search results no longer wait for slow suggestions from earlier in your typing. Picking a suggestion lets a search that has not shown results yet finish.
+- Reduce rendering work when opening or closing Now Playing and while synced lyrics move.
+- Center the dissolve between artwork and lyrics in the Immersive layout.
 
 ## [0.8.1] - 2026-12-31
 

@@ -305,6 +305,9 @@ impl PageLrus {
     }
 }
 
+/// Token base for the full-screen wash's exit completion; one session adds its id.
+pub(crate) const FS_DEPARTED_TOKEN: u64 = 0x4653_5741_5348_3031;
+
 pub struct Lyra {
     pub be: Backend,
     pub handle: Option<AppHandle<Lyra>>,
@@ -553,6 +556,20 @@ pub struct Lyra {
         Vec<(usize, Track)>,
     )>,
     pub fullscreen: bool,
+    /// The open cover flight must finish before fullscreen requests a larger texture.
+    pub(crate) fullscreen_detail_at: Option<f64>,
+    /// True once the opening wash fully covers the page, or before any interactive open.
+    pub(crate) fullscreen_covered: bool,
+    /// True once the opening cover flight has landed, so glass blurs again.
+    pub(crate) fullscreen_landed: bool,
+    /// True once a closing wash has completely gone, so the shell can rise again.
+    pub(crate) fullscreen_departed: bool,
+    /// Identifies one interactive full-screen session for its exit completion token.
+    pub(crate) fullscreen_session: u64,
+    /// Fallback deadline if an animation completion is cancelled, such as a hidden window.
+    pub(crate) fullscreen_fallback_at: f64,
+    /// Last frame's fullscreen state, to arm the closing fallback.
+    pub(crate) fullscreen_was_open: bool,
     /// Headless scene: draw every focus ring so the accent stroke can be checked on glass.
     pub focus_preview: bool,
     /// Ctrl/Cmd+L asked to reveal the playing song. Stays set until its row exists.
@@ -574,6 +591,19 @@ pub struct Lyra {
     /// Full-screen lyric viewport, in points, from its layout. Zero until it has been laid out.
     fs_lyric_w: f32,
     fs_lyric_h: f32,
+    /// Isolated subtree holding the full-screen / square MiniPlayer lyric column, so lyric
+    /// clock ticks splice only those lines instead of rebuilding the whole window.
+    pub(crate) lyric_big_region: rune::RetainedRegion,
+    /// Isolated subtree holding the inspector / strip drawer lyric column.
+    pub(crate) lyric_drawer_region: rune::RetainedRegion,
+    /// Last window size seen in `ui::view`, in logical points.
+    pub(crate) window_size: std::cell::Cell<(f32, f32)>,
+    /// Last device scale seen in `ui::view`.
+    pub(crate) ui_scale: std::cell::Cell<f32>,
+    /// Last interface language revision seen in `ui::view`.
+    pub(crate) window_language: std::cell::Cell<u64>,
+    /// The large lyrics layout still needs measuring before Now Playing opens.
+    pub(crate) lyrics_prep: std::cell::Cell<bool>,
     /// Drawer / MiniPlayer lyric viewport width & height, in logical points, from its layout.
     drawer_lyric_w: f32,
     drawer_lyric_h: f32,
@@ -959,6 +989,13 @@ impl Lyra {
             last_hidden_duplicates: None,
             last_hidden_undo: None,
             fullscreen: false,
+            fullscreen_detail_at: None,
+            fullscreen_covered: true,
+            fullscreen_landed: true,
+            fullscreen_departed: true,
+            fullscreen_session: 0,
+            fullscreen_fallback_at: 0.0,
+            fullscreen_was_open: false,
             focus_preview: false,
             reveal_current: false,
             fs_panel: Panel::Lyrics,
@@ -972,6 +1009,12 @@ impl Lyra {
             lyric_was_held: false,
             fs_lyric_w: 0.0,
             fs_lyric_h: 0.0,
+            lyric_big_region: rune::RetainedRegion::new(),
+            lyric_drawer_region: rune::RetainedRegion::new(),
+            window_size: std::cell::Cell::new((0.0, 0.0)),
+            ui_scale: std::cell::Cell::new(1.0),
+            window_language: std::cell::Cell::new(0),
+            lyrics_prep: std::cell::Cell::new(false),
             drawer_lyric_w: 0.0,
             drawer_lyric_h: 0.0,
             lyric_hand: crate::ui::lyrics::HandScroll::new(),
@@ -1121,6 +1164,7 @@ impl Lyra {
             return;
         }
         self.fullscreen_layout = layout;
+        self.lyrics_prep.set(true);
         self.lyric_scroll_pending = true;
         self.save_soon();
         self.follow_lyrics(tx);
@@ -1148,6 +1192,7 @@ impl Lyra {
 
     pub fn toggle_lyrics_pronunciation(&mut self, tx: &mut rune::Tx) {
         self.lyrics_pronunciation = !self.lyrics_pronunciation;
+        self.lyrics_prep.set(true);
         self.lyric_scroll_pending = true;
         self.save_soon();
         self.follow_lyrics(tx);
@@ -1155,6 +1200,7 @@ impl Lyra {
 
     pub fn toggle_lyrics_translation(&mut self, tx: &mut rune::Tx) {
         self.lyrics_translation = !self.lyrics_translation;
+        self.lyrics_prep.set(true);
         self.lyric_scroll_pending = true;
         self.save_soon();
         self.follow_lyrics(tx);
@@ -1162,6 +1208,7 @@ impl Lyra {
 
     pub fn set_lyrics_size(&mut self, size: crate::theme::LyricsSize, tx: &mut rune::Tx) {
         self.lyrics_size = size;
+        self.lyrics_prep.set(true);
         self.lyric_scroll_pending = true;
         self.save_soon();
         self.follow_lyrics(tx);
@@ -1169,6 +1216,7 @@ impl Lyra {
 
     pub fn set_lyrics_weight(&mut self, weight: crate::theme::LyricsWeight, tx: &mut rune::Tx) {
         self.lyrics_weight = weight;
+        self.lyrics_prep.set(true);
         self.lyric_scroll_pending = true;
         self.save_soon();
         self.follow_lyrics(tx);
@@ -1205,6 +1253,7 @@ impl Lyra {
             return;
         }
         self.lyrics_font = font;
+        self.lyrics_prep.set(true);
         self.lyric_scroll_pending = true;
         self.save_soon();
     }

@@ -107,11 +107,22 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
         t = t.solid_chrome();
     }
     t.reduced_motion = cx.is_reduced_motion();
+    t.glass_plain = !s.mini.active
+        && ((s.fullscreen && !s.fullscreen_landed) || (!s.fullscreen && !s.fullscreen_departed));
     cx.focus_ring(2.0, 2.0, t.accent.alpha(0.60));
     if s.focus_preview {
         cx.force_focus_rings();
     }
     let (w, h) = cx.window_size();
+    let size = (w, h);
+    let scale = cx.env().scale;
+    let language = i18n::revision();
+    let size_changed = s.window_size.replace(size) != size;
+    let scale_changed = s.ui_scale.replace(scale).to_bits() != scale.to_bits();
+    let language_changed = s.window_language.replace(language) != language;
+    if size_changed || scale_changed || language_changed {
+        s.lyrics_prep.set(true);
+    }
     let insets = frame_insets(s, cx);
     let chrome_lead = leading_inset(insets.leading, cx.titlebar_inset());
     // Rune drew its own frame for this window (`Titlebar::own_frame`, or a compositor that draws
@@ -171,11 +182,13 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
     if s.fullscreen {
         // Full-screen Now Playing always paints a dark blurred artwork backdrop.
         cx.caption_color(Color::WHITE);
-        let fs = player::fullscreen(s, w, h, chrome_lead, chrome_trail, cx.env().scale, t);
-        return with_caption(
-            overlays(root.child(fs), s, w, h, false, false, t),
-            caption(caption::Place::NowPlaying, false),
-        );
+        if s.fullscreen_covered {
+            let fs = player::fullscreen(s, w, h, chrome_lead, chrome_trail, cx.env().scale, t);
+            return with_caption(
+                overlays(root.child(fs), s, w, h, false, false, t),
+                caption(caption::Place::NowPlaying, false),
+            );
+        }
     }
 
     let sh = shell_layout(w, s.sidebar_open, s.sidebar_overlay);
@@ -192,14 +205,18 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
     #[cfg(windows)]
     let content = content.fill(t.bg);
     let row_dragging = s.row_drag.is_some();
-    let mut top_bar = top_controls(s, w, &sh, panel_w, chrome_lead, t).raise();
+    // Under the full-screen wash the shell stays in normal order so the wash paints over
+    // every part of it; raised chrome would otherwise show through while closing.
+    let shell_flat = s.fullscreen || !s.fullscreen_departed;
+    let raise_shell = |el: El| if shell_flat { el } else { el.raise() };
+    let mut top_bar = raise_shell(top_controls(s, w, &sh, panel_w, chrome_lead, t));
     let mut drag_strip = el()
         .key("drag")
         .pin(Some(sh.lead), Some(0.0), Some(0.0), None)
         .h(TOP)
         .motion(theme::GLIDE)
         .window_drag();
-    if row_dragging {
+    if row_dragging || s.fullscreen {
         top_bar = top_bar.inert();
         drag_strip = drag_strip.inert();
     }
@@ -215,27 +232,28 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
     };
     // Lift the gap mask along with the glass so page flights stay behind both. The shade of
     // the narrow-window sidebar darkens it with the page.
-    let mut bottom_mask = player::floating_bottom_mask(sh.bar_lead, bar_trail, t)
-        .motion(theme::GLIDE)
-        .raise();
-    if row_dragging {
+    let mut bottom_mask =
+        raise_shell(player::floating_bottom_mask(sh.bar_lead, bar_trail, t).motion(theme::GLIDE));
+    if row_dragging || s.fullscreen {
         bottom_mask = bottom_mask.inert();
     }
+    let page = content
+        // The fullscreen wash fades over the page until it covers it.
+        .mount_whole()
+        .transition(Transition::none())
+        .motion(theme::GLIDE)
+        .child(pages::page(
+            s,
+            w - sh.lead,
+            sh.lead,
+            sh.sidebar_docked,
+            panel_w,
+            own_frame,
+            t,
+        ));
+    let page = if s.fullscreen { page.inert() } else { page };
     let mut root = root
-        .child(
-            content
-                .transition(Transition::opacity())
-                .motion(theme::GLIDE)
-                .child(pages::page(
-                    s,
-                    w - sh.lead,
-                    sh.lead,
-                    sh.sidebar_docked,
-                    panel_w,
-                    own_frame,
-                    t,
-                )),
-        )
+        .child(page)
         .child(drag_strip)
         // Floating Liquid Glass chrome stays raised above `content` so Rune's
         // shared-element artwork flights (which lift above normal siblings in
@@ -251,20 +269,21 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
             INSET
         };
         let dismiss = |key: &str, area: El| {
-            area.key(key)
+            let area = area
+                .key(key)
                 .transition(Transition::none())
-                .on_press(|s: &mut Lyra| s.sidebar_overlay = false)
-                .raise()
+                .on_press(|s: &mut Lyra| s.sidebar_overlay = false);
+            let area = if shell_flat { area } else { area.raise() };
+            if s.fullscreen { area.inert() } else { area }
         };
+        let scrim = pin_fill(el().key("sidebar-scrim-fill"))
+            .fill(Color::BLACK.alpha(0.32))
+            .transition(Transition::opacity())
+            .transition_opacity_motion(fade_in, fade_out)
+            .a11y_hidden();
+        let scrim = if shell_flat { scrim } else { scrim.raise() };
         root = root
-            .child(
-                pin_fill(el().key("sidebar-scrim-fill"))
-                    .fill(Color::BLACK.alpha(0.32))
-                    .transition(Transition::opacity())
-                    .transition_opacity_motion(fade_in, fade_out)
-                    .a11y_hidden()
-                    .raise(),
-            )
+            .child(if s.fullscreen { scrim.inert() } else { scrim })
             // Four non-overlapping hitboxes framing the floating sidebar so every darkened
             // pixel outside the sidebar and play bar dismisses the overlay without placing an
             // interactive target underneath the sidebar or the top-left window traffic lights.
@@ -300,24 +319,22 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
             t,
         );
         let sidebar = memo("sidebar", ver, || {
-            kit::pulled(
-                sidebar(
-                    s,
-                    chrome_lead,
-                    sh.sidebar_w,
-                    sh.overlay_mode,
-                    sh.bar_lead == 0.0,
-                    t,
-                )
-                .raise(),
+            let content = sidebar(
                 s,
-                Surface::Sidebar,
-                56.0,
+                chrome_lead,
+                sh.sidebar_w,
+                sh.overlay_mode,
+                sh.bar_lead == 0.0,
                 t,
-            )
-            .on_wheel(Surface::Sidebar.wheel())
+            );
+            kit::pulled(content, s, Surface::Sidebar, 56.0, t).on_wheel(Surface::Sidebar.wheel())
         });
-        root = root.child(sidebar);
+        let sidebar = raise_shell(sidebar);
+        root = root.child(if s.fullscreen {
+            sidebar.inert()
+        } else {
+            sidebar
+        });
     }
     let panel_full_height = bar_trail > 0.0;
     let bar_w = w - sh.bar_lead - bar_trail - INSET * 2.0;
@@ -334,25 +351,38 @@ pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
             show_inspector
         };
         (cfg!(target_os = "linux") && own_frame && !breeze && room > 0.0 && !over_glass)
-            .then(|| caption::round_backdrop(s, room, leading, t).raise())
+            .then(|| raise_shell(caption::round_backdrop(s, room, leading, t)))
     };
-    let mut play_bar = player::bar(s, sh.bar_lead, bar_trail, bar_w, t)
+    let play_bar = player::bar(s, sh.bar_lead, bar_trail, bar_w, t)
         .wheel_scrolls("scroll")
-        .on_wheel(Surface::Player.wheel())
-        .raise();
-    if row_dragging {
+        .on_wheel(Surface::Player.wheel());
+    let mut play_bar = raise_shell(play_bar);
+    if row_dragging || s.fullscreen {
         play_bar = play_bar.inert();
     }
     root = root
         .child_opt(show_inspector.then(|| {
-            player::inspector(s, panel_w, top_trail, panel_full_height, t)
-                .on_wheel(Surface::Inspector.wheel())
-                .raise()
+            let inspector = player::inspector(s, panel_w, top_trail, panel_full_height, t)
+                .on_wheel(Surface::Inspector.wheel());
+            let inspector = raise_shell(inspector);
+            if s.fullscreen {
+                inspector.inert()
+            } else {
+                inspector
+            }
         }))
         // The panel changes height while the capsule changes width. Keep its controls exposed.
         .child(play_bar)
         .child_opt(round_glass(insets.leading, true))
         .child_opt(round_glass(insets.trailing, false));
+    let fullscreen = player::fullscreen(s, w, h, chrome_lead, chrome_trail, cx.env().scale, t);
+    let root = root.child(fullscreen);
+    if s.fullscreen {
+        return with_caption(
+            overlays(root, s, w, h, false, false, t),
+            caption(caption::Place::NowPlaying, false),
+        );
+    }
     with_caption(
         overlays(root, s, w, h, bar_has_quality, sh.sidebar_docked, t),
         caption(caption::Place::TopBar, !show_inspector),
@@ -418,6 +448,7 @@ fn sidebar_version(
         kit::color_bits(t.glass.panel),
         kit::color_bits(t.glass.opaque),
         kit::color_bits(t.glass.sel),
+        t.glass_plain && !overlay,
     )
         .hash(&mut h);
     let inline_ghost = s.inline_completion_suffix();
@@ -1038,6 +1069,12 @@ fn sidebar_search(s: &Lyra, primary_key: bool, t: Theme) -> El {
 }
 
 fn sidebar(s: &Lyra, leading: f32, width: f32, overlay: bool, above_bar: bool, t: Theme) -> El {
+    // The overlaid sidebar sits on page content, so it keeps its frosted backdrop even while
+    // the rest of the shell draws plain glass through the full-screen flight.
+    let mut t = t;
+    if overlay && t.glass_plain {
+        t.glass_plain = false;
+    }
     let toggle = icon_btn(
         "toggle-sidebar",
         &icons::SIDEBAR,

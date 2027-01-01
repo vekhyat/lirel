@@ -471,6 +471,7 @@ impl Lyra {
         self.lyric_was_held = false;
         self.lyric_scroll_pending = true;
         self.now = Some(track.clone());
+        self.lyrics_prep.set(true);
         let playing = track.clone();
         self.choose_volume();
         self.spawn(
@@ -1240,8 +1241,65 @@ impl Lyra {
     pub fn tick(&mut self, t: f64, tx: &mut Tx) -> bool {
         self.clock = t;
         self.clock_at = std::time::Instant::now();
+        if self.fullscreen != self.fullscreen_was_open {
+            if !self.fullscreen {
+                let session = self.fullscreen_session;
+                let token = super::FS_DEPARTED_TOKEN.wrapping_add(session);
+                tx.on_anim_complete(token, move |s: &mut Lyra, _finished, tx| {
+                    // The spring can retire with finished == false. A reopened session
+                    // has its own token and must keep the shell under the wash.
+                    if !s.fullscreen && s.fullscreen_session == session && !s.fullscreen_departed {
+                        s.fullscreen_departed = true;
+                        s.fullscreen_fallback_at = 0.0;
+                        tx.instant();
+                    }
+                });
+                // Recover a missed completion, such as one lost while the window was hidden.
+                self.fullscreen_fallback_at = t + 1.2;
+            } else if !self.fullscreen_covered || !self.fullscreen_landed {
+                self.fullscreen_fallback_at = t + 0.5;
+            }
+            self.fullscreen_was_open = self.fullscreen;
+        }
+        if self.lyrics_prep.get() {
+            if crate::ui::lyrics::prepare_big(self, std::time::Duration::from_millis(2)) {
+                self.lyrics_prep.set(false);
+            } else {
+                tx.wake_after(Duration::from_millis(16));
+            }
+        }
         let mut changed = self.follow_current_row(tx);
+        if self.fullscreen_fallback_at > 0.0 {
+            if t >= self.fullscreen_fallback_at {
+                self.fullscreen_fallback_at = 0.0;
+                let mut finished = false;
+                if self.fullscreen {
+                    if !self.fullscreen_covered {
+                        self.fullscreen_covered = true;
+                        finished = true;
+                    }
+                    if !self.fullscreen_landed {
+                        self.fullscreen_landed = true;
+                        finished = true;
+                    }
+                } else if !self.fullscreen_departed {
+                    self.fullscreen_departed = true;
+                    finished = true;
+                }
+                changed |= finished;
+            } else {
+                tx.wake_after(Duration::from_secs_f64(self.fullscreen_fallback_at - t));
+            }
+        }
         changed |= self.retry_recommendations(tx);
+        if let Some(at) = self.fullscreen_detail_at {
+            if !self.fullscreen || t >= at {
+                self.fullscreen_detail_at = None;
+                changed |= self.fullscreen;
+            } else {
+                tx.wake_after(Duration::from_secs_f64(at - t));
+            }
+        }
         // Redraw the setup progress bar while the libraries download.
         if self.settings.installing {
             tx.wake_after(Duration::from_millis(150));
@@ -1284,14 +1342,16 @@ impl Lyra {
             }
             let pos = self.lyric_time(self.progress.position_ms(t));
             let line = self.lyric_index(pos);
+            let mut lyric_changed = false;
             if line != self.lyric_line {
                 self.lyric_line = line;
-                changed = true;
+                lyric_changed = true;
                 self.lyric_scroll_pending = true;
             }
-            changed |= self.update_lyric_glide(pos);
+            lyric_changed |= self.update_lyric_glide(pos);
             let held = self.lyric_hand.held(t);
             let release = self.lyric_was_held && !held;
+            lyric_changed |= held != self.lyric_was_held;
             self.lyric_was_held = held;
             if held {
                 if playing || self.lyric_scroll_pending {
@@ -1303,7 +1363,7 @@ impl Lyra {
             let (fill, lyric_wake) = self.lyric_fill(pos, playing);
             if fill != self.lyric_fill_ms {
                 self.lyric_fill_ms = fill;
-                changed = true;
+                lyric_changed = true;
             }
             if poll_active {
                 let wake = lyric_wake
@@ -1312,6 +1372,9 @@ impl Lyra {
                     .min()
                     .unwrap_or(Duration::from_secs(1));
                 tx.wake_after(wake);
+            }
+            if lyric_changed && !changed {
+                changed = !self.invalidate_lyric_region(tx);
             }
         }
         changed
@@ -1547,6 +1610,7 @@ impl Lyra {
         self.lyric_was_held = false;
         self.lyric_scroll_pending = true;
         self.now = Some(track.clone());
+        self.lyrics_prep.set(true);
         let pos = st.position.as_millis() as f64;
         let dur = if st.duration.is_zero() {
             track.duration_ms as f64

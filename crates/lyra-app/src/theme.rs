@@ -485,6 +485,8 @@ pub struct Theme {
     pub red: Color,
     /// Liquid Glass chrome (sidebar, player capsule, floating buttons, inspector).
     pub glass: Glass,
+    /// Draw glass as its plain tint while the full-screen cover flies.
+    pub glass_plain: bool,
     /// The app or the system asks for less motion.
     pub reduced_motion: bool,
 }
@@ -583,6 +585,7 @@ impl Theme {
                 sel: ink.alpha(pick!(0.12, 0.075)),
                 hover: ink.alpha(pick!(0.07, 0.045)),
             },
+            glass_plain: false,
             reduced_motion: false,
         }
     }
@@ -658,6 +661,7 @@ impl Theme {
                 sel: ink.alpha(pick!(0.13, 0.08)),
                 hover: ink.alpha(pick!(0.075, 0.05)),
             },
+            glass_plain: false,
             reduced_motion: false,
         }
     }
@@ -1176,8 +1180,6 @@ pub const POPOVER_IN: Spring = Spring::new(0.22, 0.0);
 pub const POPOVER_OUT: Spring = Spring::new(0.18, 0.0);
 /// Shared-element artwork flights into album pages and Now Playing.
 pub const FLIGHT: Spring = Spring::new(0.46, 0.06);
-/// Slow artwork colour crossfade in full-screen Now Playing.
-pub const WASH: Spring = Spring::new(1.2, 0.0);
 
 /// Opacity curves `(enter, exit)` of a menu, dialog or message.
 pub fn quick_fade() -> (Anim, Anim) {

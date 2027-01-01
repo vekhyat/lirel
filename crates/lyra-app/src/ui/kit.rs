@@ -125,7 +125,7 @@ pub fn glass(e: El, radius: f32, tint: Tint, t: Theme) -> El {
         })
         .border_gradient(1.0, g.rim_top, g.rim_bottom)
         .fill(fill);
-    if g.solid {
+    if g.solid || t.glass_plain {
         return e;
     }
     let sigma = if tint == Tint::Button { 10.0 } else { 22.0 };
@@ -139,7 +139,8 @@ pub fn glass(e: El, radius: f32, tint: Tint, t: Theme) -> El {
 /// The dark theme, for what floats over artwork whatever the app's own theme.
 pub fn over_art(s: &Lyra, t: Theme) -> Theme {
     let mut d = Theme::resolve(true, 1.0, s.accent);
-    (d.hair, d.reduced_motion, d.glass.solid) = (t.hair, t.reduced_motion, t.glass.solid);
+    (d.hair, d.reduced_motion, d.glass.solid, d.glass_plain) =
+        (t.hair, t.reduced_motion, t.glass.solid, t.glass_plain);
     d
 }
 
@@ -697,7 +698,7 @@ pub fn toast_capsule(
                 .max_lines(3),
         )
         .child_opt(action_btn);
-    if g.solid {
+    if g.solid || t.glass_plain {
         capsule
     } else {
         capsule.backdrop_blur(BackdropBlur::new(16.0).saturate(g.saturate))
