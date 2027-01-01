@@ -2348,7 +2348,8 @@ mod tests {
             .favorite_catalog_id(),
             None
         );
-        let old: Artist = serde_json::from_str(r#"{"id":"7","name":"A"}"#).unwrap();
+        let old: Artist =
+            serde_json::from_str(r#"{"id":"7","name":"A","top_songs":[],"albums":[]}"#).unwrap();
         assert_eq!(old.favorite, FavoriteState::Unknown);
     }
 
