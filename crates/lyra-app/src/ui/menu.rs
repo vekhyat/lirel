@@ -87,7 +87,7 @@ fn item_if(id: &'static str, title: impl Into<String>, enabled: bool) -> Line {
 }
 
 fn fav_item(s: &Lyra, track: &Track) -> Option<Line> {
-    if !s.favorite_action_available(track) {
+    if track.is_music_video || !s.favorite_action_available(track) {
         return None;
     }
     Some(item_if(
@@ -101,12 +101,15 @@ fn fav_item(s: &Lyra, track: &Track) -> Option<Line> {
     ))
 }
 
-fn suggest_less_item(s: &Lyra, track: &Track) -> Line {
-    item_if(
+fn suggest_less_item(s: &Lyra, track: &Track) -> Option<Line> {
+    if track.is_music_video {
+        return None;
+    }
+    Some(item_if(
         "suggest-less",
         tr!("action.suggest_less"),
         s.can_favorite(track) && !s.is_song_rating_pending(track),
-    )
+    ))
 }
 
 fn push_nav_links(s: &Lyra, v: &mut Vec<Line>, track: &Track) {
@@ -192,7 +195,9 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             if let Some(line) = fav_item(s, track) {
                 v.push(line);
             }
-            v.push(suggest_less_item(s, track));
+            if let Some(line) = suggest_less_item(s, track) {
+                v.push(line);
+            }
             if s.song_pin_available(track) {
                 v.push(item_if(
                     "pin-song",
@@ -353,7 +358,9 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 if let Some(line) = fav_item(s, track) {
                     v.push(line);
                 }
-                v.push(suggest_less_item(s, track));
+                if let Some(line) = suggest_less_item(s, track) {
+                    v.push(line);
+                }
                 if s.song_pin_available(track) {
                     v.push(item_if(
                         "pin-song",
@@ -1538,6 +1545,34 @@ mod tests {
             playlist: None,
         };
         assert!(!ids(&lines(&s, &other)).contains(&"pin-song"));
+    }
+
+    #[test]
+    fn music_video_menu_has_no_song_feedback_actions() {
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
+        let video = Track {
+            id: "9002".into(),
+            title: "Clip".into(),
+            is_music_video: true,
+            ..Track::default()
+        };
+        s.hydrate_song_favorites(std::iter::once(&video));
+        let target = MenuTarget::Track {
+            track: Box::new(video.clone()),
+            playlist: None,
+        };
+        let menu = lines(&s, &target);
+        let menu_ids = ids(&menu);
+        assert!(menu_ids.contains(&"watch-video"));
+        assert!(!menu_ids.contains(&"fav"));
+        assert!(!menu_ids.contains(&"suggest-less"));
+
+        s.now = Some(video);
+        let player = lines(&s, &MenuTarget::Player);
+        let player_ids = ids(&player);
+        assert!(!player_ids.contains(&"fav"));
+        assert!(!player_ids.contains(&"suggest-less"));
     }
 
     #[test]

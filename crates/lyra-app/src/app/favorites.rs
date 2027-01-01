@@ -11,6 +11,9 @@ use lyra_core::{Artist, FavoriteState, Item, Track};
 use super::{Load, Lyra, catalog::FAVORITE_SYNC_SECS};
 
 fn song_rating_id(track: &Track) -> Option<&str> {
+    if track.is_music_video {
+        return None;
+    }
     let id = track.id.trim();
     let candidate = if !id.is_empty() {
         id
@@ -157,15 +160,17 @@ impl Lyra {
     }
 
     pub fn is_favorite_pending(&self, track: &Track) -> bool {
-        song_keys(track)
-            .iter()
-            .any(|key| self.favorite_pending.contains_key(key))
+        !track.is_music_video
+            && song_keys(track)
+                .iter()
+                .any(|key| self.favorite_pending.contains_key(key))
     }
 
     pub fn is_suggest_less_pending(&self, track: &Track) -> bool {
-        song_keys(track)
-            .iter()
-            .any(|key| self.suggest_less_pending.contains(key))
+        !track.is_music_video
+            && song_keys(track)
+                .iter()
+                .any(|key| self.suggest_less_pending.contains(key))
     }
 
     /// Whether either song rating action is still in flight for this track.
@@ -1221,6 +1226,46 @@ mod tests {
             app.be.catalog.artist("artist-2").unwrap().favorite,
             FavoriteState::Favorite
         );
+    }
+
+    #[test]
+    fn music_videos_never_hydrate_or_send_song_ratings() {
+        let mut app = app();
+        app.be.catalog.set_song_favorite("9002", true).unwrap();
+        app.be.catalog.set_song_favorite("i.clip", true).unwrap();
+        app.be.catalog.set_song_favorite("9001", true).unwrap();
+        let video = Track {
+            id: "9002".into(),
+            cloud_id: Some("i.clip".into()),
+            title: "Clip".into(),
+            is_music_video: true,
+            ..Track::default()
+        };
+        let song = track("9001");
+
+        app.defer_spawns = true;
+        app.hydrate_song_favorites(std::iter::once(&video));
+        assert!(
+            app.deferred_spawns.is_empty(),
+            "music videos must not request song ratings hydration"
+        );
+        assert!(!app.can_favorite(&video));
+        assert!(!app.favorite_action_available(&video));
+        assert_eq!(app.favorite_state(&video), FavoriteState::Unknown);
+        app.toggle_favorite(&video);
+        app.suggest_less(&video);
+        assert!(app.favorite_pending.is_empty());
+        assert!(app.suggest_less_pending.is_empty());
+        assert!(!app.is_favorite_pending(&video));
+        assert!(!app.is_song_rating_pending(&video));
+        assert!(!app.favorites.contains("9002") && !app.favorites.contains("i.clip"));
+        assert_eq!(app.favorite_state(&video), FavoriteState::Unknown);
+
+        // A mixed album/list hydration requests and applies only the audio song.
+        app.defer_spawns = false;
+        app.hydrate_song_favorites([&video, &song]);
+        assert_eq!(app.favorite_state(&song), FavoriteState::Favorite);
+        assert_eq!(app.favorite_state(&video), FavoriteState::Unknown);
     }
 
     #[test]
