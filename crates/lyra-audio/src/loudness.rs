@@ -74,6 +74,32 @@ impl Loudness {
     }
 }
 
+/// A fixed level-match gain in dB for one rendition, used when Sound Check is off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoudnessMatch {
+    /// Fixed linear gain in dB, already bounded by the rendition's peak headroom.
+    pub gain_db: f32,
+}
+
+/// Computes a fixed gain in dB matching `render_lufs` to `reference_lufs` (such as the
+/// song's stereo master), using the rendition's measured `peak` to cap positive boost at
+/// the `-1.0 dBFS` headroom ceiling. Positive boost is withheld when the peak is missing,
+/// zero or not finite: no blind boost.
+pub fn compute_match_gain_db(render_lufs: f32, peak: Option<f32>, reference_lufs: f32) -> f32 {
+    if !render_lufs.is_finite() || !reference_lufs.is_finite() {
+        return 0.0;
+    }
+    let wanted = (reference_lufs - render_lufs).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+    if wanted <= 0.0 {
+        return wanted;
+    }
+    let Some(pk) = peak.filter(|pk| pk.is_finite() && *pk > 1e-6) else {
+        return 0.0;
+    };
+    let max_boost = (CEILING_DBFS as f32) - 20.0 * pk.log10();
+    wanted.min(max_boost.max(0.0))
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct KWeightBiquad {
     b0: f64,
@@ -332,6 +358,8 @@ pub struct GainNormalizer {
     /// Undoes what a blend took off that song to match the levels of the two. 1.0 outside one.
     mix_gain: f64,
     smooth_coeff: f64,
+    /// Fixed headroom-bounded matching gains stay linear; Sound Check keeps its ceiling guard.
+    linear: bool,
 }
 
 impl GainNormalizer {
@@ -351,7 +379,14 @@ impl GainNormalizer {
             song_gain: gain,
             mix_gain: 1.0,
             smooth_coeff,
+            linear: false,
         }
+    }
+
+    /// When true, applies fixed, peak-bounded matching gains linearly without the Sound Check
+    /// soft ceiling guard.
+    pub fn set_linear(&mut self, linear: bool) {
+        self.linear = linear;
     }
 
     /// Smoothly updates the normalizer target (zero clicks on toggle, target LUFS change, or
@@ -369,10 +404,14 @@ impl GainNormalizer {
         self.mix_gain = mix_gain;
     }
 
-    /// Glides to the gain of the song that takes over, inside a blend or behind the last one.
+    /// Sound Check glides between songs. Fixed matches change at the exact rendition boundary.
     pub(crate) fn next_song(&mut self, gain_db: f32, mix_db: f32) {
         self.set(self.enabled, gain_db);
         self.mix_gain = 10.0_f64.powf(f64::from(mix_db) / 20.0);
+        if self.linear {
+            // A previous Atmos boost could clip the first samples of a louder stereo song.
+            self.current_gain = self.song_gain * self.mix_gain;
+        }
     }
 
     /// True when disabled and the gain smoother has settled back to unity (`1.0`).
@@ -394,9 +433,9 @@ impl GainNormalizer {
     }
 
     #[inline(always)]
-    fn shape_sample(x: f64, gain: f64) -> i32 {
+    fn shape_sample(x: f64, gain: f64, linear: bool) -> i32 {
         let y = x * gain;
-        let shaped = if gain > 1.0 + 1e-6 {
+        let shaped = if !linear && gain > 1.0 + 1e-6 {
             soft_limit_ceiling(y)
         } else {
             y.clamp(-1.0, 1.0)
@@ -408,9 +447,13 @@ impl GainNormalizer {
     #[inline(always)]
     pub fn process_stereo_frame(&mut self, frame: [i32; 2]) -> [i32; 2] {
         let g = self.advance_gain();
+        let linear = self.linear;
         let l = f64::from(frame[0]) / FULL_SCALE;
         let r = f64::from(frame[1]) / FULL_SCALE;
-        [Self::shape_sample(l, g), Self::shape_sample(r, g)]
+        [
+            Self::shape_sample(l, g, linear),
+            Self::shape_sample(r, g, linear),
+        ]
     }
 
     /// Processes interleaved stereo full-scale `i32` samples in place.
@@ -430,11 +473,12 @@ impl GainNormalizer {
             }
             return;
         }
+        let linear = self.linear;
         for frame in samples.chunks_exact_mut(channels) {
             let g = self.advance_gain();
             for sample in frame.iter_mut() {
                 let x = f64::from(*sample) / FULL_SCALE;
-                *sample = Self::shape_sample(x, g);
+                *sample = Self::shape_sample(x, g, linear);
             }
         }
     }
@@ -757,5 +801,57 @@ mod tests {
             output_lufs > source_lufs,
             "limited boost should still apply: source {source_lufs:.3}, output {output_lufs:.3}"
         );
+    }
+
+    #[test]
+    fn fixed_match_gain_matches_reference_and_bounds_boost_by_peak_headroom() {
+        assert_eq!(compute_match_gain_db(-10.0, Some(0.99), -16.0), -6.0);
+        assert!((compute_match_gain_db(-20.0, Some(0.2), -14.0) - 6.0).abs() < 0.01);
+        // A stereo reference outside the Sound Check target range is still respected.
+        assert!((compute_match_gain_db(-20.0, Some(0.1), -10.0) - 10.0).abs() < 0.01);
+        // Peak 0.8 needs +8 dB but the -1 dBFS ceiling allows only ~+0.94 dB.
+        let clamped = compute_match_gain_db(-22.0, Some(0.8), -14.0);
+        assert!(clamped > 0.5 && clamped < 1.0, "clamped={clamped}");
+        // No peak information means no blind positive boost; attenuation stays safe.
+        assert_eq!(compute_match_gain_db(-22.0, None, -14.0), 0.0);
+        assert_eq!(compute_match_gain_db(-22.0, Some(0.0), -14.0), 0.0);
+        assert_eq!(compute_match_gain_db(-10.0, None, -16.0), -6.0);
+        assert_eq!(compute_match_gain_db(-50.0, Some(0.01), -10.0), MAX_GAIN_DB);
+        assert_eq!(compute_match_gain_db(-5.0, Some(0.01), -60.0), MIN_GAIN_DB);
+        assert_eq!(compute_match_gain_db(f32::NAN, Some(0.5), -14.0), 0.0);
+    }
+
+    #[test]
+    fn fixed_match_gain_applies_linearly_up_to_the_headroom_bound() {
+        let peak = 0.85_f64;
+        let gain_db = compute_match_gain_db(-20.0, Some(peak as f32), -14.0);
+        assert!(gain_db > 0.3 && gain_db < 0.5, "gain={gain_db}");
+        let mut pcm = stereo_sine(TEST_RATE, 1_000.0, 20.0 * peak.log10(), 0.1);
+        let original = pcm.clone();
+        let gain = 10.0_f64.powf(f64::from(gain_db) / 20.0);
+        let mut normalizer = GainNormalizer::new(TEST_RATE, true, gain_db);
+        normalizer.set_linear(true);
+        normalizer.process_channels(&mut pcm, 2);
+        let ceiling_i32 = (CEILING_LINEAR * FULL_SCALE).ceil() as i64;
+        for (index, (&source, &out)) in original.iter().zip(&pcm).enumerate() {
+            let abs = i64::from(out).abs();
+            assert!(
+                abs <= ceiling_i32 + 1,
+                "sample {index} exceeded ceiling: {out}"
+            );
+            let want = round_i32(f64::from(source) * gain);
+            assert!(
+                (i64::from(out) - i64::from(want)).abs() <= 1,
+                "sample {index}: {out} != {want} (linear, no limiter)"
+            );
+        }
+    }
+    #[test]
+    fn leaving_a_fixed_match_returns_to_unity_on_the_first_stereo_frame() {
+        let mut gain = GainNormalizer::new(TEST_RATE, true, 6.0);
+        gain.set_linear(true);
+        gain.next_song(0.0, 0.0);
+        let frame = [1_900_000_000, -1_900_000_000];
+        assert_eq!(gain.process_stereo_frame(frame), frame);
     }
 }

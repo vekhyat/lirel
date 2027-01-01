@@ -8,7 +8,8 @@ use crate::{
     analysis::Lookup,
     lock,
     loudness_cache::{CacheSaver, LoudnessCache},
-    record_completed_if_eligible, resolve_known_loudness, stream_quality, track_want,
+    record_completed_if_eligible, resolve_known_loudness, resolve_loudness_match, stream_quality,
+    track_want,
 };
 use lyra_audio::{ChannelLayout, Decoder, Handoff, QueuedTrack};
 use lyra_core::{PlaybackPref, StreamQuality, TransitionMode};
@@ -394,14 +395,13 @@ impl Prebuffer {
         let mut decoder = opened.decoder;
         decoder.set_sound_check(opened.sound_check.is_some());
         let layout = decoder.layout();
+        let mix = decoder.format().mix();
         let handoff = decoder.handoff();
-        let loudness = resolve_known_loudness(
-            &self.loudness_cache,
-            &id,
-            decoder.format().mix(),
-            layout,
-            opened.sound_check,
-        );
+        let loudness =
+            resolve_known_loudness(&self.loudness_cache, &id, mix, layout, opened.sound_check);
+        let loudness_match =
+            resolve_loudness_match(&self.loudness_cache, &id, mix, layout, opened.sound_check);
+        decoder.set_loudness_match(loudness_match);
         let live_update = LiveUpdate {
             want: opened.want,
             quality: opened.quality.clone(),

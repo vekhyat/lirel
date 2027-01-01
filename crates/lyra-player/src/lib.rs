@@ -19,7 +19,7 @@ use analysis::{Analyses, Lookup};
 pub use downloads::{OFFLINE_LEASE_TTL_SECS, OfflineStatus, download_store, media_cache};
 use loudness_cache::{CacheSaver, LoudnessCache};
 use lyra_audio::{
-    ChannelLayout, Decoder, Equalizer, Handoff, Loudness, Mix, Output, Player,
+    ChannelLayout, Decoder, Equalizer, Handoff, Loudness, LoudnessMatch, Mix, Output, Player,
     PlayerState as AudioState, QueueHandle,
 };
 use lyra_core::{
@@ -252,6 +252,47 @@ pub(crate) fn resolve_known_loudness(
         integrated_lufs: lyra_core::DEFAULT_TARGET_LUFS - sc.gain_db,
         peak: sc.peak,
     })
+}
+
+/// A cached measurement is only used for fixed Atmos matching when it was saved over a reliable
+/// share of the track, never a short seek snippet.
+fn reliable_measurement(cache: &mut LoudnessCache, key: &str) -> Option<(f32, f32)> {
+    if cache.coverage(key).is_some_and(|c| c >= MIN_CACHE_COVERAGE) {
+        cache.get(key)
+    } else {
+        None
+    }
+}
+
+/// Resolves a fixed, peak-bounded level match for an Atmos rendition, relative to the same
+/// track's stereo master level. The reference comes from the cached stereo measurement, or
+/// from trustworthy Apple `iTunNORM` metadata. The rendition's own render-specific measurement
+/// is required, so a first play never gets a blind boost.
+pub(crate) fn resolve_loudness_match(
+    cache: &Mutex<LoudnessCache>,
+    track_id: &str,
+    mix: Mix,
+    layout: ChannelLayout,
+    sound_check: Option<SoundCheck>,
+) -> Option<LoudnessMatch> {
+    if mix != Mix::Atmos {
+        return None;
+    }
+    let mut cache = lock(cache);
+    let (render_lufs, render_peak) =
+        reliable_measurement(&mut cache, &loudness_cache::key(track_id, mix, layout))?;
+    let reference_lufs = reliable_measurement(
+        &mut cache,
+        &loudness_cache::key(track_id, Mix::Stereo, ChannelLayout::Stereo),
+    )
+    .map(|(lufs, _)| lufs)
+    .or_else(|| {
+        let sc = sound_check?;
+        (sc.gain_db.is_finite() && (-18.0..=12.0).contains(&sc.gain_db))
+            .then_some(lyra_core::DEFAULT_TARGET_LUFS - sc.gain_db)
+    })?;
+    let gain_db = lyra_audio::compute_match_gain_db(render_lufs, Some(render_peak), reference_lufs);
+    gain_db.is_finite().then_some(LoudnessMatch { gain_db })
 }
 
 /// Maximum playback start offset (`2 s`) eligible to save a live loudness measurement to cache.
@@ -1094,6 +1135,7 @@ impl NativePlayback {
     fn output_with_loudness(
         &self,
         loudness: Option<Loudness>,
+        loudness_match: Option<LoudnessMatch>,
         start_offset: Duration,
         bit_perfect: bool,
     ) -> Output {
@@ -1110,6 +1152,7 @@ impl NativePlayback {
             equalizer: s.equalizer,
             loudness_norm: s.loudness_norm,
             loudness,
+            loudness_match,
             sing_along: s.sing_along,
             start_offset,
             ..Output::default()
@@ -1232,13 +1275,13 @@ impl NativePlayback {
             }
         };
         decoder.set_sound_check(sound_check.is_some());
-        let known_loudness = resolve_known_loudness(
-            &self.loudness_cache,
-            id,
-            decoder.format().mix(),
-            decoder.layout(),
-            sound_check,
-        );
+        let mix = decoder.format().mix();
+        let layout = decoder.layout();
+        let known_loudness =
+            resolve_known_loudness(&self.loudness_cache, id, mix, layout, sound_check);
+        let loudness_match =
+            resolve_loudness_match(&self.loudness_cache, id, mix, layout, sound_check);
+        decoder.set_loudness_match(loudness_match);
         // Start only once every retired player is gone. New players retire only under the
         // state lock, so none can start retiring while this one starts.
         let (mut state, output) = loop {
@@ -1253,8 +1296,12 @@ impl NativePlayback {
                 continue;
             }
             drop(retiring);
-            let mut output =
-                self.output_with_loudness(known_loudness, start, renditions.request.bit_perfect);
+            let mut output = self.output_with_loudness(
+                known_loudness,
+                loudness_match,
+                start,
+                renditions.request.bit_perfect,
+            );
             if let Some(seq) = stamp.request {
                 output.request =
                     lyra_audio::Request::new(self.request_seq.clone(), seq, self.hold.clone());
@@ -4950,6 +4997,130 @@ mod tests {
         assert!(
             resolve_known_loudness(&cache, "2", Mix::Atmos, ChannelLayout::Surround51, None)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn atmos_match_gain_uses_reliable_layout_measurement_and_stereo_reference() {
+        let cache = Mutex::new(LoudnessCache::in_memory());
+        let apple = Some(SoundCheck {
+            gain_db: -4.0,
+            peak: Some(0.95),
+        });
+        // No render-specific measurement yet: never a blind boost from stereo/metadata alone.
+        assert!(
+            resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Surround51, apple)
+                .is_none()
+        );
+        assert!(lock(&cache).record_with_coverage(
+            loudness_cache::key("1", Mix::Stereo, ChannelLayout::Stereo),
+            -14.0,
+            0.8,
+            0.98,
+        ));
+        assert!(
+            resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Surround51, apple)
+                .is_none()
+        );
+
+        // Measured 5.1 Atmos is 6 dB quieter than the song's stereo master.
+        assert!(lock(&cache).record_with_coverage(
+            loudness_cache::key("1", Mix::Atmos, ChannelLayout::Surround51),
+            -20.0,
+            0.25,
+            0.97,
+        ));
+        let matched =
+            resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Surround51, apple)
+                .expect("measured render and stereo reference match");
+        assert!((matched.gain_db - 6.0).abs() < 0.01, "{matched:?}");
+        // Other Atmos renderings stay isolated until measured themselves.
+        assert!(
+            resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Binaural, apple)
+                .is_none()
+        );
+        // Other mixes are never matched by this Atmos path.
+        assert!(
+            resolve_loudness_match(&cache, "1", Mix::Stereo, ChannelLayout::Stereo, apple)
+                .is_none()
+        );
+        assert!(
+            resolve_loudness_match(
+                &cache,
+                "1",
+                Mix::DolbyAudio,
+                ChannelLayout::Surround51,
+                apple
+            )
+            .is_none()
+        );
+
+        // Peak headroom limits a quiet, high-peak render instead of boosting blindly.
+        assert!(lock(&cache).record_with_coverage(
+            loudness_cache::key("1", Mix::Atmos, ChannelLayout::Surround71),
+            -22.0,
+            0.8,
+            0.96,
+        ));
+        let limited =
+            resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Surround71, apple)
+                .expect("measured render clamp");
+        assert!(
+            limited.gain_db > 0.5 && limited.gain_db < 1.0,
+            "{limited:?}"
+        );
+    }
+
+    #[test]
+    fn atmos_match_gain_uses_trusted_metadata_reference_and_rejects_partial_cache() {
+        let cache = Mutex::new(LoudnessCache::in_memory());
+        assert!(lock(&cache).record_with_coverage(
+            loudness_cache::key("1", Mix::Atmos, ChannelLayout::Binaural),
+            -18.0,
+            0.2,
+            0.97,
+        ));
+        // Metadata gain -4 dB implies -12 LUFS reference; +6 dB matches comfortably.
+        let apple = Some(SoundCheck {
+            gain_db: -4.0,
+            peak: Some(0.9),
+        });
+        let matched =
+            resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Binaural, apple)
+                .expect("metadata reference");
+        assert!((matched.gain_db - 6.0).abs() < 0.01, "{matched:?}");
+        assert!(
+            resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Binaural, None)
+                .is_none()
+        );
+
+        // A cached stereo measurement is preferred over metadata as the reference.
+        assert!(lock(&cache).record_with_coverage(
+            loudness_cache::key("1", Mix::Stereo, ChannelLayout::Stereo),
+            -14.0,
+            0.8,
+            0.95,
+        ));
+        let from_stereo =
+            resolve_loudness_match(&cache, "1", Mix::Atmos, ChannelLayout::Binaural, apple)
+                .expect("stereo cache reference");
+        assert!((from_stereo.gain_db - 4.0).abs() < 0.01, "{from_stereo:?}");
+
+        // Partial/seek snippets are not reliable enough for fixed matching.
+        assert!(lock(&cache).record_with_coverage(
+            loudness_cache::key("2", Mix::Stereo, ChannelLayout::Stereo),
+            -14.0,
+            0.8,
+            0.95,
+        ));
+        assert!(lock(&cache).record_with_coverage(
+            loudness_cache::key("2", Mix::Atmos, ChannelLayout::Stereo),
+            -20.0,
+            0.2,
+            0.4,
+        ));
+        assert!(
+            resolve_loudness_match(&cache, "2", Mix::Atmos, ChannelLayout::Stereo, apple).is_none()
         );
     }
 

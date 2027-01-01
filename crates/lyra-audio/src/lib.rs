@@ -25,7 +25,9 @@ pub use decode::{Block, Decoder, Format, Handoff, Mix, PacketSource};
 pub use devices::{DeviceKind, OutputDevice, output_devices, output_devices_cached};
 pub use eac3::ChannelLayout;
 pub use eq::{EqFilter, Equalizer};
-pub use loudness::{GainNormalizer, Loudness, LoudnessMeter, compute_gain_db};
+pub use loudness::{
+    GainNormalizer, Loudness, LoudnessMatch, LoudnessMeter, compute_gain_db, compute_match_gain_db,
+};
 pub use lyra_core::{Blend, EQ_BANDS_HZ, LoudnessSettings, SingAlongSettings, TransitionMode};
 pub use mixer::{BassSwapFilter, MixedOverlap, equal_power_gains, mix_overlap, soft_clip_to_i32};
 pub use sing_along::VocalReducer;
@@ -294,6 +296,8 @@ pub struct Output {
     pub loudness_norm: LoudnessSettings,
     /// Known loudness of the starting track (from cache or `iTunNORM`), if any.
     pub loudness: Option<Loudness>,
+    /// Fixed level match of the starting rendition, applied only when Sound Check is off.
+    pub loudness_match: Option<LoudnessMatch>,
     /// Initial Sing-Along real-time vocal reduction settings.
     pub sing_along: SingAlongSettings,
     /// For 5.1 output: label the surround pair `RL`/`RR` instead of `SL`/`SR`
@@ -318,6 +322,7 @@ impl Default for Output {
             equalizer: None,
             loudness_norm: LoudnessSettings::default(),
             loudness: None,
+            loudness_match: None,
             sing_along: SingAlongSettings::default(),
             surround_rear_51: true,
             start_offset: Duration::ZERO,
@@ -334,6 +339,7 @@ impl Output {
             self.equalizer = None;
             self.loudness_norm = LoudnessSettings::default();
             self.loudness = None;
+            self.loudness_match = None;
             self.sing_along = SingAlongSettings::default();
         }
         self
@@ -488,7 +494,17 @@ pub(crate) struct TrackBoundary {
     pub duration: Option<Duration>,
     /// Track B's known loudness (or `None` to rely on online adaptive measurement).
     pub loudness: Option<Loudness>,
+    /// Track B's fixed level match when Sound Check is off.
+    pub loudness_match: Option<LoudnessMatch>,
 }
+
+type MixChange = (
+    u64,
+    Option<Loudness>,
+    Mix,
+    ChannelLayout,
+    Option<LoudnessMatch>,
+);
 
 struct TrackClock {
     track_id: Option<String>,
@@ -503,7 +519,7 @@ struct TrackClock {
     boundaries: VecDeque<TrackBoundary>,
     /// Segment frame at which the song goes on in another mix or render layout, with
     /// what [`Controls::change_mix`] takes. The next song is only queued behind it.
-    mix_change: Option<(u64, Option<Loudness>, Mix, ChannelLayout)>,
+    mix_change: Option<MixChange>,
     /// Mixed overlaps in this segment that have not finished playing.
     overlaps: Overlaps,
 }
@@ -539,6 +555,8 @@ struct Controls {
     /// Known loudness of the active track (from cache or `iTunNORM`), or `None` when measuring
     /// online.
     loudness: Mutex<Option<Loudness>>,
+    /// Fixed level match of the active rendition, applied only when Sound Check is off.
+    loudness_match: Mutex<Option<LoudnessMatch>>,
     /// Conservative online adaptive gain in dB used when `loudness` is `None`.
     adaptive_gain_db: Mutex<f32>,
     loudness_version: AtomicU64,
@@ -707,6 +725,11 @@ impl Controls {
             equalizer_version: AtomicU64::new(0),
             loudness_norm: Mutex::new(output.loudness_norm.normalized()),
             loudness: Mutex::new(output.loudness),
+            loudness_match: Mutex::new(if output.bit_perfect {
+                None
+            } else {
+                output.loudness_match
+            }),
             adaptive_gain_db: Mutex::new(0.0),
             loudness_version: AtomicU64::new(0),
             sing_along: Mutex::new(output.sing_along.normalized()),
@@ -759,10 +782,14 @@ impl Controls {
     }
 
     pub(crate) fn push_boundary(&self, boundary: TrackBoundary) {
-        let mut clock = lock(&self.clock);
-        clock.boundaries.push_back(boundary);
-        let next = clock.next_change();
-        self.next_boundary_frame.store(next, Ordering::Release);
+        {
+            let mut clock = lock(&self.clock);
+            clock.boundaries.push_back(boundary);
+            let next = clock.next_change();
+            self.next_boundary_frame.store(next, Ordering::Release);
+        }
+        // A queued match can turn on fixed gain processing before the boundary is heard.
+        self.loudness_version.fetch_add(1, Ordering::Release);
     }
 
     /// Queues a switch to the song's other mix or render layout.
@@ -772,15 +799,23 @@ impl Controls {
         loudness: Option<Loudness>,
         mix: Mix,
         layout: ChannelLayout,
+        loudness_match: Option<LoudnessMatch>,
     ) {
-        lock(&self.clock).mix_change = Some((at_frame, loudness, mix, layout));
+        lock(&self.clock).mix_change = Some((at_frame, loudness, mix, layout, loudness_match));
         self.next_boundary_frame.store(at_frame, Ordering::Release);
+        self.loudness_version.fetch_add(1, Ordering::Release);
     }
 
     /// Goes on with the level of the song's other mix, known or as measured since the switch.
-    pub(crate) fn change_mix(&self, loudness: Option<Loudness>, mix: Mix, layout: ChannelLayout) {
+    pub(crate) fn change_mix(
+        &self,
+        loudness: Option<Loudness>,
+        mix: Mix,
+        layout: ChannelLayout,
+        loudness_match: Option<LoudnessMatch>,
+    ) {
         let measured = lock(&self.measured).filter(|m| m.mix == mix && m.layout == layout);
-        self.use_loudness(loudness, measured);
+        self.use_loudness(loudness, measured, loudness_match);
     }
 
     /// Registers a mixed overlap the decode thread is about to queue in this segment.
@@ -833,12 +868,12 @@ impl Controls {
             return false;
         }
         let mut flipped = false;
-        let mut last_boundary: Option<(u64, Option<Loudness>)> = None;
+        let mut last_boundary: Option<(u64, Option<Loudness>, Option<LoudnessMatch>)> = None;
         let change = lock(&self.clock)
             .mix_change
             .take_if(|(at_frame, ..)| frames >= *at_frame);
-        if let Some((_, loudness, mix, layout)) = change {
-            self.change_mix(loudness, mix, layout);
+        if let Some((_, loudness, mix, layout, loudness_match)) = change {
+            self.change_mix(loudness, mix, layout, loudness_match);
         }
         {
             let mut clock = lock(&self.clock);
@@ -854,14 +889,14 @@ impl Controls {
                 clock.played_before = b.b_offset;
                 clock.segment_start_frame = b.at_frame;
                 let new_gen = self.transitions.fetch_add(1, Ordering::AcqRel) + 1;
-                last_boundary = Some((new_gen, b.loudness));
+                last_boundary = Some((new_gen, b.loudness, b.loudness_match));
                 flipped = true;
             }
             let next = clock.next_change();
             self.next_boundary_frame.store(next, Ordering::Release);
         }
-        if let Some((new_gen, loudness)) = last_boundary {
-            self.activate_track_loudness(new_gen, loudness);
+        if let Some((new_gen, loudness, loudness_match)) = last_boundary {
+            self.activate_track_loudness(new_gen, loudness, loudness_match);
         }
         flipped
     }
@@ -870,7 +905,7 @@ impl Controls {
     /// at `(rate, channels)` for the same active track (quality handoff).
     pub(crate) fn next_segment(&self, rate: u32, channels: u8) {
         let mut flipped = self.advance_boundaries(self.in_flight.submitted.load(Ordering::Acquire));
-        let mut last_boundary: Option<(u64, Option<Loudness>)> = None;
+        let mut last_boundary: Option<(u64, Option<Loudness>, Option<LoudnessMatch>)> = None;
         {
             let mut clock = lock(&self.clock);
             let frames = self.in_flight.submitted.swap(0, Ordering::AcqRel);
@@ -886,7 +921,7 @@ impl Controls {
                     last.b_offset + frames_time(frames.saturating_sub(last.at_frame), old);
                 clock.segment_start_frame = 0;
                 let new_gen = self.transitions.fetch_add(count, Ordering::AcqRel) + count;
-                last_boundary = Some((new_gen, last.loudness));
+                last_boundary = Some((new_gen, last.loudness, last.loudness_match));
                 flipped = true;
             } else {
                 let delta = frames.saturating_sub(clock.segment_start_frame);
@@ -899,8 +934,8 @@ impl Controls {
             clock.format.rate = rate;
             clock.format.channels = channels;
         }
-        if let Some((new_gen, loudness)) = last_boundary {
-            self.activate_track_loudness(new_gen, loudness);
+        if let Some((new_gen, loudness, loudness_match)) = last_boundary {
+            self.activate_track_loudness(new_gen, loudness, loudness_match);
         }
         if flipped && !self.is_stopped() {
             (self.notify)();
@@ -916,6 +951,7 @@ impl Controls {
         duration: Option<Duration>,
         b_offset: Duration,
         loudness: Option<Loudness>,
+        loudness_match: Option<LoudnessMatch>,
     ) {
         self.advance_boundaries(self.in_flight.submitted.load(Ordering::Acquire));
         let new_gen = {
@@ -934,7 +970,7 @@ impl Controls {
             clock.segment_start_frame = 0;
             self.transitions.fetch_add(1, Ordering::AcqRel) + 1
         };
-        self.activate_track_loudness(new_gen, loudness);
+        self.activate_track_loudness(new_gen, loudness, loudness_match);
         if !self.is_stopped() {
             (self.notify)();
         }
@@ -957,18 +993,29 @@ impl Controls {
     }
 
     /// Promotes any staged measurement for `new_gen` into active state and updates Sound Check gain.
-    fn activate_track_loudness(&self, new_gen: u64, loudness: Option<Loudness>) {
+    fn activate_track_loudness(
+        &self,
+        new_gen: u64,
+        loudness: Option<Loudness>,
+        loudness_match: Option<LoudnessMatch>,
+    ) {
         let staged = {
             let mut map = lock(&self.staged_measurements);
             map.retain(|&g, _| g >= new_gen);
             map.remove(&new_gen)
         };
-        self.use_loudness(loudness, staged);
+        self.use_loudness(loudness, staged, loudness_match);
     }
 
-    fn use_loudness(&self, loudness: Option<Loudness>, measured: Option<LiveMeasurement>) {
+    fn use_loudness(
+        &self,
+        loudness: Option<Loudness>,
+        measured: Option<LiveMeasurement>,
+        loudness_match: Option<LoudnessMatch>,
+    ) {
         *lock(&self.measured) = measured;
         *lock(&self.loudness) = loudness;
+        *lock(&self.loudness_match) = loudness_match;
         let adaptive = if loudness.is_some() {
             0.0
         } else if let Some(m) = measured {
@@ -1106,45 +1153,119 @@ impl Controls {
         *lock(&self.equalizer)
     }
 
-    pub(crate) fn effective_loudness(&self) -> (bool, f32) {
-        let settings = *lock(&self.loudness_norm);
-        if !settings.enabled {
-            return (false, 0.0);
+    /// True when the active track or an already-queued rendition has a fixed level match.
+    fn has_fixed_match(&self) -> bool {
+        if lock(&self.loudness_match).is_some() {
+            return true;
         }
-        let gain_db = match *lock(&self.loudness) {
-            Some(loudness) => loudness.gain_db(settings.target_lufs),
-            None => *lock(&self.adaptive_gain_db),
-        };
-        (true, gain_db)
+        let clock = lock(&self.clock);
+        clock
+            .mix_change
+            .is_some_and(|(_, _, _, _, loudness_match)| loudness_match.is_some())
+            || clock.boundaries.iter().any(|b| b.loudness_match.is_some())
     }
 
-    /// The gain a track of this loudness gets with the settings as they are now.
-    pub(crate) fn gain_of(&self, loudness: Option<Loudness>) -> f32 {
+    /// Whether the normalizer needs to run at all: Sound Check on, or a fixed match somewhere.
+    fn loudness_processing(&self) -> bool {
+        if self.bit_perfect {
+            return false;
+        }
+        if lock(&self.loudness_norm).enabled {
+            return true;
+        }
+        self.has_fixed_match()
+    }
+
+    /// Whether rendered gains are fixed, peak-bounded matches (kept strictly linear).
+    pub(crate) fn loudness_linear(&self) -> bool {
+        !self.bit_perfect && !lock(&self.loudness_norm).enabled
+    }
+
+    pub(crate) fn loudness_norm_enabled(&self) -> bool {
+        lock(&self.loudness_norm).enabled
+    }
+
+    fn gain_with(
+        settings: LoudnessSettings,
+        bit_perfect: bool,
+        loudness: Option<Loudness>,
+        loudness_match: Option<LoudnessMatch>,
+    ) -> f32 {
+        if bit_perfect {
+            return 0.0;
+        }
+        if settings.enabled {
+            loudness.map_or(0.0, |l| l.gain_db(settings.target_lufs))
+        } else {
+            loudness_match.map_or(0.0, |m| m.gain_db)
+        }
+    }
+
+    pub(crate) fn effective_loudness(&self) -> (bool, f32) {
+        if self.bit_perfect {
+            return (false, 0.0);
+        }
         let settings = *lock(&self.loudness_norm);
-        loudness
-            .filter(|_| settings.enabled)
-            .map_or(0.0, |l| l.gain_db(settings.target_lufs))
+        let enabled = self.loudness_processing();
+        let gain_db = if settings.enabled {
+            match *lock(&self.loudness) {
+                Some(loudness) => loudness.gain_db(settings.target_lufs),
+                None => *lock(&self.adaptive_gain_db),
+            }
+        } else {
+            lock(&self.loudness_match).map_or(0.0, |m| m.gain_db)
+        };
+        (enabled, gain_db)
+    }
+
+    /// The gain for any rendition with the settings as they are now.
+    pub(crate) fn gain_for(
+        &self,
+        loudness: Option<Loudness>,
+        loudness_match: Option<LoudnessMatch>,
+    ) -> f32 {
+        let settings = *lock(&self.loudness_norm);
+        Self::gain_with(settings, self.bit_perfect, loudness, loudness_match)
     }
 
     /// The gain for the frames that the RT thread renders now, and the one it has scheduled next:
     /// for a mix of known loudness, or for the next track. What is rendered can be a song ahead of
     /// what is heard.
-    pub(crate) fn loudness_update(&self) -> (bool, f32, Option<f32>) {
-        let (enabled, mut gain_db) = self.effective_loudness();
+    pub(crate) fn loudness_update_for_rt(&self) -> (bool, f32, Option<f32>, bool) {
+        let settings = *lock(&self.loudness_norm);
+        let bit_perfect = self.bit_perfect;
+        let enabled = self.loudness_processing();
+        let linear = !bit_perfect && !settings.enabled;
+        let mut gain_db = if bit_perfect {
+            0.0
+        } else if settings.enabled {
+            match *lock(&self.loudness) {
+                Some(loudness) => loudness.gain_db(settings.target_lufs),
+                None => *lock(&self.adaptive_gain_db),
+            }
+        } else {
+            lock(&self.loudness_match).map_or(0.0, |m| m.gain_db)
+        };
         let clock = lock(&self.clock);
         let submitted = self.in_flight.submitted.load(Ordering::Acquire);
         let mix = clock
             .mix_change
-            .filter(|(_, loudness, ..)| loudness.is_some())
-            .map(|(at_frame, loudness, ..)| (at_frame, loudness));
-        let tracks = clock.boundaries.iter().map(|b| (b.at_frame, b.loudness));
-        for (at_frame, loudness) in mix.into_iter().chain(tracks) {
+            .filter(|(_, loudness, _, _, loudness_match)| {
+                loudness.is_some() || loudness_match.is_some() || !settings.enabled
+            })
+            .map(|(at_frame, loudness, _, _, loudness_match)| (at_frame, loudness, loudness_match));
+        let tracks = clock
+            .boundaries
+            .iter()
+            .map(|b| (b.at_frame, b.loudness, b.loudness_match));
+        for (at_frame, loudness, loudness_match) in mix.into_iter().chain(tracks) {
+            let track_gain = Self::gain_with(settings, bit_perfect, loudness, loudness_match);
             if at_frame > submitted {
-                return (enabled, gain_db, Some(self.gain_of(loudness)));
+                return (enabled, gain_db, Some(track_gain), linear);
             }
-            gain_db = self.gain_of(loudness);
+            gain_db = track_gain;
         }
-        (enabled, gain_db, None)
+        (enabled, gain_db, None, linear)
     }
 
     pub(crate) fn sing_along(&self) -> SingAlongSettings {
@@ -1396,10 +1517,13 @@ impl Player {
         track_id: Option<String>,
         duration: Option<Duration>,
         mut decoder: Decoder,
-        output: Output,
+        mut output: Output,
         paused: bool,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
+        if !output.bit_perfect && output.loudness_match.is_none() {
+            output.loudness_match = decoder.loudness_match();
+        }
         let output = output.without_processing();
         if output.bit_perfect {
             decoder.preserve_pcm();

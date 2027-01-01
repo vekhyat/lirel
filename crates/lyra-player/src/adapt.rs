@@ -10,7 +10,7 @@
 
 use crate::{
     Cancel, Resolver, lock, open_with_refresh, prebuffer::Prebuffer, resolve_known_loudness,
-    stream_quality,
+    resolve_loudness_match, stream_quality,
 };
 use lyra_audio::{ChannelLayout, Decoder};
 use lyra_core::{PlaybackPref, StreamQuality};
@@ -441,16 +441,28 @@ impl Supervisor {
             }
         };
         let layout = decoder.layout();
+        let mix = decoder.format().mix();
         let loudness = resolve_known_loudness(
             &ctx.loudness_cache,
             &ctx.current_meta.id,
-            decoder.format().mix(),
+            mix,
+            layout,
+            sound_check,
+        );
+        let loudness_match = resolve_loudness_match(
+            &ctx.loudness_cache,
+            &ctx.current_meta.id,
+            mix,
             layout,
             sound_check,
         );
         let before = ctx.decoded.switches();
-        ctx.decoded
-            .offer(decoder.with_loudness(loudness), starts_at);
+        ctx.decoded.offer(
+            decoder
+                .with_loudness(loudness)
+                .with_loudness_match(loudness_match),
+            starts_at,
+        );
         let offered = Instant::now();
         while ctx.decoded.switches() == before {
             if ctx.cancels.is_stopped() || offered.elapsed() > TAKE_WAIT {

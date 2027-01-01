@@ -1,5 +1,5 @@
 use crate::{
-    Error, Loudness, Result,
+    Error, Loudness, LoudnessMatch, Result,
     eac3::{ChannelLayout, Eac3Decoder},
 };
 use std::{
@@ -127,6 +127,8 @@ pub struct Decoder {
     damage: FileDamage,
     /// Set when it takes over in the middle of a song (see [`Self::with_loudness`]).
     pub(crate) loudness: Option<Loudness>,
+    /// Fixed level match of this rendition when Sound Check is off.
+    loudness_match: Option<LoudnessMatch>,
     /// Whether the current source carries Apple `iTunNORM` Sound Check metadata.
     has_sound_check: bool,
 }
@@ -147,6 +149,8 @@ pub struct Block<'a> {
     /// Whether this source carries Apple `iTunNORM` Sound Check metadata.
     pub has_sound_check: bool,
     pub(crate) loudness: Option<Loudness>,
+    /// Fixed level match of this rendition when Sound Check is off.
+    pub(crate) loudness_match: Option<LoudnessMatch>,
     /// Interleaved full-scale signed 32-bit PCM.
     pub samples: &'a [i32],
 }
@@ -389,6 +393,7 @@ impl Decoder {
             handoff: None,
             damage: FileDamage::default(),
             loudness: None,
+            loudness_match: None,
             has_sound_check: false,
         }
     }
@@ -421,6 +426,7 @@ impl Decoder {
             handoff: None,
             damage: FileDamage::default(),
             loudness: None,
+            loudness_match: None,
             has_sound_check: false,
         })
     }
@@ -428,6 +434,24 @@ impl Decoder {
     /// Says how loud this mix of the song is, before it is offered to a [`Handoff`].
     pub fn with_loudness(self, loudness: Option<Loudness>) -> Self {
         Self { loudness, ..self }
+    }
+
+    /// Sets the fixed level match of this rendition when Sound Check is off.
+    pub fn set_loudness_match(&mut self, loudness_match: Option<LoudnessMatch>) {
+        self.loudness_match = loudness_match;
+    }
+
+    /// Builder form of [`Self::set_loudness_match`].
+    pub fn with_loudness_match(self, loudness_match: Option<LoudnessMatch>) -> Self {
+        Self {
+            loudness_match,
+            ..self
+        }
+    }
+
+    /// The fixed level match of the current rendition when Sound Check is off.
+    pub fn loudness_match(&self) -> Option<LoudnessMatch> {
+        self.loudness_match
     }
 
     /// Marks whether this source carries Apple `iTunNORM` Sound Check metadata.
@@ -545,6 +569,7 @@ impl Decoder {
         self.decoder = next.decoder;
         self.damage = next.damage;
         self.loudness = next.loudness;
+        self.loudness_match = next.loudness_match;
         self.has_sound_check = next.has_sound_check;
         self.discard = None;
         self.left = next.left;
@@ -684,6 +709,7 @@ impl Decoder {
                 layout: self.layout,
                 has_sound_check: self.has_sound_check,
                 loudness: self.loudness,
+                loudness_match: self.loudness_match,
                 samples: &self.samples[drop * channels..end * channels],
             }));
         }
