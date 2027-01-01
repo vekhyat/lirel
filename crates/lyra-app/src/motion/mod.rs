@@ -417,17 +417,12 @@ impl Films {
             .any(|entry| entry.key == key && matches!(entry.state, State::Loading(_)))
     }
 
-    /// Cancels an in-flight request without touching a ready loop.
+    /// Cancels every in-flight request for `key` without touching a ready loop.
     pub fn cancel_loading(&mut self, key: &str) -> bool {
-        let Some(index) = self
-            .entries
-            .iter()
-            .position(|entry| entry.key == key && matches!(entry.state, State::Loading(_)))
-        else {
-            return false;
-        };
-        self.entries.remove(index);
-        true
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| !(entry.key == key && matches!(entry.state, State::Loading(_))));
+        self.entries.len() != before
     }
 
     /// Tracks whether the layer showing this loop is on screen. Offscreen loading requests are
@@ -1039,7 +1034,13 @@ mod tests {
             films.entries.first().map(|entry| &entry.state),
             Some(State::Failed(_))
         ));
-        assert!(films.tick(&mut tx, true));
+        assert!(
+            films
+                .entries
+                .first()
+                .is_some_and(|entry| entry.cache_path.is_none())
+        );
+        assert!(!films.tick(&mut tx, true));
         assert!(matches!(
             films.entries.first().map(|entry| &entry.state),
             Some(State::Failed(_))
@@ -1232,8 +1233,6 @@ mod tests {
         let mut rt =
             rune::Runtime::new(app, crate::ui::view, (1440.0, 900.0), rune::Env::default());
         rt.frame(0.0);
-        rt.update(|s, _| s.films.entries.clear());
-        rt.frame(0.02);
         let request_key = format!("want-film-{}", art.url_template);
         assert!(rt.find(&request_key).is_some());
 
@@ -1241,6 +1240,7 @@ mod tests {
         let weak = Arc::downgrade(&token);
         let key = art.url_template.clone();
         rt.update(move |s, _| {
+            s.films.entries.clear();
             s.films.entries.push(Entry {
                 key: key.clone(),
                 state: State::Loading(token),
