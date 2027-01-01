@@ -26,6 +26,7 @@ use crate::ui::add_playlist::AddPlaylistMenu;
 use crate::ui::menu::{MenuTarget, OpenMenu, RowDrag};
 use crate::ui::mini::MiniState;
 use crate::ui::new_playlist::NewPlaylistEditor;
+pub use playlist_edit::DeletePlaylistPrompt;
 
 mod account;
 mod automix;
@@ -417,6 +418,11 @@ pub struct Lyra {
     pub playlist_order: Vec<String>,
     pub playlist_menu: Option<PlaylistMenu>,
     pub playlist_drag: Option<PlaylistDrag>,
+    /// Per-playlist mutation tokens; a second edit waits until the current one finishes.
+    pub(super) playlist_write_pending: HashMap<String, u64>,
+    playlist_write_seq: u64,
+    /// Explicit delete confirmation sheet, when it is open.
+    pub delete_playlist_prompt: Option<DeletePlaylistPrompt>,
     /// The new-playlist sheet, when it is open.
     pub new_playlist: Option<NewPlaylistEditor>,
     /// The Add to Playlist menu, when it is open.
@@ -918,6 +924,9 @@ impl Lyra {
             playlist_order: saved.playlist_order.clone(),
             playlist_menu: None,
             playlist_drag: None,
+            playlist_write_pending: HashMap::new(),
+            playlist_write_seq: 0,
+            delete_playlist_prompt: None,
             new_playlist: None,
             add_playlist: None,
             playlist_seq: 0,
@@ -1608,7 +1617,7 @@ impl Lyra {
         failed: &'static str,
         work: impl FnOnce(&Backend, &account::AccountEpoch) -> lyra_core::Result<T> + Send + 'static,
         done: impl FnOnce(&mut Lyra, T) + Send + 'static,
-        undo: impl FnOnce(&mut Lyra) + Send + 'static,
+        undo: impl FnOnce(&mut Lyra, &lyra_core::Error) + Send + 'static,
     ) {
         let epoch = self.settings.epoch();
         let worker_epoch = epoch.clone();
@@ -1622,7 +1631,7 @@ impl Lyra {
                 match result {
                     Ok(value) => done(s, value),
                     Err(err) => {
-                        undo(s);
+                        undo(s, &err);
                         s.report_failure(failed, &err);
                     }
                 }
@@ -1703,6 +1712,7 @@ impl Lyra {
     /// True while any modal sheet or dialog is currently open above the main window.
     pub fn has_open_modal(&self) -> bool {
         self.duplicates.is_some()
+            || self.delete_playlist_prompt.is_some()
             || self.smart_playlist_editor.is_some()
             || self.new_playlist.is_some()
             || self.add_playlist.is_some()

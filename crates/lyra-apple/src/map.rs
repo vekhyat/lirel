@@ -439,8 +439,12 @@ fn into_track_in(res: RawResource, inherited: Inherited<'_>) -> Option<Track> {
     let cloud_id = play_params
         .as_ref()
         .and_then(|p| p.id.as_deref())
-        .or(res.id.as_deref())
-        .filter(|s| s.starts_with("i."))
+        .filter(|s| s.starts_with("i.") && s.len() > 2)
+        .or_else(|| {
+            res.id
+                .as_deref()
+                .filter(|s| s.starts_with("i.") && s.len() > 2)
+        })
         .map(str::to_string);
     let is_music_video = matches!(
         res.kind.as_str(),

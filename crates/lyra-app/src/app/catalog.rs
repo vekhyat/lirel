@@ -589,7 +589,10 @@ impl Lyra {
         }
         match self.page.clone() {
             Page::Album(id) => drop(self.albums.remove(&id)),
-            Page::Playlist(id) => drop(self.playlists.remove(&id)),
+            Page::Playlist(id) => {
+                self.playlist_write_pending.remove(&id);
+                drop(self.playlists.remove(&id));
+            }
             Page::Artist(id) => {
                 self.artists.remove(&id);
                 self.artist_load = None;
@@ -1122,7 +1125,9 @@ impl Lyra {
     /// Apple owns the order of Favorite Songs. Discard any previous locally saved order
     /// only with its mark or ID; a title match alone could be a user-named playlist.
     fn apply_saved_playlist_order(&mut self, id: &str, playlist: &mut Playlist) {
-        if playlist.is_library && (playlist.is_favorites || playlist.id == "p.favorites") {
+        if playlist.is_library
+            && (playlist.is_favorites || playlist.id == "p.favorites" || playlist.can_edit)
+        {
             if self.track_order.remove(id).is_some() {
                 self.save_soon();
             }

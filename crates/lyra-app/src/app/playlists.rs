@@ -108,17 +108,20 @@ impl Lyra {
             || self.library_sort.playlist_tracks_desc
     }
 
-    /// Whether Lyra lets you reorder playlist `id`: your own library playlists, not Apple's
-    /// catalogue playlists or Favourite Songs, which Apple keeps in its own order.
-    /// Disabled while filtering or sorting inside a playlist so drag-reorder cannot corrupt order.
+    /// Whether Lyra lets you reorder playlist `id`: your own editable library playlists,
+    /// not Apple's catalogue playlists, read-only mixes, or Favourite Songs. Disabled while
+    /// filtering/sorting, offline, or while a server save is in flight.
     pub fn can_reorder(&self, id: &str) -> bool {
-        if self.is_playlist_view_transformed() {
+        if self.offline_mode || self.is_playlist_view_transformed() {
             return false;
         }
-        self.playlists
-            .get(id)
-            .and_then(Load::ready)
-            .is_some_and(|p| p.is_library && !is_favorite_songs(p) && p.tracks.len() > 1)
+        self.can_edit_playlist(id)
+            && !self.is_playlist_write_pending(id)
+            && self
+                .playlists
+                .get(id)
+                .and_then(Load::ready)
+                .is_some_and(|p| p.tracks.len() > 1)
     }
 
     pub fn toggle_playlist_sort_menu(&mut self) {
@@ -218,26 +221,6 @@ impl Lyra {
 
     pub fn has_custom_order(&self, id: &str) -> bool {
         self.track_order.contains_key(id)
-    }
-
-    /// Moves row `from` of playlist `id` to row `to` and remembers the new order. Playing the
-    /// playlist follows it.
-    pub fn move_playlist_track(&mut self, id: &str, from: usize, to: usize) {
-        if !self.can_reorder(id) {
-            return;
-        }
-        let Some(Load::Ready(p)) = self.playlists.get_mut(id) else {
-            return;
-        };
-        if from == to || from >= p.tracks.len() || to >= p.tracks.len() {
-            return;
-        }
-        let t = p.tracks.remove(from);
-        p.tracks.insert(to, t);
-        let order = p.tracks.iter().map(|t| t.id.clone()).collect();
-        self.track_order.insert(id.to_string(), order);
-        self.lib_view_cache.get_mut().clear();
-        self.save_soon();
     }
 
     /// Forgets Lyra's order for playlist `id` and reloads it in Apple Music's.
@@ -414,15 +397,19 @@ mod tests {
     fn reorder_only_touches_your_playlists_and_drives_playback() {
         let mut s = Lyra::new(Backend::mock(), Saved::default());
         s.sync = true;
-        let mut mine = Playlist {
-            id: "p.mine".into(),
-            is_library: true,
-            tracks: vec![track("1", ""), track("2", ""), track("1", "")],
-            ..Default::default()
-        };
-        s.playlists
-            .insert(mine.id.clone(), Load::Ready(mine.clone()));
-        s.move_playlist_track("p.mine", 0, 2);
+        s.boot();
+        let made =
+            s.be.catalog
+                .create_library_playlist(
+                    "Mine",
+                    None,
+                    &[track("1", ""), track("2", ""), track("1", "")],
+                )
+                .unwrap();
+        let id = made.id.clone();
+        s.load_library_playlists();
+        s.load_playlist(&id);
+        s.move_playlist_track(&id, 0, 2);
         let ids = |s: &Lyra, id: &str| -> Vec<String> {
             s.playlists[id]
                 .ready()
@@ -432,23 +419,58 @@ mod tests {
                 .map(|t| t.id.clone())
                 .collect()
         };
-        assert_eq!(ids(&s, "p.mine"), ["2", "1", "1"]);
-        assert_eq!(s.track_order["p.mine"], ["2", "1", "1"]);
+        assert_eq!(ids(&s, &id), ["2", "1", "1"]);
+        assert_eq!(
+            s.be.catalog
+                .playlist(&id)
+                .unwrap()
+                .tracks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["2", "1", "1"]
+        );
+        assert!(
+            !s.has_custom_order(&id),
+            "server-backed playlists do not keep a competing local order"
+        );
+        s.play_playlist(&id, crate::queue::Start::Play);
+        assert_eq!(s.now.as_ref().map(|t| t.id.as_str()), Some("2"));
 
-        mine.id = "p.fav".into();
-        mine.title = "Favourite Songs".into();
-        s.playlists
-            .insert(mine.id.clone(), Load::Ready(mine.clone()));
-        s.move_playlist_track("p.fav", 0, 2);
-        assert_eq!(ids(&s, "p.fav"), ["1", "2", "1"]);
-        assert!(!s.has_custom_order("p.fav"));
+        // Favorite Songs and read-only mixes never reorder.
+        s.load_playlist("pl-fav");
+        let fav_before = ids(&s, "pl-fav");
+        s.move_playlist_track("pl-fav", 0, 2);
+        assert_eq!(ids(&s, "pl-fav"), fav_before);
+        assert!(!s.can_reorder("pl-fav"));
 
-        mine.id = "p.favorites".into();
-        mine.title = "喜爱的歌曲".into();
-        s.playlists.insert(mine.id.clone(), Load::Ready(mine));
-        s.move_playlist_track("p.favorites", 0, 2);
-        assert_eq!(ids(&s, "p.favorites"), ["1", "2", "1"]);
-        assert!(!s.has_custom_order("p.favorites"));
+        s.load_playlist("pl-3");
+        let curated_before = ids(&s, "pl-3");
+        s.move_playlist_track("pl-3", 0, 2);
+        assert_eq!(ids(&s, "pl-3"), curated_before);
+        assert!(!s.can_reorder("pl-3"));
+    }
+
+    #[test]
+    fn legacy_local_order_is_pruned_for_editable_playlists() {
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        s.boot();
+        s.load_playlist("pl-0");
+        s.track_order
+            .insert("pl-0".into(), vec!["old".into(), "order".into()]);
+        let mut fresh = s.be.catalog.playlist("pl-0").unwrap();
+        let original: Vec<String> = fresh.tracks.iter().map(|t| t.id.clone()).collect();
+        s.apply_saved_playlist_order("pl-0", &mut fresh);
+        assert_eq!(
+            fresh
+                .tracks
+                .iter()
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>(),
+            original
+        );
+        assert!(!s.has_custom_order("pl-0"));
     }
 
     fn sample_playlist(id: &str, title: &str) -> Playlist {
@@ -553,6 +575,7 @@ mod tests {
             id: "p.mine".into(),
             title: "Mine".into(),
             is_library: true,
+            can_edit: true,
             tracks: vec![track("1", "Zebra"), track("2", "Alpha"), track("3", "Beta")],
             ..Default::default()
         };

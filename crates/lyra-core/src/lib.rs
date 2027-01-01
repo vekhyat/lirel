@@ -402,6 +402,101 @@ pub struct Playlist {
     pub tracks: Vec<Track>,
 }
 
+/// Apple resource type used when replacing a library playlist's complete track list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PlaylistTrackKind {
+    Song,
+    LibrarySong,
+    MusicVideo,
+    LibraryMusicVideo,
+}
+
+impl PlaylistTrackKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Song => "songs",
+            Self::LibrarySong => "library-songs",
+            Self::MusicVideo => "music-videos",
+            Self::LibraryMusicVideo => "library-music-videos",
+        }
+    }
+
+    pub fn from_api(value: &str) -> Option<Self> {
+        match value {
+            "songs" => Some(Self::Song),
+            "library-songs" => Some(Self::LibrarySong),
+            "music-videos" => Some(Self::MusicVideo),
+            "library-music-videos" => Some(Self::LibraryMusicVideo),
+            _ => None,
+        }
+    }
+
+    pub fn is_library(self) -> bool {
+        matches!(self, Self::LibrarySong | Self::LibraryMusicVideo)
+    }
+}
+
+/// Stable identity of one occurrence in a library playlist.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PlaylistTrackRef {
+    pub id: String,
+    pub kind: PlaylistTrackKind,
+}
+
+impl PlaylistTrackRef {
+    /// The resource reference used to rewrite existing playlist occurrences.
+    ///
+    /// Library occurrences keep their `i.*` resource ID (normally in [`Track::cloud_id`]) even
+    /// when the playable catalog ID is [`Track::id`].
+    pub fn from_track(track: &Track) -> Option<Self> {
+        let cloud = track
+            .cloud_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| id.starts_with("i.") && id.len() > 2);
+        let id = cloud.unwrap_or_else(|| track.id.trim());
+        if id.is_empty() {
+            return None;
+        }
+        let library = id.starts_with("i.");
+        let kind = match (library, track.is_music_video) {
+            (true, true) => PlaylistTrackKind::LibraryMusicVideo,
+            (true, false) => PlaylistTrackKind::LibrarySong,
+            (false, true) => PlaylistTrackKind::MusicVideo,
+            (false, false) => PlaylistTrackKind::Song,
+        };
+        Some(Self {
+            id: id.to_string(),
+            kind,
+        })
+    }
+
+    pub fn from_tracks(tracks: &[Track]) -> Option<Vec<Self>> {
+        tracks.iter().map(Self::from_track).collect()
+    }
+}
+
+/// A full replacement is allowed only to reorder or remove existing occurrences.
+pub fn playlist_rewrite_preserves_contents(
+    expected: &[PlaylistTrackRef],
+    desired: &[PlaylistTrackRef],
+) -> bool {
+    let mut remaining = std::collections::HashMap::new();
+    for item in expected {
+        *remaining.entry(item).or_insert(0usize) += 1;
+    }
+    for item in desired {
+        let Some(count) = remaining.get_mut(item) else {
+            return false;
+        };
+        if *count == 0 {
+            return false;
+        }
+        *count -= 1;
+    }
+    true
+}
+
 impl Playlist {
     /// Whether this is Apple's Favorite Songs. Without Apple's mark, its English titles count.
     pub fn is_favorite_songs(&self) -> bool {
@@ -1282,6 +1377,15 @@ pub enum Error {
     SessionExpired,
     #[error("The requested item could not be found.")]
     NotFound,
+    /// The playlist is not editable or is managed by Apple.
+    #[error("This playlist can’t be changed.")]
+    ReadOnly,
+    /// The playlist differs from the snapshot the user acted on.
+    #[error("This playlist changed on another device. It has been reloaded.")]
+    Conflict,
+    /// A playlist could not be read completely, so no replacement was attempted.
+    #[error("The playlist couldn’t be checked completely, so nothing was changed.")]
+    Incomplete,
     #[error("This song is unavailable.")]
     SongUnavailable,
     #[error("{}", downloads::KEY_MESSAGE)]
@@ -1547,6 +1651,55 @@ pub trait Catalog: Send + Sync {
         let _ = (id, tracks);
         Err(Error::Other(
             "this catalog cannot add tracks to a library playlist".into(),
+        ))
+    }
+
+    /// Fresh complete playlist plus the exact server occurrence identities in order.
+    ///
+    /// Catalogs that can enforce strict completeness override this; the fallback is suitable
+    /// for simple in-memory collections.
+    fn playlist_for_update(&self, id: &str) -> Result<(Playlist, Vec<PlaylistTrackRef>)> {
+        let playlist = self.playlist(id)?;
+        let refs = PlaylistTrackRef::from_tracks(&playlist.tracks).ok_or(Error::Incomplete)?;
+        Ok((playlist, refs))
+    }
+
+    /// Reorders or removes existing occurrences with a fresh snapshot comparison before PUT.
+    fn edit_library_playlist_tracks(
+        &self,
+        id: &str,
+        expected: &[PlaylistTrackRef],
+        desired: &[PlaylistTrackRef],
+    ) -> Result<()> {
+        let (playlist, current) = self.playlist_for_update(id)?;
+        if !playlist.is_library || !playlist.can_edit || playlist.is_favorite_songs() {
+            return Err(Error::ReadOnly);
+        }
+        if current != expected {
+            return Err(Error::Conflict);
+        }
+        if !playlist_rewrite_preserves_contents(expected, desired) {
+            return Err(Error::Conflict);
+        }
+        self.replace_library_playlist_tracks(id, desired)
+    }
+
+    /// Full ordered replacement of a library playlist's tracks.
+    /// Callers normally use [`Catalog::edit_library_playlist_tracks`], which checks freshness.
+    fn replace_library_playlist_tracks(
+        &self,
+        _id: &str,
+        _tracks: &[PlaylistTrackRef],
+    ) -> Result<()> {
+        Err(Error::Other(
+            "this catalog cannot rewrite playlist tracks".into(),
+        ))
+    }
+
+    /// Deletes one of the signed-in account's editable library playlists.
+    fn delete_library_playlist(&self, _id: &str) -> Result<()> {
+        Err(Error::Other(
+            "this catalog cannot delete library playlists".into(),
         ))
     }
 }
@@ -2021,6 +2174,90 @@ pub trait Playback: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_track_refs_distinguish_library_and_catalog_occurrences() {
+        let library = Track {
+            id: "1440".into(),
+            cloud_id: Some("i.abc".into()),
+            ..Track::default()
+        };
+        let catalog = Track {
+            id: "1440".into(),
+            ..Track::default()
+        };
+        let video = Track {
+            id: "i.vid".into(),
+            is_music_video: true,
+            ..Track::default()
+        };
+        assert_eq!(
+            PlaylistTrackRef::from_track(&library),
+            Some(PlaylistTrackRef {
+                id: "i.abc".into(),
+                kind: PlaylistTrackKind::LibrarySong,
+            })
+        );
+        assert_eq!(
+            PlaylistTrackRef::from_track(&catalog),
+            Some(PlaylistTrackRef {
+                id: "1440".into(),
+                kind: PlaylistTrackKind::Song,
+            })
+        );
+        assert_eq!(
+            PlaylistTrackRef::from_track(&video),
+            Some(PlaylistTrackRef {
+                id: "i.vid".into(),
+                kind: PlaylistTrackKind::LibraryMusicVideo,
+            })
+        );
+        assert_eq!(
+            PlaylistTrackRef::from_track(&Track::default()),
+            None,
+            "blank identity cannot be rewritten safely"
+        );
+    }
+
+    #[test]
+    fn playlist_rewrite_accepts_only_reordering_and_removing_duplicates() {
+        let a = PlaylistTrackRef {
+            id: "a".into(),
+            kind: PlaylistTrackKind::Song,
+        };
+        let b = PlaylistTrackRef {
+            id: "b".into(),
+            kind: PlaylistTrackKind::Song,
+        };
+        let expected = vec![a.clone(), b.clone(), a.clone()];
+        assert!(playlist_rewrite_preserves_contents(
+            &expected,
+            &[a.clone(), a.clone(), b.clone()]
+        ));
+        assert!(playlist_rewrite_preserves_contents(
+            &expected,
+            &[a.clone(), b.clone()]
+        ));
+        assert!(playlist_rewrite_preserves_contents(
+            &expected,
+            &[a.clone(), b.clone(), a.clone()]
+        ));
+        assert!(!playlist_rewrite_preserves_contents(
+            &expected,
+            &[a.clone(), b.clone(), a.clone(), a.clone()]
+        ));
+        assert!(!playlist_rewrite_preserves_contents(
+            &expected,
+            &[a.clone(), a.clone()]
+        ));
+        let mut library_a = a.clone();
+        library_a.kind = PlaylistTrackKind::LibrarySong;
+        library_a.id = "i.a".into();
+        assert!(!playlist_rewrite_preserves_contents(
+            &expected,
+            &[library_a, b, a]
+        ));
+    }
 
     #[test]
     fn automatic_preamp_makes_room_for_the_whole_curve() {

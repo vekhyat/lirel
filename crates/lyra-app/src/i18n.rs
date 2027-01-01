@@ -88,6 +88,9 @@ pub fn error_text(msg: &str) -> Cow<'_, str> {
         (Error::Unauthorized, msg!("error.unauthorized")),
         (Error::SessionExpired, msg!("error.session_expired")),
         (Error::NotFound, msg!("error.not_found")),
+        (Error::ReadOnly, msg!("error.playlist_read_only")),
+        (Error::Conflict, msg!("error.playlist_changed")),
+        (Error::Incomplete, msg!("error.playlist_incomplete")),
         (Error::SongUnavailable, msg!("error.song_unavailable")),
         (Error::DownloadKey, msg!("error.download_key")),
     ];
@@ -309,6 +312,9 @@ mod tests {
             Error::Unauthorized,
             Error::SessionExpired,
             Error::NotFound,
+            Error::ReadOnly,
+            Error::Conflict,
+            Error::Incomplete,
             Error::SongUnavailable,
             Error::DownloadKey,
             Error::Network("HTTP 503".into()),
@@ -319,7 +325,7 @@ mod tests {
             apply(Some("zh-Hans"));
             assert_ne!(error(err), err.to_string());
         }
-        assert!(error(&errors[5]).contains("HTTP 503"));
+        assert!(error(errors.last().unwrap()).contains("HTTP 503"));
         let own = Error::Other("decoder: bad frame".into());
         assert_eq!(error(&own), "decoder: bad frame");
     }

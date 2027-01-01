@@ -165,6 +165,7 @@ pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
                 s.close_smart_playlist_editor();
             }
         }
+        Key::Escape if s.delete_playlist_prompt.is_some() => s.cancel_delete_playlist(),
         Key::Escape if s.duplicates.is_some() => s.close_duplicates(),
         Key::Escape if s.info_sheet.is_some() => s.close_track_info(),
         Key::Escape if s.eq_preset_menu_open => s.eq_preset_menu_open = false,

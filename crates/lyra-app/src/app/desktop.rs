@@ -270,6 +270,7 @@ impl Lyra {
             self.sidebar_overlay = false;
             self.panel = Panel::None;
             self.duplicates = None;
+            self.delete_playlist_prompt = None;
             self.smart_playlist_editor = None;
             self.new_playlist = None;
             self.add_playlist = None;

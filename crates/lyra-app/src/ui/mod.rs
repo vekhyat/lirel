@@ -8,6 +8,7 @@ mod browse;
 pub mod caption;
 #[cfg(test)]
 mod continuity_tests;
+mod delete_playlist;
 mod downloads;
 mod duplicates;
 pub mod first_run;
@@ -567,6 +568,11 @@ fn overlays(
             s.duplicates
                 .as_ref()
                 .map(|d| duplicates::sheet(s, d, w, h, t).raise()),
+        )
+        .child_opt(
+            s.delete_playlist_prompt
+                .as_ref()
+                .map(|p| delete_playlist::sheet(s, p, w, h, t).raise()),
         )
         .child_opt(
             s.add_playlist

@@ -2215,6 +2215,25 @@ impl Catalog for AppleMusic {
     fn add_playlist_tracks(&self, id: &str, tracks: &[Track]) -> lyra_core::Result<()> {
         playlists::add_playlist_tracks(self, id, tracks)
     }
+
+    fn playlist_for_update(
+        &self,
+        id: &str,
+    ) -> lyra_core::Result<(Playlist, Vec<lyra_core::PlaylistTrackRef>)> {
+        playlists::library_playlist_for_update(self, id)
+    }
+
+    fn replace_library_playlist_tracks(
+        &self,
+        id: &str,
+        tracks: &[lyra_core::PlaylistTrackRef],
+    ) -> lyra_core::Result<()> {
+        playlists::replace_library_playlist_tracks(self, id, tracks)
+    }
+
+    fn delete_library_playlist(&self, id: &str) -> lyra_core::Result<()> {
+        playlists::delete_library_playlist(self, id)
+    }
 }
 
 /// Prefer syllable lyrics, falling back to line-timed lyrics unless rate-limited/offline.
@@ -2334,6 +2353,7 @@ pub(crate) fn map_http_status(
         200..=299 => None,
         401 | 403 => Some(lyra_core::Error::Unauthorized),
         404 => Some(lyra_core::Error::NotFound),
+        409 | 412 => Some(lyra_core::Error::Conflict),
         429 => {
             let wait = retry_after
                 .map(|d| format!("; retry after {}s", d.as_secs().max(1)))
@@ -3685,6 +3705,7 @@ mod network_and_cache_tests {
         base: String,
         port: u16,
         paths: Arc<Mutex<Vec<(String, String)>>>,
+        bodies: Arc<Mutex<Vec<String>>>,
         stop: Arc<AtomicBool>,
         join: Option<thread::JoinHandle<()>>,
     }
@@ -3696,10 +3717,12 @@ mod network_and_cache_tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let paths = Arc::new(Mutex::new(Vec::new()));
+            let bodies = Arc::new(Mutex::new(Vec::new()));
             let stop = Arc::new(AtomicBool::new(false));
             let counter = Arc::new(AtomicUsize::new(0));
             let handler = Arc::new(handler);
-            let (paths_bg, stop_bg) = (Arc::clone(&paths), Arc::clone(&stop));
+            let (paths_bg, bodies_bg, stop_bg) =
+                (Arc::clone(&paths), Arc::clone(&bodies), Arc::clone(&stop));
             let join = thread::spawn(move || {
                 while !stop_bg.load(Ordering::Relaxed) {
                     let Ok((stream, _)) = listener.accept() else {
@@ -3708,18 +3731,20 @@ mod network_and_cache_tests {
                     if stop_bg.load(Ordering::Relaxed) {
                         break;
                     }
-                    let (handler, paths, counter) = (
+                    let (handler, paths, bodies, counter) = (
                         Arc::clone(&handler),
                         Arc::clone(&paths_bg),
+                        Arc::clone(&bodies_bg),
                         Arc::clone(&counter),
                     );
                     thread::spawn(move || {
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let Some((method, target)) = read_req(&stream) else {
+                        let Some((method, target, body)) = read_req(&stream) else {
                             return;
                         };
                         let seq = counter.fetch_add(1, Ordering::SeqCst);
                         paths.lock().unwrap().push((method.clone(), target.clone()));
+                        bodies.lock().unwrap().push(body);
                         if let Some((status, body)) = handler(&method, &target, seq) {
                             write_resp(&stream, status, &body);
                         }
@@ -3730,6 +3755,7 @@ mod network_and_cache_tests {
                 base: format!("http://127.0.0.1:{port}"),
                 port,
                 paths,
+                bodies,
                 stop,
                 join: Some(join),
             }
@@ -3744,11 +3770,24 @@ mod network_and_cache_tests {
                 .count()
         }
 
+        fn count_method(&self, method: &str) -> usize {
+            self.paths
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _)| m == method)
+                .count()
+        }
+
         fn total_requests(&self) -> usize {
             self.paths.lock().unwrap().len()
         }
         fn clear_requests(&self) {
             self.paths.lock().unwrap().clear();
+            self.bodies.lock().unwrap().clear();
+        }
+        fn request_bodies(&self) -> Vec<String> {
+            self.bodies.lock().unwrap().clone()
         }
     }
 
@@ -3762,7 +3801,7 @@ mod network_and_cache_tests {
         }
     }
 
-    fn read_req(mut stream: &TcpStream) -> Option<(String, String)> {
+    fn read_req(mut stream: &TcpStream) -> Option<(String, String, String)> {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         let header_end = loop {
@@ -3784,15 +3823,16 @@ mod network_and_cache_tests {
             .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
             .and_then(|(_, v)| v.trim().parse().ok())
             .unwrap_or(0);
-        let mut have = buf.len() - header_end;
-        while have < content_len {
+        while buf.len() < header_end + content_len {
             let n = stream.read(&mut chunk).ok()?;
             if n == 0 {
                 break;
             }
-            have += n;
+            buf.extend_from_slice(&chunk[..n]);
         }
-        Some((method, target))
+        let body_end = (header_end + content_len).min(buf.len());
+        let body = String::from_utf8_lossy(&buf[header_end..body_end]).into_owned();
+        Some((method, target, body))
     }
 
     fn write_resp(mut stream: &TcpStream, status: u16, body: &str) {
@@ -3874,6 +3914,331 @@ mod network_and_cache_tests {
         let ids: Vec<_> = found.tracks.iter().map(|track| track.id.as_str()).collect();
         assert_eq!(ids, ["103", "101", "102", "101", "104"]);
         assert_eq!(server.count_matching("/tracks?offset="), 2);
+    }
+
+    #[test]
+    fn playlist_snapshot_is_complete_paged_and_rewrite_replaces_exact_occurrences() {
+        let first = serde_json::json!({
+            "data": [{
+                "id": "p.mine",
+                "type": "library-playlists",
+                "attributes": {"name": "Mine", "canEdit": true, "tags": []},
+                "relationships": {"tracks": {
+                    "data": [
+                        {"id":"i.a","type":"library-songs","attributes":{"name":"A library","playParams":{"id":"i.a","catalogId":"101"}}},
+                        {"id":"101","type":"songs","attributes":{"name":"A catalog","playParams":{"id":"101","kind":"song"}}},
+                        {"id":"i.a","type":"library-songs","attributes":{"name":"A library again","playParams":{"id":"i.a","catalogId":"101"}}}
+                    ],
+                    "next": "/v1/me/library/playlists/p.mine/tracks?offset=3"
+                }}
+            }]
+        })
+        .to_string();
+        let second = serde_json::json!({
+            "data": [
+                {"id":"i.b","type":"library-songs","attributes":{"name":"B library","playParams":{"id":"i.b","catalogId":"102"}}}
+            ]
+        })
+        .to_string();
+        let server = FakeAmp::start(move |method, path, _| {
+            if method == "GET" && path.starts_with("/v1/me/library/playlists/p.mine?") {
+                Some((200, first.clone()))
+            } else if method == "GET" && path == "/v1/me/library/playlists/p.mine/tracks?offset=3" {
+                Some((200, second.clone()))
+            } else if method == "PUT" && path == "/v1/me/library/playlists/p.mine/tracks" {
+                Some((202, String::new()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let (playlist, refs) = client.playlist_for_update("p.mine").unwrap();
+        assert_eq!(playlist.id, "p.mine");
+        assert_eq!(playlist.title, "Mine");
+        assert!(playlist.is_library && playlist.can_edit);
+        assert_eq!(
+            playlist
+                .tracks
+                .iter()
+                .map(|t| (t.id.as_str(), t.title.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("101", "A library"),
+                ("101", "A catalog"),
+                ("101", "A library again"),
+                ("102", "B library")
+            ]
+        );
+        assert_eq!(
+            refs,
+            vec![
+                lyra_core::PlaylistTrackRef {
+                    id: "i.a".into(),
+                    kind: lyra_core::PlaylistTrackKind::LibrarySong,
+                },
+                lyra_core::PlaylistTrackRef {
+                    id: "101".into(),
+                    kind: lyra_core::PlaylistTrackKind::Song,
+                },
+                lyra_core::PlaylistTrackRef {
+                    id: "i.a".into(),
+                    kind: lyra_core::PlaylistTrackKind::LibrarySong,
+                },
+                lyra_core::PlaylistTrackRef {
+                    id: "i.b".into(),
+                    kind: lyra_core::PlaylistTrackKind::LibrarySong,
+                },
+            ]
+        );
+        assert_eq!(server.count_matching("/tracks?offset=3"), 1);
+        let first_get = server.paths.lock().unwrap()[0].1.clone();
+        assert!(
+            first_get.contains("include=tracks%2Ccatalog")
+                || first_get.contains("include=tracks,catalog"),
+            "{first_get}"
+        );
+        assert!(
+            first_get.contains("extend%5Blibrary-playlists%5D=tags")
+                || first_get.contains("extend[library-playlists]=tags"),
+            "{first_get}"
+        );
+
+        server.clear_requests();
+        // Reorder with one duplicate removed: expected is checked against a fresh snapshot first.
+        let desired = vec![refs[2].clone(), refs[1].clone()];
+        client
+            .edit_library_playlist_tracks("p.mine", &refs, &desired)
+            .unwrap();
+        let paths = server.paths.lock().unwrap().clone();
+        let methods: Vec<&str> = paths.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(methods, ["GET", "GET", "PUT"]);
+        assert_eq!(paths[2].1, "/v1/me/library/playlists/p.mine/tracks");
+        let body = server.bodies.lock().unwrap()[2].clone();
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "data": [
+                    {"id": "i.a", "type": "library-songs"},
+                    {"id": "101", "type": "songs"}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn playlist_rewrite_rejects_stale_readonly_incomplete_and_duplicate_changes_without_put() {
+        let page_with = |tracks: serde_json::Value, can_edit: bool| {
+            serde_json::json!({
+                "data": [{
+                    "id": "p.mine",
+                    "type": "library-playlists",
+                    "attributes": {"name": "Mine", "canEdit": can_edit, "tags": []},
+                    "relationships": {"tracks": {"data": tracks}}
+                }]
+            })
+            .to_string()
+        };
+        let a = serde_json::json!({"id":"101","type":"songs","attributes":{"name":"A","playParams":{"id":"101","kind":"song"}}});
+        let b = serde_json::json!({"id":"102","type":"songs","attributes":{"name":"B","playParams":{"id":"102","kind":"song"}}});
+        let ref_a = lyra_core::PlaylistTrackRef {
+            id: "101".into(),
+            kind: lyra_core::PlaylistTrackKind::Song,
+        };
+        let ref_b = lyra_core::PlaylistTrackRef {
+            id: "102".into(),
+            kind: lyra_core::PlaylistTrackKind::Song,
+        };
+
+        // Fresh server list is [B, A] but the user acted on [A, B].
+        let current = page_with(serde_json::json!([b, a]), true);
+        let server = FakeAmp::start(move |method, _, _| {
+            if method == "GET" {
+                Some((200, current.clone()))
+            } else {
+                Some((202, String::new()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        assert!(matches!(
+            client.edit_library_playlist_tracks(
+                "p.mine",
+                &[ref_a.clone(), ref_b.clone()],
+                &[ref_b.clone(), ref_a.clone()]
+            ),
+            Err(lyra_core::Error::Conflict)
+        ));
+        assert_eq!(server.count_method("PUT"), 0);
+        // Attempting to add a track is rejected too.
+        assert!(matches!(
+            client.edit_library_playlist_tracks(
+                "p.mine",
+                &[ref_b.clone(), ref_a.clone()],
+                &[ref_b, ref_a.clone(), ref_a.clone()]
+            ),
+            Err(lyra_core::Error::Conflict)
+        ));
+        assert_eq!(server.count_method("PUT"), 0);
+
+        // Read-only and favorite lists never reach PUT.
+        for (tracks, can_edit) in [
+            (serde_json::json!([a.clone()]), false),
+            (serde_json::json!([a.clone()]), true),
+        ] {
+            let mut body =
+                serde_json::from_str::<serde_json::Value>(&page_with(tracks, can_edit)).unwrap();
+            if can_edit {
+                body["data"][0]["attributes"]["tags"] = serde_json::json!(["favorited"]);
+            }
+            let readonly = body.to_string();
+            let server = FakeAmp::start(move |method, path, _| {
+                if method == "GET" {
+                    Some((200, readonly.clone()))
+                } else {
+                    Some((202, String::new()))
+                }
+            });
+            let client = test_client(&server.base, "us");
+            assert!(matches!(
+                client.edit_library_playlist_tracks("p.mine", &[ref_a.clone()], &[ref_a.clone()]),
+                Err(lyra_core::Error::ReadOnly)
+            ));
+            assert_eq!(server.count_method("PUT"), 0);
+        }
+
+        // A failed or incomplete later page rejects the whole snapshot.
+        let first = serde_json::json!({
+            "data": [{
+                "id": "p.mine", "type": "library-playlists",
+                "attributes": {"name": "Mine", "canEdit": true},
+                "relationships": {"tracks": {
+                    "data": [a.clone()],
+                    "next": "/v1/me/library/playlists/p.mine/tracks?offset=1"
+                }}
+            }]
+        })
+        .to_string();
+        let server = FakeAmp::start(move |method, path, _| {
+            if method == "GET" && path.contains("offset=1") {
+                Some((500, "{}".into()))
+            } else if method == "GET" {
+                Some((200, first.clone()))
+            } else {
+                Some((202, String::new()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        assert!(matches!(
+            client.playlist_for_update("p.mine"),
+            Err(lyra_core::Error::Incomplete)
+        ));
+        assert_eq!(server.count_method("PUT"), 0);
+
+        // An unknown resource type is not silently dropped.
+        let unknown = serde_json::json!({
+            "data": [{
+                "id": "p.mine", "type": "library-playlists",
+                "attributes": {"name": "Mine", "canEdit": true},
+                "relationships": {"tracks": {"data": [
+                    {"id":"x","type":"music-movies"}
+                ]}}
+            }]
+        })
+        .to_string();
+        let server = FakeAmp::start(move |_, _, _| Some((200, unknown.clone())));
+        let client = test_client(&server.base, "us");
+        assert!(matches!(
+            client.playlist_for_update("p.mine"),
+            Err(lyra_core::Error::Incomplete)
+        ));
+    }
+
+    #[test]
+    fn playlist_rewrite_put_failure_is_not_replayed_and_http_conflict_is_typed() {
+        let first = serde_json::json!({
+            "data": [{
+                "id": "p.mine", "type": "library-playlists",
+                "attributes": {"name": "Mine", "canEdit": true},
+                "relationships": {"tracks": {"data": [
+                    {"id":"101","type":"songs","attributes":{"name":"A","playParams":{"id":"101","kind":"song"}}},
+                    {"id":"102","type":"songs","attributes":{"name":"B","playParams":{"id":"102","kind":"song"}}}
+                ]}}
+            }]
+        })
+        .to_string();
+        let server = FakeAmp::start(move |method, _, _| {
+            if method == "GET" {
+                Some((200, first.clone()))
+            } else {
+                Some((500, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let (_, refs) = client.playlist_for_update("p.mine").unwrap();
+        let desired = vec![refs[1].clone(), refs[0].clone()];
+        assert!(matches!(
+            client.edit_library_playlist_tracks("p.mine", &refs, &desired),
+            Err(lyra_core::Error::Network(_))
+        ));
+        assert_eq!(
+            server.count_method("PUT"),
+            1,
+            "ambiguous write must not be replayed"
+        );
+
+        let conflict = FakeAmp::start(|method, _, _| {
+            if method == "GET" {
+                Some((200, serde_json::json!({
+                    "data": [{
+                        "id": "p.mine", "type": "library-playlists",
+                        "attributes": {"name": "Mine", "canEdit": true},
+                        "relationships": {"tracks": {"data": [
+                            {"id":"101","type":"songs","attributes":{"name":"A","playParams":{"id":"101","kind":"song"}}}
+                        ]}}
+                    }]
+                }).to_string()))
+            } else {
+                Some((409, "{}".into()))
+            }
+        });
+        let client = test_client(&conflict.base, "us");
+        let (_, refs) = client.playlist_for_update("p.mine").unwrap();
+        assert!(matches!(
+            client.edit_library_playlist_tracks("p.mine", &refs, &refs),
+            Err(lyra_core::Error::Conflict)
+        ));
+        assert_eq!(conflict.count_method("PUT"), 1);
+    }
+
+    #[test]
+    fn delete_playlist_uses_exact_url_and_does_not_replay_failed_delete() {
+        let ok = FakeAmp::start(|method, _, _| {
+            if method == "DELETE" {
+                Some((202, String::new()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&ok.base, "us");
+        client.delete_library_playlist("p.a/b").unwrap();
+        let paths = ok.paths.lock().unwrap().clone();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].0, "DELETE");
+        assert_eq!(paths[0].1, "/v1/me/library/playlists/p.a%2Fb");
+
+        let failed = FakeAmp::start(|method, _, _| {
+            if method == "DELETE" {
+                Some((500, "{}".into()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&failed.base, "us");
+        assert!(matches!(
+            client.delete_library_playlist("p.mine"),
+            Err(lyra_core::Error::Network(_))
+        ));
+        assert_eq!(failed.count_method("DELETE"), 1);
     }
 
     #[test]

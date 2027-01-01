@@ -276,6 +276,9 @@ impl Lyra {
             .store(self.settings.account_epoch, Ordering::Release);
         self.unfinished_playlists.clear();
         self.export_busy = false;
+        self.playlist_write_pending.clear();
+        self.playlist_write_seq = self.playlist_write_seq.wrapping_add(1);
+        self.delete_playlist_prompt = None;
         // The duplicate finder owns a snapshot of this account and may be
         // waiting for a save callback that will now be deliberately ignored.
         self.duplicates = None;
@@ -982,6 +985,9 @@ impl Lyra {
             self.lyric_scroll_pending = true;
             self.load_lyrics(&id);
         }
+        self.playlist_write_pending.clear();
+        self.playlist_write_seq = self.playlist_write_seq.wrapping_add(1);
+        self.delete_playlist_prompt = None;
         self.favorites.clear();
         self.favorited_here.clear();
         self.favorited_unsure.clear();

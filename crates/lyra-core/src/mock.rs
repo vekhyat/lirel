@@ -525,6 +525,12 @@ pub const FAIL_FAVORITE_SONG: &str = "fail-favorite";
 pub const FAIL_SUGGEST_LESS: &str = "fail-suggest-less";
 /// Mock artist ID whose account favorite mutation fails deterministically.
 pub const FAIL_ARTIST_FAVORITE: &str = "fail-artist-favorite";
+/// Mock playlist title whose track rewrite fails deterministically.
+pub const FAIL_PLAYLIST_REPLACE: &str = "fail-replace";
+/// Mock playlist title whose deletion fails deterministically.
+pub const FAIL_PLAYLIST_DELETE: &str = "fail-delete";
+/// Mock playlist title whose server tracks change just before a rewrite is checked.
+pub const FAIL_PLAYLIST_CONFLICT: &str = "fail-conflict";
 
 fn library_playlist(i: usize) -> Playlist {
     let mut pl = playlist(i);
@@ -559,6 +565,8 @@ struct LibraryEdits {
     next: u64,
     created: Vec<Playlist>,
     appended: HashMap<String, Vec<Track>>,
+    playlist_tracks: HashMap<String, Vec<Track>>,
+    deleted_playlists: HashSet<String>,
     song_favorites: HashMap<String, FavoriteState>,
     artist_favorites: HashMap<String, FavoriteState>,
 }
@@ -1003,7 +1011,11 @@ impl Catalog for MockCatalog {
         if let Some(pl) = made_for_you_list().into_iter().find(|p| p.id == id) {
             return Ok(pl);
         }
-        if let Some(pl) = self.edits().created.iter().find(|p| p.id == id) {
+        let edits = self.edits();
+        if edits.deleted_playlists.contains(id) {
+            return Err(Error::NotFound);
+        }
+        if let Some(pl) = edits.created.iter().find(|p| p.id == id) {
             return Ok(pl.clone());
         }
         let mut pl = if id == "pl-fav" {
@@ -1015,7 +1027,9 @@ impl Catalog for MockCatalog {
                     .map_err(|_| Error::NotFound)?,
             )
         };
-        if let Some(extra) = self.edits().appended.get(id) {
+        if let Some(tracks) = edits.playlist_tracks.get(id) {
+            pl.tracks = tracks.clone();
+        } else if let Some(extra) = edits.appended.get(id) {
             pl.tracks.extend(extra.iter().cloned());
         }
         Ok(pl)
@@ -1089,19 +1103,32 @@ impl Catalog for MockCatalog {
     }
 
     fn library_playlists(&self) -> Result<Vec<Playlist>> {
-        let mut list = self.edits().created.clone();
+        let edits = self.edits();
+        let mut list = edits.created.clone();
         for id in self.ids(LibraryAdd::Playlist) {
-            if !list.iter().any(|p| p.id == id) {
+            if !edits.deleted_playlists.contains(&id) && !list.iter().any(|p| p.id == id) {
                 list.push(added_playlist(&id));
             }
         }
-        list.extend((0..5).map(library_playlist));
-        list.push(favorite_songs());
-        let edits = self.edits();
-        for pl in &mut list {
-            if let Some(extra) = edits.appended.get(&pl.id) {
+        for i in 0..5 {
+            let id = format!("pl-{i}");
+            if edits.deleted_playlists.contains(&id) {
+                continue;
+            }
+            let mut pl = library_playlist(i);
+            if let Some(tracks) = edits.playlist_tracks.get(&id) {
+                pl.tracks = tracks.clone();
+            } else if let Some(extra) = edits.appended.get(&id) {
                 pl.tracks.extend(extra.iter().cloned());
             }
+            list.push(pl);
+        }
+        if !edits.deleted_playlists.contains("pl-fav") {
+            let mut pl = favorite_songs();
+            if let Some(tracks) = edits.playlist_tracks.get("pl-fav") {
+                pl.tracks = tracks.clone();
+            }
+            list.push(pl);
         }
         Ok(list)
     }
@@ -1157,12 +1184,15 @@ impl Catalog for MockCatalog {
         {
             let mut edits = self.edits();
             if let Some(pl) = edits.created.iter_mut().find(|p| p.id == id) {
-                if !pl.can_edit {
-                    return Err(Error::Other("this playlist cannot be edited".into()));
+                if !pl.can_edit || pl.is_favorite_songs() {
+                    return Err(Error::ReadOnly);
                 }
                 pl.tracks.extend(tracks);
                 return Ok(());
             }
+        }
+        if self.edits().deleted_playlists.contains(id) {
+            return Err(Error::NotFound);
         }
         let target = if id == "pl-fav" {
             favorite_songs()
@@ -1174,14 +1204,109 @@ impl Catalog for MockCatalog {
                 .ok_or(Error::NotFound)?;
             library_playlist(i)
         };
-        if !target.can_edit {
-            return Err(Error::Other("this playlist cannot be edited".into()));
+        if !target.can_edit || target.is_favorite_songs() {
+            return Err(Error::ReadOnly);
         }
-        self.edits()
-            .appended
-            .entry(id.into())
-            .or_default()
-            .extend(tracks);
+        let mut edits = self.edits();
+        if let Some(edited) = edits.playlist_tracks.get_mut(id) {
+            edited.extend(tracks);
+        } else {
+            edits.appended.entry(id.into()).or_default().extend(tracks);
+        }
+        Ok(())
+    }
+
+    fn edit_library_playlist_tracks(
+        &self,
+        id: &str,
+        expected: &[PlaylistTrackRef],
+        desired: &[PlaylistTrackRef],
+    ) -> Result<()> {
+        let id = id.trim();
+        let (playlist, current) = self.playlist_for_update(id)?;
+        if !playlist.is_library || !playlist.can_edit || playlist.is_favorite_songs() {
+            return Err(Error::ReadOnly);
+        }
+        if playlist.title == FAIL_PLAYLIST_CONFLICT {
+            let mut edits = self.edits();
+            if let Some(pl) = edits.created.iter_mut().find(|pl| pl.id == id) {
+                pl.tracks.reverse();
+            } else {
+                let mut tracks = playlist.tracks.clone();
+                tracks.reverse();
+                edits.playlist_tracks.insert(id.to_string(), tracks);
+                edits.appended.remove(id);
+            }
+            return Err(Error::Conflict);
+        }
+        if current != expected || !lyra_core::playlist_rewrite_preserves_contents(expected, desired)
+        {
+            return Err(Error::Conflict);
+        }
+        self.replace_library_playlist_tracks(id, desired)
+    }
+
+    fn replace_library_playlist_tracks(
+        &self,
+        id: &str,
+        desired: &[PlaylistTrackRef],
+    ) -> Result<()> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(Error::NotFound);
+        }
+        let current = self.playlist(id)?;
+        if current.title == FAIL_PLAYLIST_REPLACE {
+            return Err(Error::Other("mock playlist rewrite failed".into()));
+        }
+        if !current.is_library || !current.can_edit || current.is_favorite_songs() {
+            return Err(Error::ReadOnly);
+        }
+        let mut used = vec![false; current.tracks.len()];
+        let mut next = Vec::with_capacity(desired.len());
+        for want in desired {
+            let found = current.tracks.iter().enumerate().find_map(|(i, track)| {
+                (!used[i] && PlaylistTrackRef::from_track(track).as_ref() == Some(want))
+                    .then_some((i, track.clone()))
+            });
+            let Some((index, track)) = found else {
+                return Err(Error::Conflict);
+            };
+            used[index] = true;
+            next.push(track);
+        }
+        let mut edits = self.edits();
+        if let Some(pl) = edits.created.iter_mut().find(|pl| pl.id == id) {
+            if !pl.can_edit || pl.is_favorite_songs() {
+                return Err(Error::ReadOnly);
+            }
+            pl.tracks = next;
+        } else if edits.deleted_playlists.contains(id) {
+            return Err(Error::NotFound);
+        } else {
+            edits.playlist_tracks.insert(id.to_string(), next);
+            edits.appended.remove(id);
+        }
+        Ok(())
+    }
+
+    fn delete_library_playlist(&self, id: &str) -> Result<()> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(Error::NotFound);
+        }
+        let current = self.playlist(id)?;
+        if current.title == FAIL_PLAYLIST_DELETE {
+            return Err(Error::Other("mock playlist delete failed".into()));
+        }
+        if !current.is_library || !current.can_edit || current.is_favorite_songs() {
+            return Err(Error::ReadOnly);
+        }
+        let mut edits = self.edits();
+        edits.deleted_playlists.insert(id.to_string());
+        edits.playlist_tracks.remove(id);
+        edits.appended.remove(id);
+        edits.created.retain(|pl| pl.id != id);
         Ok(())
     }
 
@@ -2286,6 +2411,164 @@ mod tests {
                 .is_err()
         );
         assert!(cat.add_playlist_tracks("pl-fav", &[song]).is_err());
+    }
+
+    #[test]
+    fn mock_playlist_edits_preserve_duplicates_and_remove_one_occurrence() {
+        let cat = MockCatalog::default();
+        let song = Track {
+            id: "42".into(),
+            title: "Halo".into(),
+            cloud_id: Some("i.halo".into()),
+            ..Track::default()
+        };
+        let other = Track {
+            id: "43".into(),
+            title: "Signal".into(),
+            ..Track::default()
+        };
+        let made = cat
+            .create_library_playlist(
+                "Duplicates",
+                None,
+                &[song.clone(), other.clone(), song.clone()],
+            )
+            .unwrap();
+        let (_, refs) = cat.playlist_for_update(&made.id).unwrap();
+        assert_eq!(refs.len(), 3);
+        assert_eq!(refs[0], refs[2]);
+        // Reorder one copy, then remove a single copy.
+        let reordered = [refs[1].clone(), refs[0].clone(), refs[2].clone()];
+        cat.edit_library_playlist_tracks(&made.id, &refs, &reordered)
+            .unwrap();
+        let (_, now) = cat.playlist_for_update(&made.id).unwrap();
+        assert_eq!(now, reordered);
+        let removed = [now[1].clone(), now[2].clone()];
+        cat.edit_library_playlist_tracks(&made.id, &now, &removed)
+            .unwrap();
+        let tracks = cat.playlist(&made.id).unwrap().tracks;
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].id, "42");
+        assert_eq!(tracks[1].id, "42");
+
+        // Adding an occurrence or changing its identity is rejected.
+        let mut extra = removed.clone();
+        extra.push(PlaylistTrackRef {
+            id: "43".into(),
+            kind: PlaylistTrackKind::Song,
+        });
+        assert!(matches!(
+            cat.edit_library_playlist_tracks(&made.id, &removed, &extra),
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(
+            cat.edit_library_playlist_tracks("pl-fav", &[], &[]),
+            Err(Error::ReadOnly)
+        ));
+        assert!(matches!(
+            cat.edit_library_playlist_tracks("pl-3", &[], &[]),
+            Err(Error::ReadOnly)
+        ));
+        assert!(matches!(
+            cat.replace_library_playlist_tracks(
+                &made.id,
+                &[PlaylistTrackRef {
+                    id: "new".into(),
+                    kind: PlaylistTrackKind::Song,
+                }]
+            ),
+            Err(Error::Conflict)
+        ));
+        assert_eq!(cat.playlist(&made.id).unwrap().tracks.len(), 2);
+    }
+
+    #[test]
+    fn mock_playlist_conflicts_failures_and_delete_are_deterministic() {
+        let cat = MockCatalog::default();
+        let tracks = [
+            Track {
+                id: "a".into(),
+                ..Track::default()
+            },
+            Track {
+                id: "b".into(),
+                ..Track::default()
+            },
+        ];
+        let conflict = cat
+            .create_library_playlist(FAIL_PLAYLIST_CONFLICT, None, &tracks)
+            .unwrap();
+        let (_, refs) = cat.playlist_for_update(&conflict.id).unwrap();
+        assert!(matches!(
+            cat.edit_library_playlist_tracks(
+                &conflict.id,
+                &refs,
+                &[refs[1].clone(), refs[0].clone()]
+            ),
+            Err(Error::Conflict)
+        ));
+        let after = cat.playlist(&conflict.id).unwrap().tracks;
+        assert_eq!(
+            after.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["b", "a"]
+        );
+
+        let replace = cat
+            .create_library_playlist(FAIL_PLAYLIST_REPLACE, None, &tracks)
+            .unwrap();
+        let (_, refs) = cat.playlist_for_update(&replace.id).unwrap();
+        assert!(matches!(
+            cat.edit_library_playlist_tracks(
+                &replace.id,
+                &refs,
+                &[refs[1].clone(), refs[0].clone()]
+            ),
+            Err(Error::Other(_))
+        ));
+        assert_eq!(
+            cat.playlist(&replace.id)
+                .unwrap()
+                .tracks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+
+        let delete = cat
+            .create_library_playlist(FAIL_PLAYLIST_DELETE, None, &tracks)
+            .unwrap();
+        assert!(cat.delete_library_playlist(&delete.id).is_err());
+        assert!(cat.playlist(&delete.id).is_ok());
+
+        let made = cat
+            .create_library_playlist("Delete me", None, &tracks)
+            .unwrap();
+        cat.delete_library_playlist(&made.id).unwrap();
+        assert!(matches!(cat.playlist(&made.id), Err(Error::NotFound)));
+        assert!(
+            !cat.library_playlists()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == made.id)
+        );
+        assert!(matches!(
+            cat.delete_library_playlist("pl-3"),
+            Err(Error::ReadOnly)
+        ));
+        assert!(matches!(
+            cat.delete_library_playlist("pl-fav"),
+            Err(Error::ReadOnly)
+        ));
+        cat.delete_library_playlist("pl-0").unwrap();
+        assert!(
+            !cat.library_playlists()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == "pl-0")
+        );
+        assert!(matches!(cat.playlist("pl-0"), Err(Error::NotFound)));
+        assert!(cat.add_playlist_tracks("pl-0", &tracks[..1]).is_err());
     }
 
     #[test]
