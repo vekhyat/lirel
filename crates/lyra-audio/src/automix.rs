@@ -637,8 +637,7 @@ fn lcm(a: usize, b: usize) -> usize {
 fn pulse_drift_beats(overlap_frames: usize, pulse: &PulseMatch) -> f64 {
     let a = pulse.pulse_frames_a.max(1.0);
     let b = pulse.pulse_frames_b.max(1.0);
-    let mismatch = (a - b).abs() / a.max(b);
-    (overlap_frames as f64 / a) * mismatch
+    overlap_frames as f64 * (a - b).abs() / (a * b)
 }
 
 /// Chooses a bar-aligned beat-matched overlap whose cumulative drift stays bounded.
@@ -1242,8 +1241,7 @@ mod tests {
         let tb = plan.tempo_b.expect("tempo B");
         let pulse_a = 60.0 / ta.bpm * f64::from(rate);
         let pulse_b = 60.0 / tb.bpm * f64::from(rate);
-        let mismatch = (pulse_a - pulse_b).abs() / pulse_a.max(pulse_b);
-        let drift = plan.overlap_frames_a as f64 / pulse_a * mismatch;
+        let drift = plan.overlap_frames_a as f64 * (pulse_a - pulse_b).abs() / (pulse_a * pulse_b);
         assert!(
             drift <= MAX_BEAT_DRIFT_BEATS + 0.02,
             "drift {drift:.3} beats over {:?}",
