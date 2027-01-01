@@ -634,4 +634,16 @@ mod tests {
         ));
         assert!(matches!(song_rating_target("  "), Err(Error::NotFound)));
     }
+
+    #[test]
+    fn a_duplicate_rating_with_one_malformed_entry_is_unknown() {
+        let page = json!({"data":[
+            {"id":"101","attributes":{"value":1}},
+            {"id":"101","attributes":{}}
+        ]});
+        assert_eq!(
+            parse_ratings_page(&page, &["101".into()]).unwrap(),
+            [("101".to_string(), FavoriteState::Unknown)]
+        );
+    }
 }

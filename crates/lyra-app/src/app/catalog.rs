@@ -3357,4 +3357,36 @@ mod tests {
         assert!(matches!(app.radio, Load::Failed(_)));
         assert!(matches!(app.albums.get("album-0"), Some(Load::Failed(_))));
     }
+
+    #[test]
+    fn a_user_playlist_named_favorite_songs_does_not_leave_complete_favorites_unverified() {
+        let mut app = player();
+        let mut list = app.be.catalog.library_playlists().unwrap();
+        for playlist in &mut list {
+            playlist.is_favorites = false;
+        }
+        app.lib_playlists = Load::Ready(list);
+        app.playlists.clear();
+        let mut mine = Playlist {
+            id: "p.mine".into(),
+            title: "Favorite Songs".into(),
+            is_library: true,
+            tracks: vec![song("mine-only", 1000)],
+            ..Default::default()
+        };
+        app.on_playlist_ready("p.mine", &mut mine);
+        assert!(app.favorites.contains("mine-only"));
+
+        let marked = app.be.catalog.library_playlists().unwrap();
+        assert!(marked.iter().any(|playlist| playlist.is_favorites));
+        app.lib_playlists = Load::Ready(marked);
+        app.settle_favorites();
+
+        assert_eq!(
+            app.favorite_state(&song("unrelated", 1000)),
+            FavoriteState::Unknown,
+            "the marked favourites playlist is not loaded, so Apple's state is still unknown"
+        );
+        assert!(!app.favorites.contains("mine-only"));
+    }
 }

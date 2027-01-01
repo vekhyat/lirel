@@ -4159,6 +4159,31 @@ mod network_and_cache_tests {
     }
 
     #[test]
+    fn a_signed_in_artist_request_falls_back_when_in_favorites_is_rejected() {
+        let artist = fixture("artist_views.json");
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, fixture("storefront.json")))
+            } else if path.contains("/artists/5468295") {
+                if path.contains("inFavorites") {
+                    Some((400, "{}".into()))
+                } else {
+                    Some((200, artist.clone()))
+                }
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+
+        let artist = client.artist_summary("5468295").unwrap().expect("artist");
+        assert_eq!(artist.favorite, FavoriteState::Unknown);
+        assert_eq!(server.count_matching("/artists/5468295"), 2);
+    }
+
+    #[test]
     fn artist_summary_requests_top_songs_latest_release_and_both_header_images() {
         let mut artist: serde_json::Value =
             serde_json::from_str(&fixture("artist_views.json")).unwrap();
