@@ -4608,6 +4608,7 @@ mod tests {
                                 "sidebar-scrim-fill",
                                 "player",
                                 "top-controls",
+                                #[cfg(target_os = "linux")]
                                 "caption-backdrop",
                             ],
                             Sidebar::Closed => vec!["player", "top-controls", "inspector"],
