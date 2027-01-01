@@ -1396,10 +1396,22 @@ mod tests {
         assert!(rt.animating(), "marquee loop keeps motion active");
         assert!(rt.state.marquee_widths[0] > 0.0);
 
+        // Rune cools a dropped periodic loop's amplitude on a short spring before its track
+        // settles; advance past that cooling, then require the title to be fully idle.
+        let settle = |rt: &mut Runtime<Lyra>| {
+            for _ in 0..120 {
+                if !rt.animating() {
+                    return;
+                }
+                rt.frame(0.02);
+            }
+        };
+
         // Paused playback stops the loop and removes its wakeups.
         rt.update(|s, _| s.status.state = PlayerState::Paused);
         rt.frame(0.1);
         assert!(marquee_key(&rt).is_none());
+        settle(&mut rt);
         assert!(!rt.animating(), "paused title must settle idle");
 
         // Playing again resumes; title change resets the sliding row key.
@@ -1436,6 +1448,7 @@ mod tests {
         rt.update(|s, _| s.reduce_motion = true);
         rt.frame(0.1);
         assert!(marquee_key(&rt).is_none());
+        settle(&mut rt);
         assert!(!rt.animating());
         rt.update(|s, _| s.reduce_motion = false);
         rt.frame(0.1);
@@ -1446,8 +1459,8 @@ mod tests {
             s.now.as_mut().unwrap().title = "Short".into();
         });
         rt.frame(0.1);
-        rt.frame(0.1);
         assert!(marquee_key(&rt).is_none(), "fitting title stays static");
+        settle(&mut rt);
         assert!(!rt.animating());
     }
 
