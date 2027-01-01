@@ -18,7 +18,7 @@ use rune::{
 };
 
 use crate::app::gestures::Surface;
-use crate::app::{Lyra, Page};
+use crate::app::{Lyra, Page, is_openable_album_id};
 use crate::i18n;
 use crate::icons;
 use crate::queue::Start;
@@ -1319,7 +1319,7 @@ impl<'a> ItemRef<'a> {
 enum CardAction {
     Album(String),
     Playlist(String),
-    Artist(String, Option<Box<Artwork>>),
+    Artist(Artist),
     Station(Box<Station>),
     Track(Box<Track>),
 }
@@ -1329,7 +1329,7 @@ impl CardAction {
         match item {
             ItemRef::Album(a) => Self::Album(a.id.clone()),
             ItemRef::Playlist(p) => Self::Playlist(p.id.clone()),
-            ItemRef::Artist(a) => Self::Artist(a.id.clone(), a.artwork.clone().map(Box::new)),
+            ItemRef::Artist(a) => Self::Artist((*a).clone()),
             ItemRef::Station(st) => Self::Station(Box::new(st.clone())),
             ItemRef::Track(t) => Self::Track(Box::new(t.clone())),
         }
@@ -1337,9 +1337,19 @@ impl CardAction {
 
     fn run(&self, s: &mut Lyra, matched: String) {
         match self {
-            Self::Album(id) => s.go_from(Page::Album(id.clone()), matched),
-            Self::Playlist(id) => s.go_from(Page::Playlist(id.clone()), matched),
-            Self::Artist(id, art) => s.open_artist_card(id.clone(), matched, art.as_deref()),
+            Self::Album(id) => {
+                let id = id.trim();
+                if is_openable_album_id(id) {
+                    s.go_from(Page::Album(id.to_string()), matched);
+                }
+            }
+            Self::Playlist(id) => {
+                let id = id.trim();
+                if !id.is_empty() {
+                    s.go_from(Page::Playlist(id.to_string()), matched);
+                }
+            }
+            Self::Artist(artist) => s.open_item(&Item::Artist(artist.clone()), matched),
             Self::Station(st) => s.open_station((**st).clone()),
             Self::Track(t) if t.is_music_video => s.open_video(t),
             Self::Track(t) => s.play_tracks(vec![(**t).clone()], Start::Track(0)),
@@ -1351,7 +1361,7 @@ impl CardAction {
         Some(match self {
             Self::Album(id) => MenuTarget::Album(id.clone()),
             Self::Playlist(id) => MenuTarget::Playlist(id.clone()),
-            Self::Artist(id, _) => MenuTarget::Artist(id.clone()),
+            Self::Artist(artist) => MenuTarget::Artist(artist.id.clone()),
             Self::Track(track) => MenuTarget::Track {
                 track: track.clone(),
                 playlist: None,
@@ -1364,7 +1374,7 @@ impl CardAction {
         match self {
             Self::Album(id) => s.play_album(id, Start::Play),
             Self::Playlist(id) => s.play_playlist(id, Start::Play),
-            Self::Artist(id, _) => s.go(Page::Artist(id.clone())),
+            Self::Artist(artist) => s.open_item(&Item::Artist(artist.clone()), String::new()),
             Self::Station(st) => s.open_station((**st).clone()),
             Self::Track(t) if t.is_music_video => s.open_video(t),
             Self::Track(t) => s.play_tracks(vec![(**t).clone()], Start::Track(0)),

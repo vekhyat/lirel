@@ -798,15 +798,14 @@ pub fn popover(s: &Lyra, m: &OpenMenu, t: Theme) -> El {
 /// Edge-scroll speed for a dragged playlist row, in points per second (negative near the
 /// top edge, positive near the bottom edge, 0 inside the viewport away from either edge). Uses
 /// the same edge zone, ramp curve and minimum speed as the playlist viewport's drag auto-scroll.
-/// A captured pointer can travel slightly outside the window; its Y is clamped to the nearest
-/// edge so the drag keeps scrolling at full edge speed instead of stopping.
+/// A captured pointer can travel outside the window in either axis; only its finite vertical
+/// position matters, clamped to the nearest edge so the drag keeps scrolling at full edge speed
+/// instead of stopping when the pointer drifts sideways.
 fn row_drag_scroll_speed(pointer: [f32; 2], viewport: (f32, f32)) -> f32 {
-    if !(viewport.0 > 0.0 && viewport.1 > 0.0)
-        || !pointer[0].is_finite()
-        || !pointer[1].is_finite()
-        || pointer[0] < 0.0
-        || pointer[0] > viewport.0
-    {
+    let viewport_ok = [viewport.0, viewport.1]
+        .into_iter()
+        .all(|extent| extent.is_finite() && extent > 0.0);
+    if !viewport_ok || !pointer[0].is_finite() || !pointer[1].is_finite() {
         return 0.0;
     }
     let y = pointer[1].clamp(0.0, viewport.1);
@@ -974,10 +973,20 @@ mod tests {
     fn row_drag_edge_scroll_speed_uses_both_edges_and_clamps_captured_pointer() {
         let viewport = (1280.0, 640.0);
         assert_eq!(row_drag_scroll_speed([400.0, 320.0], viewport), 0.0);
-        assert_eq!(row_drag_scroll_speed([-1.0, 632.0], viewport), 0.0);
-        assert_eq!(row_drag_scroll_speed([1281.0, 632.0], viewport), 0.0);
+        assert_eq!(row_drag_scroll_speed([-1.0, 320.0], viewport), 0.0);
+        assert_eq!(row_drag_scroll_speed([1281.0, 320.0], viewport), 0.0);
         assert_eq!(row_drag_scroll_speed([400.0, 320.0], (0.0, 640.0)), 0.0);
+        assert_eq!(
+            row_drag_scroll_speed([400.0, 320.0], (f32::NAN, 640.0)),
+            0.0
+        );
+        assert_eq!(
+            row_drag_scroll_speed([400.0, 320.0], (1280.0, f32::INFINITY)),
+            0.0
+        );
         assert_eq!(row_drag_scroll_speed([f32::NAN, 632.0], viewport), 0.0);
+        assert_eq!(row_drag_scroll_speed([400.0, f32::NAN], viewport), 0.0);
+        assert_eq!(row_drag_scroll_speed([400.0, f32::INFINITY], viewport), 0.0);
         let top_max = row_drag_scroll_speed([400.0, 0.0], viewport);
         let bottom_max = row_drag_scroll_speed([400.0, 640.0], viewport);
         assert_eq!(
@@ -994,6 +1003,16 @@ mod tests {
             row_drag_scroll_speed([400.0, 700.0], viewport),
             bottom_max,
             "far below the window clamps to the same bottom-edge speed"
+        );
+        assert_eq!(
+            row_drag_scroll_speed([-40.0, 632.0], viewport),
+            bottom_max,
+            "horizontal travel left of the viewport keeps bottom-edge speed"
+        );
+        assert_eq!(
+            row_drag_scroll_speed([1600.0, -30.0], viewport),
+            top_max,
+            "horizontal travel right of the viewport keeps top-edge speed"
         );
         let top = row_drag_scroll_speed([400.0, 8.0], viewport);
         let bottom = row_drag_scroll_speed([400.0, 632.0], viewport);

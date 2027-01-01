@@ -2865,7 +2865,8 @@ fn track_scroller(
     );
     let discs: Rc<[Option<u32>]> = disc_starts(tracks).into();
     let starts = Rc::clone(&discs);
-    let list = col()
+    let is_album = matches!(target_page, Page::Album(_));
+    let mut list = col()
         .key("tracks")
         .w_full()
         .growth(GrowthSpec::default())
@@ -2913,6 +2914,15 @@ fn track_scroller(
         .virtual_rows_version((crate::i18n::revision(), version))
         .virtual_overscan(1.0, 0.5)
         .virtual_fill(VirtualFill::Lazy);
+    if is_album {
+        // Album links can target a row far outside the mounted virtual window. Wait for the
+        // list to be laid out in the current view before scrolling to and focusing that row.
+        list = list.on_layout_tx(|s: &mut Lyra, _rect: [f32; 4], tx: &mut rune::Tx| {
+            if !s.follow_linked_album_song(tx) {
+                tx.live_only();
+            }
+        });
+    }
 
     let inner = col()
         .key("scroll-body")

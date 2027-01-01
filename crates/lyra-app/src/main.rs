@@ -327,10 +327,15 @@ fn on_frame_landed(s: &mut Lyra, landed: rune::FrameLanded, tx: &mut Tx) {
 }
 
 fn on_placement(s: &mut Lyra, p: WindowPlacement, tx: &mut Tx) -> bool {
-    if p.minimized || p.full_screen || s.mini.active {
+    if p.minimized || p.full_screen {
         return false;
     }
-    s.set_window_work_area(p.logical_work_area().map(|(_, size)| size), tx);
+    s.apply_window_placement(p.logical_work_area().map(|(_, size)| size), &p, tx);
+    if s.mini.active {
+        // The compact window belongs to its current display; keep the saved normal-window
+        // bounds untouched so leaving MiniPlayer still restores the user's main frame.
+        return false;
+    }
     if !p.maximized {
         s.window_border_offset = Some((
             p.content_position.0 - p.position.0,
@@ -489,6 +494,79 @@ mod tests {
         assert_eq!(min, (840.0, 680.0));
         assert!(min.0 <= 1280.0 && min.1 <= 680.0);
         assert_eq!(app.window_min_applied, Some(min));
+    }
+
+    fn queued_frame_size(tx: &Tx) -> Option<(f32, f32)> {
+        tx.cold()
+            .and_then(|cold| cold.window_frame.as_ref())
+            .and_then(|frame| frame.size)
+    }
+
+    #[test]
+    fn placement_fits_oversized_window_even_when_work_area_is_unchanged() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        let mut tx = Tx::default();
+        let placement = |size: (u32, u32)| WindowPlacement {
+            position: (0, 0),
+            content_position: (0, 0),
+            content_size: size,
+            scale: 1.0,
+            work_area: Some(((0, 0), (1280, 680))),
+            ..Default::default()
+        };
+        on_placement(&mut app, placement((1000, 600)), &mut tx);
+        assert_eq!(app.window_work_area, Some((1280.0, 680.0)));
+        assert_eq!(
+            queued_frame_size(&tx),
+            None,
+            "a fitting window is left alone"
+        );
+
+        let mut tx = Tx::default();
+        on_placement(&mut app, placement((3000, 2000)), &mut tx);
+        assert_eq!(app.window_work_area, Some((1280.0, 680.0)));
+        assert_eq!(
+            queued_frame_size(&tx),
+            Some((1280.0, 680.0)),
+            "oversized windows are fitted to their work area on every placement"
+        );
+    }
+
+    #[test]
+    fn miniplayer_placement_fits_compact_window_without_clobbering_normal_bounds() {
+        let mut app = Lyra::new(
+            Backend::mock(),
+            Saved {
+                zoom_percent: 200,
+                ..Saved::default()
+            },
+        );
+        app.mini.active = true;
+        let saved = Some((50, 60, 900, 700, false));
+        app.window = saved;
+        let mut tx = Tx::default();
+        on_placement(
+            &mut app,
+            WindowPlacement {
+                position: (10, 20),
+                content_position: (10, 20),
+                content_size: (360, 375),
+                scale: 1.0,
+                work_area: Some(((0, 0), (480, 400))),
+                ..Default::default()
+            },
+            &mut tx,
+        );
+        assert_eq!(
+            app.window, saved,
+            "MiniPlayer placements keep saved normal bounds"
+        );
+        assert_eq!(app.window_work_area, Some((480.0, 400.0)));
+        assert_eq!(
+            queued_frame_size(&tx),
+            Some((480.0, 400.0)),
+            "MiniPlayer target size must be capped to the current work area"
+        );
     }
 
     #[test]

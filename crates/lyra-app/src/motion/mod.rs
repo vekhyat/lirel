@@ -580,7 +580,7 @@ impl Lyra {
         matches!(self.animated_artwork_px, 486 | 768 | 1080)
             && self.media_cache_gib != 0
             && self.window_visible
-            && !self.reduce_motion
+            && !self.motion_reduced()
             && !self.be.mock
             && !self.films.decoder_missing()
             && match target {
@@ -844,6 +844,34 @@ mod tests {
         app.reduce_motion = false;
         assert!(app.motion_allowed());
         assert!(app.can_animate(&MotionTarget::Song("123".into())));
+    }
+
+    #[test]
+    fn system_reduced_motion_blocks_animated_cover_admission() {
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(Backend::mock(), Default::default());
+        app.sync = true;
+        app.be.mock = false;
+        app.animated_artwork_px = 486;
+        app.media_cache_gib = 1;
+        let mut rt = Runtime::new(app, crate::ui::view, (720.0, 480.0), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        let target = MotionTarget::Song("123".into());
+        assert!(rt.state.system_reduced_motion.get());
+        assert!(!rt.state.motion_allowed());
+        assert!(!rt.state.can_animate(&target));
+        rt.update(|s, _| s.want_film("cover".into(), target.clone()));
+        assert!(
+            rt.state.films.get("cover").is_none(),
+            "effective OS reduced motion must not admit an animated-cover decoder"
+        );
+        rt.set_system_reduced_motion(false);
+        rt.frame(0.0);
+        assert!(!rt.state.system_reduced_motion.get());
+        assert!(rt.state.motion_allowed());
+        assert!(rt.state.can_animate(&target));
     }
 
     #[test]

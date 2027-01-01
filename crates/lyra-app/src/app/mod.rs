@@ -405,8 +405,6 @@ pub struct Lyra {
     pub(crate) linked_album_reveal: bool,
     /// Bumped when a link starts and on ordinary navigation, cancelling stale song lookups.
     link_seq: u64,
-    /// Deferred startup link needs MiniPlayer to close on the next poll.
-    pub(super) pending_link_exit_mini: bool,
     #[cfg(test)]
     pub(super) link_window_restores: u32,
     /// Bumped on every navigation so an in-flight track→artist/album lookup cannot hijack a newer page.
@@ -663,6 +661,9 @@ pub struct Lyra {
     pub(crate) ui_scale: std::cell::Cell<f32>,
     /// Last interface language revision seen in `ui::view`.
     pub(crate) window_language: std::cell::Cell<u64>,
+    /// Effective OS Reduce Motion preference last reported by Rune to `ui::view`. Stored so
+    /// app-level motion gates and workflows outside a commit honor the same preference.
+    pub(crate) system_reduced_motion: std::cell::Cell<bool>,
     /// The large lyrics layout still needs measuring before Now Playing opens.
     pub(crate) lyrics_prep: std::cell::Cell<bool>,
     /// Drawer / MiniPlayer lyric viewport width & height, in logical points, from its layout.
@@ -977,7 +978,6 @@ impl Lyra {
             linked_album_song: None,
             linked_album_reveal: false,
             link_seq: 0,
-            pending_link_exit_mini: false,
             #[cfg(test)]
             link_window_restores: 0,
             nav_seq: 0,
@@ -1137,6 +1137,7 @@ impl Lyra {
             window_size: std::cell::Cell::new((0.0, 0.0)),
             ui_scale: std::cell::Cell::new(1.0),
             window_language: std::cell::Cell::new(0),
+            system_reduced_motion: std::cell::Cell::new(false),
             lyrics_prep: std::cell::Cell::new(false),
             drawer_lyric_w: 0.0,
             drawer_lyric_h: 0.0,
@@ -1641,13 +1642,25 @@ impl Lyra {
         work: impl FnOnce(&Backend) -> T + Send + 'static,
         apply: impl FnOnce(&mut Lyra, T) -> bool + Send + 'static,
     ) {
+        self.spawn_with_tx(name, work, move |s, value, _| apply(s, value));
+    }
+
+    /// Like [`Self::spawn`], but the completion also receives Rune's transaction so it can
+    /// cancel pointer state or issue window/focus/scroll requests immediately.
+    pub(super) fn spawn_with_tx<T: Send + 'static>(
+        &mut self,
+        name: &'static str,
+        work: impl FnOnce(&Backend) -> T + Send + 'static,
+        apply: impl FnOnce(&mut Lyra, T, &mut rune::Tx) -> bool + Send + 'static,
+    ) {
         let be = self.be.clone();
         install_panic_capture();
         #[cfg(test)]
         if self.defer_spawns {
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&be)));
             self.deferred_spawns.push(Box::new(move |s: &mut Lyra| {
-                let changed = s.apply_job(name, out, apply);
+                let mut tx = rune::Tx::default();
+                let changed = s.apply_job_with_tx(name, out, &mut tx, apply);
                 // Background completions still update state while hidden; showing the window
                 // marks it dirty and rebuilds, so they must not request a hidden repaint.
                 if s.render_active() {
@@ -1658,7 +1671,8 @@ impl Lyra {
         }
         if self.sync {
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&be)));
-            let changed = self.apply_job(name, out, apply);
+            let mut tx = rune::Tx::default();
+            let changed = self.apply_job_with_tx(name, out, &mut tx, apply);
             if self.render_active() {
                 self.dirty |= changed;
             }
@@ -1671,7 +1685,7 @@ impl Lyra {
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&be)));
             handle.update_if(move |s, tx| {
                 let shown = s.shown();
-                let changed = s.apply_job(name, out, apply);
+                let changed = s.apply_job_with_tx(name, out, tx, apply);
                 s.animate_since(shown, tx);
                 changed && s.render_active() && tx.window_visible()
             });
@@ -1681,14 +1695,15 @@ impl Lyra {
         }
     }
 
-    fn apply_job<T>(
+    fn apply_job_with_tx<T>(
         &mut self,
         name: &'static str,
         out: std::thread::Result<T>,
-        apply: impl FnOnce(&mut Lyra, T) -> bool,
+        tx: &mut rune::Tx,
+        apply: impl FnOnce(&mut Lyra, T, &mut rune::Tx) -> bool,
     ) -> bool {
         let changed = match out {
-            Ok(value) => apply(self, value),
+            Ok(value) => apply(self, value, tx),
             Err(payload) => self.handle_panic(name, payload),
         };
         // Whichever request it was that Apple refused, also one that hides its error.
@@ -2487,30 +2502,50 @@ impl Lyra {
             && (!self.offline_mode || self.artists.get(id).and_then(Load::ready).is_some())
     }
 
-    pub fn can_open_track_artist(&self, track: &Track) -> bool {
-        if let Some(id) = track
+    fn known_track_artist_id(&self, track: &Track) -> Option<String> {
+        track
             .artist_id
             .as_deref()
+            .map(str::trim)
             .filter(|id| is_catalog_artist_id(id))
+            .map(str::to_string)
             .or_else(|| {
                 self.track_ids
                     .get(&track.id)
                     .and_then(|(artist_id, _)| artist_id.as_deref())
+                    .map(str::trim)
                     .filter(|id| is_catalog_artist_id(id))
+                    .map(str::to_string)
             })
-        {
-            return self.can_open_catalog_artist_id(id);
+    }
+
+    fn known_track_album_id(&self, track: &Track) -> Option<String> {
+        track
+            .album_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| is_openable_album_id(id))
+            .map(str::to_string)
+            .or_else(|| {
+                self.track_ids
+                    .get(&track.id)
+                    .and_then(|(_, album_id)| album_id.as_deref())
+                    .map(str::trim)
+                    .filter(|id| is_openable_album_id(id))
+                    .map(str::to_string)
+            })
+    }
+
+    pub fn can_open_track_artist(&self, track: &Track) -> bool {
+        if let Some(id) = self.known_track_artist_id(track) {
+            return self.can_open_catalog_artist_id(&id);
         }
         !self.offline_mode && !track.artist.trim().is_empty() && is_catalog_song_id(&track.id)
     }
 
     pub fn can_open_track_album(&self, track: &Track) -> bool {
-        if let Some(id) = track.album_id.as_deref().or_else(|| {
-            self.track_ids
-                .get(&track.id)
-                .and_then(|(_, album_id)| album_id.as_deref())
-        }) {
-            return !self.offline_mode || self.albums.get(id).and_then(Load::ready).is_some();
+        if let Some(id) = self.known_track_album_id(track) {
+            return !self.offline_mode || self.albums.get(&id).and_then(Load::ready).is_some();
         }
         !self.offline_mode && !track.album.trim().is_empty() && is_catalog_song_id(&track.id)
     }
@@ -2723,24 +2758,9 @@ impl Lyra {
 
     fn open_track_page(&mut self, track: &Track, want_artist: bool) {
         let known = if want_artist {
-            track
-                .artist_id
-                .as_deref()
-                .filter(|id| is_catalog_artist_id(id))
-                .map(str::to_string)
-                .or_else(|| {
-                    self.track_ids
-                        .get(&track.id)
-                        .and_then(|(artist_id, _)| artist_id.as_deref())
-                        .filter(|id| is_catalog_artist_id(id))
-                        .map(str::to_string)
-                })
+            self.known_track_artist_id(track)
         } else {
-            track.album_id.clone().or_else(|| {
-                self.track_ids
-                    .get(&track.id)
-                    .and_then(|(_, album_id)| album_id.clone())
-            })
+            self.known_track_album_id(track)
         };
         if let Some(id) = known {
             if self.offline_mode {
@@ -2783,11 +2803,20 @@ impl Lyra {
                         }
                         let target = if want_artist {
                             full.artist_id
+                                .as_deref()
+                                .map(str::trim)
                                 .filter(|cid| s.can_open_catalog_artist_id(cid))
+                                .map(str::to_string)
                         } else {
-                            full.album_id.filter(|aid| {
-                                !s.offline_mode || s.albums.get(aid).and_then(Load::ready).is_some()
-                            })
+                            full.album_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|aid| {
+                                    is_openable_album_id(aid)
+                                        && (!s.offline_mode
+                                            || s.albums.get(*aid).and_then(Load::ready).is_some())
+                                })
+                                .map(str::to_string)
                         };
                         if let Some(target_id) = target {
                             s.go(if want_artist {
@@ -2821,33 +2850,63 @@ impl Lyra {
 
     pub(super) fn apply_cached_track_ids(&self, track: &mut Track) {
         if let Some((artist_id, album_id)) = self.track_ids.get(&track.id) {
-            if track.artist_id.is_none() {
+            if track
+                .artist_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|id| id.is_empty())
+            {
                 track.artist_id = artist_id.clone();
             }
-            if track.album_id.is_none() {
+            if track
+                .album_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|id| id.is_empty())
+            {
                 track.album_id = album_id.clone();
             }
         }
     }
 
     pub(super) fn remember_track_ids(&mut self, id: &str, full: &Track) {
-        if full.artist_id.is_some() || full.album_id.is_some() {
+        let artist_id = full
+            .artist_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|cid| is_catalog_artist_id(cid))
+            .map(str::to_string);
+        let album_id = full
+            .album_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|aid| is_openable_album_id(aid))
+            .map(str::to_string);
+        if artist_id.is_some() || album_id.is_some() {
             if self.track_ids.len() >= 512 && !self.track_ids.contains_key(id) {
                 self.track_ids.clear();
             }
-            self.track_ids.insert(
-                id.to_string(),
-                (full.artist_id.clone(), full.album_id.clone()),
-            );
+            self.track_ids
+                .insert(id.to_string(), (artist_id.clone(), album_id.clone()));
         }
         if let Some(now) = &mut self.now
             && now.id == id
         {
-            if now.artist_id.is_none() {
-                now.artist_id = full.artist_id.clone();
+            if now
+                .artist_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|id| id.is_empty())
+            {
+                now.artist_id = artist_id;
             }
-            if now.album_id.is_none() {
-                now.album_id = full.album_id.clone();
+            if now
+                .album_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|id| id.is_empty())
+            {
+                now.album_id = album_id;
             }
             if now.composer.is_none() {
                 now.composer = full.composer.clone();
@@ -2882,16 +2941,27 @@ impl Lyra {
 
     pub fn open_item(&mut self, item: &Item, matched: String) {
         match item {
-            Item::Album(a) => self.go_from(Page::Album(a.id.clone()), matched),
-            Item::Playlist(p) => self.go_from(Page::Playlist(p.id.clone()), matched),
-            Item::Artist(a) => match self.catalog_artist_id(a) {
+            Item::Album(a) => {
+                let id = a.id.trim();
+                if is_openable_album_id(id) {
+                    self.go_from(Page::Album(id.to_string()), matched);
+                }
+            }
+            Item::Playlist(p) => {
+                let id = p.id.trim();
+                if !id.is_empty() {
+                    self.go_from(Page::Playlist(id.to_string()), matched);
+                }
+            }
+            Item::Artist(a) if !a.id.trim().is_empty() => match self.catalog_artist_id(a) {
                 Some(id) => self.open_artist_card(id, matched, a.artwork.as_ref()),
                 // Only in the library, for example from the user's own uploads.
                 None => {
                     self.go(Page::Library(LibTab::Artists));
-                    self.open_library_artist(&a.id);
+                    self.open_library_artist(a.id.trim());
                 }
             },
+            Item::Artist(_) => {}
             Item::Station(st) => self.open_station(st.clone()),
             Item::Track(t) if t.is_music_video => self.open_video(t),
             Item::Track(t) => {
@@ -3032,10 +3102,24 @@ fn redact_panic(input: &str) -> String {
     out
 }
 
-/// True when `id` is a non-empty Apple Music catalog artist ID (rejecting `r.*` library IDs).
+/// True when `id` is a non-empty Apple Music catalog artist ID, rejecting private library
+/// resource IDs (`i.*`, `l.*`, `p.*`, `r.*`) that belong to other resource kinds.
 pub(crate) fn is_catalog_artist_id(id: &str) -> bool {
     let id = id.trim();
-    !id.is_empty() && !id.starts_with("r.")
+    !id.is_empty()
+        && !["i.", "l.", "p.", "r."]
+            .iter()
+            .any(|prefix| id.starts_with(prefix))
+}
+
+/// True when `id` can identify an album page: catalog albums and library albums (`l.*`), but
+/// not empty, whitespace-only, or IDs owned by other private library resource kinds.
+pub(crate) fn is_openable_album_id(id: &str) -> bool {
+    let id = id.trim();
+    !id.is_empty()
+        && !["i.", "p.", "r."]
+            .iter()
+            .any(|prefix| id.starts_with(prefix))
 }
 
 fn same_artist_name(a: &str, b: &str) -> bool {
@@ -3742,6 +3826,92 @@ mod tests {
         assert_eq!(app.library_artist_id.as_deref(), Some("r.two"));
         app.create_station_from_artist("r.two");
         assert!(app.pending_play.is_none() && app.toast.is_some());
+    }
+
+    #[test]
+    fn track_navigation_ids_reject_blank_and_wrong_kind_library_resources() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+
+        let library_album = Track {
+            id: "i.local".into(),
+            title: "Upload".into(),
+            artist: "Uploader".into(),
+            album: "Private Album".into(),
+            album_id: Some("l.private".into()),
+            ..Default::default()
+        };
+        assert!(
+            app.can_open_track_album(&library_album),
+            "library albums (l.*) retain their supported album page"
+        );
+        app.open_track_album(&library_album);
+        assert_eq!(
+            app.page,
+            Page::Album("l.private".into()),
+            "library album links must reach their library album page"
+        );
+
+        let mut bad = Track {
+            id: "i.local".into(),
+            title: "Upload".into(),
+            artist: "Uploader".into(),
+            album: "Private Album".into(),
+            album_id: Some("   ".into()),
+            ..Default::default()
+        };
+        app.go(Page::Home);
+        assert!(!app.can_open_track_album(&bad));
+        app.open_track_album(&bad);
+        assert_eq!(app.page, Page::Home, "blank album ids never navigate");
+
+        bad.album_id = Some("r.artist".into());
+        assert!(!app.can_open_track_album(&bad));
+        app.open_track_album(&bad);
+        assert_eq!(app.page, Page::Home, "artist ids cannot navigate as albums");
+
+        let mut bad_artist = bad.clone();
+        bad_artist.album_id = None;
+        bad_artist.artist_id = Some("l.private".into());
+        assert!(!app.can_open_track_artist(&bad_artist));
+        app.open_track_artist(&bad_artist);
+        assert_eq!(app.page, Page::Home, "album ids cannot navigate as artists");
+
+        let mut cached = Track {
+            id: "cached".into(),
+            title: "Cached".into(),
+            ..Default::default()
+        };
+        app.remember_track_ids(
+            "cached",
+            &Track {
+                id: "cached".into(),
+                artist_id: Some(" ".into()),
+                album_id: Some("l.private".into()),
+                ..Default::default()
+            },
+        );
+        app.apply_cached_track_ids(&mut cached);
+        assert_eq!(cached.artist_id, None);
+        assert_eq!(cached.album_id.as_deref(), Some("l.private"));
+
+        app.go(Page::Home);
+        app.open_item(
+            &Item::Album(Album {
+                id: String::new(),
+                ..Default::default()
+            }),
+            String::new(),
+        );
+        assert_eq!(app.page, Page::Home, "blank album items never open a page");
+        app.open_item(
+            &Item::Album(Album {
+                id: "l.private".into(),
+                ..Default::default()
+            }),
+            String::new(),
+        );
+        assert_eq!(app.page, Page::Album("l.private".into()));
     }
 
     #[test]
