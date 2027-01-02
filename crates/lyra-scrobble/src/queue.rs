@@ -144,7 +144,7 @@ pub(crate) fn save(file: &StateFile, queue: &QueueFile) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{QueueFile, QueuedScrobble, load, push, save};
+    use super::{QueueFile, QueuedScrobble, push};
 
     fn item(timestamp: u64) -> QueuedScrobble {
         QueuedScrobble::new(
@@ -169,6 +169,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn save_and_load_enforce_0700_dir_and_0600_file_permissions() {
+        use super::{load, save};
         use std::os::unix::fs::PermissionsExt;
 
         let root = std::env::temp_dir().join(format!("lyra-scrobble-perms-{}", std::process::id()));
