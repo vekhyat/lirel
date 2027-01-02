@@ -162,7 +162,12 @@ mod tests {
 
     #[test]
     fn rows_pin_first_then_newest_and_disable_what_cannot_be_edited() {
-        let mut lyra = Lyra::new(Backend::mock(), Saved::default());
+        // The synthetic IDs below exist only in this local library fixture.
+        let mut backend = Backend::mock();
+        let local = std::sync::Arc::new(lyra_core::mock::MockCatalog::default());
+        local.set_library_pins_supported(false);
+        backend.catalog = local;
+        let mut lyra = Lyra::new(backend, Saved::default());
         lyra.lib_playlists = Load::Ready(vec![
             playlist("old", "Older", true, Some("2024-01-01T00:00:00Z")),
             playlist("mine", "Mine", true, Some("2026-02-01T00:00:00Z")),

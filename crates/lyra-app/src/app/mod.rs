@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use lyra_core::files::StateFile;
 use lyra_core::{
-    Album, Artist, AudioOutputDevice, BrowseHome, DEFAULT_CROSSFADE_SECS, EqualizerSettings, Genre,
-    GenreDetail, Item, LoudnessSettings, Lyrics, PlaybackPref, PlayerStatus, Playlist, QualityPref,
-    RadioHome, SearchResults, SearchSuggestions, Shelf, SingAlongSettings, SpatialMode,
-    StreamQuality, Track, TransitionMode,
+    Album, Artist, AudioOutputDevice, BrowseHome, DEFAULT_CROSSFADE_SECS, EqualizerSettings,
+    FavoriteState, Genre, GenreDetail, Item, LoudnessSettings, Lyrics, PlaybackPref, PlayerStatus,
+    Playlist, QualityPref, RadioHome, SearchResults, SearchSuggestions, Shelf, SingAlongSettings,
+    SpatialMode, StreamQuality, Track, TransitionMode,
 };
 use rune::{AppHandle, Latest, TextEdit, WindowHandle};
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,7 @@ use crate::ui::add_playlist::AddPlaylistMenu;
 use crate::ui::menu::{MenuTarget, OpenMenu, RowDrag};
 use crate::ui::mini::MiniState;
 use crate::ui::new_playlist::NewPlaylistEditor;
+pub use playlist_edit::DeletePlaylistPrompt;
 
 mod account;
 mod automix;
@@ -34,16 +35,22 @@ mod catalog;
 mod desktop;
 pub mod downloads;
 mod duplicates;
+mod favorites;
+mod folders;
 pub(crate) mod gestures;
 #[cfg(test)]
 mod latency_tests;
+mod links;
 mod lyrics;
+pub(crate) use links::on_open_url;
 pub use lyrics::{Light, Piece, dot_times, pieces};
+mod pins;
 mod playback;
 mod playlist_edit;
 mod playlist_save;
 mod playlists;
 mod prefs;
+mod profile;
 mod scrobble;
 mod search;
 mod smart_playlists;
@@ -52,6 +59,7 @@ mod startup;
 mod station;
 pub mod support;
 mod updates;
+mod zoom;
 
 pub use account::{AccountUi, DrmUi, SettingsState};
 pub(crate) use catalog::has_audio_traits;
@@ -65,6 +73,11 @@ pub use scrobble::{LastFmState, LastFmStatus};
 pub use smart_playlists::{RulePicker, SmartPlaylistEditor, SmartRuleDraft};
 pub use sound::TrackInfoSheet;
 pub use updates::UpdateUi;
+#[cfg(test)]
+pub(crate) use zoom::window_min_size;
+pub(crate) use zoom::{
+    DEFAULT_ZOOM_PERCENT, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, clamp_zoom_percent, scaled_size,
+};
 
 // ── Navigation ───────────────────────────────────────────────────────────────
 
@@ -382,6 +395,18 @@ pub struct Lyra {
     /// Cached `(artist_id, album_id)` resolved from `catalog.song()` for tracks whose
     /// source endpoint (e.g. library playlists/songs) omitted catalog relationships.
     track_ids: HashMap<String, (Option<String>, Option<String>)>,
+    /// Apple Music links that arrived while startup was still restoring the account.
+    pub(super) links_ready: bool,
+    pub(super) pending_apple_links: VecDeque<crate::links::AppleMusicLink>,
+    /// Song named by an album `?i=` or song link, highlighted in its album track row.
+    pub(crate) linked_album_song: Option<String>,
+    /// The highlighted linked song still needs its virtual row revealed and focused once the
+    /// album has loaded and the window is rendering.
+    pub(crate) linked_album_reveal: bool,
+    /// Bumped when a link starts and on ordinary navigation, cancelling stale song lookups.
+    link_seq: u64,
+    #[cfg(test)]
+    pub(super) link_window_restores: u32,
     /// Bumped on every navigation so an in-flight track→artist/album lookup cannot hijack a newer page.
     nav_seq: u64,
     lib_artist_nav_seq: u64,
@@ -413,9 +438,38 @@ pub struct Lyra {
     pub(crate) lib_view_cache: RefCell<LibraryViewCache>,
     pub(crate) playlist_order_cache: RefCell<playlists::PlaylistOrderCache>,
     pub pinned_playlists: Vec<String>,
+    /// Signed-in account photo, display name and subscription details.
+    pub account_profile: Load<lyra_core::AccountProfile>,
+    account_profile_seq: u64,
+    account_avatar_epoch: u64,
+    pub(super) account_avatar_keys: HashSet<String>,
+    pub account_profile_revision: u64,
+    /// Read-only nested Apple Music playlist folders, or a flat fallback when unavailable.
+    pub playlist_folders: Load<Vec<lyra_core::PlaylistFolder>>,
+    pub open_playlist_folders: HashSet<String>,
+    playlist_folder_seq: u64,
+    playlist_folder_revision: u64,
+    /// `positionUUID` for each pinned playlist, used to move pins on the account.
+    pub(super) playlist_pin_positions: HashMap<String, String>,
+    /// Playlists this session already ensured are linked to their catalog counterpart.
+    catalog_linked_playlists: HashSet<String>,
+    playlist_pin_pending: Option<pins::PendingPlaylistPin>,
+    playlist_pin_seq: u64,
+    pin_hydrate_seq: u64,
+    /// Resolved `i.*` library IDs pinned on the signed-in account.
+    pub song_pins: HashSet<String>,
+    pub(super) song_pin_pending: HashMap<String, u64>,
+    song_pin_seq: u64,
+    /// Bumped whenever visible pin state changes so the Rune view invalidates.
+    pub pin_revision: u64,
     pub playlist_order: Vec<String>,
     pub playlist_menu: Option<PlaylistMenu>,
     pub playlist_drag: Option<PlaylistDrag>,
+    /// Per-playlist mutation tokens; a second edit waits until the current one finishes.
+    pub(super) playlist_write_pending: HashMap<String, u64>,
+    playlist_write_seq: u64,
+    /// Explicit delete confirmation sheet, when it is open.
+    pub delete_playlist_prompt: Option<DeletePlaylistPrompt>,
     /// The new-playlist sheet, when it is open.
     pub new_playlist: Option<NewPlaylistEditor>,
     /// The Add to Playlist menu, when it is open.
@@ -501,6 +555,7 @@ pub struct Lyra {
     pub dolby_atmos: bool,
     pub atmos_spatial_only: bool,
     pub spatial_audio: SpatialMode,
+    pub apple_binaural: bool,
     pub progress: Progress,
     /// The AutoMix overlap being heard, while it lasts.
     pub mix: Option<crate::automix::Mix>,
@@ -534,6 +589,10 @@ pub struct Lyra {
     pub eq_open: bool,
     pub eq_preset_menu_open: bool,
     pub eq_drag: Option<(f32, f32, bool)>,
+    /// Selected row in the parametric filter editor.
+    pub eq_param_selected: usize,
+    /// Inline status of the last profile import: `(message, is_error)`.
+    pub eq_profile_notice: Option<(String, bool)>,
     pub equalizer: EqualizerSettings,
     pub transition_mode: TransitionMode,
     pub bit_perfect: bool,
@@ -604,11 +663,16 @@ pub struct Lyra {
     pub(crate) ui_scale: std::cell::Cell<f32>,
     /// Last interface language revision seen in `ui::view`.
     pub(crate) window_language: std::cell::Cell<u64>,
+    /// Effective OS Reduce Motion preference last reported by Rune to `ui::view`. Stored so
+    /// app-level motion gates and workflows outside a commit honor the same preference.
+    pub(crate) system_reduced_motion: std::cell::Cell<bool>,
     /// The large lyrics layout still needs measuring before Now Playing opens.
     pub(crate) lyrics_prep: std::cell::Cell<bool>,
     /// Drawer / MiniPlayer lyric viewport width & height, in logical points, from its layout.
     drawer_lyric_w: f32,
     drawer_lyric_h: f32,
+    /// Last laid-out marquee title viewport widths, indexed by [`crate::ui::marquee::Slot`].
+    pub(crate) marquee_widths: [f32; 4],
     pub lyric_hand: crate::ui::lyrics::HandScroll,
     pub art: ArtCache,
     pub(super) art_loader: ArtLoader,
@@ -669,8 +733,27 @@ pub struct Lyra {
     /// The IDs of library playlists that are older than the last refresh. The one that the new
     /// list marks as Favorite Songs is loaded again.
     favorites_stale: HashSet<String>,
-    /// How many times each song's favourite mark was toggled. A failed request only
-    /// reverts the mark when it is still the latest toggle.
+    /// Known per-ID rating states from hydration and successful toggles (`Unknown` is omitted).
+    favorite_states: HashMap<String, FavoriteState>,
+    /// In-flight song favourite mutations: key -> (operation sequence, optimistic state).
+    favorite_pending: HashMap<String, (u64, FavoriteState)>,
+    favorite_seq: u64,
+    favorite_hydrate_seq: u64,
+    /// Latest hydration request token for each individual song ID.
+    favorite_hydrate_ids: HashMap<String, u64>,
+    /// Invalidates every in-flight hydration on account changes or refreshes.
+    favorite_hydrate_epoch: u64,
+    /// A complete Favorite Songs playlist makes all remaining unmarked songs explicitly false.
+    favorites_catalog_complete: bool,
+    /// Recent local un-favourites, like `favorited_here`, so a lagging playlist cannot restore them.
+    unfavorited_here: HashMap<String, f64>,
+    /// Songs with an in-flight Suggest Less request.
+    suggest_less_pending: HashSet<String>,
+    /// In-flight artist favourite mutations keyed by catalog artist ID.
+    artist_favorite_pending: HashMap<String, u64>,
+    /// Recent optimistic/confirmed artist state keyed by catalog artist ID.
+    artist_favorite_overrides: HashMap<String, (FavoriteState, f64)>,
+    artist_favorite_seq: u64,
     /// Resources added this session (`album:id`, `song:id`, …). Combined with
     /// each model's `in_library` flag, which comes from `include=library`.
     pub library_added: HashSet<String>,
@@ -722,6 +805,14 @@ pub struct Lyra {
     pub window_handle: Option<WindowHandle>,
     /// Whether Lyra's window currently has focus (suppresses track-change notifications).
     pub window_focused: bool,
+    /// Whether the host reports the window visible (not minimized, hidden or fully covered).
+    pub window_visible: bool,
+    /// Interface zoom percentage, 80–200 (100 default), persisted in saved preferences.
+    pub zoom_percent: u16,
+    /// Logical work area of the display the window currently occupies, once known.
+    pub(crate) window_work_area: Option<(f32, f32)>,
+    /// Last minimum size requested from the host, so polls avoid duplicate limit updates.
+    pub(crate) window_min_applied: Option<(f32, f32)>,
     /// Compact MiniPlayer state (square artwork or strip, always-on-top, drawer).
     pub mini: MiniState,
     /// Desktop track-change notifications toggle (off by default).
@@ -734,10 +825,6 @@ pub struct Lyra {
     tray: Option<TrayController>,
     /// Software Update: the latest release and any install in progress.
     pub update: updates::UpdateState,
-    #[cfg(all(target_os = "linux", feature = "real"))]
-    pub cover_codec_setup: crate::motion::CodecSetup,
-    #[cfg(all(target_os = "linux", feature = "real"))]
-    pub cover_codecs_checked_at_startup: bool,
     /// Check GitHub for a newer Lyra at launch and twice a day.
     pub auto_update_check: bool,
     /// Settings choice: who draws the window frame (next launch).
@@ -768,10 +855,15 @@ fn write_queued(name: &'static str, file: StateFile) {
 }
 
 impl Lyra {
-    pub fn new(be: Backend, saved: Saved) -> Self {
+    pub fn new(be: Backend, mut saved: Saved) -> Self {
         // Catalog retries sleep. This constructor runs on the UI thread.
         #[cfg(feature = "real")]
         lyra_apple::forbid_retries_on_this_thread();
+        // Server-backed playlist pins belong to the signed-in account. Never show or keep a
+        // previous session's saved pins before hydration, even if hydration later fails.
+        if be.catalog.supports_library_pins() {
+            saved.pinned_playlists.clear();
+        }
         let startup = startup::Snapshots::new(!be.mock);
         let mut loaded = startup.load_all();
         let mut hidden_duplicates = if be.mock || rune::is_headless() {
@@ -883,6 +975,13 @@ impl Lyra {
             playlists: HashMap::new(),
             artists: HashMap::new(),
             track_ids: HashMap::new(),
+            links_ready: false,
+            pending_apple_links: VecDeque::new(),
+            linked_album_song: None,
+            linked_album_reveal: false,
+            link_seq: 0,
+            #[cfg(test)]
+            link_window_restores: 0,
             nav_seq: 0,
             lib_artist_nav_seq: 0,
             lrus: PageLrus::default(),
@@ -901,9 +1000,30 @@ impl Lyra {
             lib_view_cache: RefCell::new(LibraryViewCache::default()),
             playlist_order_cache: RefCell::new(playlists::PlaylistOrderCache::default()),
             pinned_playlists: saved.pinned_playlists.clone(),
+            account_profile: Load::Idle,
+            account_profile_seq: 0,
+            account_avatar_epoch: 0,
+            account_avatar_keys: HashSet::new(),
+            account_profile_revision: 0,
+            playlist_folders: Load::Idle,
+            open_playlist_folders: HashSet::new(),
+            playlist_folder_seq: 0,
+            playlist_folder_revision: 0,
+            playlist_pin_positions: HashMap::new(),
+            catalog_linked_playlists: HashSet::new(),
+            playlist_pin_pending: None,
+            playlist_pin_seq: 0,
+            pin_hydrate_seq: 0,
+            song_pins: HashSet::new(),
+            song_pin_pending: HashMap::new(),
+            song_pin_seq: 0,
+            pin_revision: 0,
             playlist_order: saved.playlist_order.clone(),
             playlist_menu: None,
             playlist_drag: None,
+            playlist_write_pending: HashMap::new(),
+            playlist_write_seq: 0,
+            delete_playlist_prompt: None,
             new_playlist: None,
             add_playlist: None,
             playlist_seq: 0,
@@ -954,6 +1074,7 @@ impl Lyra {
             dolby_atmos: saved.dolby_atmos,
             atmos_spatial_only: saved.atmos_spatial_only,
             spatial_audio: saved.spatial_audio,
+            apple_binaural: saved.apple_binaural,
             progress: Progress::default(),
             mix: None,
             mix_stale: false,
@@ -978,6 +1099,8 @@ impl Lyra {
             eq_open: false,
             eq_preset_menu_open: false,
             eq_drag: None,
+            eq_param_selected: 0,
+            eq_profile_notice: None,
             equalizer: saved.equalizer.clone(),
             transition_mode,
             bit_perfect: saved.bit_perfect,
@@ -1017,9 +1140,11 @@ impl Lyra {
             window_size: std::cell::Cell::new((0.0, 0.0)),
             ui_scale: std::cell::Cell::new(1.0),
             window_language: std::cell::Cell::new(0),
+            system_reduced_motion: std::cell::Cell::new(false),
             lyrics_prep: std::cell::Cell::new(false),
             drawer_lyric_w: 0.0,
             drawer_lyric_h: 0.0,
+            marquee_widths: [0.0; 4],
             lyric_hand: crate::ui::lyrics::HandScroll::new(),
             art: ArtCache::default(),
             art_loader: ArtLoader::new(saved.offline_mode),
@@ -1050,6 +1175,18 @@ impl Lyra {
             favorited_unsure: HashMap::new(),
             favorites_from: HashSet::new(),
             favorites_stale: HashSet::new(),
+            favorite_states: HashMap::new(),
+            favorite_pending: HashMap::new(),
+            favorite_seq: 0,
+            favorite_hydrate_seq: 0,
+            favorite_hydrate_ids: HashMap::new(),
+            favorite_hydrate_epoch: 0,
+            favorites_catalog_complete: false,
+            unfavorited_here: HashMap::new(),
+            suggest_less_pending: HashSet::new(),
+            artist_favorite_pending: HashMap::new(),
+            artist_favorite_overrides: HashMap::new(),
+            artist_favorite_seq: 0,
             old_sound: None,
             library_added: HashSet::new(),
             library_epoch: 0,
@@ -1106,19 +1243,19 @@ impl Lyra {
             caption_hover: None,
             scroll_shade: rune::Live::new(0.0),
             artist_scroll: Default::default(),
+            zoom_percent: clamp_zoom_percent(saved.zoom_percent),
+            window_work_area: None,
+            window_min_applied: None,
             saved,
             prefs_save_at: None,
             window_handle: None,
             window_focused: true,
+            window_visible: true,
             notifier: Notifier::default(),
             last_notified_track: None,
             last_window_title: "Lirel".into(),
             tray: None,
             update: updates::UpdateState::default(),
-            #[cfg(all(target_os = "linux", feature = "real"))]
-            cover_codec_setup: crate::motion::CodecSetup::default(),
-            #[cfg(all(target_os = "linux", feature = "real"))]
-            cover_codecs_checked_at_startup: false,
         }
     }
 
@@ -1126,6 +1263,7 @@ impl Lyra {
     pub fn playback_pref(&self) -> PlaybackPref {
         PlaybackPref {
             spatial_only: self.atmos_spatial_only,
+            apple_binaural: self.apple_binaural,
             ..PlaybackPref::with_spatial(self.pref, self.dolby_atmos, self.spatial_audio)
         }
         .with_bit_perfect(self.bit_perfect_enabled())
@@ -1507,21 +1645,40 @@ impl Lyra {
         work: impl FnOnce(&Backend) -> T + Send + 'static,
         apply: impl FnOnce(&mut Lyra, T) -> bool + Send + 'static,
     ) {
+        self.spawn_with_tx(name, work, move |s, value, _| apply(s, value));
+    }
+
+    /// Like [`Self::spawn`], but the completion also receives Rune's transaction so it can
+    /// cancel pointer state or issue window/focus/scroll requests immediately.
+    pub(super) fn spawn_with_tx<T: Send + 'static>(
+        &mut self,
+        name: &'static str,
+        work: impl FnOnce(&Backend) -> T + Send + 'static,
+        apply: impl FnOnce(&mut Lyra, T, &mut rune::Tx) -> bool + Send + 'static,
+    ) {
         let be = self.be.clone();
         install_panic_capture();
         #[cfg(test)]
         if self.defer_spawns {
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&be)));
             self.deferred_spawns.push(Box::new(move |s: &mut Lyra| {
-                let changed = s.apply_job(name, out, apply);
-                s.dirty |= changed;
+                let mut tx = rune::Tx::default();
+                let changed = s.apply_job_with_tx(name, out, &mut tx, apply);
+                // Background completions still update state while hidden; showing the window
+                // marks it dirty and rebuilds, so they must not request a hidden repaint.
+                if s.render_active() {
+                    s.dirty |= changed;
+                }
             }));
             return;
         }
         if self.sync {
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&be)));
-            let changed = self.apply_job(name, out, apply);
-            self.dirty |= changed;
+            let mut tx = rune::Tx::default();
+            let changed = self.apply_job_with_tx(name, out, &mut tx, apply);
+            if self.render_active() {
+                self.dirty |= changed;
+            }
             return;
         }
         let Some(handle) = self.handle.clone() else {
@@ -1531,9 +1688,9 @@ impl Lyra {
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&be)));
             handle.update_if(move |s, tx| {
                 let shown = s.shown();
-                let changed = s.apply_job(name, out, apply);
+                let changed = s.apply_job_with_tx(name, out, tx, apply);
                 s.animate_since(shown, tx);
-                changed
+                changed && s.render_active() && tx.window_visible()
             });
         }) {
             log::warn!("could not start {name}: {e}");
@@ -1541,14 +1698,15 @@ impl Lyra {
         }
     }
 
-    fn apply_job<T>(
+    fn apply_job_with_tx<T>(
         &mut self,
         name: &'static str,
         out: std::thread::Result<T>,
-        apply: impl FnOnce(&mut Lyra, T) -> bool,
+        tx: &mut rune::Tx,
+        apply: impl FnOnce(&mut Lyra, T, &mut rune::Tx) -> bool,
     ) -> bool {
         let changed = match out {
-            Ok(value) => apply(self, value),
+            Ok(value) => apply(self, value, tx),
             Err(payload) => self.handle_panic(name, payload),
         };
         // Whichever request it was that Apple refused, also one that hides its error.
@@ -1577,6 +1735,37 @@ impl Lyra {
         });
     }
 
+    /// Runs an account mutation with balance against the signed-in library session.
+    /// Stale completions are dropped before success handling, rollback, or error reporting.
+    pub(in crate::app) fn spawn_account_change<T: Send + 'static>(
+        &mut self,
+        name: &'static str,
+        failed: &'static str,
+        work: impl FnOnce(&Backend, &account::AccountEpoch) -> lyra_core::Result<T> + Send + 'static,
+        done: impl FnOnce(&mut Lyra, T) + Send + 'static,
+        undo: impl FnOnce(&mut Lyra, &lyra_core::Error) + Send + 'static,
+    ) {
+        let epoch = self.settings.epoch();
+        let worker_epoch = epoch.clone();
+        self.spawn(
+            name,
+            move |be| work(be, &worker_epoch),
+            move |s, result| {
+                if !epoch.current() {
+                    return false;
+                }
+                match result {
+                    Ok(value) => done(s, value),
+                    Err(err) => {
+                        undo(s, &err);
+                        s.report_failure(failed, &err);
+                    }
+                }
+                true
+            },
+        );
+    }
+
     fn report_failure(&mut self, failed: &str, err: &lyra_core::Error) {
         log::warn!("{failed}: {err}");
         self.note_session_error(err);
@@ -1587,10 +1776,6 @@ impl Lyra {
     /// slot it might have left `Loading` as `Failed` so the page can be retried.
     fn fail_inflight(&mut self, msg: &str) {
         self.films.reset();
-        #[cfg(all(target_os = "linux", feature = "real"))]
-        if matches!(self.cover_codec_setup, crate::motion::CodecSetup::Preparing) {
-            self.cover_codec_setup = crate::motion::CodecSetup::Failed(msg.to_string());
-        }
         fail_slot(&mut self.home, msg);
         fail_slot(&mut self.browse, msg);
         fail_slot(&mut self.genres, msg);
@@ -1649,6 +1834,7 @@ impl Lyra {
     /// True while any modal sheet or dialog is currently open above the main window.
     pub fn has_open_modal(&self) -> bool {
         self.duplicates.is_some()
+            || self.delete_playlist_prompt.is_some()
             || self.smart_playlist_editor.is_some()
             || self.new_playlist.is_some()
             || self.add_playlist.is_some()
@@ -1672,6 +1858,11 @@ impl Lyra {
     /// song starting on its own, a message coming or going, an async navigation, or the donation
     /// request. During an overlap the covers are already moving (`ui::automix`).
     pub fn animate_since(&self, before: Shown, tx: &mut rune::Tx) {
+        // Hidden windows skip entrance/exit animations so the first visible frame
+        // shows the settled state instead of replaying stale motion.
+        if !self.render_active() || !tx.window_visible() {
+            return;
+        }
         let now = self.shown();
         let next_song = before.song.is_some() && now.song != before.song && self.mix.is_none();
         if next_song
@@ -1794,6 +1985,7 @@ impl Lyra {
     fn navigate(&mut self, page: Page, matched: Option<String>, dir: PageTransition) {
         self.nav_seq = self.nav_seq.wrapping_add(1);
         self.lib_artist_nav_seq = self.lib_artist_nav_seq.wrapping_add(1);
+        self.leave_apple_link_context();
         self.fullscreen = false;
         self.sidebar_overlay = false;
         if page == self.page {
@@ -2226,6 +2418,7 @@ impl Lyra {
         if let Some((p, entering_meta)) = pop_history(&mut self.back, &mut self.back_meta) {
             self.nav_seq = self.nav_seq.wrapping_add(1);
             self.lib_artist_nav_seq = self.lib_artist_nav_seq.wrapping_add(1);
+            self.leave_apple_link_context();
             let leaving_meta = self.capture_history_meta();
             let leaving_hero_out =
                 self.is_detail_hero_scrolled_out(&self.page, leaving_meta.scroll_y, true);
@@ -2252,6 +2445,7 @@ impl Lyra {
         if let Some((p, entering_meta)) = pop_history(&mut self.fwd, &mut self.fwd_meta) {
             self.nav_seq = self.nav_seq.wrapping_add(1);
             self.lib_artist_nav_seq = self.lib_artist_nav_seq.wrapping_add(1);
+            self.leave_apple_link_context();
             let leaving_meta = self.capture_history_meta();
             let leaving_hero_out =
                 self.is_detail_hero_scrolled_out(&self.page, leaving_meta.scroll_y, true);
@@ -2280,6 +2474,7 @@ impl Lyra {
         retain_history(&mut self.back, &mut self.back_meta, |p| !drop_page(p));
         retain_history(&mut self.fwd, &mut self.fwd_meta, |p| !drop_page(p));
         if drop_page(&self.page) {
+            self.leave_apple_link_context();
             let leaving_meta = self.capture_history_meta();
             let leaving_hero_out =
                 self.is_detail_hero_scrolled_out(&self.page, leaving_meta.scroll_y, true);
@@ -2310,30 +2505,50 @@ impl Lyra {
             && (!self.offline_mode || self.artists.get(id).and_then(Load::ready).is_some())
     }
 
-    pub fn can_open_track_artist(&self, track: &Track) -> bool {
-        if let Some(id) = track
+    fn known_track_artist_id(&self, track: &Track) -> Option<String> {
+        track
             .artist_id
             .as_deref()
+            .map(str::trim)
             .filter(|id| is_catalog_artist_id(id))
+            .map(str::to_string)
             .or_else(|| {
                 self.track_ids
                     .get(&track.id)
                     .and_then(|(artist_id, _)| artist_id.as_deref())
+                    .map(str::trim)
                     .filter(|id| is_catalog_artist_id(id))
+                    .map(str::to_string)
             })
-        {
-            return self.can_open_catalog_artist_id(id);
+    }
+
+    fn known_track_album_id(&self, track: &Track) -> Option<String> {
+        track
+            .album_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| is_openable_album_id(id))
+            .map(str::to_string)
+            .or_else(|| {
+                self.track_ids
+                    .get(&track.id)
+                    .and_then(|(_, album_id)| album_id.as_deref())
+                    .map(str::trim)
+                    .filter(|id| is_openable_album_id(id))
+                    .map(str::to_string)
+            })
+    }
+
+    pub fn can_open_track_artist(&self, track: &Track) -> bool {
+        if let Some(id) = self.known_track_artist_id(track) {
+            return self.can_open_catalog_artist_id(&id);
         }
         !self.offline_mode && !track.artist.trim().is_empty() && is_catalog_song_id(&track.id)
     }
 
     pub fn can_open_track_album(&self, track: &Track) -> bool {
-        if let Some(id) = track.album_id.as_deref().or_else(|| {
-            self.track_ids
-                .get(&track.id)
-                .and_then(|(_, album_id)| album_id.as_deref())
-        }) {
-            return !self.offline_mode || self.albums.get(id).and_then(Load::ready).is_some();
+        if let Some(id) = self.known_track_album_id(track) {
+            return !self.offline_mode || self.albums.get(&id).and_then(Load::ready).is_some();
         }
         !self.offline_mode && !track.album.trim().is_empty() && is_catalog_song_id(&track.id)
     }
@@ -2381,10 +2596,21 @@ impl Lyra {
 
     /// The catalog id of an artist, whose own id is another one if they are from the library.
     pub(crate) fn catalog_artist_id(&self, artist: &lyra_core::Artist) -> Option<String> {
-        let own = artist.catalog_id.as_deref().unwrap_or(&artist.id);
-        match self.resolve_library_artist_catalog_id(own) {
+        if let Some(id) = artist
+            .catalog_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| is_catalog_artist_id(id))
+        {
+            return Some(id.to_string());
+        }
+        if is_catalog_artist_id(&artist.id) {
+            return Some(artist.id.trim().to_string());
+        }
+        match self.resolve_library_artist_catalog_id(artist.id.trim()) {
             ArtistCatalogResolution::Resolved(id) => Some(id),
-            _ => None,
+            ArtistCatalogResolution::Ambiguous => None,
+            ArtistCatalogResolution::Missing => artist.favorite_catalog_id().map(str::to_string),
         }
     }
 
@@ -2535,24 +2761,9 @@ impl Lyra {
 
     fn open_track_page(&mut self, track: &Track, want_artist: bool) {
         let known = if want_artist {
-            track
-                .artist_id
-                .as_deref()
-                .filter(|id| is_catalog_artist_id(id))
-                .map(str::to_string)
-                .or_else(|| {
-                    self.track_ids
-                        .get(&track.id)
-                        .and_then(|(artist_id, _)| artist_id.as_deref())
-                        .filter(|id| is_catalog_artist_id(id))
-                        .map(str::to_string)
-                })
+            self.known_track_artist_id(track)
         } else {
-            track.album_id.clone().or_else(|| {
-                self.track_ids
-                    .get(&track.id)
-                    .and_then(|(_, album_id)| album_id.clone())
-            })
+            self.known_track_album_id(track)
         };
         if let Some(id) = known {
             if self.offline_mode {
@@ -2595,11 +2806,20 @@ impl Lyra {
                         }
                         let target = if want_artist {
                             full.artist_id
+                                .as_deref()
+                                .map(str::trim)
                                 .filter(|cid| s.can_open_catalog_artist_id(cid))
+                                .map(str::to_string)
                         } else {
-                            full.album_id.filter(|aid| {
-                                !s.offline_mode || s.albums.get(aid).and_then(Load::ready).is_some()
-                            })
+                            full.album_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|aid| {
+                                    is_openable_album_id(aid)
+                                        && (!s.offline_mode
+                                            || s.albums.get(*aid).and_then(Load::ready).is_some())
+                                })
+                                .map(str::to_string)
                         };
                         if let Some(target_id) = target {
                             s.go(if want_artist {
@@ -2633,33 +2853,63 @@ impl Lyra {
 
     pub(super) fn apply_cached_track_ids(&self, track: &mut Track) {
         if let Some((artist_id, album_id)) = self.track_ids.get(&track.id) {
-            if track.artist_id.is_none() {
+            if track
+                .artist_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|id| id.is_empty())
+            {
                 track.artist_id = artist_id.clone();
             }
-            if track.album_id.is_none() {
+            if track
+                .album_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|id| id.is_empty())
+            {
                 track.album_id = album_id.clone();
             }
         }
     }
 
     pub(super) fn remember_track_ids(&mut self, id: &str, full: &Track) {
-        if full.artist_id.is_some() || full.album_id.is_some() {
+        let artist_id = full
+            .artist_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|cid| is_catalog_artist_id(cid))
+            .map(str::to_string);
+        let album_id = full
+            .album_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|aid| is_openable_album_id(aid))
+            .map(str::to_string);
+        if artist_id.is_some() || album_id.is_some() {
             if self.track_ids.len() >= 512 && !self.track_ids.contains_key(id) {
                 self.track_ids.clear();
             }
-            self.track_ids.insert(
-                id.to_string(),
-                (full.artist_id.clone(), full.album_id.clone()),
-            );
+            self.track_ids
+                .insert(id.to_string(), (artist_id.clone(), album_id.clone()));
         }
         if let Some(now) = &mut self.now
             && now.id == id
         {
-            if now.artist_id.is_none() {
-                now.artist_id = full.artist_id.clone();
+            if now
+                .artist_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|id| id.is_empty())
+            {
+                now.artist_id = artist_id;
             }
-            if now.album_id.is_none() {
-                now.album_id = full.album_id.clone();
+            if now
+                .album_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|id| id.is_empty())
+            {
+                now.album_id = album_id;
             }
             if now.composer.is_none() {
                 now.composer = full.composer.clone();
@@ -2694,17 +2944,29 @@ impl Lyra {
 
     pub fn open_item(&mut self, item: &Item, matched: String) {
         match item {
-            Item::Album(a) => self.go_from(Page::Album(a.id.clone()), matched),
-            Item::Playlist(p) => self.go_from(Page::Playlist(p.id.clone()), matched),
-            Item::Artist(a) => match self.catalog_artist_id(a) {
+            Item::Album(a) => {
+                let id = a.id.trim();
+                if is_openable_album_id(id) {
+                    self.go_from(Page::Album(id.to_string()), matched);
+                }
+            }
+            Item::Playlist(p) => {
+                let id = p.id.trim();
+                if !id.is_empty() {
+                    self.go_from(Page::Playlist(id.to_string()), matched);
+                }
+            }
+            Item::Artist(a) if !a.id.trim().is_empty() => match self.catalog_artist_id(a) {
                 Some(id) => self.open_artist_card(id, matched, a.artwork.as_ref()),
                 // Only in the library, for example from the user's own uploads.
                 None => {
                     self.go(Page::Library(LibTab::Artists));
-                    self.open_library_artist(&a.id);
+                    self.open_library_artist(a.id.trim());
                 }
             },
+            Item::Artist(_) => {}
             Item::Station(st) => self.open_station(st.clone()),
+            Item::Track(t) if t.is_music_video => self.open_video(t),
             Item::Track(t) => {
                 let t = t.clone();
                 self.play_tracks(vec![t], Start::Track(0));
@@ -2815,6 +3077,8 @@ fn install_panic_capture() {
                 .map(str::to_string)
                 .unwrap_or_else(|| info.to_string());
             LAST_PANIC.with(|slot| *slot.borrow_mut() = Some(msg));
+            // Keep the earlier persistent crash hook (allowlisted metadata only) and the
+            // default diagnostic output in the chain.
             prev(info);
         }));
     });
@@ -2841,10 +3105,24 @@ fn redact_panic(input: &str) -> String {
     out
 }
 
-/// True when `id` is a non-empty Apple Music catalog artist ID (rejecting `r.*` library IDs).
+/// True when `id` is a non-empty Apple Music catalog artist ID, rejecting private library
+/// resource IDs (`i.*`, `l.*`, `p.*`, `r.*`) that belong to other resource kinds.
 pub(crate) fn is_catalog_artist_id(id: &str) -> bool {
     let id = id.trim();
-    !id.is_empty() && !id.starts_with("r.")
+    !id.is_empty()
+        && !["i.", "l.", "p.", "r."]
+            .iter()
+            .any(|prefix| id.starts_with(prefix))
+}
+
+/// True when `id` can identify an album page: catalog albums and library albums (`l.*`), but
+/// not empty, whitespace-only, or IDs owned by other private library resource kinds.
+pub(crate) fn is_openable_album_id(id: &str) -> bool {
+    let id = id.trim();
+    !id.is_empty()
+        && !["i.", "p.", "r."]
+            .iter()
+            .any(|prefix| id.starts_with(prefix))
 }
 
 fn same_artist_name(a: &str, b: &str) -> bool {
@@ -3551,6 +3829,92 @@ mod tests {
         assert_eq!(app.library_artist_id.as_deref(), Some("r.two"));
         app.create_station_from_artist("r.two");
         assert!(app.pending_play.is_none() && app.toast.is_some());
+    }
+
+    #[test]
+    fn track_navigation_ids_reject_blank_and_wrong_kind_library_resources() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+
+        let library_album = Track {
+            id: "i.local".into(),
+            title: "Upload".into(),
+            artist: "Uploader".into(),
+            album: "Private Album".into(),
+            album_id: Some("l.private".into()),
+            ..Default::default()
+        };
+        assert!(
+            app.can_open_track_album(&library_album),
+            "library albums (l.*) retain their supported album page"
+        );
+        app.open_track_album(&library_album);
+        assert_eq!(
+            app.page,
+            Page::Album("l.private".into()),
+            "library album links must reach their library album page"
+        );
+
+        let mut bad = Track {
+            id: "i.local".into(),
+            title: "Upload".into(),
+            artist: "Uploader".into(),
+            album: "Private Album".into(),
+            album_id: Some("   ".into()),
+            ..Default::default()
+        };
+        app.go(Page::Home);
+        assert!(!app.can_open_track_album(&bad));
+        app.open_track_album(&bad);
+        assert_eq!(app.page, Page::Home, "blank album ids never navigate");
+
+        bad.album_id = Some("r.artist".into());
+        assert!(!app.can_open_track_album(&bad));
+        app.open_track_album(&bad);
+        assert_eq!(app.page, Page::Home, "artist ids cannot navigate as albums");
+
+        let mut bad_artist = bad.clone();
+        bad_artist.album_id = None;
+        bad_artist.artist_id = Some("l.private".into());
+        assert!(!app.can_open_track_artist(&bad_artist));
+        app.open_track_artist(&bad_artist);
+        assert_eq!(app.page, Page::Home, "album ids cannot navigate as artists");
+
+        let mut cached = Track {
+            id: "cached".into(),
+            title: "Cached".into(),
+            ..Default::default()
+        };
+        app.remember_track_ids(
+            "cached",
+            &Track {
+                id: "cached".into(),
+                artist_id: Some(" ".into()),
+                album_id: Some("l.private".into()),
+                ..Default::default()
+            },
+        );
+        app.apply_cached_track_ids(&mut cached);
+        assert_eq!(cached.artist_id, None);
+        assert_eq!(cached.album_id.as_deref(), Some("l.private"));
+
+        app.go(Page::Home);
+        app.open_item(
+            &Item::Album(Album {
+                id: String::new(),
+                ..Default::default()
+            }),
+            String::new(),
+        );
+        assert_eq!(app.page, Page::Home, "blank album items never open a page");
+        app.open_item(
+            &Item::Album(Album {
+                id: "l.private".into(),
+                ..Default::default()
+            }),
+            String::new(),
+        );
+        assert_eq!(app.page, Page::Album("l.private".into()));
     }
 
     #[test]

@@ -516,6 +516,13 @@ impl Cover {
         None
     }
 
+    /// Remove a cache file whose hash matched but whose video could not be decoded.
+    pub fn forget(&self, path: &Path) {
+        if path.starts_with(&self.dir) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
     pub fn store(&self, bytes: &[u8]) -> io::Result<Option<PathBuf>> {
         let path = self.dir.join(format!("{}.mp4", digest(bytes)));
         let _lock = self.cache.locked()?;
@@ -557,6 +564,21 @@ mod tests {
         cover.epoch = cover.epoch.wrapping_sub(1);
         assert!(cover.store(data).unwrap().is_none());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn forgetting_a_corrupt_cached_film_evicts_its_file_without_retry_data() {
+        let (_dir, asset) = setup();
+        let cover = Cover::in_cache(asset.cache, "cover", 486);
+        let path = cover.store(b"valid hash, broken video").unwrap().unwrap();
+        assert!(cover.read(1024).is_some());
+        cover.forget(&path);
+        assert!(!path.exists());
+        assert!(cover.read(1024).is_none());
+        // Paths outside this cover directory are left untouched.
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        cover.forget(outside.path());
+        assert!(outside.path().exists());
     }
 
     fn setup() -> (tempfile::TempDir, Asset) {

@@ -7,7 +7,8 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use lyra_core::{
-    Album, Artist, Artwork, AudioTraits, Item, Playlist, Station, StreamQuality, Track,
+    Album, Artist, Artwork, AudioTraits, Item, MotionTarget, Playlist, Station, StreamQuality,
+    Track,
 };
 use rune::tok::TextStyle;
 use rune::{
@@ -17,10 +18,9 @@ use rune::{
 };
 
 use crate::app::gestures::Surface;
-use crate::app::{Lyra, Page};
+use crate::app::{Lyra, Page, is_openable_album_id};
 use crate::i18n;
 use crate::icons;
-use crate::motion::CoverView;
 use crate::queue::Start;
 pub use crate::theme::color_bits;
 use crate::theme::{self, Theme};
@@ -724,6 +724,7 @@ pub fn channels_label(q: &StreamQuality) -> Option<&'static str> {
         "Stereo" => tr!("sound.stereo"),
         "Atmos → Stereo" => tr!("sound.atmos_stereo"),
         "7.1.4 → Binaural" => tr!("sound.atmos_binaural"),
+        "Binaural" => tr!("sound.binaural"),
         "Dolby Audio → Stereo" => tr!("sound.dolby_audio_stereo"),
         layout => layout,
     })
@@ -887,12 +888,56 @@ pub fn title_with_explicit(
     light_badge: bool,
     t: Theme,
 ) -> El {
+    title_row(None, title, font, color, gap, explicit, light_badge, t)
+}
+
+/// [`Self::title_with_explicit`] for now-playing titles that can marquee only when they
+/// overflow their measured viewport while playback and the visibility/motion gates allow it.
+#[allow(clippy::too_many_arguments)]
+pub fn title_with_explicit_marquee(
+    s: &Lyra,
+    slot: crate::ui::marquee::Slot,
+    title: &str,
+    font: TextStyle,
+    color: Color,
+    gap: f32,
+    explicit: bool,
+    light_badge: bool,
+    t: Theme,
+) -> El {
+    title_row(
+        Some((s, slot)),
+        title,
+        font,
+        color,
+        gap,
+        explicit,
+        light_badge,
+        t,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn title_row(
+    marquee: Option<(&Lyra, crate::ui::marquee::Slot)>,
+    title: &str,
+    font: TextStyle,
+    color: Color,
+    gap: f32,
+    explicit: bool,
+    light_badge: bool,
+    t: Theme,
+) -> El {
+    let title_el = match marquee {
+        Some((s, slot)) => crate::ui::marquee::title(s, title, font, color, slot, t.reduced_motion),
+        None => label(title, font, color).shrink().min_w(0.0).truncate(),
+    };
     row()
         .w_full()
         .min_w(0.0)
         .gap(gap)
         .center_y()
-        .child(label(title, font, color).shrink().min_w(0.0).truncate())
+        .child(title_el)
         .child_opt(explicit.then(|| {
             if light_badge {
                 explicit_mark_light()
@@ -1009,6 +1054,7 @@ pub fn crossfade_artwork_surface(
     h: f32,
     radius: f32,
     bordered: bool,
+    surface: &str,
     t: Theme,
 ) -> El {
     let cover = art.zip(s.art.get(art)).map(|(art, a)| {
@@ -1025,68 +1071,93 @@ pub fn crossfade_artwork_surface(
     });
     artwork_surface(s, art, w, h, radius, false, t)
         .child_opt(cover)
-        .child_opt(
-            s.now
-                .as_ref()
-                .filter(|_| w.min(h) >= 128.0)
-                .and_then(|tr| motion_cover(s, art, &tr.id, radius, t, CoverView::NowPlaying)),
-        )
+        .child_opt(s.now.as_ref().filter(|_| w.min(h) >= 128.0).and_then(|tr| {
+            motion_cover(
+                s,
+                art,
+                &MotionTarget::Song(tr.id.clone()),
+                surface,
+                radius,
+                t,
+            )
+        }))
         .child_opt(bordered.then(|| artwork_border(radius, t).key("rim")))
 }
 
-fn film_layer(id: rune::NativeSurfaceId, view: CoverView) -> El {
-    let departing = view.clone();
-    pin_fill(el().key(format!("film-{id}")))
-        .a11y_hidden()
-        // Keep a partially clipped cover moving until its last pixel leaves.
+/// Tracks one mounted cover surface while it intersects the viewport, keeping
+/// partially clipped artwork moving until its last rendered pixel leaves.
+fn surface_film_layer(
+    layer: El,
+    key: &str,
+    token: crate::motion::SurfaceToken,
+    target: MotionTarget,
+) -> El {
+    let (show_key, hide_key, remove_key) = (key.to_owned(), key.to_owned(), key.to_owned());
+    let (show_token, hide_token, remove_token) = (token.clone(), token.clone(), token);
+    let show_target = target.clone();
+    layer
         .on_intersection(
             rune::IntersectionSpec::new(),
             move |s: &mut Lyra, entry, tx| {
-                s.films
-                    .set_visible(id, &view, entry.is_intersecting, s.window_focused);
+                if entry.is_intersecting {
+                    s.show_film_surface(&show_key, &show_token, show_target.clone());
+                } else {
+                    s.hide_film_surface(&hide_key, &hide_token, tx);
+                }
                 tx.live_only();
             },
         )
         .on_unmount(move |s: &mut Lyra, tx| {
-            s.films.set_visible(id, &departing, false, s.window_focused);
+            s.remove_film_surface(&remove_key, &remove_token, tx);
             tx.live_only();
         })
 }
 
-/// Overlay a catalog album's loop on its still artwork.
+/// Overlay a resource's loop on its still artwork.
 pub fn motion_cover(
     s: &Lyra,
     art: Option<&Artwork>,
-    song: &str,
+    target: &MotionTarget,
+    surface: &str,
     radius: f32,
     t: Theme,
-    view: CoverView,
 ) -> Option<El> {
     let key = &art?.url_template;
-    if t.reduced_motion || key.is_empty() || !s.can_animate(song) {
+    if t.reduced_motion || key.is_empty() || !s.can_animate(target) {
         return None;
     }
+    let layer = |name| pin_fill(el().key(format!("{name}-{key}"))).a11y_hidden();
+    let token = crate::motion::SurfaceToken::new(surface);
     match s.films.get(key) {
-        Some(player) => {
-            let player = player?;
-            let id = player.surface().id();
-            Some(
-                film_layer(id, view)
-                    .radius(radius)
-                    .clip_rounded(radius)
-                    .video(player, SurfaceFit::Fill)
-                    .transition(Transition::opacity()),
-            )
-        }
-        None => {
-            let request = pin_fill(el().key(format!("want-film-{key}"))).a11y_hidden();
-            let (key, song) = (key.clone(), song.to_owned());
-            Some(request.on_visible(move |s: &mut Lyra, seen, _| {
-                if seen {
-                    s.want_film(key.clone(), song.clone());
-                }
-            }))
-        }
+        #[cfg(not(all(target_os = "linux", feature = "real")))]
+        Some(Some(crate::motion::FilmRef::Player(player))) => Some(surface_film_layer(
+            layer("film")
+                .radius(radius)
+                .clip_rounded(radius)
+                .video(player, SurfaceFit::Fill)
+                .transition(Transition::opacity()),
+            key,
+            token,
+            target.clone(),
+        )),
+        #[cfg(any(all(target_os = "linux", feature = "real"), test))]
+        Some(Some(crate::motion::FilmRef::Pixels(pixels))) => Some(surface_film_layer(
+            layer("film")
+                .radius(radius)
+                .clip_rounded(radius)
+                .pixels_fit(pixels, SurfaceFit::Fill)
+                .transition(Transition::opacity()),
+            key,
+            token,
+            target.clone(),
+        )),
+        Some(None) if !s.films.is_loading(key) => None,
+        Some(None) | None => Some(surface_film_layer(
+            layer("want-film"),
+            key,
+            token,
+            target.clone(),
+        )),
     }
 }
 
@@ -1239,13 +1310,16 @@ impl<'a> ItemRef<'a> {
     }
 
     pub fn disabled(self) -> bool {
-        matches!(self, Self::Track(track) if !track.playable())
+        matches!(self, Self::Track(track) if !track.playable() && !track.is_music_video)
     }
 
     /// The title as assistive technology hears it, with an album's explicit rating.
     pub fn accessible_label(self) -> Cow<'a, str> {
         match self {
             Self::Album(album) => Cow::Owned(album_card_label(album)),
+            Self::Track(track) if track.is_music_video => {
+                Cow::Owned(tr!("action.watch_video", title = track.title))
+            }
             _ => Cow::Borrowed(self.title()),
         }
     }
@@ -1267,7 +1341,7 @@ impl<'a> ItemRef<'a> {
 enum CardAction {
     Album(String),
     Playlist(String),
-    Artist(String, Option<Box<Artwork>>),
+    Artist(Box<Artist>),
     Station(Box<Station>),
     Track(Box<Track>),
 }
@@ -1277,7 +1351,7 @@ impl CardAction {
         match item {
             ItemRef::Album(a) => Self::Album(a.id.clone()),
             ItemRef::Playlist(p) => Self::Playlist(p.id.clone()),
-            ItemRef::Artist(a) => Self::Artist(a.id.clone(), a.artwork.clone().map(Box::new)),
+            ItemRef::Artist(a) => Self::Artist(Box::new((*a).clone())),
             ItemRef::Station(st) => Self::Station(Box::new(st.clone())),
             ItemRef::Track(t) => Self::Track(Box::new(t.clone())),
         }
@@ -1285,10 +1359,21 @@ impl CardAction {
 
     fn run(&self, s: &mut Lyra, matched: String) {
         match self {
-            Self::Album(id) => s.go_from(Page::Album(id.clone()), matched),
-            Self::Playlist(id) => s.go_from(Page::Playlist(id.clone()), matched),
-            Self::Artist(id, art) => s.open_artist_card(id.clone(), matched, art.as_deref()),
+            Self::Album(id) => {
+                let id = id.trim();
+                if is_openable_album_id(id) {
+                    s.go_from(Page::Album(id.to_string()), matched);
+                }
+            }
+            Self::Playlist(id) => {
+                let id = id.trim();
+                if !id.is_empty() {
+                    s.go_from(Page::Playlist(id.to_string()), matched);
+                }
+            }
+            Self::Artist(artist) => s.open_item(&Item::Artist((**artist).clone()), matched),
             Self::Station(st) => s.open_station((**st).clone()),
+            Self::Track(t) if t.is_music_video => s.open_video(t),
             Self::Track(t) => s.play_tracks(vec![(**t).clone()], Start::Track(0)),
         }
     }
@@ -1298,7 +1383,7 @@ impl CardAction {
         Some(match self {
             Self::Album(id) => MenuTarget::Album(id.clone()),
             Self::Playlist(id) => MenuTarget::Playlist(id.clone()),
-            Self::Artist(id, _) => MenuTarget::Artist(id.clone()),
+            Self::Artist(artist) => MenuTarget::Artist(artist.id.clone()),
             Self::Track(track) => MenuTarget::Track {
                 track: track.clone(),
                 playlist: None,
@@ -1311,8 +1396,9 @@ impl CardAction {
         match self {
             Self::Album(id) => s.play_album(id, Start::Play),
             Self::Playlist(id) => s.play_playlist(id, Start::Play),
-            Self::Artist(id, _) => s.go(Page::Artist(id.clone())),
+            Self::Artist(artist) => s.open_item(&Item::Artist((**artist).clone()), String::new()),
             Self::Station(st) => s.open_station((**st).clone()),
+            Self::Track(t) if t.is_music_video => s.open_video(t),
             Self::Track(t) => s.play_tracks(vec![(**t).clone()], Start::Track(0)),
         }
     }
@@ -1495,7 +1581,8 @@ pub fn item_card_ref_guarded(
         }
     };
     let action = Rc::new(CardAction::from_ref(item));
-    let play = (!round && !item.disabled()).then(|| {
+    let is_video = matches!(item, ItemRef::Track(track) if track.is_music_video);
+    let play = (!round && !item.disabled() && !is_video).then(|| {
         let play_action = Rc::clone(&action);
         card_hover_play(!t.glass.solid)
             .role("button")
@@ -1864,12 +1951,18 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     #[test]
     fn animated_cover_mounts_follow_navigation_focus_and_replacement() {
-        use rune::{Cx, Env, PlayerState, Runtime};
+        use rune::{Cx, Env, Runtime};
 
         fn view(s: &Lyra, _: &mut Cx<Lyra>) -> El {
             // Exercise the layer's real visibility and unmount hooks without a decoder.
-            let id = s.films.get("shared-cover").unwrap().unwrap().surface().id();
-            let cover = |key, view| el().key(key).size(48.0, 48.0).child(film_layer(id, view));
+            let cover = |key: &str, surface: &str| {
+                el().key(key).size(48.0, 48.0).child(surface_film_layer(
+                    pin_fill(el().key(format!("film-{key}"))),
+                    "shared-cover",
+                    crate::motion::SurfaceToken::new(surface),
+                    MotionTarget::Song("123".into()),
+                ))
+            };
             row()
                 .child_opt(s.sidebar_open.then(|| {
                     col()
@@ -1878,13 +1971,10 @@ mod tests {
                         .scroll(ScrollSpec {
                             stick_bottom: false,
                         })
-                        .child(cover("album", CoverView::Hero(Page::Album("a".into()))))
+                        .child(cover("album", "hero-album-a"))
                         .child(el().size(48.0, 300.0))
                 }))
-                .child_opt(
-                    s.fullscreen
-                        .then(|| cover("now-playing", CoverView::NowPlaying)),
-                )
+                .child_opt(s.fullscreen.then(|| cover("now-playing", "player-bar")))
         }
 
         fn step(rt: &mut Runtime<Lyra>) {
@@ -1898,87 +1988,83 @@ mod tests {
         let cover = app.films.insert_ready("shared-cover");
         let mut rt = Runtime::new(app, view, (200.0, 100.0), Env::default());
         rt.frame(0.0);
-        assert!(!cover.is_playing());
+        assert!(!cover.playing());
 
         rt.update(|s, tx| crate::on_focus(s, false, tx));
         rt.update(|s, _| s.sidebar_open = true);
         step(&mut rt);
-        assert!(!cover.is_playing(), "mount while unfocused");
+        assert!(!cover.playing(), "mount while unfocused");
 
         rt.update(|s, tx| crate::on_focus(s, true, tx));
         step(&mut rt);
-        assert!(cover.is_playing(), "first visible route after focus");
+        assert!(cover.playing(), "first visible route after focus");
 
         rt.update(|_, tx| tx.scroll_to_y("album-scroll", 36.0));
         step(&mut rt);
-        assert!(cover.is_playing(), "partially visible artwork keeps moving");
+        assert!(cover.playing(), "partially visible artwork keeps moving");
         rt.update(|_, tx| tx.scroll_to_y("album-scroll", 100.0));
         step(&mut rt);
-        assert!(!cover.is_playing(), "scrolled out but still mounted");
+        assert!(!cover.playing(), "scrolled out but still mounted");
         rt.update(|s, tx| crate::on_focus(s, false, tx));
         rt.update(|s, tx| crate::on_focus(s, true, tx));
         step(&mut rt);
-        assert!(
-            !cover.is_playing(),
-            "focus cannot restart an offscreen cover"
-        );
+        assert!(!cover.playing(), "focus cannot restart an offscreen cover");
         rt.update(|_, tx| tx.scroll_to_y("album-scroll", 0.0));
         step(&mut rt);
-        assert!(cover.is_playing(), "back in view");
+        assert!(cover.playing(), "back in view");
 
         rt.update(|s, _| s.fullscreen = true);
         step(&mut rt);
         rt.update(|_, tx| tx.scroll_to_y("album-scroll", 100.0));
         step(&mut rt);
-        assert!(cover.is_playing(), "Now Playing shares the loop");
+        assert!(cover.playing(), "Now Playing shares the loop");
         rt.update(|s, _| s.sidebar_open = false);
         step(&mut rt);
-        assert!(
-            cover.is_playing(),
-            "the second route still mounts the cover"
-        );
+        assert!(cover.playing(), "the second route still mounts the cover");
 
         rt.update(|s, tx| crate::on_focus(s, false, tx));
         step(&mut rt);
-        assert!(!cover.is_playing(), "focus loss pauses a mounted cover");
+        assert!(!cover.playing(), "focus loss pauses a mounted cover");
         rt.update(|s, tx| crate::on_focus(s, true, tx));
         step(&mut rt);
-        assert!(cover.is_playing());
+        assert!(cover.playing());
 
         rt.update(|s, _| s.fullscreen = false);
         step(&mut rt);
-        assert!(!cover.is_playing(), "last route left, even during the exit");
+        assert!(!cover.playing(), "last route left, even during the exit");
         rt.update(|s, tx| crate::on_focus(s, true, tx));
         step(&mut rt);
-        assert!(!cover.is_playing(), "focus leaves cached artwork idle");
+        assert!(!cover.playing(), "focus leaves cached artwork idle");
 
         rt.update(|s, _| s.fullscreen = true);
         step(&mut rt);
-        assert!(cover.is_playing(), "reentry resumes the same player");
+        assert!(cover.playing(), "reentry resumes the same player");
 
         let mut replacement = None;
         rt.update(|s, _| {
             s.films.reset();
             replacement = Some(s.films.insert_ready("shared-cover"));
-            assert!(
-                !cover.is_playing(),
-                "reset pauses the old player immediately"
-            );
+            assert!(!cover.playing(), "reset pauses the old player immediately");
         });
         let replacement = replacement.unwrap();
-        assert!(!replacement.is_playing());
+        assert!(!replacement.playing());
+        // Re-mount the layer as the real view does when a reset changes it from
+        // a rendered film to a request and back to the replacement's film.
+        rt.update(|s, _| s.fullscreen = false);
+        step(&mut rt);
+        assert!(!replacement.playing());
+        rt.update(|s, _| s.fullscreen = true);
         step(&mut rt);
         assert!(
-            replacement.is_playing(),
+            replacement.playing(),
             "same-key replacement mounts its own player"
         );
-        assert!(!cover.is_playing());
+        assert!(!cover.playing());
 
         rt.update(|s, _| s.fullscreen = false);
         step(&mut rt);
-        assert!(!replacement.is_playing(), "replacement unmounts normally");
-        assert_eq!(cover.state(), PlayerState::Loading);
-        assert_eq!(replacement.state(), PlayerState::Loading);
+        assert!(!replacement.playing(), "replacement unmounts normally");
+        assert!(!cover.playing());
     }
 
     #[test]

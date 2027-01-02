@@ -5,6 +5,37 @@ use rune::{Key, KeyEvent, PointerButton, Tx};
 use crate::app::{Lyra, Page, Panel};
 use crate::ui::lyrics_options;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZoomCommand {
+    In,
+    Out,
+    Reset,
+}
+
+fn zoom_command(e: &KeyEvent) -> Option<ZoomCommand> {
+    if e.mods.alt {
+        return None;
+    }
+    let ch = match &e.key {
+        Key::Command(c) => *c,
+        Key::Text(text) if e.mods.cmd || e.mods.ctrl => {
+            let mut chars = text.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            ch
+        }
+        _ => return None,
+    };
+    match ch {
+        '+' | '=' => Some(ZoomCommand::In),
+        '-' | '_' => Some(ZoomCommand::Out),
+        '0' => Some(ZoomCommand::Reset),
+        _ => None,
+    }
+}
+
 fn is_miniplayer_shortcut(e: &KeyEvent) -> bool {
     if !e.mods.alt || e.mods.shift {
         return false;
@@ -17,6 +48,16 @@ fn is_miniplayer_shortcut(e: &KeyEvent) -> bool {
 /// Capture-phase shortcut handler so Space always toggles play/pause outside text inputs,
 /// even when a button, track row or scroll container currently holds keyboard focus.
 pub fn on_key_capture(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
+    // Zoom is a window-wide chord: consume it before a focused text field, dialog or modal can
+    // see the key. Plain -, = and 0 do not match and still type normally.
+    if let Some(command) = zoom_command(e) {
+        match command {
+            ZoomCommand::In => s.zoom_in(tx),
+            ZoomCommand::Out => s.zoom_out(tx),
+            ZoomCommand::Reset => s.reset_zoom(tx),
+        }
+        return true;
+    }
     if tx.text_focused() || e.mods.ctrl || e.mods.cmd || e.mods.alt || e.mods.shift {
         return false;
     }
@@ -38,6 +79,15 @@ pub fn on_key_capture(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
+    // Zoom is global and works even in text fields or dialogs; plain +, - and 0 still type.
+    if let Some(command) = zoom_command(e) {
+        match command {
+            ZoomCommand::In => s.zoom_in(tx),
+            ZoomCommand::Out => s.zoom_out(tx),
+            ZoomCommand::Reset => s.reset_zoom(tx),
+        }
+        return true;
+    }
     // These open another page or window, and a dialog or the first setup would stay in front.
     // Ctrl+N makes a playlist of the songs that "Add to Playlist" is open for.
     let new_playlist = e.is_command('n');
@@ -165,6 +215,7 @@ pub fn on_key(s: &mut Lyra, e: &KeyEvent, tx: &mut Tx) -> bool {
                 s.close_smart_playlist_editor();
             }
         }
+        Key::Escape if s.delete_playlist_prompt.is_some() => s.cancel_delete_playlist(),
         Key::Escape if s.duplicates.is_some() => s.close_duplicates(),
         Key::Escape if s.info_sheet.is_some() => s.close_track_info(),
         Key::Escape if s.eq_preset_menu_open => s.eq_preset_menu_open = false,
@@ -410,6 +461,111 @@ mod tests {
 
         assert!(!rt.state.fullscreen);
         assert_eq!(rt.state.panel, Panel::None);
+    }
+
+    #[test]
+    fn zoom_shortcuts_are_global_clamped_and_do_not_conflict_with_text_input() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        let mut tx = Tx::default();
+        let ctrl_text = |ch: &str| KeyEvent {
+            key: Key::Text(ch.into()),
+            mods: Mods {
+                ctrl: true,
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        let command = |ch: char, mods: Mods| KeyEvent {
+            key: Key::Command(ch),
+            mods,
+        };
+
+        assert!(on_key(&mut app, &ctrl_text("-"), &mut tx));
+        assert_eq!(app.zoom_percent, 90);
+        assert!(on_key(
+            &mut app,
+            &command(
+                '+',
+                Mods {
+                    cmd: true,
+                    shift: true,
+                    ..Mods::default()
+                }
+            ),
+            &mut tx
+        ));
+        assert_eq!(app.zoom_percent, 100);
+        assert!(on_key(&mut app, &ctrl_text("_"), &mut tx));
+        assert_eq!(app.zoom_percent, 90);
+        assert!(on_key(&mut app, &ctrl_text("="), &mut tx));
+        assert_eq!(app.zoom_percent, 100);
+
+        for _ in 0..20 {
+            assert!(on_key(&mut app, &ctrl_text("+"), &mut tx));
+        }
+        assert_eq!(app.zoom_percent, 200);
+        for _ in 0..30 {
+            assert!(on_key(&mut app, &ctrl_text("-"), &mut tx));
+        }
+        assert_eq!(app.zoom_percent, 80);
+        assert!(on_key(&mut app, &command('0', Mods::CMD), &mut tx));
+        assert_eq!(app.zoom_percent, 100);
+
+        // Alt chords and plain typed characters never change zoom.
+        let alt_equals = KeyEvent {
+            key: Key::Command('='),
+            mods: Mods {
+                cmd: true,
+                alt: true,
+                ..Mods::default()
+            },
+        };
+        assert!(!on_key(&mut app, &alt_equals, &mut tx));
+        for ch in ["=", "+", "-", "0"] {
+            assert!(!on_key(&mut app, &text_key(ch), &mut tx));
+        }
+        assert_eq!(app.zoom_percent, 100);
+
+        // Typing in Search keeps plain characters, including '=', while the global Ctrl/Cmd zoom
+        // chords work without adding a character or replacing the text.
+        let mut rt = runtime_with_track();
+        rt.key(text_key("/"));
+        rt.frame(0.1);
+        assert!(rt.state.search_focused);
+        for ch in ["-", "=", "0"] {
+            rt.key(text_key(ch));
+        }
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.query.text, "-=0",
+            "plain characters must type into Search"
+        );
+        assert_eq!(rt.state.zoom_percent, 100);
+        rt.key(ctrl_text("="));
+        rt.frame(0.1);
+        assert_eq!(rt.state.zoom_percent, 110);
+        assert_eq!(
+            rt.state.query.text, "-=0",
+            "zoom shortcut must not type into Search"
+        );
+        rt.key(ctrl_text("-"));
+        rt.frame(0.1);
+        assert_eq!(rt.state.zoom_percent, 100);
+        assert_eq!(rt.state.query.text, "-=0");
+        rt.key(KeyEvent {
+            key: Key::Command('0'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.1);
+        assert_eq!(rt.state.zoom_percent, 100);
+        assert_eq!(rt.state.query.text, "-=0");
+
+        // The real app handles zoom in the capture phase before a focused field receives a chord.
+        let mut capture = Tx::default();
+        assert!(on_key_capture(&mut rt.state, &ctrl_text("+"), &mut capture));
+        assert_eq!(rt.state.zoom_percent, 110);
+        assert_eq!(rt.state.query.text, "-=0");
     }
 
     #[test]

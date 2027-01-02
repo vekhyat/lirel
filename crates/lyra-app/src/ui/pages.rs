@@ -29,6 +29,7 @@ use crate::ui::kit::{
     section_title,
 };
 use crate::ui::menu::{self, MenuTarget};
+use crate::ui::videos;
 use crate::ui::{BOTTOM_CLEAR, INSET, TOP};
 
 const PAD: f32 = 32.0;
@@ -1023,6 +1024,13 @@ fn search_filter_pills(
             Some(r.artists.len()),
         ));
     }
+    if !r.music_videos.is_empty() {
+        tabs.push((
+            "search-filter-videos",
+            SearchFilter::Videos,
+            Some(r.music_videos.len()),
+        ));
+    }
     let pl_total = r.playlists.len() + smart_count;
     if pl_total > 0 {
         tabs.push((
@@ -1330,6 +1338,7 @@ fn search_results_body(
         SearchFilter::Songs if r.songs.is_empty() => SearchFilter::All,
         SearchFilter::Albums if r.albums.is_empty() => SearchFilter::All,
         SearchFilter::Artists if r.artists.is_empty() => SearchFilter::All,
+        SearchFilter::Videos if r.music_videos.is_empty() => SearchFilter::All,
         SearchFilter::Playlists if r.playlists.is_empty() && smart_playlists.is_empty() => {
             SearchFilter::All
         }
@@ -1403,6 +1412,20 @@ fn search_results_body(
                     w,
                     idx,
                     t,
+                ));
+                idx += 1;
+            }
+            if !r.music_videos.is_empty() {
+                c = c.child(rise(
+                    videos::shelf(
+                        s,
+                        "res-videos",
+                        tr!("label.music_videos"),
+                        &r.music_videos,
+                        w,
+                        t,
+                    ),
+                    idx,
                 ));
                 idx += 1;
             }
@@ -1534,6 +1557,17 @@ fn search_results_body(
                     t,
                 )),
         ),
+        SearchFilter::Videos => c.child(
+            col()
+                .key("search-all-videos")
+                .w_full()
+                .gap(12.0)
+                .child(section_title(
+                    &tr!("search.count_videos", count = r.music_videos.len()),
+                    t,
+                ))
+                .child(videos::grid(s, "grid-res-videos", &r.music_videos, w, t)),
+        ),
         SearchFilter::Playlists => {
             let mut section = col().key("search-all-playlists").w_full().gap(20.0);
             if !smart_playlists.is_empty() {
@@ -1635,6 +1669,7 @@ fn top_companions_row(s: &Lyra, items: &[&Item], w: f32, t: Theme) -> El {
             Item::Playlist(_) => tr!("label.playlist"),
             Item::Station(st) if st.is_live => tr!("label.live_radio"),
             Item::Station(_) => tr!("label.station"),
+            Item::Track(track) if track.is_music_video => tr!("label.music_video"),
             Item::Track(_) => tr!("label.song"),
         };
         let explicit = match item {
@@ -1950,6 +1985,7 @@ fn play_top_result(s: &mut Lyra, item: &Item, fallback_songs: &[Track]) {
         Item::Album(a) => s.play_album(&a.id, Start::Play),
         Item::Playlist(p) => s.play_playlist(&p.id, Start::Play),
         Item::Station(st) => s.open_station(st.clone()),
+        Item::Track(tr) if tr.is_music_video => s.open_video(tr),
         Item::Track(tr) => s.play_tracks(vec![tr.clone()], Start::Track(0)),
         Item::Artist(a) => {
             if s.artists
@@ -1996,6 +2032,7 @@ fn top_results(s: &Lyra, top: &[Item], songs: &[Track], w: f32, t: Theme) -> El 
             Item::Playlist(_) => tr!("label.playlist"),
             Item::Station(st) if st.is_live => tr!("label.live_radio"),
             Item::Station(_) => tr!("label.station"),
+            Item::Track(track) if track.is_music_video => tr!("label.music_video"),
             Item::Track(_) => tr!("label.song"),
         };
         let in_lib = match first {
@@ -2020,33 +2057,65 @@ fn top_results(s: &Lyra, top: &[Item], songs: &[Track], w: f32, t: Theme) -> El 
         };
         let round = matches!(first, Item::Artist(_));
         let disabled = ItemRef::from(first).disabled();
-        let play_btn = (!disabled).then(|| {
-            let play_item = first.clone();
-            let play_songs: Vec<Track> = songs.iter().take(5).cloned().collect();
-            row()
-                .key("top-card-play")
-                .h(32.0)
-                .px(13.0)
-                .gap(6.0)
-                .center()
-                .radius(16.0)
-                .fill(t.accent)
-                .role("button")
-                .label(tr!("action.play_item", title = first.title()))
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .hover(Color::WHITE.alpha(0.12))
-                .press(Color::BLACK.alpha(0.14))
-                .press_scale(0.95)
-                .motion(theme::SNAP)
-                .on_press(move |s: &mut Lyra| play_top_result(s, &play_item, &play_songs))
-                .child(ic(&icons::PLAY, 11.5, Color::WHITE).offset(0.5, 0.0))
-                .child(
-                    text(tr!("action.play"))
-                        .font(theme::SMALL_STRONG)
-                        .color(Color::WHITE),
-                )
-        });
+        let video_first = match first {
+            Item::Track(track) if track.is_music_video => Some(track.clone()),
+            _ => None,
+        };
+        let play_btn = if let Some(video) = video_first {
+            Some(
+                row()
+                    .key("top-card-watch")
+                    .h(32.0)
+                    .px(13.0)
+                    .gap(6.0)
+                    .center()
+                    .radius(16.0)
+                    .fill(t.accent)
+                    .role("button")
+                    .label(tr!("action.watch_video", title = video.title))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .hover(Color::WHITE.alpha(0.12))
+                    .press(Color::BLACK.alpha(0.14))
+                    .press_scale(0.95)
+                    .motion(theme::SNAP)
+                    .on_press(move |s: &mut Lyra| s.open_video(&video))
+                    .child(ic(&icons::EXTERNAL, 11.5, Color::WHITE))
+                    .child(
+                        text(tr!("action.watch_on_apple_music"))
+                            .font(theme::SMALL_STRONG)
+                            .color(Color::WHITE),
+                    ),
+            )
+        } else {
+            (!disabled).then(|| {
+                let play_item = first.clone();
+                let play_songs: Vec<Track> = songs.iter().take(5).cloned().collect();
+                row()
+                    .key("top-card-play")
+                    .h(32.0)
+                    .px(13.0)
+                    .gap(6.0)
+                    .center()
+                    .radius(16.0)
+                    .fill(t.accent)
+                    .role("button")
+                    .label(tr!("action.play_item", title = first.title()))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .hover(Color::WHITE.alpha(0.12))
+                    .press(Color::BLACK.alpha(0.14))
+                    .press_scale(0.95)
+                    .motion(theme::SNAP)
+                    .on_press(move |s: &mut Lyra| play_top_result(s, &play_item, &play_songs))
+                    .child(ic(&icons::PLAY, 11.5, Color::WHITE).offset(0.5, 0.0))
+                    .child(
+                        text(tr!("action.play"))
+                            .font(theme::SMALL_STRONG)
+                            .color(Color::WHITE),
+                    )
+            })
+        };
         let meta = col()
             .grow(1.0)
             .shrink()
@@ -2231,7 +2300,7 @@ struct Hero<'a> {
     notes: Option<&'a str>,
     art: Option<&'a lyra_core::Artwork>,
     favorite_art: bool,
-    song: Option<&'a str>,
+    motion: Option<lyra_core::MotionTarget>,
     traits: lyra_core::AudioTraits,
     menu: MenuTarget,
     explicit: bool,
@@ -2266,20 +2335,16 @@ fn hero(
         s.note_hero_bottom(TOP + 8.0 + side);
     }
     let mid = hero_matched_id_for(page, hero_match);
+    let surface = format!("hero-{}", page.key());
     let art_base = if h.favorite_art {
         kit::favorite_songs_artwork(side, side, 10.0, true, t)
     } else {
         kit::artwork_surface(s, h.art, side, side, 10.0, false, t)
-            .child_opt(h.song.and_then(|id| {
-                kit::motion_cover(
-                    s,
-                    h.art,
-                    id,
-                    10.0,
-                    t,
-                    crate::motion::CoverView::Hero(page.clone()),
-                )
-            }))
+            .child_opt(
+                h.motion
+                    .as_ref()
+                    .and_then(|target| kit::motion_cover(s, h.art, target, &surface, 10.0, t)),
+            )
             .child(kit::artwork_border(10.0, t))
     }
     .key("hero-art");
@@ -2507,6 +2572,7 @@ pub(crate) fn song_row(
     let current = playable && s.now.as_ref().is_some_and(|n| n.id == tr.id);
     let playing = current && s.is_playing();
     let is_album_row = !with_thumb && in_playlist.is_none();
+    let linked = is_album_row && s.linked_album_song.as_deref() == Some(tr.id.as_str());
     let is_popular = is_album_row && s.is_popular_track(tr);
     let is_unplayed = playable && !current && s.play_stats.is_unplayed(tr);
     let row_h = if with_thumb {
@@ -2644,14 +2710,38 @@ pub(crate) fn song_row(
                 .a11y_hidden(),
         );
     r = if playable {
-        r.hover(t.hover)
-            .press(t.press)
-            .role("button")
-            .on_press(on_press)
+        if tr.is_music_video {
+            let video = tr.clone();
+            r.hover(t.hover)
+                .press(t.press)
+                .role("button")
+                .label(tr!("action.watch_video", title = tr.title))
+                .on_press(move |s: &mut Lyra| s.open_video(&video))
+        } else {
+            r.hover(t.hover)
+                .press(t.press)
+                .role("button")
+                .on_press(on_press)
+        }
     } else {
         r.opacity(0.5)
     }
+    .child_opt(linked.then(|| {
+        pin_fill(el().key(format!("row-linked-{}", tr.id)))
+            .radius(8.0)
+            .fill(if t.dark {
+                Color::WHITE.alpha(0.11)
+            } else {
+                Color::BLACK.alpha(0.075)
+            })
+            .a11y_hidden()
+    }))
     .child_opt(lead);
+    if linked {
+        r = r
+            .description_static(tr!("collection.linked_song"))
+            .a11y_selected(true);
+    }
 
     let dragging_this = drag.is_some_and(|d| d.from == i);
     if current {
@@ -3265,11 +3355,11 @@ fn album_page(
                     notes: a.editorial_notes.as_deref(),
                     art: a.artwork.as_ref(),
                     favorite_art: false,
-                    song: a
+                    motion: a
                         .tracks
                         .iter()
                         .find(|tr| !lyra_core::is_library_song_id(&tr.id))
-                        .map(|tr| tr.id.as_str()),
+                        .map(|tr| lyra_core::MotionTarget::Song(tr.id.clone())),
                     traits: a.traits,
                     menu: MenuTarget::Album(a.id.clone()),
                     explicit: a.explicit,
@@ -3349,6 +3439,8 @@ fn playlist_page(
             let favorite_art = kit::is_favorite_playlist_art(p)
                 && p.artwork.as_ref().is_none_or(|a| a.url_template.is_empty())
                 && s.art.get(p.artwork.as_ref()).is_none();
+            let motion = (!favorite_art && !p.is_library && !p.id.starts_with("p."))
+                .then(|| lyra_core::MotionTarget::Playlist(p.id.clone()));
             let h = hero(
                 s,
                 target_page,
@@ -3363,7 +3455,7 @@ fn playlist_page(
                     notes: p.description.as_deref(),
                     art: p.artwork.as_ref(),
                     favorite_art,
-                    song: None,
+                    motion,
                     traits,
                     menu: MenuTarget::Playlist(p.id.clone()),
                     explicit: false,
@@ -3716,7 +3808,7 @@ fn playlist_track_scroller(
 
     let inner = attach_scroll_restore_body(s, inner, is_departing_stage);
 
-    let mut viewport = col()
+    let viewport = col()
         .key("scroll")
         .w_full()
         .h_full()
@@ -3731,13 +3823,6 @@ fn playlist_track_scroller(
                 .child(header_tint(tint, t))
                 .child(inner),
         );
-    if !is_departing_stage && s.can_reorder(playlist_id) {
-        viewport = viewport.scroll_drag_auto_scroll(
-            rune::DragAutoScroll::new(BOTTOM_CLEAR, 720.0)
-                .min_speed(90.0)
-                .on_pointer_drag(true),
-        );
-    }
     attach_scroll_restore_viewport(s, viewport, is_departing_stage)
 }
 
@@ -4027,6 +4112,159 @@ mod tests {
     }
 
     #[test]
+    fn album_link_highlights_the_named_song_until_navigation() {
+        let mut rt = nav_runtime((1280.0, 800.0), false);
+        rt.update(|s, _| {
+            s.open_linked_album("album-0".into(), Some("170000000000".into()));
+        });
+        settle_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Album("album-0".into()));
+        assert!(
+            rt.find("row-linked-170000000000").is_some(),
+            "album ?i= song should be visibly marked"
+        );
+        assert!(rt.find("row-linked-170000000001").is_none());
+
+        rt.update(|s, _| s.go(Page::Home));
+        settle_nav(&mut rt);
+        assert_eq!(rt.state.linked_album_song, None);
+        assert!(rt.find("row-linked-170000000000").is_none());
+    }
+
+    #[test]
+    fn album_link_reveals_late_virtualized_track_with_focus_and_accessible_feedback() {
+        use rune::{Env, Runtime};
+
+        let tracks: Vec<Track> = (0..120)
+            .map(|i| Track {
+                id: format!("late-{i:03}"),
+                title: format!("Late Track {i:03}"),
+                artist: "Neon Tides".into(),
+                album: "Long Album".into(),
+                duration_ms: 180_000,
+                track_number: Some((i + 1) as u32),
+                ..Default::default()
+            })
+            .collect();
+        let album = Album {
+            id: "alb-long".into(),
+            title: "Long Album".into(),
+            artist: "Neon Tides".into(),
+            tracks,
+            ..Default::default()
+        };
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.reduce_motion = true;
+        app.boot();
+        app.albums.insert("alb-long".into(), Load::Loading);
+        app.go(Page::Album("alb-long".into()));
+        app.open_linked_album("alb-long".into(), Some("late-100".into()));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 800.0), Env::default());
+        rt.poll = Some(|s, t, tx| s.tick(t, tx));
+        for _ in 0..4 {
+            rt.frame(0.02);
+        }
+        assert!(
+            rt.find("late-100-100").is_none(),
+            "the late track starts outside the album's first virtual viewport"
+        );
+
+        rt.update(|s, _| {
+            s.albums.insert("alb-long".into(), Load::Ready(album));
+            s.dirty = true;
+        });
+        for _ in 0..8 {
+            rt.frame(0.02);
+        }
+        assert!(
+            rt.find("late-100-100").is_some(),
+            "revealing the linked song must mount the late virtualized row"
+        );
+        assert!(
+            rt.find("row-linked-late-100").is_some(),
+            "revealed late song keeps its linked highlight"
+        );
+        let row = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("late-100-100") && !e.exiting)
+            .expect("late linked row");
+        assert!(row.focused, "linked track row receives keyboard focus");
+        assert_eq!(
+            row.description.as_deref(),
+            Some(tr!("collection.linked_song")),
+            "linked row explains its marker to assistive technology"
+        );
+        assert!(
+            !rt.state.linked_album_reveal,
+            "the reveal runs once after the album loads"
+        );
+        let rect = rt
+            .presented("late-100-100")
+            .expect("presented linked row")
+            .0;
+        assert!(
+            rect[1] >= 0.0 && rect[1] + rect[3] <= 800.5,
+            "revealed row must be on screen: {rect:?}"
+        );
+        let announcements = rt.take_announcements();
+        assert!(
+            announcements
+                .iter()
+                .any(|(text, kind)| *kind == rune::LiveRegion::Polite
+                    && text.contains("Late Track 100")
+                    && text.contains("Long Album")),
+            "revealed row announces song and album politely: {announcements:?}"
+        );
+
+        // The same album is already ready and laid out. A second `?i=` link must still reveal
+        // and focus its own row even though the track list's layout rect never changes.
+        rt.update(|s, _| {
+            s.open_linked_album("alb-long".into(), Some("late-110".into()));
+        });
+        for _ in 0..8 {
+            rt.frame(0.02);
+        }
+        assert!(
+            rt.find("row-linked-late-110").is_some(),
+            "second link moves the linked highlight"
+        );
+        let row = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("late-110-110") && !e.exiting)
+            .expect("second late linked row");
+        assert!(
+            row.focused,
+            "second linked track row receives keyboard focus"
+        );
+        assert_eq!(
+            row.description.as_deref(),
+            Some(tr!("collection.linked_song"))
+        );
+        assert!(!rt.state.linked_album_reveal);
+        let rect = rt
+            .presented("late-110-110")
+            .expect("presented second linked row")
+            .0;
+        assert!(
+            rect[1] >= 0.0 && rect[1] + rect[3] <= 800.5,
+            "second revealed row must be on screen: {rect:?}"
+        );
+        let announcements = rt.take_announcements();
+        assert!(
+            announcements
+                .iter()
+                .any(|(text, kind)| *kind == rune::LiveRegion::Polite
+                    && text.contains("Late Track 110")
+                    && text.contains("Long Album")),
+            "second revealed row announces song and album politely: {announcements:?}"
+        );
+    }
+
+    #[test]
     fn album_page_renders_popular_markers_only_for_popular_tracks_and_keeps_alignment() {
         use rune::{Env, Runtime};
 
@@ -4227,6 +4465,7 @@ mod tests {
                 title: "Night Drive".into(),
                 curator: "You".into(),
                 is_library: true,
+                can_edit: true,
                 tracks,
                 ..Default::default()
             }),
@@ -4403,6 +4642,7 @@ mod tests {
                 title: "Align Check".into(),
                 curator: "You".into(),
                 is_library: true,
+                can_edit: true,
                 tracks,
                 ..Default::default()
             }),
@@ -5995,8 +6235,15 @@ mod tests {
                     ..Track::default()
                 })
                 .collect();
+            let made = rt
+                .state
+                .be
+                .catalog
+                .create_library_playlist("Drag Mix", None, &tracks)
+                .unwrap();
+            let id = made.id.clone();
             let pl = lyra_core::Playlist {
-                id: "p.drag".into(),
+                id: id.clone(),
                 title: "Drag Mix".into(),
                 is_library: true,
                 can_edit: true,
@@ -6004,19 +6251,19 @@ mod tests {
                 ..Default::default()
             };
             rt.update(|s, _| {
-                s.playlists.insert("p.drag".into(), Load::Ready(pl));
-                s.go(Page::Playlist("p.drag".into()));
+                s.playlists.insert(id.clone(), Load::Ready(pl));
+                s.go(Page::Playlist(id.clone()));
             });
             settle_nav(&mut rt);
-            rt
+            (rt, id)
         };
 
-        let mut rt = setup(false);
+        let (mut rt, pid) = setup(false);
         let row0_start = rt.presented("pt-0-0").expect("row 0").0;
         let row1_start = rt.presented("pt-1-1").expect("row 1").0;
         let row2_start = rt.presented("pt-2-2").expect("row 2").0;
         let row3_start = rt.presented("pt-3-3").expect("row 3").0;
-        let grip = rt.presented("grip-p.drag-0").expect("grip 0").0;
+        let grip = rt.presented(&format!("grip-{pid}-0")).expect("grip 0").0;
         let gx = grip[0] + grip[2] * 0.5;
         let gy = grip[1] + grip[3] * 0.5;
 
@@ -6059,7 +6306,7 @@ mod tests {
         let ids: Vec<&str> = rt
             .state
             .playlists
-            .get("p.drag")
+            .get(&pid)
             .and_then(Load::ready)
             .expect("playlist")
             .tracks
@@ -6086,7 +6333,10 @@ mod tests {
         assert!(!rt.frame(0.02), "playlist must settle idle after drop");
 
         // Escape cancels drag without reordering and returns row + neighbors smoothly.
-        let grip0 = rt.presented("grip-p.drag-0").expect("new grip 0").0;
+        let grip0 = rt
+            .presented(&format!("grip-{pid}-0"))
+            .expect("new grip 0")
+            .0;
         let gx0 = grip0[0] + grip0[2] * 0.5;
         let gy0 = grip0[1] + grip0[3] * 0.5;
         let first_before = rt.presented("pt-1-0").expect("first row").0;
@@ -6113,11 +6363,11 @@ mod tests {
         assert!(!rt.frame(0.02), "playlist must settle idle after cancel");
 
         // Reduce Motion: dragged row still tracks 1:1, neighbors snap, and drop lands immediately.
-        let mut reduced = setup(true);
+        let (mut reduced, rid) = setup(true);
         let r0 = reduced.presented("pt-0-0").expect("r0").0;
         let r1 = reduced.presented("pt-1-1").expect("r1").0;
         let r2 = reduced.presented("pt-2-2").expect("r2").0;
-        let rg = reduced.presented("grip-p.drag-0").expect("rg").0;
+        let rg = reduced.presented(&format!("grip-{rid}-0")).expect("rg").0;
         let (rx, ry) = (rg[0] + rg[2] * 0.5, rg[1] + rg[3] * 0.5);
         reduced.pointer_down(rx, ry);
         reduced.frame(0.016);
@@ -6149,8 +6399,15 @@ mod tests {
                 ..Track::default()
             })
             .collect();
+        let made = rt
+            .state
+            .be
+            .catalog
+            .create_library_playlist("Long Playlist", None, &tracks)
+            .unwrap();
+        let pid = made.id.clone();
         let pl = lyra_core::Playlist {
-            id: "p.long".into(),
+            id: pid.clone(),
             title: "Long Playlist".into(),
             is_library: true,
             can_edit: true,
@@ -6158,8 +6415,8 @@ mod tests {
             ..Default::default()
         };
         rt.update(|s, _| {
-            s.playlists.insert("p.long".into(), Load::Ready(pl));
-            s.go(Page::Playlist("p.long".into()));
+            s.playlists.insert(pid.clone(), Load::Ready(pl));
+            s.go(Page::Playlist(pid.clone()));
         });
         settle_nav(&mut rt);
 
@@ -6178,7 +6435,7 @@ mod tests {
         assert!(rt.find("long-150-150").is_none());
 
         // Drag track 0 down into the bottom edge zone to trigger edge auto-scroll.
-        let grip = rt.presented("grip-p.long-0").expect("grip 0").0;
+        let grip = rt.presented(&format!("grip-{pid}-0")).expect("grip 0").0;
         let gx = grip[0] + grip[2] * 0.5;
         let gy = grip[1] + grip[3] * 0.5;
         let edge_y = 626.0;
@@ -6228,7 +6485,7 @@ mod tests {
         let pos = rt
             .state
             .playlists
-            .get("p.long")
+            .get(&pid)
             .and_then(Load::ready)
             .expect("playlist")
             .tracks
@@ -6236,6 +6493,226 @@ mod tests {
             .position(|t| t.id == "long-000")
             .expect("moved track");
         assert_eq!(pos, drag_to, "track 0 must commit at scrolled target index");
+    }
+
+    #[test]
+    fn playlist_track_drag_gates_edge_scroll_then_holds_at_both_edges_and_cancels_cleanly() {
+        let mut rt = nav_runtime((1280.0, 640.0), false);
+        let tracks: Vec<Track> = (0..200)
+            .map(|i| Track {
+                id: format!("edge-{i:03}"),
+                title: format!("Edge Track {i:03}"),
+                artist: "Neon Tides".into(),
+                album: "Extended Mix".into(),
+                duration_ms: 180_000,
+                ..Track::default()
+            })
+            .collect();
+        let pl = lyra_core::Playlist {
+            id: "p.edge".into(),
+            title: "Edge Playlist".into(),
+            is_library: true,
+            can_edit: true,
+            tracks,
+            ..Default::default()
+        };
+        rt.update(|s, _| {
+            s.playlists.insert("p.edge".into(), Load::Ready(pl));
+            s.go(Page::Playlist("p.edge".into()));
+        });
+        settle_nav(&mut rt);
+
+        let scroll_y = |rt: &rune::Runtime<Lyra>| {
+            rt.scroll_offset_f64("scroll")
+                .expect("playlist scroll viewport")
+                .1
+        };
+        let visible_grip = |rt: &rune::Runtime<Lyra>, min_y: f32, max_y: f32| {
+            rt.elements()
+                .into_iter()
+                .filter(|e| {
+                    !e.exiting
+                        && e.key
+                            .as_deref()
+                            .is_some_and(|k| k.starts_with("grip-p.edge-"))
+                })
+                .filter_map(|e| {
+                    let key = e.key?;
+                    let rect = rt.presented(&key)?.0;
+                    let cy = rect[1] + rect[3] * 0.5;
+                    (cy >= min_y && cy <= max_y).then_some((key, rect))
+                })
+                .next()
+        };
+
+        // Put a row's grip inside the bottom edge zone but clear of the floating play bar so it
+        // can receive the press. A press with drift below the reorder slop must not scroll.
+        rt.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 700.0));
+        rt.frame(0.016);
+        rt.frame(0.016);
+        let (grip_key, grip_rect) = visible_grip(&rt, 100.0, 540.0).expect("visible grip");
+        let current = scroll_y(&rt);
+        let target_y = 540.0;
+        let grip_cy = grip_rect[1] + grip_rect[3] * 0.5;
+        rt.update(|_, tx| {
+            // Content moves up as the scroll offset grows, so subtract the delta needed to
+            // move this grip down into the bottom edge zone.
+            tx.scroll_to_instant_f64(
+                "scroll",
+                0.0,
+                (current - f64::from(target_y - grip_cy)).max(0.0),
+            );
+        });
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        let grip = rt.presented(&grip_key).expect("aligned grip").0;
+        let gx = grip[0] + grip[2] * 0.5;
+        let gy = grip[1] + grip[3] * 0.5;
+        assert!(
+            (gy - target_y).abs() < 2.0,
+            "grip must align in edge zone: {gy}"
+        );
+
+        let before = scroll_y(&rt);
+        rt.pointer_down(gx, gy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(gx, gy + 2.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.row_drag.as_ref().is_some_and(|d| !d.armed),
+            "small drift below slop must keep the drag unarmed"
+        );
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            (scroll_y(&rt) - before).abs() < 0.5,
+            "unarmed grip press near an edge must not auto-scroll"
+        );
+        rt.pointer_up(gx, gy + 2.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.row_drag.is_none());
+
+        // Continued hold in the bottom edge zone scrolls down and advances the target.
+        let grip = rt.presented(&grip_key).expect("grip before bottom hold").0;
+        let gx = grip[0] + grip[2] * 0.5;
+        let gy = grip[1] + grip[3] * 0.5;
+        let before = scroll_y(&rt);
+        rt.pointer_down(gx, gy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(gx, 620.0);
+        for _ in 0..45 {
+            rt.frame(1.0 / 60.0);
+        }
+        let bottom_y = scroll_y(&rt);
+        assert!(
+            bottom_y > before + 30.0,
+            "holding armed drag at bottom edge must scroll down: before={before}, now={bottom_y}"
+        );
+        assert!(
+            rt.state.row_drag.as_ref().is_some_and(|d| d.to > d.from),
+            "bottom edge hold must advance the drop target"
+        );
+
+        // Escape cancels the drag and stops auto-scrolling without reordering.
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.row_drag.is_none());
+        assert!(
+            !rt.state.track_order.contains_key("p.edge"),
+            "cancelled drag must not reorder"
+        );
+        let cancelled_y = scroll_y(&rt);
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            (scroll_y(&rt) - cancelled_y).abs() < 0.5,
+            "cancelled drag must stop edge auto-scroll"
+        );
+
+        // Continued hold in the top edge zone scrolls back up.
+        let (top_key, _) = visible_grip(&rt, 80.0, 540.0).expect("visible grip for top hold");
+        let grip = rt.presented(&top_key).expect("top-hold grip").0;
+        let gx = grip[0] + grip[2] * 0.5;
+        let gy = grip[1] + grip[3] * 0.5;
+        let before = scroll_y(&rt);
+        rt.pointer_down(gx, gy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(gx, 8.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let top_y = scroll_y(&rt);
+        assert!(
+            top_y < before - 30.0,
+            "holding armed drag at top edge must scroll up: before={before}, now={top_y}"
+        );
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.row_drag.is_none());
+
+        // Touch drags the same grip handle and edge-scrolls; OS touch cancellation delivers a
+        // cancelled drag end, clears the drag state, and stops scrolling without reordering.
+        rt.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 700.0));
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        let (touch_key, touch_rect) = visible_grip(&rt, 100.0, 540.0).expect("touch grip");
+        let touch_current = scroll_y(&rt);
+        let touch_target_y = 540.0;
+        let touch_cy = touch_rect[1] + touch_rect[3] * 0.5;
+        rt.update(|_, tx| {
+            tx.scroll_to_instant_f64(
+                "scroll",
+                0.0,
+                (touch_current - f64::from(touch_target_y - touch_cy)).max(0.0),
+            );
+        });
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        let grip = rt.presented(&touch_key).expect("aligned touch grip").0;
+        let tx_x = grip[0] + grip[2] * 0.5;
+        let tx_y = grip[1] + grip[3] * 0.5;
+        let touch_before = scroll_y(&rt);
+        rt.touch(1, rune::TouchPhase::Started, tx_x, tx_y, 0.0);
+        rt.frame(1.0 / 60.0);
+        rt.touch(1, rune::TouchPhase::Moved, tx_x, 620.0, 0.05);
+        for _ in 0..35 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            scroll_y(&rt) > touch_before + 20.0,
+            "touch hold at bottom edge must auto-scroll: before={touch_before}, now={}",
+            scroll_y(&rt)
+        );
+        assert!(
+            rt.state.row_drag.as_ref().is_some_and(|d| d.armed),
+            "touch drag must arm the row reorder"
+        );
+        let touch_cancelled_y = scroll_y(&rt);
+        rt.touch(1, rune::TouchPhase::Cancelled, tx_x, 620.0, 0.75);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.row_drag.is_none(), "cancelled touch ends the drag");
+        assert!(
+            !rt.state.track_order.contains_key("p.edge"),
+            "cancelled touch drag must not reorder"
+        );
+        for _ in 0..12 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            (scroll_y(&rt) - touch_cancelled_y).abs() < 0.5,
+            "cancelled touch drag must stop auto-scrolling"
+        );
     }
 
     #[test]
@@ -6664,5 +7141,67 @@ mod tests {
                 "expected {title:?} once, texts={texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn search_video_cards_are_discoverable_explicit_and_leave_playback_alone() {
+        use rune::{Env, Runtime, TextEdit};
+
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.boot();
+        app.play_album("album-0", Start::Play);
+        let playing = app.queue.current().map(|track| track.id.clone());
+        let now = app.now.as_ref().map(|track| track.id.clone());
+        let video = Track {
+            id: "1445892385".into(),
+            title: "Signal (Video)".into(),
+            artist: "Neon Tides".into(),
+            artwork: lyra_core::mock::album(0).artwork,
+            is_music_video: true,
+            ..Default::default()
+        };
+        app.page = Page::Search;
+        app.query = TextEdit::new("neon");
+        app.results_for = "neon".into();
+        app.results = Load::Ready(lyra_core::SearchResults {
+            top: vec![Item::Track(video.clone())],
+            music_videos: vec![video],
+            ..Default::default()
+        });
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+        assert!(rt.find("res-videos").is_some());
+        assert!(rt.find("search-filter-videos").is_some());
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        for expected in ["Signal (Video)", "Neon Tides", "Watch on Apple Music"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?}: {texts:?}"
+            );
+        }
+
+        rt.click("search-filter-videos");
+        for _ in 0..40 {
+            if !rt.frame(0.02) {
+                break;
+            }
+        }
+        assert_eq!(rt.state.search_filter, SearchFilter::Videos);
+        assert!(rt.find("search-all-videos").is_some());
+        rt.click("video-1445892385");
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.queue.current().map(|track| track.id.clone()),
+            playing
+        );
+        assert_eq!(rt.state.now.as_ref().map(|track| track.id.clone()), now);
+        let link = rt.state.open_link.as_deref().expect("validated video link");
+        assert_eq!(
+            link,
+            "https://music.apple.com/us/music-video/signal-video/1445892385"
+        );
+        assert!(crate::share::validate_music_video_url(link).is_ok());
     }
 }

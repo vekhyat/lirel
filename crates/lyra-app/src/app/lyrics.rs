@@ -526,13 +526,14 @@ impl Lyra {
     }
 
     pub(super) fn lyrics_on_screen(&self) -> bool {
-        if self.mini.active {
-            self.mini.panel == Panel::Lyrics
-        } else if self.fullscreen {
-            self.fs_panel == Panel::Lyrics
-        } else {
-            self.panel == Panel::Lyrics
-        }
+        self.window_visible
+            && if self.mini.active {
+                self.mini.panel == Panel::Lyrics
+            } else if self.fullscreen {
+                self.fs_panel == Panel::Lyrics
+            } else {
+                self.panel == Panel::Lyrics
+            }
     }
 
     pub fn open_fullscreen(&mut self) {
@@ -835,6 +836,43 @@ mod tests {
                     .text
             })
             .collect()
+    }
+
+    #[test]
+    fn hidden_window_pauses_lyrics_ui_and_recomputes_when_shown() {
+        let mut app = showing(vec![line(0, 10_000, "one"), line(10_000, 20_000, "two")]);
+        app.status.state = PlayerState::Playing;
+        app.progress.sync(0.0, 180_000.0, true, 0.0);
+        let mut tx = Tx::default();
+        app.set_window_visible(false, &mut tx);
+        assert!(!app.lyrics_on_screen(), "hidden lyrics are not on screen");
+        assert_eq!(
+            app.lyric_fill(0.0, true),
+            (None, None),
+            "hidden lyric fill asks for no frames or wakes"
+        );
+        app.lyric_line = Some(0);
+        app.lyric_glide = Some(Glide {
+            from: 0,
+            to: 1,
+            fraction: 0.5,
+        });
+        app.lyric_fill_ms = Some(0.0);
+        app.lyric_scroll_pending = false;
+
+        app.tick(0.0, &mut tx);
+        assert_eq!(app.lyric_line, None);
+        assert_eq!(app.lyric_glide, None);
+        assert_eq!(app.lyric_fill_ms, None);
+
+        app.set_window_visible(true, &mut tx);
+        assert!(app.lyrics_on_screen());
+        app.tick(0.0, &mut tx);
+        assert_eq!(app.lyric_line, Some(0), "line selection resumes when shown");
+        assert!(
+            app.lyric_fill_ms.is_some(),
+            "lyric fill state recomputes when shown"
+        );
     }
 
     #[test]

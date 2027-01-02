@@ -39,6 +39,7 @@ pub(crate) fn key(track_id: &str, mix: Mix, layout: ChannelLayout) -> String {
         }
         Mix::DolbyAudio => format!("{track_id}:dolby-audio"),
         Mix::DolbyAudioInStereo => format!("{track_id}:dolby-audio-stereo"),
+        Mix::Binaural => format!("{track_id}:binaural"),
     }
 }
 
@@ -470,6 +471,48 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn binaural_mix_has_its_own_key_without_changing_other_mixes() {
+        assert_eq!(key("42", Mix::Stereo, ChannelLayout::Stereo), "42");
+        assert_eq!(
+            key("42", Mix::Atmos, ChannelLayout::Surround51),
+            "42:atmos:5.1"
+        );
+        assert_eq!(
+            key("42", Mix::DolbyAudio, ChannelLayout::Surround51),
+            "42:dolby-audio"
+        );
+        assert_eq!(
+            key("42", Mix::DolbyAudioInStereo, ChannelLayout::Stereo),
+            "42:dolby-audio-stereo"
+        );
+        assert_eq!(
+            key("42", Mix::Binaural, ChannelLayout::Stereo),
+            "42:binaural"
+        );
+        // Pre-rendered binaural AAC is distinct from the binaural rendering of Atmos.
+        assert_eq!(
+            key("42", Mix::Atmos, ChannelLayout::Binaural),
+            "42:atmos:binaural"
+        );
+        assert_ne!(
+            key("42", Mix::Binaural, ChannelLayout::Stereo),
+            key("42", Mix::Atmos, ChannelLayout::Binaural)
+        );
+        let mut cache = LoudnessCache::in_memory();
+        assert!(cache.record(key("42", Mix::Stereo, ChannelLayout::Stereo), -14.0, 0.9));
+        assert!(cache.record(key("42", Mix::Binaural, ChannelLayout::Stereo), -20.0, 0.8));
+        assert_eq!(
+            cache.get(&key("42", Mix::Stereo, ChannelLayout::Stereo)),
+            Some((-14.0, 0.9))
+        );
+        assert_eq!(
+            cache.get(&key("42", Mix::Binaural, ChannelLayout::Stereo)),
+            Some((-20.0, 0.8))
+        );
+        assert_eq!(cache.len(), 2);
     }
 
     #[test]

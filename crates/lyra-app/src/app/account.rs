@@ -276,6 +276,13 @@ impl Lyra {
             .store(self.settings.account_epoch, Ordering::Release);
         self.unfinished_playlists.clear();
         self.export_busy = false;
+        self.playlist_write_pending.clear();
+        self.playlist_write_seq = self.playlist_write_seq.wrapping_add(1);
+        self.delete_playlist_prompt = None;
+        self.reset_pin_state_for_account();
+        self.reset_playlist_folder_state_for_account();
+        self.reset_account_profile_state_for_account();
+        self.reset_favorite_state_for_account();
         // The duplicate finder owns a snapshot of this account and may be
         // waiting for a save callback that will now be deliberately ignored.
         self.duplicates = None;
@@ -454,7 +461,7 @@ impl Lyra {
             || self
                 .quality
                 .as_ref()
-                .is_none_or(|q| !q.codec.eq_ignore_ascii_case("aac"))
+                .is_none_or(|q| !q.codec.eq_ignore_ascii_case("aac") || q.is_binaural())
             || self.queue.current().is_none_or(|t| t.id != track.id)
         {
             return;
@@ -470,6 +477,8 @@ impl Lyra {
     }
 
     /// Cancels any running first-run download and hides the setup screen; Settings still offers it.
+    /// This is only for the setup screen's own dismiss action: external link routing must leave
+    /// setup and any running download intact instead of calling this.
     pub fn dismiss_setup(&mut self) {
         if let Some(progress) = &self.settings.install {
             progress
@@ -875,7 +884,7 @@ impl Lyra {
         let epoch = self.settings.account_epoch;
         let guard = Arc::clone(&self.settings.account_epoch_guard);
         let offline = self.offline_mode;
-        self.spawn(
+        self.spawn_with_tx(
             "restore account",
             move |be| {
                 let stored = if be.mock {
@@ -905,7 +914,7 @@ impl Lyra {
                 }
                 creds
             },
-            move |s, creds| {
+            move |s, creds, tx| {
                 if epoch != s.settings.account_epoch {
                     return false;
                 }
@@ -919,6 +928,7 @@ impl Lyra {
                 s.configure_history();
                 s.settings.restored = true;
                 if s.offline_mode {
+                    s.finish_apple_link_startup(tx);
                     return true;
                 }
                 // Signed out still needs the developer token applied before charts load.
@@ -926,8 +936,14 @@ impl Lyra {
                     s.reload_for_account();
                 } else {
                     s.refresh_startup_catalog();
+                    if signed_in {
+                        s.load_account_profile();
+                    } else {
+                        s.reset_account_profile_state_for_account();
+                    }
                 }
                 s.maybe_auto_link();
+                s.finish_apple_link_startup(tx);
                 true
             },
         );
@@ -982,11 +998,13 @@ impl Lyra {
             self.lyric_scroll_pending = true;
             self.load_lyrics(&id);
         }
-        self.favorites.clear();
-        self.favorited_here.clear();
-        self.favorited_unsure.clear();
-        self.favorites_from.clear();
-        self.favorites_stale.clear();
+        self.playlist_write_pending.clear();
+        self.playlist_write_seq = self.playlist_write_seq.wrapping_add(1);
+        self.delete_playlist_prompt = None;
+        self.reset_pin_state_for_account();
+        self.reset_playlist_folder_state_for_account();
+        self.reset_account_profile_state_for_account();
+        self.reset_favorite_state_for_account();
         self.library_added.clear();
         self.popular_track_ids.clear();
         self.popular_track_keys.clear();
@@ -1002,6 +1020,7 @@ impl Lyra {
         self.searcher.cancel();
         self.load_home();
         self.load_library_playlists();
+        self.load_account_profile();
         let page = self.page.clone();
         self.ensure_page(&page);
         if !self.query.text.trim().is_empty() {
@@ -1023,7 +1042,7 @@ mod tests {
 
     use lyra_core::{
         Credentials, DrmAuthStep, LosslessStatus, PlaybackPref, PlayerState, PlayerStatus,
-        QualityPref, StreamQuality, Track,
+        QualityPref, SpatialMode, StreamQuality, Track,
     };
     use rune::TextEdit;
     use rune::edit::SecretInput;
@@ -1546,6 +1565,39 @@ mod tests {
         assert!(app.lossless_active());
         assert_eq!(fake.plays.lock().unwrap().len(), 1);
         assert_eq!(app.quality.as_ref().unwrap().codec, "aac");
+    }
+
+    #[test]
+    fn fairplay_restore_does_not_reopen_the_selected_binaural_mix() {
+        let (mut app, fake) = with_drm(restoring_fake());
+        app.pref = QualityPref::HiResLossless;
+        app.dolby_atmos = true;
+        app.spatial_audio = SpatialMode::On;
+        app.apple_binaural = true;
+        app.play_tracks(vec![long_track("a")], Start::Track(0));
+        // Pretend the restoring engine started on the selected binaural AAC rendition.
+        app.quality = Some(StreamQuality {
+            codec: "aac".into(),
+            sample_rate: Some(48_000),
+            bitrate_kbps: Some(256),
+            channels: Some(2),
+            spatial: true,
+            ..Default::default()
+        });
+        assert!(app.quality.as_ref().unwrap().is_binaural());
+        assert!(app.lossless_upgrade_pending);
+
+        set_drm(&fake, drm_state(true, "FairPlay ready"));
+        app.clock = 40.0;
+        app.poll_drm_restore();
+        assert!(app.lossless_active());
+        assert_eq!(
+            fake.plays.lock().unwrap().len(),
+            1,
+            "binaural mix stays put"
+        );
+        let quality = app.quality.as_ref().unwrap();
+        assert!(quality.codec.eq_ignore_ascii_case("aac") && quality.is_binaural());
     }
 
     #[test]

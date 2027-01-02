@@ -8,6 +8,7 @@ mod browse;
 pub mod caption;
 #[cfg(test)]
 mod continuity_tests;
+mod delete_playlist;
 mod downloads;
 mod duplicates;
 pub mod first_run;
@@ -17,6 +18,7 @@ mod kit;
 mod library;
 pub mod lyrics;
 pub mod lyrics_options;
+pub(crate) mod marquee;
 pub mod menu;
 pub mod mini;
 pub mod new_playlist;
@@ -29,6 +31,7 @@ mod settings;
 mod smart_playlist;
 mod sound;
 mod support;
+pub(crate) mod videos;
 
 use std::hash::{Hash, Hasher};
 
@@ -98,6 +101,8 @@ fn shell_layout(width: f32, open: bool, overlay_open: bool) -> ShellLayout {
 }
 
 pub fn view(s: &Lyra, cx: &mut Cx<Lyra>) -> El {
+    cx.zoom(s.zoom_scale());
+    s.system_reduced_motion.set(cx.system_reduced_motion());
     if s.reduce_motion {
         cx.reduced_motion(true);
     }
@@ -459,6 +464,8 @@ fn sidebar_version(
         inline_ghost.as_deref(),
         &s.smart_playlists,
         &s.pinned_playlists,
+        s.pin_revision,
+        s.playlist_folder_revision(),
         &s.playlist_order,
         s.playlist_menu.as_ref().map(|m| (&m.id, &m.anchor)),
         s.playlist_drag
@@ -567,6 +574,11 @@ fn overlays(
             s.duplicates
                 .as_ref()
                 .map(|d| duplicates::sheet(s, d, w, h, t).raise()),
+        )
+        .child_opt(
+            s.delete_playlist_prompt
+                .as_ref()
+                .map(|p| delete_playlist::sheet(s, p, w, h, t).raise()),
         )
         .child_opt(
             s.add_playlist
@@ -1240,7 +1252,381 @@ mod tests {
     use super::*;
     use crate::app::Saved;
     use crate::backend::Backend;
+    use lyra_core::{PlayerState, Track};
     use rune::{Env, Runtime};
+
+    fn zoom_test_track() -> Track {
+        Track {
+            id: "t1".into(),
+            title: "Signal".into(),
+            artist: "Neon Tides".into(),
+            album: "Midnight Arcade".into(),
+            artist_id: Some("artist-2".into()),
+            album_id: Some("album-0".into()),
+            duration_ms: 180_000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn global_zoom_drives_cx_zoom_hit_testing_and_compact_fullscreen_modes() {
+        let saved = Saved {
+            zoom_percent: 200,
+            ..Saved::default()
+        };
+        let mut app = Lyra::new(Backend::mock(), saved);
+        app.sync = true;
+        app.now = Some(zoom_test_track());
+        let mut rt = Runtime::new(app, view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.zoom(), 2.0);
+        assert_eq!(rt.window_viewport(), (1440.0, 900.0));
+        assert_eq!(rt.viewport(), (720.0, 450.0));
+        assert_eq!(rt.state.window_size.get(), (720.0, 450.0));
+
+        // Hit testing at 200% reaches the links inside the scaled player bar.
+        rt.click("bar-artist-link");
+        rt.frame(0.1);
+        assert_eq!(rt.state.page, Page::Artist("artist-2".into()));
+
+        rt.update(|s, tx| s.set_zoom_percent(100, tx));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.zoom(), 1.0);
+        assert_eq!(rt.viewport(), (1440.0, 900.0));
+
+        // High-DPI scale multiplies zoom, and full-screen controls stay hit-testable.
+        let mut dpi = Lyra::new(
+            Backend::mock(),
+            Saved {
+                zoom_percent: 125,
+                ..Saved::default()
+            },
+        );
+        dpi.sync = true;
+        dpi.fullscreen = true;
+        dpi.now = Some(zoom_test_track());
+        let mut rt = Runtime::new(dpi, view, (1440.0, 900.0), Env::new(true, 1.5));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.zoom(), 1.25);
+        assert!((rt.env().scale - 1.875).abs() < 1e-4);
+        assert!(rt.find("fs-artist-link").is_some());
+        rt.click("fs-artist-link");
+        rt.frame(0.1);
+        assert!(!rt.state.fullscreen);
+        assert_eq!(rt.state.page, Page::Artist("artist-2".into()));
+
+        // At the minimum window size and 200% zoom, the shell keeps a usable 420x360 view.
+        let min = crate::app::window_min_size(None, 200);
+        assert_eq!(min, (840.0, 720.0));
+        let mut compact = Lyra::new(
+            Backend::mock(),
+            Saved {
+                zoom_percent: 200,
+                ..Saved::default()
+            },
+        );
+        compact.sync = true;
+        compact.now = Some(zoom_test_track());
+        let mut rt = Runtime::new(compact, view, min, Env::default());
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.viewport(), (420.0, 360.0));
+        for key in [
+            "player",
+            "bar-meta",
+            "play-pause",
+            "toggle-sidebar",
+            "top-search",
+        ] {
+            let [x, y, w, h] = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("missing {key} at compact 200% zoom"))
+                .0;
+            assert!(
+                x >= -0.5 && y >= -0.5 && x + w <= 420.5 && y + h <= 360.5,
+                "{key} outside compact 420x360 view: {:?}",
+                [x, y, w, h]
+            );
+        }
+
+        // A scaled 1280x680 logical work area caps the 200% minimum height to fit while
+        // preserving full zoom and keeping the compact shell controls reachable.
+        let mut bounded = Lyra::new(
+            Backend::mock(),
+            Saved {
+                zoom_percent: 200,
+                ..Saved::default()
+            },
+        );
+        bounded.sync = true;
+        bounded.now = Some(zoom_test_track());
+        let mut tx = rune::Tx::default();
+        bounded.set_window_work_area(Some((1280.0, 680.0)), &mut tx);
+        let bounded_min = bounded.window_min_size();
+        assert_eq!(bounded_min, (840.0, 680.0));
+        assert!(bounded_min.0 <= 1280.0 && bounded_min.1 <= 680.0);
+        let mut rt = Runtime::new(bounded, view, bounded_min, Env::default());
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.zoom(),
+            2.0,
+            "work-area cap must not reduce interface zoom"
+        );
+        assert_eq!(rt.viewport(), (420.0, 340.0));
+        for key in [
+            "player",
+            "bar-meta",
+            "play-pause",
+            "toggle-sidebar",
+            "top-search",
+        ] {
+            let [x, y, w, h] = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("missing {key} at work-area-capped 200% zoom"))
+                .0;
+            assert!(
+                x >= -0.5 && y >= -0.5 && x + w <= 420.5 && y + h <= 340.5,
+                "{key} outside work-area-capped 420x340 view: {:?}",
+                [x, y, w, h]
+            );
+        }
+
+        // MiniPlayer keeps its designed view size by scaling the window with zoom.
+        let mut mini = Lyra::new(
+            Backend::mock(),
+            Saved {
+                zoom_percent: 200,
+                miniplayer: true,
+                ..Saved::default()
+            },
+        );
+        mini.sync = true;
+        mini.now = Some(zoom_test_track());
+        let mut rt = Runtime::new(
+            mini,
+            view,
+            crate::app::scaled_size(crate::ui::mini::SQUARE_SIZE, 200),
+            Env::default(),
+        );
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.zoom(), 2.0);
+        assert_eq!(rt.viewport(), crate::ui::mini::SQUARE_SIZE);
+        assert!(rt.find("mini-square").is_some());
+    }
+
+    #[test]
+    fn marquee_scrolls_only_overflowing_playing_titles_and_resets_on_title_or_width() {
+        let long = "An Extremely Long Song Title That Cannot Fit In The Playback Bar At All";
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.home = crate::app::Load::Ready(Vec::new());
+        app.status.state = PlayerState::Playing;
+        app.now = Some(Track {
+            title: long.into(),
+            ..zoom_test_track()
+        });
+        let mut rt = Runtime::new(app, view, (1000.0, 760.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let marquee_key = |rt: &Runtime<Lyra>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| {
+                    !e.exiting
+                        && e.key
+                            .as_deref()
+                            .is_some_and(|k| k.starts_with("marquee-bar-"))
+                })
+                .and_then(|e| e.key)
+        };
+        let first_key = marquee_key(&rt).expect("overflowing playing title scrolls");
+        assert!(rt.animating(), "marquee loop keeps motion active");
+        assert!(rt.state.marquee_widths[0] > 0.0);
+
+        // Rune cools a dropped periodic loop's amplitude on a short spring before its track
+        // settles; advance past that cooling, then require the title to be fully idle.
+        let settle = |rt: &mut Runtime<Lyra>| {
+            for _ in 0..120 {
+                if !rt.animating() {
+                    return;
+                }
+                rt.frame(0.02);
+            }
+        };
+
+        // Paused playback stops the loop and removes its wakeups.
+        rt.update(|s, _| s.status.state = PlayerState::Paused);
+        rt.frame(0.1);
+        assert!(marquee_key(&rt).is_none());
+        settle(&mut rt);
+        assert!(!rt.animating(), "paused title must settle idle");
+
+        // Playing again resumes; title change resets the sliding row key.
+        rt.update(|s, _| s.status.state = PlayerState::Playing);
+        rt.frame(0.1);
+        assert!(marquee_key(&rt).is_some());
+        rt.update(|s, _| {
+            s.now.as_mut().unwrap().title = format!("{long} (Extended Live Remaster Edition)");
+        });
+        rt.frame(0.1);
+        let second_key = marquee_key(&rt).expect("new overflowing title scrolls");
+        assert_ne!(second_key, first_key, "title change resets marquee phase");
+
+        // Width change also resets the phase.
+        rt.set_viewport((760.0, 760.0), 1.0);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let third_key = marquee_key(&rt).expect("still overflowing after resize");
+        assert_ne!(third_key, second_key, "width change resets marquee phase");
+
+        // Unfocused, hidden and reduce-motion states schedule no marquee.
+        rt.update(|s, tx| s.set_window_focused(false, tx));
+        rt.frame(0.1);
+        assert!(marquee_key(&rt).is_none());
+        rt.update(|s, tx| s.set_window_focused(true, tx));
+        rt.frame(0.1);
+        assert!(marquee_key(&rt).is_some());
+        rt.update(|s, _| s.window_visible = false);
+        rt.frame(0.1);
+        assert!(marquee_key(&rt).is_none());
+        rt.update(|s, _| s.window_visible = true);
+        rt.frame(0.1);
+        rt.update(|s, _| s.reduce_motion = true);
+        rt.frame(0.1);
+        assert!(marquee_key(&rt).is_none());
+        settle(&mut rt);
+        assert!(!rt.animating());
+        rt.update(|s, _| s.reduce_motion = false);
+        rt.frame(0.1);
+        assert!(marquee_key(&rt).is_some());
+
+        // Rune's effective OS reduced-motion setting also stops the loop and leaves a
+        // start-aligned ellipsis, just like the app preference.
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.1);
+        assert!(
+            marquee_key(&rt).is_none(),
+            "OS reduced motion must stop the marquee loop"
+        );
+        let static_title = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("marquee-static-bar"))
+            .expect("reduced-motion title uses the static ellipsis path");
+        assert!(static_title.truncate && static_title.text_cut);
+        let shown = rt
+            .element_details("marquee-static-bar")
+            .and_then(|d| d.displayed_text().map(str::to_owned))
+            .expect("static title displayed text");
+        assert!(
+            shown.starts_with("An Extremely"),
+            "start-aligned title must keep its beginning, got {shown:?}"
+        );
+        assert!(
+            shown.ends_with('…'),
+            "start-aligned overflow must end with an ellipsis, got {shown:?}"
+        );
+        settle(&mut rt);
+        assert!(!rt.animating(), "OS reduced motion leaves no active frames");
+        rt.set_system_reduced_motion(false);
+        rt.frame(0.1);
+        assert!(
+            marquee_key(&rt).is_some(),
+            "clearing OS reduced motion resumes the loop"
+        );
+
+        // A fitting title never mounts the loop or requests animation frames.
+        rt.update(|s, _| {
+            s.now.as_mut().unwrap().title = "Short".into();
+        });
+        rt.frame(0.1);
+        assert!(marquee_key(&rt).is_none(), "fitting title stays static");
+        settle(&mut rt);
+        assert!(!rt.animating());
+    }
+
+    #[test]
+    fn fitting_title_measurement_does_not_rebuild_the_view() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.home = crate::app::Load::Ready(Vec::new());
+        app.status.state = PlayerState::Playing;
+        app.now = Some(Track {
+            title: "Short".into(),
+            ..zoom_test_track()
+        });
+        let mut rt = Runtime::new(app, view, (1000.0, 760.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.marquee_widths[0] > 0.5,
+            "the fitting title reports its measured viewport width"
+        );
+        let rebuilds = rt.stats.rebuilds;
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds,
+            "a fitting title's layout report must not schedule another view commit"
+        );
+        assert!(rt.elements().into_iter().all(|e| {
+            e.key
+                .as_deref()
+                .is_none_or(|key| !key.starts_with("marquee-bar-"))
+        }));
+    }
+
+    #[test]
+    fn marquee_mounts_in_fullscreen_and_both_miniplayer_layouts() {
+        let long = "An Extremely Long Song Title That Cannot Fit In Any Now Playing Surface At All";
+        for (slot, fullscreen, mini, size) in [
+            ("fullscreen", true, false, (1440.0, 900.0)),
+            ("mini-square", false, true, mini::SQUARE_SIZE),
+            ("mini-strip", false, true, mini::STRIP_SIZE),
+        ] {
+            let saved = Saved {
+                miniplayer: mini,
+                miniplayer_style: if slot == "mini-strip" {
+                    mini::MiniStyle::Strip
+                } else {
+                    mini::MiniStyle::Square
+                },
+                ..Saved::default()
+            };
+            let mut app = Lyra::new(Backend::mock(), saved);
+            app.sync = true;
+            app.home = crate::app::Load::Ready(Vec::new());
+            app.fullscreen = fullscreen;
+            app.status.state = PlayerState::Playing;
+            app.now = Some(Track {
+                title: long.into(),
+                ..zoom_test_track()
+            });
+            let mut rt = Runtime::new(app, view, size, Env::default());
+            for _ in 0..3 {
+                rt.frame(0.0);
+            }
+            let prefix = format!("marquee-{slot}-");
+            let key = rt
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with(&prefix)))
+                .and_then(|e| e.key);
+            assert!(
+                key.is_some(),
+                "{slot}: overflowing playing title must scroll"
+            );
+            assert!(rt.animating(), "{slot}: marquee loop keeps motion active");
+        }
+    }
 
     #[cfg(windows)]
     #[test]

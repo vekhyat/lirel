@@ -46,6 +46,12 @@ impl Song {
         self.atmos() || self.dolby_audio()
     }
 
+    /// Whether Apple may offer its pre-rendered binaural headphone spatial
+    /// mix, on Dolby Atmos and Dolby Audio songs alike.
+    pub fn binaural(&self) -> bool {
+        self.dolby()
+    }
+
     fn has_trait(&self, name: &str) -> bool {
         self.audio_traits.iter().any(|t| t == name)
     }
@@ -411,10 +417,13 @@ mod tests {
         assert!(!with(&["lossless"]).atmos());
         let dolby_audio = with(&["lossless", "lossy-stereo", "spatial", "surround"]);
         assert!(dolby_audio.dolby_audio() && dolby_audio.dolby() && !dolby_audio.atmos());
+        assert!(dolby_audio.binaural());
         let both = with(&["atmos", "spatial", "surround"]);
-        assert!(both.atmos() && both.dolby_audio());
+        assert!(both.atmos() && both.dolby_audio() && both.binaural());
         assert!(!with(&["lossless", "atmos"]).dolby_audio());
+        assert!(with(&["lossless", "atmos"]).binaural());
         assert!(!with(&["lossless"]).dolby());
+        assert!(!with(&["lossless"]).binaural());
         assert!(!with(&[]).lossless());
     }
 

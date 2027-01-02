@@ -17,6 +17,7 @@ mod output;
 mod overlap;
 #[cfg(unix)]
 mod rates;
+mod resample;
 pub mod sing_along;
 mod volume;
 
@@ -24,6 +25,7 @@ pub use automix::{AutoMixPlan, IntroAnalysis, OutroAnalysis, TempoEstimate};
 pub use decode::{Block, Decoder, Format, Handoff, Mix, PacketSource};
 pub use devices::{DeviceKind, OutputDevice, output_devices, output_devices_cached};
 pub use eac3::ChannelLayout;
+pub(crate) use eq::PreparedEqualizer;
 pub use eq::{EqFilter, Equalizer};
 pub use loudness::{
     GainNormalizer, Loudness, LoudnessMatch, LoudnessMeter, compute_gain_db, compute_match_gain_db,
@@ -54,18 +56,23 @@ impl Decoder {
     }
 
     /// Decode a decrypted Apple Music stream, rendering Dolby Atmos (`ec-3`) and
-    /// Dolby Audio (`ac-3`) to `layout`.
+    /// Dolby Audio (`ac-3`) to `layout`. Pre-rendered binaural AAC-LC keeps its
+    /// own [`Mix`] identity for Sound Check.
     pub fn apple_with_layout<D: lyra_stream::SampleDecryptor + Send + 'static>(
         stream: lyra_stream::stream::AudioStream<D>,
         layout: ChannelLayout,
     ) -> Result<Self> {
         let config = stream.init().codec_config.clone();
+        let binaural = stream.is_binaural();
         match stream.codec() {
             lyra_stream::stream::Codec::Atmos => Decoder::eac3(&config, layout, Box::new(stream)),
             lyra_stream::stream::Codec::DolbyAudio => {
                 Decoder::ac3(&config, layout, Box::new(stream))
             }
             lyra_stream::stream::Codec::Alac => Decoder::alac(&config, Box::new(stream)),
+            lyra_stream::stream::Codec::Aac if binaural => {
+                Decoder::aac_binaural(&config, Box::new(stream))
+            }
             lyra_stream::stream::Codec::Aac => Decoder::aac(&config, Box::new(stream)),
         }
     }
@@ -389,51 +396,66 @@ pub(crate) enum Join {
     Tail(usize),
     /// Where Apple's analysis of both songs says.
     Planned(MixPlan),
-    /// As the plan's ending dies away, without overlap: the output has to stop for a moment to
-    /// change to this track's sample rate.
-    Apart(MixPlan),
 }
 
 /// A queued track, and how it joins once that is decided.
 struct Queued {
     track: QueuedTrack,
     planned: Option<Decision>,
+    rate_match_failed: bool,
 }
 
 impl Queued {
     /// `position` is how far into the playing song the decode thread is, in seconds.
-    fn join(&mut self, rate: u32, channels: u8, position: f64) -> Join {
-        let track = &self.track;
-        let format = track.decoder.format();
+    fn join(
+        &mut self,
+        rate: u32,
+        channels: u8,
+        position: f64,
+        match_rates: bool,
+        allow_planned: bool,
+    ) -> Join {
+        let format = self.track.decoder.format();
+        let mode = self.track.mode;
+        let same_album = self.track.same_album;
+        let has_analyses = self.track.analyses.is_some();
         let secs = mixer::lookahead_secs(
-            track.mode,
-            track.same_album,
+            mode,
+            same_album,
             rate,
             format.rate,
             channels,
             format.channels,
         );
-        let apart = format.rate != rate
-            && format.channels == channels
-            && track.mode == TransitionMode::AutoMix
-            && !track.same_album;
-        if secs == 0.0 && !apart {
+        if secs == 0.0 {
             return Join::Gapless;
         }
-        if track.mode == TransitionMode::AutoMix
-            && let Some((from, to)) = &track.analyses
-        {
-            let decision = self
-                .planned
-                .get_or_insert_with(|| automix::plan::decide(from, to, position, apart));
-            match decision {
-                Decision::LeaveWhole => return Join::Gapless,
-                Decision::Mix(plan) if apart => return Join::Apart(plan.clone()),
-                Decision::Mix(plan) => return Join::Planned(plan.clone()),
-                Decision::Unknown => {}
+        if mode == TransitionMode::AutoMix && has_analyses {
+            if self.planned.is_none()
+                && let Some((from, to)) = &self.track.analyses
+            {
+                let decision = automix::plan::decide(from, to, position, false);
+                self.planned = Some(decision);
+            }
+            let plan = match self.planned.as_ref() {
+                Some(Decision::LeaveWhole) => return Join::Gapless,
+                Some(Decision::Mix(plan)) => Some(plan.clone()),
+                _ => None,
+            };
+            if let Some(plan) = plan {
+                // Planned overlaps require a matching channel layout. Mixed-rate
+                // plans also need rate matching; exclusive and bit-perfect output
+                // degrade them to gapless before any tail or intro is touched.
+                if !allow_planned
+                    || format.channels != channels
+                    || (format.rate != rate && !match_rates)
+                {
+                    return Join::Gapless;
+                }
+                return Join::Planned(plan);
             }
         }
-        if apart {
+        if mode == TransitionMode::AutoMix && self.rate_match_failed {
             return Join::Gapless;
         }
         Join::Tail((secs * f64::from(rate)).round() as usize)
@@ -474,6 +496,16 @@ pub struct LiveMeasurement {
     pub layout: ChannelLayout,
     /// Whether the measured source carries Apple `iTunNORM` Sound Check metadata.
     pub has_sound_check: bool,
+    /// Whether this reading came from a rendition resampled to another output rate.
+    pub(crate) rate_matched: bool,
+}
+
+impl LiveMeasurement {
+    /// Whether this reading came from a rendition resampled to another output rate.
+    /// Such readings may guide live leveling but must not enter the native track cache.
+    pub fn rate_matched(&self) -> bool {
+        self.rate_matched
+    }
 }
 
 /// The mix and render source of an online loudness measurement.
@@ -482,6 +514,8 @@ pub(crate) struct MeasurementMeta {
     pub mix: Mix,
     pub layout: ChannelLayout,
     pub has_sound_check: bool,
+    /// True when the measured audio came from a rate-matched rendition.
+    pub rate_matched: bool,
 }
 
 /// Audible track transition point inside the current PipeWire format segment.
@@ -541,6 +575,10 @@ impl TrackClock {
 /// Locks for settings, track transitions, and disconnects are only taken off the realtime thread.
 struct Controls {
     bit_perfect: bool,
+    /// Whether processed transitions may convert an incoming track's sample
+    /// rate. Same-rate overlaps remain available on exclusive output;
+    /// bit-perfect bypasses all transitions.
+    match_rates: bool,
     request: Request,
     paused: AtomicBool,
     disconnected: Mutex<Option<String>>,
@@ -715,6 +753,7 @@ impl Controls {
     ) -> Self {
         Self {
             bit_perfect: output.bit_perfect,
+            match_rates: !output.bit_perfect && !output.exclusive,
             request: output.request.clone(),
             paused: AtomicBool::new(false),
             disconnected: Mutex::new(None),
@@ -772,6 +811,10 @@ impl Controls {
 
     fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire) || self.request.hold.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn can_match_rate(&self) -> bool {
+        self.match_rates
     }
 
     pub(crate) fn wake(&self) {
@@ -1063,6 +1106,7 @@ impl Controls {
         *lock(&self.next_track) = Some(Queued {
             track: next,
             planned: None,
+            rate_match_failed: false,
         });
         self.has_next.store(true, Ordering::Release);
         self.wake();
@@ -1085,6 +1129,7 @@ impl Controls {
         if let Some(next) = lock(&self.next_track).as_mut() {
             next.track.mode = mode;
             next.planned = None;
+            next.rate_match_failed = false;
             self.wake();
         }
     }
@@ -1096,7 +1141,13 @@ impl Controls {
             return None;
         }
         let mut slot = lock(&self.next_track);
-        Some(slot.as_mut()?.join(rate, channels, position))
+        Some(slot.as_mut()?.join(
+            rate,
+            channels,
+            position,
+            self.match_rates,
+            !self.bit_perfect,
+        ))
     }
 
     /// Gives up on a blend whose start has passed, for one over the song's last seconds.
@@ -1106,23 +1157,64 @@ impl Controls {
         }
     }
 
-    /// Consumes the queued next track on the decode thread.
-    pub(crate) fn take_next(&self) -> Option<QueuedTrack> {
-        self.take_next_if(|_| true)
-    }
-
-    /// Consumes the queued next track if it still joins with `plan`.
-    pub(crate) fn take_planned(&self, plan: &MixPlan) -> Option<QueuedTrack> {
-        self.take_next_if(|next| matches!(&next.planned, Some(Decision::Mix(p)) if p == plan))
-    }
-
-    fn take_next_if(&self, wanted: impl FnOnce(&Queued) -> bool) -> Option<QueuedTrack> {
+    /// Consumes the queued next track together with the join decision for its
+    /// committed mode and queue contents, under the same lock.
+    pub(crate) fn take_next_joined(
+        &self,
+        rate: u32,
+        channels: u8,
+        position: f64,
+    ) -> Option<(QueuedTrack, Join)> {
         if !self.has_next.load(Ordering::Acquire) {
             return None;
         }
         let mut slot = lock(&self.next_track);
-        if !slot.as_ref().is_some_and(wanted) {
+        let join = slot.as_mut()?.join(
+            rate,
+            channels,
+            position,
+            self.match_rates,
+            !self.bit_perfect,
+        );
+        let taken = slot.take();
+        self.has_next.store(false, Ordering::Release);
+        taken.map(|queued| (queued.track, join))
+    }
+
+    /// Consumes the queued next track if it still joins with `plan`, setting up
+    /// any required rate match before the tail is trimmed. On setup failure the
+    /// plan is abandoned so Track A can finish untouched.
+    pub(crate) fn take_planned(&self, plan: &MixPlan, rate: u32) -> Option<QueuedTrack> {
+        if !self.has_next.load(Ordering::Acquire) {
             return None;
+        }
+        let mut slot = lock(&self.next_track);
+        let next = slot.as_ref()?;
+        if !matches!(&next.planned, Some(Decision::Mix(p)) if p == plan) {
+            return None;
+        }
+        let format = next.track.decoder.format();
+        if format.rate != rate {
+            if !self.match_rates || self.bit_perfect {
+                return None;
+            }
+            if let Err(e) = slot
+                .as_mut()
+                .expect("checked above")
+                .track
+                .decoder
+                .matched_rate(rate)
+            {
+                log::warn!(
+                    "lyra-audio: cannot match next track {} Hz to active output {rate} Hz for planned AutoMix: {e}",
+                    format.rate
+                );
+                if let Some(next) = slot.as_mut() {
+                    next.planned = Some(Decision::Unknown);
+                    next.rate_match_failed = true;
+                }
+                return None;
+            }
         }
         let taken = slot.take();
         self.has_next.store(false, Ordering::Release);
@@ -1153,6 +1245,13 @@ impl Controls {
 
     fn equalizer(&self) -> Option<Equalizer> {
         *lock(&self.equalizer)
+    }
+
+    /// Prepares the stored equalizer for the active stream rate off the realtime callback.
+    pub(crate) fn prepared_equalizer(&self) -> Option<PreparedEqualizer> {
+        let eq = self.equalizer();
+        let rate = self.rate.load(Ordering::Acquire);
+        eq.map(|eq| PreparedEqualizer::prepare(rate, Some(&eq)))
     }
 
     /// True when the active track or an already-queued rendition has a fixed level match.
@@ -1348,6 +1447,7 @@ impl Controls {
             mix: meta.mix,
             layout: meta.layout,
             has_sound_check: meta.has_sound_check,
+            rate_matched: meta.rate_matched,
         };
         let audible_gen = self.transitions.load(Ordering::Acquire);
         if track_gen > audible_gen {
@@ -1387,6 +1487,10 @@ impl Controls {
         duration: Option<Duration>,
         complete: bool,
     ) {
+        if meta.rate_matched {
+            // A resampled rendition must never populate the track's native loudness cache.
+            return;
+        }
         let Some(id) = track_id.filter(|id| !id.is_empty()) else {
             return;
         };

@@ -60,6 +60,8 @@ pub struct RowDrag {
     pub dy: f32,
     pub start_scroll_y: f64,
     pub armed: bool,
+    /// App clock of the last edge-scroll step, for frame-timed continuation while held.
+    pub auto_scroll_at: f64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -84,16 +86,30 @@ fn item_if(id: &'static str, title: impl Into<String>, enabled: bool) -> Line {
     }
 }
 
-fn fav_item(s: &Lyra, track: &Track) -> Line {
-    item_if(
+fn fav_item(s: &Lyra, track: &Track) -> Option<Line> {
+    if track.is_music_video || !s.favorite_action_available(track) {
+        return None;
+    }
+    Some(item_if(
         "fav",
         if s.is_favorite(track) {
-            tr!("action.favourited")
+            tr!("action.unfavourite")
         } else {
             tr!("action.favourite")
         },
-        s.can_favorite(track),
-    )
+        !s.is_song_rating_pending(track),
+    ))
+}
+
+fn suggest_less_item(s: &Lyra, track: &Track) -> Option<Line> {
+    if track.is_music_video {
+        return None;
+    }
+    Some(item_if(
+        "suggest-less",
+        tr!("action.suggest_less"),
+        s.can_favorite(track) && !s.is_song_rating_pending(track),
+    ))
 }
 
 fn push_nav_links(s: &Lyra, v: &mut Vec<Line>, track: &Track) {
@@ -155,7 +171,20 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
         }
         MenuTarget::Track { track, playlist } => {
             let mut v = Vec::with_capacity(14);
-            if track.playable() {
+            if track.is_music_video {
+                let can_watch = share::music_video_link(
+                    s.settings.creds.storefront.as_str(),
+                    &track.id,
+                    &track.title,
+                )
+                .is_some();
+                v.push(item_if(
+                    "watch-video",
+                    tr!("action.watch_on_apple_music"),
+                    can_watch,
+                ));
+                v.push(Line::Sep);
+            } else if track.is_playable_song() {
                 let queueable = !s.queue.is_live_station();
                 v.extend([
                     item_if("next", tr!("action.play_next"), queueable),
@@ -163,8 +192,24 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                     Line::Sep,
                 ]);
             }
-            v.push(fav_item(s, track));
-            if track.playable() {
+            if let Some(line) = fav_item(s, track) {
+                v.push(line);
+            }
+            if let Some(line) = suggest_less_item(s, track) {
+                v.push(line);
+            }
+            if s.song_pin_available(track) {
+                v.push(item_if(
+                    "pin-song",
+                    if s.is_song_pinned(track) {
+                        tr!("action.unpin_song")
+                    } else {
+                        tr!("action.pin_song")
+                    },
+                    s.can_toggle_song_pin(track),
+                ));
+            }
+            if track.is_playable_song() {
                 v.push(item("station", tr!("action.create_station")));
             }
             push_nav_links(s, &mut v, track);
@@ -174,14 +219,20 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 item("info", tr!("action.get_info")),
             ]);
             if let Some((pid, i)) = playlist
-                && s.can_reorder(pid)
+                && s.can_edit_playlist(pid)
             {
+                let reorder = s.can_reorder(pid);
                 let n = playlist_len(s, pid);
-                v.extend([
-                    Line::Sep,
-                    item_if("up", tr!("action.move_up"), *i > 0),
-                    item_if("down", tr!("action.move_down"), i + 1 < n),
-                ]);
+                v.push(Line::Sep);
+                if reorder {
+                    v.push(item_if("up", tr!("action.move_up"), *i > 0));
+                    v.push(item_if("down", tr!("action.move_down"), i + 1 < n));
+                }
+                v.push(item_if(
+                    "remove-from-playlist",
+                    tr!("action.remove_from_playlist"),
+                    s.can_remove_playlist_track(pid),
+                ));
             }
             push_library_share(
                 s,
@@ -255,6 +306,16 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             if s.has_custom_order(id) {
                 v.extend([Line::Sep, item("reset", tr!("action.restore_order"))]);
             }
+            if s.can_edit_playlist(id) {
+                v.extend([
+                    Line::Sep,
+                    item_if(
+                        "delete-playlist",
+                        tr!("action.delete_playlist"),
+                        s.can_delete_playlist(id),
+                    ),
+                ]);
+            }
             push_library_share(
                 s,
                 &mut v,
@@ -264,8 +325,22 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
             );
             v
         }
-        MenuTarget::Artist(_) => {
-            let mut v = vec![item("station", tr!("action.create_station"))];
+        MenuTarget::Artist(id) => {
+            let mut v = Vec::new();
+            if s.artist_favorite_available(id) {
+                let favorite = s.artist_favorite_state(id) == lyra_core::FavoriteState::Favorite;
+                v.push(item_if(
+                    "fav-artist",
+                    if favorite {
+                        tr!("action.unfavourite_artist")
+                    } else {
+                        tr!("action.favourite_artist")
+                    },
+                    !s.is_artist_favorite_pending(id),
+                ));
+                v.push(Line::Sep);
+            }
+            v.push(item("station", tr!("action.create_station")));
             push_library_share(s, &mut v, target, true, false);
             v
         }
@@ -279,11 +354,24 @@ pub fn lines(s: &Lyra, target: &MenuTarget) -> Vec<Line> {
                 },
             )];
             if let Some(track) = &s.now {
-                v.extend([
-                    item("now-playing", tr!("player.full_screen")),
-                    Line::Sep,
-                    fav_item(s, track),
-                ]);
+                v.extend([item("now-playing", tr!("player.full_screen")), Line::Sep]);
+                if let Some(line) = fav_item(s, track) {
+                    v.push(line);
+                }
+                if let Some(line) = suggest_less_item(s, track) {
+                    v.push(line);
+                }
+                if s.song_pin_available(track) {
+                    v.push(item_if(
+                        "pin-song",
+                        if s.is_song_pinned(track) {
+                            tr!("action.unpin_song")
+                        } else {
+                            tr!("action.pin_song")
+                        },
+                        s.can_toggle_song_pin(track),
+                    ));
+                }
                 push_nav_links(s, &mut v, track);
             }
             v
@@ -459,10 +547,22 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
             s.open_fullscreen();
         }
         ("fav", MenuTarget::Player) => {
-            if let Some(tr) = s.now.clone() {
-                s.favorite(&tr);
+            if let Some(track) = s.now.clone() {
+                s.toggle_favorite(&track);
             }
         }
+        ("suggest-less", MenuTarget::Player) => {
+            if let Some(track) = s.now.clone() {
+                s.suggest_less(&track);
+            }
+        }
+        ("pin-song", MenuTarget::Track { track, .. }) => s.toggle_song_pin(track),
+        ("pin-song", MenuTarget::Player) => {
+            if let Some(track) = s.now.clone() {
+                s.toggle_song_pin(&track);
+            }
+        }
+        ("fav-artist", MenuTarget::Artist(id)) => s.toggle_artist_favorite(id),
         ("album", MenuTarget::Player) => {
             if let Some(tr) = s.now.clone() {
                 s.open_track_album(&tr);
@@ -479,7 +579,9 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
         ("shuffle", MenuTarget::Album(a)) => s.play_album(a, Start::Shuffle),
         ("play", MenuTarget::Playlist(p)) => s.play_playlist(p, Start::Play),
         ("shuffle", MenuTarget::Playlist(p)) => s.play_playlist(p, Start::Shuffle),
-        ("fav", MenuTarget::Track { track, .. }) => s.favorite(track),
+        ("watch-video", MenuTarget::Track { track, .. }) => s.open_video(track),
+        ("fav", MenuTarget::Track { track, .. }) => s.toggle_favorite(track),
+        ("suggest-less", MenuTarget::Track { track, .. }) => s.suggest_less(track),
         ("add-lib", MenuTarget::Track { track, .. }) => s.add_track_to_library(track),
         ("add-lib", MenuTarget::Album(id)) => s.add_album_to_library(id),
         ("add-lib", MenuTarget::Playlist(id)) => s.add_playlist_to_library(id),
@@ -526,7 +628,15 @@ pub fn run(s: &mut Lyra, tx: &mut Tx, target: &MenuTarget, id: &str) {
         ("station", MenuTarget::Track { track, .. }) => s.create_station_from_song(&track.id),
         ("station", MenuTarget::Album(id)) => s.create_station_from_album(id),
         ("station", MenuTarget::Artist(id)) => s.create_station_from_artist(id),
+        (
+            "remove-from-playlist",
+            MenuTarget::Track {
+                playlist: Some((pid, i)),
+                ..
+            },
+        ) => s.remove_playlist_track(pid, *i),
         ("pin", MenuTarget::Playlist(p)) => s.toggle_playlist_pin(p),
+        ("delete-playlist", MenuTarget::Playlist(p)) => s.open_delete_playlist(p),
         ("reset", MenuTarget::Playlist(p)) => s.reset_track_order(p),
         ("find-duplicates", MenuTarget::Playlist(p)) => s.open_playlist_duplicates(p),
         ("add-rest", MenuTarget::Playlist(p)) => s.add_rest_of_playlist(p),
@@ -578,14 +688,18 @@ pub fn open(s: &mut Lyra, tx: &mut Tx, target: MenuTarget, anchor: String) {
 }
 
 pub fn song_share_url(storefront: &str, track: &Track) -> Option<String> {
-    share::song_link(
+    let url = share::song_link(
         storefront,
         &track.id,
         &track.title,
         track.album_id.as_deref(),
         &track.album,
         track.is_music_video,
-    )
+    )?;
+    if track.is_music_video {
+        share::validate_music_video_url(&url).ok()?;
+    }
+    Some(url)
 }
 
 fn share_url(s: &Lyra, target: &MenuTarget) -> Option<String> {
@@ -688,6 +802,25 @@ pub fn popover(s: &Lyra, m: &OpenMenu, t: Theme) -> El {
     kit::menu_popover(list, "menu", None, m.anchor.clone(), t, |s| s.menu = None)
 }
 
+/// Edge-scroll speed for a dragged playlist row, in points per second (negative near the
+/// top edge, positive near the bottom edge, 0 inside the viewport away from either edge). Uses
+/// the same edge zone, ramp curve and minimum speed as the playlist viewport's drag auto-scroll.
+/// A captured pointer can travel outside the window in either axis; only its finite vertical
+/// position matters, clamped to the nearest edge so the drag keeps scrolling at full edge speed
+/// instead of stopping when the pointer drifts sideways.
+fn row_drag_scroll_speed(pointer: [f32; 2], viewport: (f32, f32)) -> f32 {
+    let viewport_ok = [viewport.0, viewport.1]
+        .into_iter()
+        .all(|extent| extent.is_finite() && extent > 0.0);
+    if !viewport_ok || !pointer[0].is_finite() || !pointer[1].is_finite() {
+        return 0.0;
+    }
+    let y = pointer[1].clamp(0.0, viewport.1);
+    rune::DragAutoScroll::new(crate::ui::BOTTOM_CLEAR, 720.0)
+        .min_speed(90.0)
+        .speed(y, 0.0, viewport.1)
+}
+
 /// The grip that drags playlist row `i` into a new place (`row_h` tall rows).
 pub fn grip(pid: String, track: String, i: usize, row_h: f32, t: Theme) -> El {
     use crate::ui::playlists::REORDER_SLOP;
@@ -696,6 +829,7 @@ pub fn grip(pid: String, track: String, i: usize, row_h: f32, t: Theme) -> El {
         .center()
         .group_opacity(0.0, 1.0)
         .cursor(Cursor::Grab)
+        .touch_drags_at_once()
         .click_slop(REORDER_SLOP)
         .role("button")
         .label(tr!("action.drag_to_reorder"))
@@ -718,19 +852,53 @@ pub fn grip(pid: String, track: String, i: usize, row_h: f32, t: Theme) -> El {
                         dy: 0.0,
                         start_scroll_y: s.current_scroll_y(),
                         armed: false,
+                        auto_scroll_at: tx.clock(),
                     });
                 }
                 Phase::Move => {
                     let last = playlist_len(s, &pid).saturating_sub(1) as f32;
+                    let now = tx.clock();
+                    let live = s.live_scroll.get();
+                    let window = s.window_size.get();
+                    let viewport = (window.0, live.viewport_h.max(window.1));
+                    let can_scroll =
+                        s.can_reorder(&pid) && matches!(&s.page, Page::Playlist(id) if id == &pid);
                     let cur_scroll = s.current_scroll_y();
                     let mut target_changed = false;
+                    let mut scroll = 0.0;
+                    let mut keep_scrolling = false;
                     if let Some(r) = &mut s.row_drag {
+                        if r.playlist != pid {
+                            return;
+                        }
                         let origin = r.from as f32;
                         let raw_dy = d.dy + (cur_scroll - r.start_scroll_y) as f32;
                         if !r.armed && raw_dy.abs() >= REORDER_SLOP {
                             r.armed = true;
+                            r.auto_scroll_at = now;
+                        }
+                        if r.armed && can_scroll {
+                            let dt = (now - r.auto_scroll_at).clamp(0.0, 0.05);
+                            r.auto_scroll_at = now;
+                            let speed = row_drag_scroll_speed(d.window, viewport);
+                            let room = if speed > 0.0 {
+                                (live.max_y - cur_scroll).max(0.0)
+                            } else if speed < 0.0 {
+                                cur_scroll.max(0.0)
+                            } else {
+                                0.0
+                            };
+                            if room > 0.0 {
+                                let next = (cur_scroll + f64::from(speed) * dt)
+                                    .clamp(0.0, live.max_y.max(0.0));
+                                scroll = next - cur_scroll;
+                                keep_scrolling = true;
+                            }
+                        } else {
+                            r.auto_scroll_at = now;
                         }
                         if r.armed {
+                            let raw_dy = d.dy + (cur_scroll + scroll - r.start_scroll_y) as f32;
                             let prev_to = r.to;
                             r.dy = raw_dy.clamp(-origin * row_h, (last - origin) * row_h);
                             r.to = (origin + r.dy / row_h).round().clamp(0.0, last) as usize;
@@ -739,6 +907,12 @@ pub fn grip(pid: String, track: String, i: usize, row_h: f32, t: Theme) -> El {
                             r.dy = 0.0;
                             r.to = r.from;
                         }
+                    }
+                    if scroll != 0.0 {
+                        tx.scroll_by_f64("scroll", None, Some(scroll));
+                    }
+                    if keep_scrolling {
+                        tx.drag_repeat_next_frame();
                     }
                     if target_changed {
                         tx.animated();
@@ -803,6 +977,67 @@ mod tests {
     }
 
     #[test]
+    fn row_drag_edge_scroll_speed_uses_both_edges_and_clamps_captured_pointer() {
+        let viewport = (1280.0, 640.0);
+        assert_eq!(row_drag_scroll_speed([400.0, 320.0], viewport), 0.0);
+        assert_eq!(row_drag_scroll_speed([-1.0, 320.0], viewport), 0.0);
+        assert_eq!(row_drag_scroll_speed([1281.0, 320.0], viewport), 0.0);
+        assert_eq!(row_drag_scroll_speed([400.0, 320.0], (0.0, 640.0)), 0.0);
+        assert_eq!(
+            row_drag_scroll_speed([400.0, 320.0], (f32::NAN, 640.0)),
+            0.0
+        );
+        assert_eq!(
+            row_drag_scroll_speed([400.0, 320.0], (1280.0, f32::INFINITY)),
+            0.0
+        );
+        assert_eq!(row_drag_scroll_speed([f32::NAN, 632.0], viewport), 0.0);
+        assert_eq!(row_drag_scroll_speed([400.0, f32::NAN], viewport), 0.0);
+        assert_eq!(row_drag_scroll_speed([400.0, f32::INFINITY], viewport), 0.0);
+        let top_max = row_drag_scroll_speed([400.0, 0.0], viewport);
+        let bottom_max = row_drag_scroll_speed([400.0, 640.0], viewport);
+        assert_eq!(
+            row_drag_scroll_speed([400.0, -1.0], viewport),
+            top_max,
+            "captured pointer above the window keeps full top-edge speed"
+        );
+        assert_eq!(
+            row_drag_scroll_speed([400.0, 641.0], viewport),
+            bottom_max,
+            "captured pointer below the window keeps full bottom-edge speed"
+        );
+        assert_eq!(
+            row_drag_scroll_speed([400.0, 700.0], viewport),
+            bottom_max,
+            "far below the window clamps to the same bottom-edge speed"
+        );
+        assert_eq!(
+            row_drag_scroll_speed([-40.0, 632.0], viewport),
+            row_drag_scroll_speed([400.0, 632.0], viewport),
+            "horizontal travel left of the viewport keeps bottom-edge speed"
+        );
+        assert_eq!(
+            row_drag_scroll_speed([1600.0, -30.0], viewport),
+            top_max,
+            "horizontal travel right of the viewport keeps top-edge speed"
+        );
+        let top = row_drag_scroll_speed([400.0, 8.0], viewport);
+        let bottom = row_drag_scroll_speed([400.0, 632.0], viewport);
+        assert!(
+            top <= -90.0,
+            "top edge scrolls up at >= min speed, got {top}"
+        );
+        assert!(
+            bottom >= 90.0,
+            "bottom edge scrolls down at >= min speed, got {bottom}"
+        );
+        assert!(
+            row_drag_scroll_speed([400.0, 530.0], viewport) > 0.0,
+            "bottom edge zone begins before the very edge"
+        );
+    }
+
+    #[test]
     fn unavailable_song_keeps_info_but_omits_playback_and_download_actions() {
         let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
         s.be.mock = false;
@@ -851,12 +1086,14 @@ mod tests {
 
     #[test]
     fn song_menu_offers_queue_and_navigation() {
-        let s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
         let track = Track {
             id: "1".into(),
             album_id: Some("a".into()),
             ..Default::default()
         };
+        s.hydrate_song_favorites(std::iter::once(&track));
         let l = lines(
             &s,
             &MenuTarget::Track {
@@ -867,7 +1104,16 @@ mod tests {
         assert_eq!(
             ids(&l),
             [
-                "next", "last", "fav", "station", "album", "add", "info", "add-lib", "share",
+                "next",
+                "last",
+                "fav",
+                "suggest-less",
+                "station",
+                "album",
+                "add",
+                "info",
+                "add-lib",
+                "share",
             ]
         );
         assert!(titles(&l).contains(&"Add to Library".to_string()));
@@ -878,12 +1124,14 @@ mod tests {
     #[test]
     fn library_membership_hides_add_and_only_public_things_are_shared() {
         let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
         let saved = Track {
             id: "1".into(),
             album_id: Some("a".into()),
             in_library: true,
             ..Default::default()
         };
+        s.hydrate_song_favorites(std::iter::once(&saved));
         let saved_lines = lines(
             &s,
             &MenuTarget::Track {
@@ -894,7 +1142,15 @@ mod tests {
         assert_eq!(
             ids(&saved_lines),
             [
-                "next", "last", "fav", "station", "album", "add", "info", "share"
+                "next",
+                "last",
+                "fav",
+                "suggest-less",
+                "station",
+                "album",
+                "add",
+                "info",
+                "share",
             ]
         );
 
@@ -1007,16 +1263,26 @@ mod tests {
     #[test]
     fn player_menu_offers_miniplayer_entry() {
         let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
         assert_eq!(ids(&lines(&s, &MenuTarget::Player)), ["miniplayer"]);
-        s.now = Some(Track {
+        let now = Track {
             id: "1".into(),
             album_id: Some("a".into()),
             artist_id: Some("ar".into()),
             ..Default::default()
-        });
+        };
+        s.now = Some(now.clone());
+        s.hydrate_song_favorites(std::iter::once(&now));
         assert_eq!(
             ids(&lines(&s, &MenuTarget::Player)),
-            ["miniplayer", "now-playing", "fav", "album", "artist"]
+            [
+                "miniplayer",
+                "now-playing",
+                "fav",
+                "suggest-less",
+                "album",
+                "artist"
+            ]
         );
     }
 
@@ -1168,5 +1434,231 @@ mod tests {
             assert!(!enabled(&menu_lines, "next"));
             assert!(!enabled(&menu_lines, "last"));
         }
+    }
+
+    #[test]
+    fn song_menu_offers_suggest_less_and_unfavourite_after_favoriting() {
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
+        let track = Track {
+            id: "t1".into(),
+            title: "Song".into(),
+            ..Track::default()
+        };
+        s.hydrate_song_favorites(std::iter::once(&track));
+        let target = MenuTarget::Track {
+            track: Box::new(track.clone()),
+            playlist: None,
+        };
+        let menu = lines(&s, &target);
+        assert_eq!(
+            menu.iter().find_map(|line| match line {
+                Line::Item { id, title, enabled } if *id == "fav" =>
+                    Some((title.as_str(), *enabled)),
+                _ => None,
+            }),
+            Some(("Favourite", true))
+        );
+        assert!(titles(&menu).contains(&"Suggest Less".to_string()));
+
+        s.toggle_favorite(&track);
+        let active = titles(&lines(&s, &target));
+        assert!(active.contains(&"Remove from Favourites".to_string()));
+        assert!(active.contains(&"Suggest Less".to_string()));
+    }
+
+    #[test]
+    fn playlist_edit_menu_actions_require_editable_library_playlists() {
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
+        let tracks = vec![
+            Track {
+                id: "a".into(),
+                title: "A".into(),
+                ..Track::default()
+            },
+            Track {
+                id: "b".into(),
+                title: "B".into(),
+                ..Track::default()
+            },
+        ];
+        let made =
+            s.be.catalog
+                .create_library_playlist("Mine", None, &tracks)
+                .unwrap();
+        let id = made.id.clone();
+        s.playlists.insert(id.clone(), Load::Ready(made.clone()));
+        let track_target = MenuTarget::Track {
+            track: Box::new(tracks[0].clone()),
+            playlist: Some((id.clone(), 0)),
+        };
+        let track_menu = lines(&s, &track_target);
+        assert!(ids(&track_menu).contains(&"up"));
+        assert!(ids(&track_menu).contains(&"down"));
+        assert!(enabled(&track_menu, "remove-from-playlist"));
+
+        s.playlist_filter = rune::TextEdit::new("a");
+        let filtered = lines(&s, &track_target);
+        assert!(!ids(&filtered).contains(&"up"));
+        assert!(!enabled(&filtered, "remove-from-playlist"));
+
+        let playlist_target = MenuTarget::Playlist(id.clone());
+        assert!(enabled(&lines(&s, &playlist_target), "delete-playlist"));
+        s.offline_mode = true;
+        assert!(!enabled(&lines(&s, &playlist_target), "delete-playlist"));
+        assert!(!enabled(&lines(&s, &track_target), "remove-from-playlist"));
+        s.offline_mode = false;
+
+        let mut tx = Tx::default();
+        run(&mut s, &mut tx, &playlist_target, "delete-playlist");
+        assert_eq!(
+            s.delete_playlist_prompt.as_ref().map(|p| p.id.as_str()),
+            Some(id.as_str())
+        );
+        s.cancel_delete_playlist();
+        s.clear_playlist_filter();
+
+        run(&mut s, &mut tx, &track_target, "remove-from-playlist");
+        assert_eq!(s.playlists[&id].ready().unwrap().tracks.len(), 1);
+    }
+
+    #[test]
+    fn song_pin_menu_uses_resolved_library_id_and_toggles_on_account() {
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
+        s.settings.account = crate::app::AccountUi::SignedIn {
+            storefront: "us".into(),
+        };
+        s.settings.creds = lyra_core::Credentials {
+            developer_token: "developer".into(),
+            media_user_token: "media".into(),
+            storefront: "us".into(),
+        };
+        let catalog_song = Track {
+            id: "101".into(),
+            cloud_id: Some("i.lib101".into()),
+            title: "Pinned Song".into(),
+            ..Track::default()
+        };
+        let target = MenuTarget::Track {
+            track: Box::new(catalog_song.clone()),
+            playlist: None,
+        };
+        let menu = lines(&s, &target);
+        assert!(ids(&menu).contains(&"pin-song"));
+        assert!(enabled(&menu, "pin-song"));
+        assert!(titles(&menu).contains(&"Pin Song".to_string()));
+
+        let mut tx = Tx::default();
+        run(&mut s, &mut tx, &target, "pin-song");
+        assert!(s.is_song_pinned(&catalog_song));
+        assert_eq!(
+            s.be.catalog.library_pins().unwrap()[0].id.as_str(),
+            "i.lib101",
+            "the resolved library ID, not the catalog ID, is sent"
+        );
+        let pinned = lines(&s, &target);
+        assert!(titles(&pinned).contains(&"Unpin Song".to_string()));
+        assert!(enabled(&pinned, "pin-song"));
+
+        s.offline_mode = true;
+        assert!(
+            !ids(&lines(&s, &target)).contains(&"pin-song"),
+            "offline hides the song pin action instead of offering a dead item"
+        );
+        s.offline_mode = false;
+        run(&mut s, &mut tx, &target, "pin-song");
+        assert!(!s.is_song_pinned(&catalog_song));
+
+        // Catalog-only songs don't offer a pin action.
+        let catalog_only = Track {
+            id: "202".into(),
+            title: "Catalog only".into(),
+            ..Track::default()
+        };
+        let other = MenuTarget::Track {
+            track: Box::new(catalog_only),
+            playlist: None,
+        };
+        assert!(!ids(&lines(&s, &other)).contains(&"pin-song"));
+    }
+
+    #[test]
+    fn music_video_menu_has_no_song_feedback_actions() {
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
+        let video = Track {
+            id: "9002".into(),
+            title: "Clip".into(),
+            is_music_video: true,
+            ..Track::default()
+        };
+        s.hydrate_song_favorites(std::iter::once(&video));
+        let target = MenuTarget::Track {
+            track: Box::new(video.clone()),
+            playlist: None,
+        };
+        let menu = lines(&s, &target);
+        let menu_ids = ids(&menu);
+        assert!(menu_ids.contains(&"watch-video"));
+        assert!(!menu_ids.contains(&"fav"));
+        assert!(!menu_ids.contains(&"suggest-less"));
+
+        s.now = Some(video);
+        let player = lines(&s, &MenuTarget::Player);
+        let player_ids = ids(&player);
+        assert!(!player_ids.contains(&"fav"));
+        assert!(!player_ids.contains(&"suggest-less"));
+    }
+
+    #[test]
+    fn song_favorite_menu_is_absent_until_account_state_is_known() {
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        s.sync = true;
+        let track = Track {
+            id: "42".into(),
+            title: "Song".into(),
+            ..Default::default()
+        };
+        let target = MenuTarget::Track {
+            track: Box::new(track.clone()),
+            playlist: None,
+        };
+        assert!(!ids(&lines(&s, &target)).contains(&"fav"));
+        s.hydrate_song_favorites(std::iter::once(&track));
+        assert!(ids(&lines(&s, &target)).contains(&"fav"));
+
+        s.be.mock = false;
+        s.settings.creds = lyra_core::Credentials::default();
+        assert!(!ids(&lines(&s, &target)).contains(&"fav"));
+    }
+
+    #[test]
+    fn artist_menu_offers_favourite_only_when_the_state_is_known() {
+        let mut s = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        let id = "7";
+        s.artists.insert(
+            id.into(),
+            Load::Ready(lyra_core::Artist {
+                id: id.into(),
+                name: "Artist".into(),
+                favorite: lyra_core::FavoriteState::NotFavorite,
+                ..Default::default()
+            }),
+        );
+        let target = MenuTarget::Artist(id.into());
+        assert_eq!(ids(&lines(&s, &target)), ["fav-artist", "station", "share"]);
+        assert!(titles(&lines(&s, &target)).contains(&"Favourite Artist".to_string()));
+
+        if let Load::Ready(artist) = s.artists.get_mut(id).unwrap() {
+            artist.favorite = lyra_core::FavoriteState::Favorite;
+        }
+        assert!(titles(&lines(&s, &target)).contains(&"Unfavourite Artist".to_string()));
+
+        if let Load::Ready(artist) = s.artists.get_mut(id).unwrap() {
+            artist.favorite = lyra_core::FavoriteState::Unknown;
+        }
+        assert_eq!(ids(&lines(&s, &target)), ["station", "share"]);
     }
 }

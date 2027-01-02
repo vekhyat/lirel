@@ -28,6 +28,8 @@ fn equalizer(spec: &str) -> Result<Option<Equalizer>, String> {
         preamp_db,
         auto_preamp,
         bands_db: bands.try_into().map_err(|_| "expected 11 gains")?,
+
+        parametric: Default::default(),
     }))
 }
 

@@ -628,6 +628,48 @@ mod tests {
     }
 
     #[test]
+    fn a_half_time_blend_renders_normal_tempo_edges_cleanly() {
+        let from_bpm = 172.0;
+        let to_bpm = 86.0;
+        let beats = 16usize;
+        let (a_step, b_step) = (2.0 * 60.0 / from_bpm, 60.0 / to_bpm);
+        let mut at = 0.0;
+        let mut moments = Vec::with_capacity(beats + 1);
+        moments.push(Moment {
+            at: 0.0,
+            from: 0.0,
+            to: 0.0,
+        });
+        for k in 0..beats {
+            let share = (k as f64 + 0.5) / beats as f64;
+            at += a_step * (1.0 - share) + b_step * share;
+            moments.push(Moment {
+                at,
+                from: k as f64 * a_step + a_step,
+                to: (k + 1) as f64 * b_step,
+            });
+        }
+        let plan = MixPlan {
+            grid: moments,
+            beats: true,
+            fade_in: false,
+        };
+        let a = song(from_bpm, 12.0, 0.0, 330.0);
+        let b = song(to_bpm, 12.0, 0.0, 440.0);
+        let blend = render(&plan, &songs(&a, &b)).unwrap();
+        let near = |x: i32, y: i32| (f64::from(x) - f64::from(y)).abs() / FULL_SCALE;
+        for (mixed, dry) in blend.samples.iter().zip(&a).take(40) {
+            assert!(near(*mixed, *dry) < 0.01);
+        }
+        let n = blend.samples.len();
+        let end = blend.to_frame * 2;
+        for i in 1..=40 {
+            assert!(near(blend.samples[n - i], b[end - i]) < 0.01);
+        }
+        assert_eq!(n / 2, (plan.length() * f64::from(RATE)).round() as usize);
+    }
+
+    #[test]
     fn an_abrupt_ending_crossfades_smoothly_without_jumping() {
         let a = song(100.0, 6.0, 0.0, 220.0);
         let b = song(140.0, 6.0, 0.0, 440.0);

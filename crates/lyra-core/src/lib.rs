@@ -22,10 +22,12 @@ pub mod files;
 pub mod mock;
 mod mock_art;
 pub mod net;
+mod parametric_eq;
 pub mod play;
 pub mod proxy;
 mod song_analysis;
 
+pub use parametric_eq::*;
 pub use song_analysis::{LOUDNESS_STEP, MusicalKey, SongAnalysis};
 
 /// Gives a finished file its name, in place of any file that has it.
@@ -100,6 +102,28 @@ pub struct Artwork {
     pub text_color2: Option<String>,
 }
 
+/// A resource whose silent animated cover loop can be requested from [`Catalog`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MotionTarget {
+    Song(String),
+    Artist(String),
+    Playlist(String),
+}
+
+impl MotionTarget {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Song(id) | Self::Artist(id) | Self::Playlist(id) => id,
+        }
+    }
+}
+
+/// The HLS master playlist of a resource's animated cover loop.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MotionCover {
+    pub master: String,
+}
+
 impl Artwork {
     /// Concrete URL for a square `px`-sized image.
     pub fn url(&self, px: u32) -> String {
@@ -159,6 +183,40 @@ pub struct AudioTraits {
     /// Apple's "Dolby Audio": a 5.1 mix that is not Atmos.
     #[serde(default)]
     pub dolby_audio: bool,
+}
+
+/// Whether an account has marked an artist or song as a favourite.
+///
+/// `Unknown` is distinct from `NotFavorite`: signed-out or failed hydration must not be
+/// presented as an explicit “not favourite” answer.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum FavoriteState {
+    #[default]
+    Unknown,
+    NotFavorite,
+    Favorite,
+}
+
+impl FavoriteState {
+    pub fn from_bool(favorite: bool) -> Self {
+        if favorite {
+            Self::Favorite
+        } else {
+            Self::NotFavorite
+        }
+    }
+
+    pub fn from_option(value: Option<bool>) -> Self {
+        value.map_or(Self::Unknown, Self::from_bool)
+    }
+
+    pub fn is_favorite(self) -> bool {
+        self == Self::Favorite
+    }
+
+    pub fn is_known(self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -365,7 +423,210 @@ pub struct Playlist {
     /// and its ID differs per account. Missing on data saved before this field existed.
     #[serde(default)]
     pub is_favorites: bool,
+    /// Apple's `hasCatalog`: false means a library playlist has no catalog counterpart yet, so
+    /// clients link it before pinning it. Missing when Apple did not report the field.
+    #[serde(default)]
+    pub has_catalog: Option<bool>,
     pub tracks: Vec<Track>,
+}
+
+/// A folder in the signed-in account's library playlist tree.
+///
+/// Folders are read-only in Lirel: Apple exposes their hierarchy through
+/// `/v1/me/library/playlist-folders/{id}/children`, but no folder writes are made.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistFolder {
+    pub id: String,
+    pub name: String,
+    pub parent: Option<String>,
+    /// Playlist IDs directly inside this folder, in Apple's order.
+    #[serde(default)]
+    pub playlists: Vec<String>,
+}
+
+/// Known account subscription state, preserving a missing/unreadable value separately.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccountSubscription {
+    /// Apple did not report a usable `meta.subscription.active` value.
+    #[default]
+    Unknown,
+    Active,
+    Inactive,
+}
+
+impl AccountSubscription {
+    pub fn is_known(self) -> bool {
+        self != Self::Unknown
+    }
+
+    pub fn is_active(self) -> bool {
+        self == Self::Active
+    }
+}
+
+/// Signed-in account details returned by Apple's account and social profile endpoints.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AccountProfile {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub handle: Option<String>,
+    #[serde(default)]
+    pub subscription: AccountSubscription,
+    #[serde(default)]
+    pub storefront: Option<String>,
+    #[serde(default)]
+    pub avatar: Option<Artwork>,
+}
+
+/// Apple resource type used when replacing a library playlist's complete track list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PlaylistTrackKind {
+    Song,
+    LibrarySong,
+    MusicVideo,
+    LibraryMusicVideo,
+}
+
+impl PlaylistTrackKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Song => "songs",
+            Self::LibrarySong => "library-songs",
+            Self::MusicVideo => "music-videos",
+            Self::LibraryMusicVideo => "library-music-videos",
+        }
+    }
+
+    pub fn from_api(value: &str) -> Option<Self> {
+        match value {
+            "songs" => Some(Self::Song),
+            "library-songs" => Some(Self::LibrarySong),
+            "music-videos" => Some(Self::MusicVideo),
+            "library-music-videos" => Some(Self::LibraryMusicVideo),
+            _ => None,
+        }
+    }
+
+    pub fn is_library(self) -> bool {
+        matches!(self, Self::LibrarySong | Self::LibraryMusicVideo)
+    }
+}
+
+/// Stable identity of one occurrence in a library playlist.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PlaylistTrackRef {
+    pub id: String,
+    pub kind: PlaylistTrackKind,
+}
+
+impl PlaylistTrackRef {
+    /// The resource reference used to rewrite existing playlist occurrences.
+    ///
+    /// Library occurrences keep their `i.*` resource ID (normally in [`Track::cloud_id`]) even
+    /// when the playable catalog ID is [`Track::id`].
+    pub fn from_track(track: &Track) -> Option<Self> {
+        let cloud = track
+            .cloud_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| id.starts_with("i.") && id.len() > 2);
+        let id = cloud.unwrap_or_else(|| track.id.trim());
+        if id.is_empty() {
+            return None;
+        }
+        let library = id.starts_with("i.");
+        let kind = match (library, track.is_music_video) {
+            (true, true) => PlaylistTrackKind::LibraryMusicVideo,
+            (true, false) => PlaylistTrackKind::LibrarySong,
+            (false, true) => PlaylistTrackKind::MusicVideo,
+            (false, false) => PlaylistTrackKind::Song,
+        };
+        Some(Self {
+            id: id.to_string(),
+            kind,
+        })
+    }
+
+    pub fn from_tracks(tracks: &[Track]) -> Option<Vec<Self>> {
+        tracks.iter().map(Self::from_track).collect()
+    }
+}
+
+/// A full replacement is allowed only to reorder or remove existing occurrences.
+pub fn playlist_rewrite_preserves_contents(
+    expected: &[PlaylistTrackRef],
+    desired: &[PlaylistTrackRef],
+) -> bool {
+    let mut remaining = std::collections::HashMap::new();
+    for item in expected {
+        *remaining.entry(item).or_insert(0usize) += 1;
+    }
+    for item in desired {
+        let Some(count) = remaining.get_mut(item) else {
+            return false;
+        };
+        if *count == 0 {
+            return false;
+        }
+        *count -= 1;
+    }
+    true
+}
+
+/// Resource kind of an account library pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LibraryPinKind {
+    Playlist,
+    Song,
+}
+
+impl LibraryPinKind {
+    /// The kind implied by Apple's library resource prefixes.
+    pub fn from_id(id: &str) -> Option<Self> {
+        let id = id.trim();
+        if id.starts_with("i.") && id.len() > 2 {
+            Some(Self::Song)
+        } else if !id.is_empty() && !id.starts_with("i.") {
+            Some(Self::Playlist)
+        } else {
+            None
+        }
+    }
+}
+
+/// One ordered pin on the signed-in Apple Music account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryPin {
+    pub id: String,
+    pub kind: LibraryPinKind,
+    /// Apple's `positionUUID`, needed to move another pin after this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_uuid: Option<String>,
+}
+
+impl LibraryPin {
+    pub fn new(id: impl Into<String>, kind: LibraryPinKind, position_uuid: Option<String>) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            position_uuid,
+        }
+    }
+
+    pub fn playlist_ids(pins: &[Self]) -> Vec<&str> {
+        pins.iter()
+            .filter(|pin| pin.kind == LibraryPinKind::Playlist)
+            .map(|pin| pin.id.as_str())
+            .collect()
+    }
+
+    pub fn song_ids(pins: &[Self]) -> Vec<&str> {
+        pins.iter()
+            .filter(|pin| pin.kind == LibraryPinKind::Song)
+            .map(|pin| pin.id.as_str())
+            .collect()
+    }
 }
 
 impl Playlist {
@@ -474,6 +735,49 @@ impl Artist {
     pub fn is_catalog(&self, id: &str) -> bool {
         self.id == id || self.catalog_id.as_deref() == Some(id)
     }
+
+    /// The catalog artist ID suitable for account favorites.
+    ///
+    /// Matches the app's resolution rules for what can be proven from this artist alone:
+    /// a verified non-library `catalog_id`, a direct catalog ID, or a unanimous catalog ID
+    /// inferred from matching albums/top songs. Ambiguous evidence is never guessed.
+    pub fn favorite_catalog_id(&self) -> Option<&str> {
+        fn catalog_id(id: &str) -> Option<&str> {
+            let id = id.trim();
+            (!id.is_empty() && !id.starts_with("r.")).then_some(id)
+        }
+        if let Some(id) = self.catalog_id.as_deref().and_then(catalog_id) {
+            return Some(id);
+        }
+        if let Some(id) = catalog_id(&self.id) {
+            return Some(id);
+        }
+        let mut unique: Option<&str> = None;
+        for (name, id) in self
+            .albums
+            .iter()
+            .map(|album| (album.artist.as_str(), album.artist_id.as_deref()))
+            .chain(
+                self.top_songs
+                    .iter()
+                    .map(|song| (song.artist.as_str(), song.artist_id.as_deref())),
+            )
+        {
+            let name = name.trim();
+            if name.is_empty() || !name.eq_ignore_ascii_case(self.name.trim()) {
+                continue;
+            }
+            let Some(id) = id.and_then(catalog_id) else {
+                continue;
+            };
+            match unique {
+                None => unique = Some(id),
+                Some(previous) if previous == id => {}
+                Some(_) => return None,
+            }
+        }
+        unique
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -482,6 +786,9 @@ pub struct Artist {
     /// Numeric catalog artist ID when `id` is a library-scoped `r.*` ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_id: Option<String>,
+    /// Apple's `inFavorites` account mark, when the signed-in request returned it.
+    #[serde(default)]
+    pub favorite: FavoriteState,
     pub name: String,
     pub genre: Option<String>,
     pub bio: Option<String>,
@@ -598,6 +905,9 @@ pub struct Shelf {
 pub struct SearchResults {
     pub top: Vec<Item>,
     pub songs: Vec<Track>,
+    /// Catalog music videos. They stay apart from `songs` and are never queued as audio.
+    #[serde(default)]
+    pub music_videos: Vec<Track>,
     pub albums: Vec<Album>,
     pub artists: Vec<Artist>,
     pub playlists: Vec<Playlist>,
@@ -745,6 +1055,11 @@ pub struct PlaybackPref {
     /// Ask for Dolby Atmos only while it plays in surround or as binaural Spatial Audio.
     #[serde(default)]
     pub spatial_only: bool,
+    /// On 2-channel spatial outputs, play Apple's pre-rendered binaural AAC-LC headphone
+    /// spatial mix instead of decoding Dolby Atmos and rendering HRTF locally. Ignored with
+    /// Spatial Audio off, bit-perfect output, and on multichannel surround outputs.
+    #[serde(default, alias = "prefer_binaural", alias = "binaural_atmos")]
+    pub apple_binaural: bool,
     /// Leave out Dolby Audio, which the output would only mix to stereo: there is no binaural
     /// rendering of it. Set by [`Self::for_output`].
     #[serde(skip)]
@@ -759,6 +1074,7 @@ impl PlaybackPref {
             dolby_atmos,
             spatial: SpatialMode::Auto,
             spatial_only: false,
+            apple_binaural: false,
             skip_dolby_audio: false,
         }
     }
@@ -774,8 +1090,33 @@ impl PlaybackPref {
             dolby_atmos,
             spatial,
             spatial_only: false,
+            apple_binaural: false,
             skip_dolby_audio: false,
         }
+    }
+
+    /// Prefer Apple's pre-rendered binaural AAC-LC headphone spatial mix when eligible.
+    pub const fn with_apple_binaural(mut self, enabled: bool) -> Self {
+        self.apple_binaural = enabled && !self.bit_perfect;
+        self
+    }
+
+    /// Alias for [`Self::with_apple_binaural`].
+    pub const fn with_binaural(self, enabled: bool) -> Self {
+        self.with_apple_binaural(enabled)
+    }
+
+    /// Alias for [`Self::with_apple_binaural`].
+    pub const fn with_pre_rendered_binaural(self, enabled: bool) -> Self {
+        self.with_apple_binaural(enabled)
+    }
+
+    /// Whether this preference asks for Apple's pre-rendered binaural headphone mix.
+    pub const fn wants_apple_binaural(self) -> bool {
+        self.apple_binaural
+            && self.dolby_atmos
+            && !self.bit_perfect
+            && !matches!(self.spatial, SpatialMode::Off)
     }
 
     /// Use the unprocessed stereo rendition at its native PCM format.
@@ -785,13 +1126,14 @@ impl PlaybackPref {
             self.dolby_atmos = false;
             self.spatial = SpatialMode::Off;
             self.spatial_only = false;
+            self.apple_binaural = false;
         }
         self
     }
 
     /// Whether what to ask for depends on the output.
     pub const fn needs_output(self) -> bool {
-        self.dolby_atmos && self.spatial_only
+        self.wants_apple_binaural() || (self.dolby_atmos && self.spatial_only)
     }
 
     /// What to ask for on an output. It plays Atmos in `surround`, as binaural Spatial Audio
@@ -799,6 +1141,11 @@ impl PlaybackPref {
     pub const fn for_output(mut self, spatial: bool, surround: bool) -> Self {
         self.dolby_atmos &= spatial || !self.spatial_only;
         self.skip_dolby_audio = self.dolby_atmos && self.spatial_only && !surround;
+        self.apple_binaural &= self.dolby_atmos
+            && !self.bit_perfect
+            && !matches!(self.spatial, SpatialMode::Off)
+            && spatial
+            && !surround;
         self.spatial_only = false;
         self
     }
@@ -821,6 +1168,10 @@ pub fn is_library_song_id(id: &str) -> bool {
 }
 
 /// What actually plays, for the quality badge.
+///
+/// This describes the source stream's native quality. A mixed-rate transition on shared output
+/// may send that track's PCM converted to the active output rate while the badge still reports
+/// the track's own format.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StreamQuality {
     /// "alac", "aac", "atmos", "dolby-audio", …
@@ -831,7 +1182,8 @@ pub struct StreamQuality {
     /// Output channel count when known (e.g. 2 for stereo, 6 for 5.1, 8 for 7.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<u8>,
-    /// True when Dolby Atmos is rendered through a 3D binaural HRTF for headphones.
+    /// True when the sound is binaural for headphones: Dolby Atmos rendered through a 3D
+    /// HRTF locally, or Apple's pre-rendered binaural AAC-LC headphone mix.
     #[serde(default, skip_serializing_if = "is_false")]
     pub spatial: bool,
 }
@@ -851,8 +1203,12 @@ impl StreamQuality {
     pub fn is_dolby(&self) -> bool {
         self.is_atmos() || self.is_dolby_audio()
     }
+    /// Whether this is Apple's pre-rendered binaural AAC-LC headphone mix.
+    pub fn is_binaural(&self) -> bool {
+        self.spatial && self.codec.eq_ignore_ascii_case("aac")
+    }
     /// Short human label for [`Self::channels`], e.g. `"5.1"`, `"7.1"`, `"Stereo"`,
-    /// `"Atmos → Stereo"`, or `"7.1.4 → Binaural"`.
+    /// `"Binaural"`, `"Atmos → Stereo"`, or `"7.1.4 → Binaural"`.
     pub fn channels_label(&self) -> Option<&'static str> {
         if self.is_atmos() {
             if self.spatial {
@@ -867,6 +1223,9 @@ impl StreamQuality {
         }
         if self.is_dolby_audio() && self.channels == Some(2) {
             return Some("Dolby Audio → Stereo");
+        }
+        if self.is_binaural() {
+            return Some("Binaural");
         }
         match self.channels {
             Some(1) => Some("Mono"),
@@ -1229,6 +1588,18 @@ pub enum Error {
     SessionExpired,
     #[error("The requested item could not be found.")]
     NotFound,
+    /// The playlist is not editable or is managed by Apple.
+    #[error("This playlist can’t be changed.")]
+    ReadOnly,
+    /// The playlist differs from the snapshot the user acted on.
+    #[error("This playlist changed on another device. It has been reloaded.")]
+    Conflict,
+    /// A list could not be read completely, so no replacement was attempted.
+    #[error("The list couldn’t be checked completely, so nothing was changed.")]
+    Incomplete,
+    /// Apple accepted an asynchronous write but a fresh read did not confirm it yet.
+    #[error("Apple Music hasn’t confirmed this change yet.")]
+    NotConfirmed,
     #[error("This song is unavailable.")]
     SongUnavailable,
     #[error("{}", downloads::KEY_MESSAGE)]
@@ -1242,6 +1613,23 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// What actually happened when creating a library playlist.
+///
+/// A server may create the playlist before its tracks are attached. Callers can therefore
+/// preserve the known playlist and reconcile its tracks instead of reporting a total failure
+/// and inviting a duplicate create.
+#[derive(Debug)]
+pub enum CreatePlaylistOutcome {
+    /// The playlist and all requested tracks were created successfully.
+    Complete(Playlist),
+    /// The playlist exists on the server, but its tracks were not added or could not be
+    /// confirmed. Callers should preserve and reconcile this playlist, never recreate it.
+    TracksIncomplete { playlist: Playlist, error: Error },
+    /// The server accepted the create request (2xx) but its response could not be read, so
+    /// the playlist may exist without a known id. Callers should refresh instead of resubmitting.
+    ResponseUnreadable(Error),
+}
 
 /// One catalog resource `POST /v1/me/library` can add.
 ///
@@ -1327,8 +1715,10 @@ pub trait Catalog: Send + Sync {
         Ok(Vec::new())
     }
     fn lyrics(&self, track_id: &str) -> Result<Lyrics>;
-    /// The HLS list of the moving cover of the album a catalog song is on.
-    fn motion_cover(&self, _song_id: &str) -> Result<Option<String>> {
+    /// The HLS master playlist of a resource's moving cover, when Apple publishes one.
+    /// Songs use their album's editorial video; artists and catalog playlists request
+    /// `editorialVideo` from their catalog resource.
+    fn motion_cover(&self, _target: &MotionTarget) -> Result<Option<MotionCover>> {
         Ok(None)
     }
     fn library_playlists(&self) -> Result<Vec<Playlist>>;
@@ -1407,6 +1797,43 @@ pub trait Catalog: Send + Sync {
     fn station_for_artist(&self, _id: &str) -> Result<Station> {
         Err(Error::NotFound)
     }
+    /// Actual ratings for catalog and library song IDs.
+    ///
+    /// Implementations return one entry per requested ID they could classify. A response error
+    /// leaves state unknown; an explicit `NotFavorite` means the valid ratings answer had no
+    /// positive rating for that ID.
+    fn song_favorites(&self, _ids: &[String]) -> Result<Vec<(String, FavoriteState)>> {
+        Ok(Vec::new())
+    }
+
+    /// Whether this catalog can hydrate song favorite state from the account.
+    fn supports_song_favorites(&self) -> bool {
+        false
+    }
+
+    /// Marks a catalog or library song as a favourite, or removes its rating.
+    ///
+    /// `id` may be a catalog ID or an `i.*` library-song ID.
+    fn set_song_favorite(&self, _id: &str, _favorite: bool) -> Result<()> {
+        Err(Error::Other(
+            "this catalog cannot update song favorites".into(),
+        ))
+    }
+
+    /// Stores Apple's dislike rating for “Suggest Less like this”.
+    fn suggest_less(&self, _id: &str) -> Result<()> {
+        Err(Error::Other(
+            "this catalog cannot suggest fewer songs".into(),
+        ))
+    }
+
+    /// Marks a catalog artist as a favourite, or removes it from the account's favourites.
+    fn set_artist_favorite(&self, _id: &str, _favorite: bool) -> Result<()> {
+        Err(Error::Other(
+            "this catalog cannot update artist favorites".into(),
+        ))
+    }
+
     /// Create the continuous AutoPlay feed for the tail of the playback queue.
     fn autoplay_station(
         &self,
@@ -1449,6 +1876,17 @@ pub trait Catalog: Send + Sync {
             "this catalog cannot create library playlists".into(),
         ))
     }
+    /// Creates a library playlist while preserving partial/uncertain server success.
+    /// Catalogs that create atomically only need to implement [`Self::create_library_playlist`].
+    fn create_library_playlist_outcome(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        tracks: &[Track],
+    ) -> Result<CreatePlaylistOutcome> {
+        self.create_library_playlist(name, description, tracks)
+            .map(CreatePlaylistOutcome::Complete)
+    }
     /// `POST /v1/me/library/playlists/{id}/tracks`. Append-only: Apple adds the
     /// tracks at the end and does not reorder.
     ///
@@ -1457,6 +1895,113 @@ pub trait Catalog: Send + Sync {
         let _ = (id, tracks);
         Err(Error::Other(
             "this catalog cannot add tracks to a library playlist".into(),
+        ))
+    }
+    /// Links a newly created library playlist to its catalog counterpart so official Apple
+    /// clients show its pins: `POST /v1/me/library/playlists/{id}/catalog`.
+    fn link_library_playlist_catalog(&self, _id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// Fresh complete playlist plus the exact server occurrence identities in order.
+    ///
+    /// Catalogs that can enforce strict completeness override this; the fallback is suitable
+    /// for simple in-memory collections.
+    fn playlist_for_update(&self, id: &str) -> Result<(Playlist, Vec<PlaylistTrackRef>)> {
+        let playlist = self.playlist(id)?;
+        let refs = PlaylistTrackRef::from_tracks(&playlist.tracks).ok_or(Error::Incomplete)?;
+        Ok((playlist, refs))
+    }
+
+    /// Reorders or removes existing occurrences with a fresh snapshot comparison before PUT.
+    fn edit_library_playlist_tracks(
+        &self,
+        id: &str,
+        expected: &[PlaylistTrackRef],
+        desired: &[PlaylistTrackRef],
+    ) -> Result<()> {
+        let (playlist, current) = self.playlist_for_update(id)?;
+        if !playlist.is_library || !playlist.can_edit || playlist.is_favorite_songs() {
+            return Err(Error::ReadOnly);
+        }
+        if current != expected {
+            return Err(Error::Conflict);
+        }
+        if !playlist_rewrite_preserves_contents(expected, desired) {
+            return Err(Error::Conflict);
+        }
+        self.replace_library_playlist_tracks(id, desired)
+    }
+
+    /// Full ordered replacement of a library playlist's tracks.
+    /// Callers normally use [`Catalog::edit_library_playlist_tracks`], which checks freshness.
+    fn replace_library_playlist_tracks(
+        &self,
+        _id: &str,
+        _tracks: &[PlaylistTrackRef],
+    ) -> Result<()> {
+        Err(Error::Other(
+            "this catalog cannot rewrite playlist tracks".into(),
+        ))
+    }
+
+    /// Deletes one of the signed-in account's editable library playlists.
+    fn delete_library_playlist(&self, _id: &str) -> Result<()> {
+        Err(Error::Other(
+            "this catalog cannot delete library playlists".into(),
+        ))
+    }
+
+    /// Whether this catalog can read the signed-in account's profile details.
+    fn supports_account_profile(&self) -> bool {
+        false
+    }
+
+    /// Account photo, display name, handle and subscription state from Apple.
+    fn account_profile(&self) -> Result<AccountProfile> {
+        Err(Error::Other(
+            "this catalog cannot read the account profile".into(),
+        ))
+    }
+
+    /// Whether this catalog can read the account's nested library playlist folders.
+    fn supports_playlist_folders(&self) -> bool {
+        false
+    }
+
+    /// Every readable playlist folder, parent before child, nested at all depths.
+    fn library_playlist_folders(&self) -> Result<Vec<PlaylistFolder>> {
+        Ok(Vec::new())
+    }
+
+    /// Whether this catalog can read and change the account's library pins.
+    fn supports_library_pins(&self) -> bool {
+        false
+    }
+
+    /// Every account pin, in Apple's pin order, across all pages.
+    fn library_pins(&self) -> Result<Vec<LibraryPin>> {
+        Ok(Vec::new())
+    }
+
+    /// Pins or unpins an account library playlist on Apple's servers.
+    fn set_playlist_pinned(&self, _id: &str, _pinned: bool) -> Result<()> {
+        Err(Error::Other(
+            "this catalog cannot update library playlist pins".into(),
+        ))
+    }
+
+    /// Moves a pinned playlist after `"top"` or another pin's `positionUUID`.
+    fn move_playlist_pin(&self, _id: &str, _after: &str) -> Result<()> {
+        Err(Error::Other(
+            "this catalog cannot reorder library playlist pins".into(),
+        ))
+    }
+
+    /// Pins or unpins a library song by its resolved `i.*` library ID.
+    fn set_song_pinned(&self, _id: &str, _pinned: bool) -> Result<()> {
+        Err(Error::Other(
+            "this catalog cannot update library song pins".into(),
         ))
     }
 }
@@ -1476,6 +2021,8 @@ pub const EQ_BANDS_HZ: [f64; 10] = [
 /// all ten at +12 dB bounds the automatic headroom for every valid slider setting.
 /// That curve needs less than 24 dB, leaving room for manual takeover.
 pub const EQ_PREAMP_MIN_DB: f32 = -24.0;
+/// Highest manual preamp, in dB.
+pub const EQ_PREAMP_MAX_DB: f32 = 12.0;
 /// Q of every equalizer band: one octave wide at the -3 dB points of the boost.
 pub const EQ_BAND_Q: f64 = std::f64::consts::SQRT_2;
 
@@ -1600,6 +2147,10 @@ pub struct EqualizerSettings {
     pub preamp: f32,
     /// 10 band gains in dB (`[-12.0, +12.0]`).
     pub bands: [f32; 10],
+    /// Active equalizer editor: the classic 10-band curve or the parametric filters.
+    pub mode: EqualizerMode,
+    /// Up to 24 parametric filters, saved alongside the 10-band curve.
+    pub parametric: ParamEq,
 }
 
 impl Default for EqualizerSettings {
@@ -1610,6 +2161,8 @@ impl Default for EqualizerSettings {
             auto_preamp: true,
             preamp: 0.0,
             bands: [0.0; 10],
+            mode: EqualizerMode::Graphic,
+            parametric: ParamEq::default(),
         }
     }
 }
@@ -1624,6 +2177,8 @@ struct SavedEqualizer {
     auto_preamp: Option<bool>,
     preamp: f32,
     bands: [f32; 10],
+    mode: EqualizerMode,
+    parametric: ParamEq,
 }
 
 impl From<SavedEqualizer> for EqualizerSettings {
@@ -1635,6 +2190,8 @@ impl From<SavedEqualizer> for EqualizerSettings {
             auto_preamp: saved.auto_preamp.unwrap_or(saved.preamp == 0.0),
             preamp: saved.preamp,
             bands: saved.bands,
+            mode: saved.mode,
+            parametric: saved.parametric,
         }
     }
 }
@@ -1643,7 +2200,10 @@ impl EqualizerSettings {
     /// The preamp that applies when no stream sample rate is active, in dB.
     pub fn preamp_db(&self) -> f32 {
         if self.auto_preamp {
-            auto_preamp_db(&self.bands)
+            match self.mode {
+                EqualizerMode::Graphic => auto_preamp_db(&self.bands),
+                EqualizerMode::Parametric => parametric_auto_preamp_db(&self.parametric),
+            }
         } else {
             self.preamp
         }
@@ -1652,7 +2212,12 @@ impl EqualizerSettings {
     /// The preamp that applies to a stream at `rate` Hz, in dB.
     pub fn preamp_db_for_rate(&self, rate: u32) -> f32 {
         if self.auto_preamp {
-            auto_preamp_db_for_rate(&self.bands, rate)
+            match self.mode {
+                EqualizerMode::Graphic => auto_preamp_db_for_rate(&self.bands, rate),
+                EqualizerMode::Parametric => {
+                    parametric_auto_preamp_db_for_rate(&self.parametric, rate)
+                }
+            }
         } else {
             self.preamp
         }
@@ -1671,7 +2236,7 @@ impl EqualizerSettings {
                 Some(rate) => self.preamp_db_for_rate(rate),
                 None => self.preamp_db(),
             };
-            self.preamp = current.clamp(EQ_PREAMP_MIN_DB, 12.0);
+            self.preamp = current.clamp(EQ_PREAMP_MIN_DB, EQ_PREAMP_MAX_DB);
         }
         self.auto_preamp = auto;
     }
@@ -1695,7 +2260,7 @@ fn sanitize_eq_gain(gain: f32) -> f64 {
 
 /// Converts a positive curve peak in dB into a non-positive preamp rounded up to the 0.1 dB slider
 /// resolution so steady-state boosts stay at or below 0 dB.
-fn preamp_for_peak_db(peak: f64) -> f32 {
+pub(crate) fn preamp_for_peak_db(peak: f64) -> f32 {
     if peak <= 0.0 {
         return 0.0;
     }
@@ -1933,6 +2498,90 @@ mod tests {
     use super::*;
 
     #[test]
+    fn playlist_track_refs_distinguish_library_and_catalog_occurrences() {
+        let library = Track {
+            id: "1440".into(),
+            cloud_id: Some("i.abc".into()),
+            ..Track::default()
+        };
+        let catalog = Track {
+            id: "1440".into(),
+            ..Track::default()
+        };
+        let video = Track {
+            id: "i.vid".into(),
+            is_music_video: true,
+            ..Track::default()
+        };
+        assert_eq!(
+            PlaylistTrackRef::from_track(&library),
+            Some(PlaylistTrackRef {
+                id: "i.abc".into(),
+                kind: PlaylistTrackKind::LibrarySong,
+            })
+        );
+        assert_eq!(
+            PlaylistTrackRef::from_track(&catalog),
+            Some(PlaylistTrackRef {
+                id: "1440".into(),
+                kind: PlaylistTrackKind::Song,
+            })
+        );
+        assert_eq!(
+            PlaylistTrackRef::from_track(&video),
+            Some(PlaylistTrackRef {
+                id: "i.vid".into(),
+                kind: PlaylistTrackKind::LibraryMusicVideo,
+            })
+        );
+        assert_eq!(
+            PlaylistTrackRef::from_track(&Track::default()),
+            None,
+            "blank identity cannot be rewritten safely"
+        );
+    }
+
+    #[test]
+    fn playlist_rewrite_accepts_only_reordering_and_removing_duplicates() {
+        let a = PlaylistTrackRef {
+            id: "a".into(),
+            kind: PlaylistTrackKind::Song,
+        };
+        let b = PlaylistTrackRef {
+            id: "b".into(),
+            kind: PlaylistTrackKind::Song,
+        };
+        let expected = vec![a.clone(), b.clone(), a.clone()];
+        assert!(playlist_rewrite_preserves_contents(
+            &expected,
+            &[a.clone(), a.clone(), b.clone()]
+        ));
+        assert!(playlist_rewrite_preserves_contents(
+            &expected,
+            &[a.clone(), b.clone()]
+        ));
+        assert!(playlist_rewrite_preserves_contents(
+            &expected,
+            &[a.clone(), b.clone(), a.clone()]
+        ));
+        assert!(!playlist_rewrite_preserves_contents(
+            &expected,
+            &[a.clone(), b.clone(), a.clone(), a.clone()]
+        ));
+        assert!(
+            playlist_rewrite_preserves_contents(&expected, &[a.clone(), a.clone()]),
+            "removing one existing occurrence is allowed"
+        );
+        let mut library_a = a.clone();
+        library_a.kind = PlaylistTrackKind::LibrarySong;
+        library_a.id = "i.a".into();
+        assert!(!playlist_rewrite_preserves_contents(
+            &expected,
+            &[library_a, b, a]
+        ));
+    }
+
+    #[test]
     fn automatic_preamp_makes_room_for_the_whole_curve() {
         let mut eq = EqualizerSettings {
             preamp: 3.0,
@@ -2164,6 +2813,60 @@ mod tests {
             Some("Dolby Audio → Stereo")
         );
         assert_eq!(atmos_71.label(), "Dolby Atmos 7.1");
+
+        let binaural_aac = StreamQuality {
+            codec: "aac".into(),
+            bitrate_kbps: Some(256),
+            channels: Some(2),
+            spatial: true,
+            ..Default::default()
+        };
+        assert!(binaural_aac.is_binaural() && !binaural_aac.is_atmos());
+        assert_eq!(binaural_aac.label(), "256 kbps AAC");
+        assert_eq!(binaural_aac.channels_label(), Some("Binaural"));
+        let plain_aac = StreamQuality {
+            codec: "aac".into(),
+            bitrate_kbps: Some(256),
+            channels: Some(2),
+            ..Default::default()
+        };
+        assert!(!plain_aac.is_binaural());
+        assert_eq!(plain_aac.channels_label(), Some("Stereo"));
+    }
+
+    #[test]
+    fn apple_binaural_preference_is_typed_default_off_and_output_gated() {
+        let bare: PlaybackPref = serde_json::from_str(r#"{"quality":"Lossless"}"#).unwrap();
+        assert!(!bare.apple_binaural);
+        let pref = PlaybackPref::with_spatial(QualityPref::Lossless, true, SpatialMode::On)
+            .with_apple_binaural(true);
+        assert!(pref.wants_apple_binaural() && pref.needs_output());
+        let headphone = pref.for_output(true, false);
+        assert!(headphone.apple_binaural && headphone.dolby_atmos);
+        let surround = pref.for_output(true, true);
+        assert!(!surround.apple_binaural && surround.dolby_atmos);
+        let speakers = pref.for_output(false, false);
+        assert!(!speakers.apple_binaural && speakers.dolby_atmos);
+        let off = PlaybackPref {
+            spatial: SpatialMode::Off,
+            ..pref
+        };
+        assert!(!off.wants_apple_binaural());
+        assert!(!off.for_output(true, false).apple_binaural);
+        let exact = pref.with_bit_perfect(true);
+        assert!(exact.bit_perfect && !exact.apple_binaural);
+        assert!(!exact.wants_apple_binaural());
+        let json = serde_json::to_string(&pref).unwrap();
+        assert!(json.contains(r#""apple_binaural":true"#), "{json}");
+        let back: PlaybackPref = serde_json::from_str(&json).unwrap();
+        assert!(back.apple_binaural);
+        for alias in [
+            r#"{"quality":"Lossless","prefer_binaural":true}"#,
+            r#"{"quality":"Lossless","binaural_atmos":true}"#,
+        ] {
+            let parsed: PlaybackPref = serde_json::from_str(alias).unwrap();
+            assert!(parsed.apple_binaural, "{alias}");
+        }
     }
 
     #[test]
@@ -2226,6 +2929,62 @@ mod tests {
         assert_eq!(TransitionMode::Gapless.label(), "Gapless");
         assert_eq!(TransitionMode::crossfade(4.0, true).label(), "Crossfade");
         assert_eq!(TransitionMode::AutoMix.label(), "AutoMix");
+    }
+
+    #[test]
+    fn favorite_state_distinguishes_unknown_from_false_and_artist_lookup_prefers_catalog_id() {
+        assert_eq!(FavoriteState::default(), FavoriteState::Unknown);
+        assert!(!FavoriteState::Unknown.is_known());
+        assert!(!FavoriteState::Unknown.is_favorite());
+        assert!(FavoriteState::NotFavorite.is_known());
+        assert!(!FavoriteState::NotFavorite.is_favorite());
+        assert!(FavoriteState::Favorite.is_favorite());
+        assert_eq!(FavoriteState::from_option(None), FavoriteState::Unknown);
+        assert_eq!(
+            FavoriteState::from_option(Some(false)),
+            FavoriteState::NotFavorite
+        );
+        assert_eq!(
+            Artist {
+                id: "r.library".into(),
+                catalog_id: Some("123".into()),
+                ..Artist::default()
+            }
+            .favorite_catalog_id(),
+            Some("123")
+        );
+        assert_eq!(
+            Artist {
+                id: "r.library".into(),
+                ..Artist::default()
+            }
+            .favorite_catalog_id(),
+            None
+        );
+        let inferred = Artist {
+            id: "r.library".into(),
+            name: "Neon Tides".into(),
+            albums: vec![Album {
+                id: "a1".into(),
+                artist: "Neon Tides".into(),
+                artist_id: Some("42".into()),
+                ..Album::default()
+            }],
+            ..Artist::default()
+        };
+        assert_eq!(inferred.favorite_catalog_id(), Some("42"));
+        let mut conflicting = inferred.clone();
+        conflicting.top_songs.push(Track {
+            id: "s1".into(),
+            title: "Song".into(),
+            artist: "Neon Tides".into(),
+            artist_id: Some("99".into()),
+            ..Track::default()
+        });
+        assert_eq!(conflicting.favorite_catalog_id(), None);
+        let old: Artist =
+            serde_json::from_str(r#"{"id":"7","name":"A","top_songs":[],"albums":[]}"#).unwrap();
+        assert_eq!(old.favorite, FavoriteState::Unknown);
     }
 
     #[test]

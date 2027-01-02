@@ -2,9 +2,10 @@
 //! drag or menu reordering. Favorite Songs / Favourite Songs is an Apple-managed library
 //! playlist: it gets a star instead of cover art, and it is never deleted or renamed.
 
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use lyra_core::Playlist;
+use lyra_core::{Playlist, PlaylistFolder};
 use rune::{
     Color, Cursor, Drag, El, Phase, PopupItem, PopupMenu, Transition, Tx, col, el, row, text,
 };
@@ -42,8 +43,8 @@ struct Line {
 
 pub use crate::app::is_favorite_songs;
 
-fn menu_lines(pinned: bool, index: usize, len: usize) -> [Line; 3] {
-    [
+fn menu_lines(pinned: bool, index: usize, len: usize, can_delete: bool) -> Vec<Line> {
+    let mut lines = vec![
         Line {
             id: "pin",
             title: if pinned {
@@ -63,22 +64,24 @@ fn menu_lines(pinned: bool, index: usize, len: usize) -> [Line; 3] {
             title: tr!("action.move_down"),
             enabled: index + 1 < len,
         },
-    ]
+    ];
+    if can_delete {
+        lines.push(Line {
+            id: "delete",
+            title: tr!("action.delete_playlist"),
+            enabled: true,
+        });
+    }
+    lines
 }
 
 fn section_place(s: &Lyra, id: &str) -> (usize, usize) {
     let want_pinned = s.is_playlist_pinned(id);
-    let mut index = None;
-    let mut count = 0usize;
-    for p in s.ordered_playlists() {
-        if s.is_playlist_pinned(&p.id) == want_pinned {
-            if p.id == id {
-                index = Some(count);
-            }
-            count += 1;
-        }
+    let ids = s.playlist_section_ids(want_pinned);
+    match ids.iter().position(|p| p == id) {
+        Some(i) => (i, ids.len()),
+        None => (0, 1),
     }
-    index.map_or((0, 1), |i| (i, count))
 }
 
 fn apply_menu(s: &mut Lyra, id: &str, action: &str) {
@@ -87,13 +90,19 @@ fn apply_menu(s: &mut Lyra, id: &str, action: &str) {
         "pin" => s.toggle_playlist_pin(id),
         "up" => s.move_playlist(id, -1),
         "down" => s.move_playlist(id, 1),
+        "delete" => s.open_delete_playlist(id),
         _ => {}
     }
 }
 
 fn open_menu(s: &mut Lyra, tx: &mut Tx, id: &str, anchor: String) {
     let (index, len) = section_place(s, id);
-    let lines = menu_lines(s.is_playlist_pinned(id), index, len);
+    let lines = menu_lines(
+        s.is_playlist_pinned(id),
+        index,
+        len,
+        s.can_delete_playlist(id),
+    );
     if rune::popup_menu_supported() {
         let mut menu = PopupMenu::new();
         for line in lines {
@@ -234,7 +243,8 @@ fn smart_playlist_row(
         )
 }
 
-/// Sidebar Pins and unified Playlists sections (including Smart Playlists, matching Apple Music).
+/// Sidebar Pins and unified Playlists sections (including nested Apple Music folders and
+/// Smart Playlists). Folders are read-only browsing; pins stay in their own section.
 pub(super) fn sections(s: &Lyra, selection: &mut ActiveSelection, t: Theme) -> Option<El> {
     let has_library = s.lib_playlists.ready().is_some();
     if !has_library && s.smart_playlists.is_empty() {
@@ -245,15 +255,23 @@ pub(super) fn sections(s: &Lyra, selection: &mut ActiveSelection, t: Theme) -> O
     } else {
         Vec::new()
     };
+    let show_folders = has_library && s.has_playlist_folders();
+    let filed: HashSet<&str> = if show_folders {
+        s.filed_playlist_ids()
+    } else {
+        HashSet::new()
+    };
     let mut pinned_rows = Vec::new();
     let mut rest_rows = Vec::with_capacity(ordered.len());
     for p in ordered {
         if s.is_playlist_pinned(&p.id) {
             pinned_rows.push(p);
-        } else {
+        } else if !show_folders || !filed.contains(p.id.as_str()) {
             rest_rows.push(p);
         }
     }
+    preview_drag_order(s, &mut pinned_rows);
+    preview_drag_order(s, &mut rest_rows);
     // Keep Pins and Playlists rows in one column so pinning, unpinning, and menu reordering glide
     // smoothly on the sidebar's inherited layout spring without per-row matched-geometry overhead.
     let mut list = col().key("sec-pl-block").w_full().gap(1.0);
@@ -265,12 +283,37 @@ pub(super) fn sections(s: &Lyra, selection: &mut ActiveSelection, t: Theme) -> O
                 .transition_opacity_motion(fade_in, fade_out),
         );
         for (i, p) in pinned_rows.iter().enumerate() {
-            list = list.child(playlist_row(s, p, i, pinned_rows.len(), selection, t));
+            list = list.child(playlist_row(s, p, i, pinned_rows.len(), 0.0, selection, t));
         }
     }
     list = list.child(playlists_header(s, selection, t));
+    if show_folders && let Some(folders) = s.playlist_folders.ready() {
+        let by_id: HashMap<&str, &Playlist> = s
+            .lib_playlists
+            .ready()
+            .into_iter()
+            .flatten()
+            .map(|playlist| (playlist.id.as_str(), playlist))
+            .collect();
+        let mut seen = HashSet::new();
+        let mut folder_rows = Vec::new();
+        sidebar_folder_rows(
+            s,
+            folders,
+            None,
+            0,
+            &mut seen,
+            &by_id,
+            selection,
+            t,
+            &mut folder_rows,
+        );
+        for row in folder_rows {
+            list = list.child(row);
+        }
+    }
     for (i, p) in rest_rows.iter().enumerate() {
-        list = list.child(playlist_row(s, p, i, rest_rows.len(), selection, t));
+        list = list.child(playlist_row(s, p, i, rest_rows.len(), 0.0, selection, t));
     }
     for (i, sp) in s.smart_playlists.iter().enumerate() {
         if !sp.id.is_empty() && s.smart_playlists[..i].iter().any(|prev| prev.id == sp.id) {
@@ -380,11 +423,151 @@ fn playlists_header(s: &Lyra, selection: &mut ActiveSelection, t: Theme) -> El {
         )
 }
 
+fn folder_display_name(folder: &PlaylistFolder) -> String {
+    let name = folder.name.trim();
+    if name.is_empty() {
+        tr!("folder.untitled").to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+fn sidebar_folder_row(folder: &PlaylistFolder, depth: usize, open: bool, t: Theme) -> El {
+    let name = folder_display_name(folder);
+    let label = if open {
+        tr!("folder.collapse", folder = name.clone())
+    } else {
+        tr!("folder.expand", folder = name.clone())
+    };
+    let id = folder.id.clone();
+    row()
+        .key(format!("nav-folder-{}", folder.id))
+        .w_full()
+        .h(ROW_H)
+        .pl(6.0 + depth as f32 * 12.0)
+        .pr(6.0)
+        .gap(5.0)
+        .center_y()
+        .radius(8.0)
+        .continuous_corners()
+        .role("button")
+        .label(&label)
+        .checked(open)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover(t.glass.hover)
+        .press(t.press)
+        .motion(theme::SNAP)
+        .on_press(move |s: &mut Lyra| s.toggle_playlist_folder(&id))
+        .child(ic(
+            if open {
+                &icons::CHEVRON_DOWN
+            } else {
+                &icons::CHEVRON_RIGHT
+            },
+            11.0,
+            t.text3,
+        ))
+        .child(ic(&icons::FOLDER, 14.0, t.text3))
+        .child(
+            text(name)
+                .key("label")
+                .font(theme::SIDEBAR_ITEM)
+                .color(t.text)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+}
+
+fn sidebar_folder_message(id: &str, depth: usize, message: &str, t: Theme) -> El {
+    text(message)
+        .key(format!("nav-folder-empty-{id}"))
+        .pl(24.0 + depth as f32 * 12.0)
+        .pr(6.0)
+        .h(22.0)
+        .font(theme::SMALL)
+        .color(t.text3)
+        .truncate()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sidebar_folder_rows(
+    s: &Lyra,
+    folders: &[PlaylistFolder],
+    parent: Option<&str>,
+    depth: usize,
+    seen: &mut HashSet<String>,
+    by_id: &HashMap<&str, &Playlist>,
+    selection: &mut ActiveSelection,
+    t: Theme,
+    out: &mut Vec<El>,
+) {
+    if depth >= 64 {
+        return;
+    }
+    for folder in folders {
+        if folder.parent.as_deref() != parent || folder.id.trim().is_empty() {
+            continue;
+        }
+        if !seen.insert(folder.id.clone()) {
+            continue;
+        }
+        let open = s.is_playlist_folder_open(&folder.id);
+        out.push(sidebar_folder_row(folder, depth, open, t));
+        if !open {
+            continue;
+        }
+        let before = out.len();
+        sidebar_folder_rows(
+            s,
+            folders,
+            Some(&folder.id),
+            depth + 1,
+            seen,
+            by_id,
+            selection,
+            t,
+            out,
+        );
+        let mut had_playlist = false;
+        let mut had_pinned = false;
+        for id in &folder.playlists {
+            if s.is_playlist_pinned(id) {
+                had_pinned = true;
+                continue;
+            }
+            let Some(playlist) = by_id.get(id.as_str()) else {
+                continue;
+            };
+            had_playlist = true;
+            out.push(playlist_row(
+                s,
+                playlist,
+                0,
+                1,
+                (depth + 1) as f32 * 12.0,
+                selection,
+                t,
+            ));
+        }
+        if out.len() == before && !had_playlist {
+            let message = if had_pinned {
+                tr!("folder.pinned_only")
+            } else {
+                tr!("folder.empty")
+            };
+            out.push(sidebar_folder_message(&folder.id, depth, message, t));
+        }
+    }
+}
+
 fn playlist_row(
     s: &Lyra,
     p: &Playlist,
     index: usize,
     len: usize,
+    indent: f32,
     selection: &mut ActiveSelection,
     t: Theme,
 ) -> El {
@@ -446,7 +629,8 @@ fn playlist_row(
         .key(row_key)
         .w_full()
         .h(ROW_H)
-        .px(6.0)
+        .pl(6.0 + indent)
+        .pr(6.0)
         .gap(7.0)
         .center_y()
         .radius(8.0)
@@ -500,6 +684,24 @@ fn playlist_row(
     row
 }
 
+fn preview_drag_order(s: &Lyra, rows: &mut Vec<&Playlist>) {
+    let Some(drag) = s.playlist_drag.as_ref() else {
+        return;
+    };
+    if drag.applied == 0 {
+        return;
+    }
+    let Some(from) = rows.iter().position(|p| p.id == drag.id) else {
+        return;
+    };
+    let to = (drag.origin + drag.applied).clamp(0, rows.len().saturating_sub(1) as i32) as usize;
+    if from == to || to > rows.len() - 1 {
+        return;
+    }
+    let row = rows.remove(from);
+    rows.insert(to, row);
+}
+
 fn drag_row(s: &mut Lyra, id: &str, index: usize, len: usize, d: &mut Drag, tx: &mut Tx) {
     match d.phase {
         Phase::Down => {
@@ -511,33 +713,25 @@ fn drag_row(s: &mut Lyra, id: &str, index: usize, len: usize, d: &mut Drag, tx: 
             });
         }
         Phase::Move => {
-            let (moved, delta) = {
-                let Some(drag) = s.playlist_drag.as_mut().filter(|drag| drag.id == id) else {
-                    return;
-                };
-                drag.dy = d.dy;
-                if !is_drag_armed(drag) {
-                    return;
-                }
-                tx.instant();
-                let max = len.saturating_sub(1) as i32;
-                let steps = ((d.dy / STRIDE).round() as i32).clamp(-drag.origin, max - drag.origin);
-                let delta = steps - drag.applied;
-                if delta == 0 {
-                    return;
-                }
-                drag.applied = steps;
-                (drag.id.clone(), delta)
+            let Some(drag) = s.playlist_drag.as_mut().filter(|drag| drag.id == id) else {
+                return;
             };
-            s.move_playlist(&moved, delta);
+            drag.dy = d.dy;
+            if !is_drag_armed(drag) {
+                return;
+            }
+            tx.instant();
+            let max = len.saturating_sub(1) as i32;
+            // Preview the target slot without mutating pins, playlist order, or the server.
+            drag.applied = ((d.dy / STRIDE).round() as i32).clamp(-drag.origin, max - drag.origin);
         }
         Phase::Up => {
             if let Some(drag) = s.playlist_drag.take() {
                 if is_drag_armed(&drag) {
                     tx.instant();
                 }
-                if d.cancelled() && drag.applied != 0 {
-                    s.move_playlist(&drag.id, -drag.applied);
+                if !d.cancelled() && drag.applied != 0 {
+                    s.move_playlist(&drag.id, drag.applied);
                 }
             }
         }
@@ -548,7 +742,12 @@ fn drag_row(s: &mut Lyra, id: &str, index: usize, len: usize, d: &mut Drag, tx: 
 /// sidebar clip, hanging from the row or the "…" button that opened it.
 pub fn menu(s: &Lyra, m: &PlaylistMenu, t: Theme) -> El {
     let (index, len) = section_place(s, &m.id);
-    let lines = menu_lines(s.is_playlist_pinned(&m.id), index, len);
+    let lines = menu_lines(
+        s.is_playlist_pinned(&m.id),
+        index,
+        len,
+        s.can_delete_playlist(&m.id),
+    );
     let id: Rc<str> = Rc::from(m.id.as_str());
     let mut list = col().key("pl-menu-items").w(188.0).px(5.0).py(5.0);
     for line in lines {
@@ -600,15 +799,20 @@ mod tests {
     }
 
     #[test]
-    fn menu_offers_pin_and_move_and_never_delete_or_rename() {
+    fn menu_offers_pin_move_and_delete_only_for_editable_playlists() {
         for (pinned, index, len) in [(false, 1, 3), (true, 0, 2), (true, 1, 1)] {
-            let lines = menu_lines(pinned, index, len);
+            let lines = menu_lines(pinned, index, len, false);
             let ids: Vec<_> = lines.iter().map(|l| l.id).collect();
             assert_eq!(ids, ["pin", "up", "down"]);
-            assert!(!ids.iter().any(|id| *id == "delete" || *id == "rename"));
             assert_eq!(lines[0].title, if pinned { "Unpin" } else { "Pin" });
             assert_eq!(lines[1].enabled, index > 0);
             assert_eq!(lines[2].enabled, index + 1 < len);
+            let deletable = menu_lines(pinned, index, len, true);
+            let ids: Vec<_> = deletable.iter().map(|l| l.id).collect();
+            assert_eq!(ids, ["pin", "up", "down", "delete"]);
+            assert_eq!(deletable[3].title, "Delete Playlist…");
+            assert!(deletable[3].enabled);
+            assert!(!ids.contains(&"rename"));
         }
     }
 
@@ -843,6 +1047,170 @@ mod tests {
         } else {
             rt.click(&format!("pl-menu-{action}"));
         }
+    }
+
+    #[test]
+    fn pinned_playlist_drag_previews_and_commits_one_final_move_or_cancels_without_write() {
+        use std::sync::Arc;
+
+        use crate::app::{Load, Saved};
+        use crate::backend::Backend;
+        use lyra_core::Catalog;
+        use lyra_core::mock::MockCatalog;
+        use rune::{Env, Runtime};
+
+        let mock = Arc::new(MockCatalog::default());
+        let mut be = Backend::mock();
+        be.catalog = mock.clone();
+        let mut app = Lyra::new(be, Saved::default());
+        app.sync = true;
+        app.boot();
+        app.lib_playlists = Load::Ready(mock.library_playlists().unwrap());
+        app.toggle_playlist_pin("pl-0");
+        app.toggle_playlist_pin("pl-1");
+        app.toggle_playlist_pin("pl-2");
+        assert_eq!(app.pinned_playlists, ["pl-0", "pl-1", "pl-2"]);
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+        let before = rt.state.pinned_playlists.clone();
+        let writes = mock.playlist_pin_moves();
+        let start = rt.presented("nav-pl-pl-2").expect("pl-2").0;
+        let (cx, cy) = (start[0] + 40.0, start[1] + start[3] * 0.5);
+        rt.pointer_down(cx, cy);
+        rt.frame(0.016);
+        for dy in [-STRIDE - 4.0, -STRIDE * 2.0 - 4.0] {
+            rt.pointer_move(cx, cy + dy);
+            rt.frame(0.016);
+            assert_eq!(
+                rt.state.pinned_playlists, before,
+                "crossing a slot during drag must only preview"
+            );
+            assert_eq!(
+                mock.playlist_pin_moves(),
+                writes,
+                "no server write before release"
+            );
+        }
+        assert!(
+            rt.state
+                .playlist_drag
+                .as_ref()
+                .is_some_and(|d| d.applied == -2)
+        );
+        // Preview places the dragged row above the other two pinned rows.
+        let preview_2 = rt.presented("nav-pl-pl-2").expect("preview pl-2").0;
+        let preview_0 = rt.presented("nav-pl-pl-0").expect("preview pl-0").0;
+        assert!(preview_2[1] < preview_0[1]);
+
+        rt.pointer_up(cx, cy - STRIDE * 2.0 - 4.0);
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+        assert!(rt.state.playlist_drag.is_none());
+        assert_eq!(
+            mock.playlist_pin_moves(),
+            writes + 1,
+            "a multi-slot drag commits one final account move"
+        );
+        assert_eq!(rt.state.pinned_playlists, ["pl-2", "pl-0", "pl-1"]);
+        assert_eq!(
+            mock.library_pins()
+                .unwrap()
+                .iter()
+                .filter(|p| p.kind == lyra_core::LibraryPinKind::Playlist)
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["pl-2", "pl-0", "pl-1"]
+        );
+
+        // Cancelling a multi-slot drag writes nothing and restores the original order.
+        let moves = mock.playlist_pin_moves();
+        let before = rt.state.pinned_playlists.clone();
+        let start = rt.presented("nav-pl-pl-0").expect("pl-0").0;
+        let (cx, cy) = (start[0] + 40.0, start[1] + start[3] * 0.5);
+        rt.pointer_down(cx, cy);
+        rt.frame(0.016);
+        for dy in [STRIDE + 4.0, STRIDE * 2.0 + 4.0] {
+            rt.pointer_move(cx, cy + dy);
+            rt.frame(0.016);
+        }
+        assert_eq!(mock.playlist_pin_moves(), moves);
+        rt.cancel_pointer();
+        for _ in 0..20 {
+            rt.frame(0.02);
+        }
+        assert!(rt.state.playlist_drag.is_none());
+        assert_eq!(
+            mock.playlist_pin_moves(),
+            moves,
+            "cancel must not write a rollback move"
+        );
+        assert_eq!(rt.state.pinned_playlists, before);
+    }
+
+    #[test]
+    fn unfiled_playlist_drag_and_menu_skip_hidden_folder_slots() {
+        use crate::app::{Load, Saved};
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.lib_playlists = Load::Ready(
+            [("a", "Alpha"), ("f", "Filed"), ("b", "Beta")]
+                .map(|(id, title)| Playlist {
+                    id: id.into(),
+                    title: title.into(),
+                    is_library: true,
+                    ..Playlist::default()
+                })
+                .to_vec(),
+        );
+        app.playlist_folders = Load::Ready(vec![PlaylistFolder {
+            id: "folder".into(),
+            name: "Folder".into(),
+            parent: None,
+            playlists: vec!["f".into()],
+        }]);
+        assert_eq!(section_place(&app, "b"), (1, 2));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+        let start_a = rt.presented("nav-pl-a").expect("alpha").0;
+        let start_b = rt.presented("nav-pl-b").expect("beta").0;
+        let (cx, cy) = (start_b[0] + 40.0, start_b[1] + start_b[3] * 0.5);
+        rt.pointer_down(cx, cy);
+        rt.frame(0.016);
+        rt.pointer_move(cx, cy - STRIDE - 4.0);
+        rt.frame(0.016);
+        // The dragged row moves above A without using the hidden filed slot.
+        let dragged_b = rt.presented("nav-pl-b").expect("dragged beta").0;
+        let dragged_a = rt.presented("nav-pl-a").expect("dragged alpha").0;
+        assert!(dragged_b[1] < dragged_a[1]);
+        rt.pointer_up(cx, cy - STRIDE - 4.0);
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+        assert_eq!(rt.state.playlist_section_ids(false), ["b", "a"]);
+        assert_eq!(
+            rt.state
+                .ordered_playlists()
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "f", "a"],
+            "hidden filed playlist keeps its slot"
+        );
+        let dropped_b = rt.presented("nav-pl-b").expect("beta").0;
+        assert!(dropped_b[1] < start_b[1] && (dropped_b[1] - start_a[1]).abs() < 2.0);
     }
 
     #[test]

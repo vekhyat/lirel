@@ -10,7 +10,7 @@ use std::{
 
 use lyra_audio::Decoder;
 use lyra_core::{
-    Artwork, Error, PlaybackPref, Result,
+    Artwork, Error, PlaybackPref, Result, SpatialMode,
     downloads::{Collection, Progress},
 };
 use lyra_fairplay::{Account, FairPlay};
@@ -29,6 +29,7 @@ pub(super) const OFFLINE_UNPINNED_MESSAGE: &str =
     "Offline Mode is enabled. Download this song to play it offline.";
 
 const DOLBY_DOWNLOAD_MESSAGE: &str = "This song was downloaded in Dolby, which bit-perfect audio cannot play. Turn off Offline Mode to stream it in stereo.";
+const BINAURAL_DOWNLOAD_MESSAGE: &str = "This song was downloaded in binaural spatial audio, which bit-perfect and non-spatial output cannot play. Turn off Offline Mode to stream it in stereo.";
 
 pub fn download_store() -> Result<Store> {
     Store::system().map_err(stream_err)
@@ -55,16 +56,30 @@ pub(super) fn pinned_track_in(
     fit_for(found, pref, offline_mode)
 }
 
-/// Dolby would be mixed to stereo for bit-perfect output, so such a download only counts without
-/// it. The song streams in stereo instead.
+/// Dolby would be mixed to stereo for bit-perfect output, and a pre-rendered binaural
+/// download is already spatialized: such downloads only count when their output can play
+/// them. Online, the song streams as the preferred stereo rendition instead.
 fn fit_for(found: Option<Track>, pref: PlaybackPref, offline_mode: bool) -> Result<Option<Track>> {
     let dolby = found
         .as_ref()
         .is_some_and(|track| matches!(track.codec(), Some(Codec::Atmos | Codec::DolbyAudio)));
-    match (pref.bit_perfect && dolby, offline_mode) {
-        (true, true) => Err(Error::Engine(DOLBY_DOWNLOAD_MESSAGE.into())),
-        (true, false) => Ok(None),
-        (false, _) => Ok(found),
+    let binaural = found.as_ref().is_some_and(Track::is_binaural);
+    let dolby_unfit = pref.bit_perfect && dolby;
+    let binaural_unfit = binaural
+        && (!pref.apple_binaural || pref.bit_perfect || matches!(pref.spatial, SpatialMode::Off));
+    if dolby_unfit || binaural_unfit {
+        if offline_mode {
+            let message = if dolby_unfit {
+                DOLBY_DOWNLOAD_MESSAGE
+            } else {
+                BINAURAL_DOWNLOAD_MESSAGE
+            };
+            Err(Error::Engine(message.into()))
+        } else {
+            Ok(None)
+        }
+    } else {
+        Ok(found)
     }
 }
 
@@ -423,6 +438,46 @@ mod tests {
     }
 
     #[test]
+    fn a_binaural_download_is_not_played_for_bit_perfect_spatial_off_or_surround() {
+        let root = temp_dir("binaural-gating");
+        let store = Store::in_dir(root.clone());
+        let song = pin_fixture_upload(&store, "i.Binaural1");
+        let stereo = store.track(&song.id).unwrap().unwrap();
+        let mut binaural = stereo.clone();
+        binaural.variant = Selected::Aac(hls::AacVariant {
+            url: String::new(),
+            bitrate_kbps: 256,
+            binaural: true,
+        });
+        let wanted = PlaybackPref::with_spatial(QualityPref::HiResLossless, true, SpatialMode::On)
+            .with_apple_binaural(true);
+        let exact = wanted.with_bit_perfect(true);
+        let spatial_off = PlaybackPref {
+            spatial: SpatialMode::Off,
+            ..wanted
+        };
+        let surround = wanted.for_output(true, true);
+        let headphone = wanted.for_output(true, false);
+        assert!(wanted.apple_binaural && headphone.apple_binaural && !surround.apple_binaural);
+        for offline in [false, true] {
+            let fits = |track: &Track, pref| fit_for(Some(track.clone()), pref, offline);
+            assert!(fits(&binaural, wanted).unwrap().is_some());
+            assert!(fits(&binaural, headphone).unwrap().is_some());
+            for pref in [exact, spatial_off, surround] {
+                match fits(&binaural, pref) {
+                    Ok(streams) => assert!(!offline && streams.is_none()),
+                    Err(e) => assert!(offline && e.to_string().contains("binaural"), "{e}"),
+                }
+            }
+            // A plain stereo download remains usable with every preference.
+            assert!(fits(&stereo, exact).unwrap().is_some());
+            assert!(fits(&stereo, spatial_off).unwrap().is_some());
+            assert!(fits(&stereo, surround).unwrap().is_some());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn pinned_track_resolution_short_circuits_catalog_http_requests() {
         let root = temp_dir("short-circuit");
         let store = Store::in_dir(root.clone());
@@ -663,6 +718,7 @@ mod tests {
             variant: Selected::Aac(lyra_stream::hls::AacVariant {
                 url: "https://example.com/media.m3u8".into(),
                 bitrate_kbps: 256,
+                binaural: false,
             }),
             media: Some(lyra_stream::hls::CbcsMedia {
                 file_url: "file:///tmp/fake-download.mp4".into(),

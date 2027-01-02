@@ -58,6 +58,8 @@ jobs:
         run: sh scripts/test-apprun.sh
       - name: Installer release selection and checksums
         run: bash scripts/test-install.sh
+      - name: Apple Music link packaging
+        run: bash scripts/test-apple-links-packaging.sh
       - name: Android linker runs on older processors
         run: bash scripts/check-cpu.sh android
 
@@ -156,6 +158,8 @@ jobs:
           done
           exit "$failed"
       - run: cargo test --workspace --doc
+      - name: Animated-cover decoder smoke
+        run: cargo run --quiet -p lyra-app -- --check-animated-cover-decoder
       - name: MPRIS over D-Bus
         run: dbus-run-session -- cargo test --workspace --test dbus -- --include-ignored
 
