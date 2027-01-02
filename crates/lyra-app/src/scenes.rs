@@ -837,7 +837,6 @@ fn eq_parametric_scene(s: &mut Lyra) {
             frequency: 6_200.0,
             gain: -3.0,
             q: 1.80,
-            ..ParamFilter::default()
         },
     ] {
         s.equalizer.parametric.push(filter);
