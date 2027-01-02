@@ -125,8 +125,11 @@ To set the right sample rate for your DAC, follow the lossless audio guide for
 - **Gapless, crossfade and AutoMix.** Live albums and DJ sets play with no silence
   between tracks. You can also set a crossfade, or try AutoMix (Beta), which matches
   the beats of two songs as one fades into the other.
-- **Sound Check and 10-band equalizer.** Sound Check plays every song at about the
-  same loudness. The equalizer has presets, and you can adjust each band.
+- **Sound Check.** Turn it on to match loudness across songs.
+- **Graphic and parametric EQ.** Adjust 10 bands or create up to 24 filters.
+  Drag a point on the graph to change frequency and gain. Scroll over it to
+  adjust Q. Save named presets or paste an AutoEQ or Squiglink profile in
+  Equalizer APO format. Automatic preamp adjusts for the output sample rate.
 - **Audio output picker.** Choose your speakers, headphones or USB DAC in Lirel.
 - **Slow connections.** If the network can't keep up, Lirel switches to a lower
   bitrate. It goes back to lossless when the connection recovers.
