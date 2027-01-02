@@ -1747,29 +1747,7 @@ impl Lyra {
         changed | (self.be.session_ended() && self.expire_session())
     }
 
-    /// Runs a change the user asked for. When it fails, `undo` takes it back on screen and a
-    /// message starting with `failed` says why, so use this and not [`Self::spawn`] for one.
-    fn spawn_change<T: Send + 'static>(
-        &mut self,
-        name: &'static str,
-        failed: &'static str,
-        work: impl FnOnce(&Backend) -> lyra_core::Result<T> + Send + 'static,
-        done: impl FnOnce(&mut Lyra, T) + Send + 'static,
-        undo: impl FnOnce(&mut Lyra) + Send + 'static,
-    ) {
-        self.spawn(name, work, move |s, result| {
-            match result {
-                Ok(value) => done(s, value),
-                Err(err) => {
-                    undo(s);
-                    s.report_failure(failed, &err);
-                }
-            }
-            true
-        });
-    }
-
-    /// Runs an account mutation with balance against the signed-in library session.
+    /// Runs a library mutation for the current signed-in account.
     /// Stale completions are dropped before success handling, rollback, or error reporting.
     pub(in crate::app) fn spawn_account_change<T: Send + 'static>(
         &mut self,

@@ -2503,7 +2503,7 @@ mod tests {
     }
 
     fn i32s_to_le_bytes(samples: &[i32]) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(samples.len() * size_of::<i32>());
+        let mut bytes = Vec::with_capacity(std::mem::size_of_val(samples));
         for &s in samples {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
