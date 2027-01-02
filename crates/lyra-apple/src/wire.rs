@@ -548,7 +548,8 @@ pub(crate) struct RawSearchSections {
         alias = "music-videos",
         alias = "music-video",
         alias = "musicVideo",
-        alias = "music_videos"
+        alias = "music_videos",
+        alias = "music_video"
     )]
     pub music_videos: RawSection,
     #[serde(alias = "album")]
@@ -572,7 +573,8 @@ pub(crate) struct RawSearchEnvelope {
         alias = "music-videos",
         alias = "music-video",
         alias = "musicVideo",
-        alias = "music_videos"
+        alias = "music_videos",
+        alias = "music_video"
     )]
     pub music_videos: RawSection,
     pub albums: RawSection,
