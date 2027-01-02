@@ -603,24 +603,32 @@ fn crossfade_slider(secs: f32, t: Theme) -> El {
         .center_y()
         .gap(10.0)
         .child(
-            flex_col()
+            col()
                 .gap(1.0)
-                .child(kit::label(
-                    tr!("sound.crossfade_length"),
-                    theme::BODY,
-                    t.text,
-                ))
-                .child(kit::label(
-                    tr!("sound.crossfade_note"),
-                    theme::SMALL,
-                    t.text3,
-                )),
+                .grow(1.0)
+                .shrink()
+                .flex_basis(170.0)
+                .min_w(170.0)
+                .child(
+                    kit::label(tr!("sound.crossfade_length"), theme::BODY, t.text)
+                        .key("crossfade-length-label"),
+                )
+                .child(
+                    kit::label_wrap(tr!("sound.crossfade_note"), theme::SMALL, t.text3)
+                        .key("crossfade-length-note"),
+                ),
         )
         .child(
             row()
+                .key("crossfade-length-controls")
                 .center_y()
                 .gap(8.0)
-                .child(kit::label("1 s", theme::NUM_TINY, t.text3))
+                .flex_wrap()
+                .shrink()
+                .min_w(0.0)
+                .child(
+                    kit::label("1 s", theme::NUM_TINY, t.text3).key("crossfade-min-label"),
+                )
                 .child(
                     el().key("crossfade-length-slider")
                         .size(w, 22.0)
@@ -676,11 +684,18 @@ fn crossfade_slider(secs: f32, t: Theme) -> El {
                                 .a11y_hidden(),
                         ),
                 )
-                .child(kit::label("12 s", theme::NUM_TINY, t.text3))
+                .child(
+                    kit::label("12 s", theme::NUM_TINY, t.text3).key("crossfade-max-label"),
+                )
                 .child(
                     el().w(38.0)
+                        .shrink()
+                        .min_w(38.0)
                         .items_end()
-                        .child(kit::label(value_lbl, theme::NUM, t.text2)),
+                        .child(
+                            kit::label(value_lbl, theme::NUM, t.text2)
+                                .key("crossfade-value-label"),
+                        ),
                 ),
         )
 }
@@ -2690,6 +2705,82 @@ mod tests {
         assert!(!rt.state.sing_along.enabled);
         assert!(!mock_pb.sing_along().enabled);
         assert!(rt.find("settings-sing-along-slider").is_none());
+    }
+
+    #[test]
+    fn crossfade_slider_note_wraps_within_row_at_compact_widths() {
+        for width in [763.0_f32, 460.0, 360.0] {
+            let mut app = Lyra::new(Backend::mock(), Saved::default());
+            app.sync = true;
+            app.boot();
+            app.go(Page::Settings);
+            app.set_transition_mode(lyra_core::TransitionMode::crossfade(4.0, false));
+            let mut rt = Runtime::new(app, crate::ui::view, (width, 2800.0), Env::default());
+            rt.frame(0.0);
+            for _ in 0..60 {
+                rt.frame(0.02);
+            }
+            let elements = rt.elements();
+            let elem = |key: &str| {
+                elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key} at width {width}"))
+            };
+            let rect = |key: &str| elem(key).rect;
+            let row = rect("crossfade-length-row");
+            let note_el = elem("crossfade-length-note");
+            let note = note_el.rect;
+            let title = rect("crossfade-length-label");
+            let controls = rect("crossfade-length-controls");
+            let slider = rect("crossfade-length-slider");
+            let min = rect("crossfade-min-label");
+            let max = rect("crossfade-max-label");
+            let value = rect("crossfade-value-label");
+            let row_right = row[0] + row[2];
+            let row_bottom = row[1] + row[3];
+            for (name, r) in [
+                ("title", title),
+                ("note", note),
+                ("controls", controls),
+                ("slider", slider),
+                ("min label", min),
+                ("max label", max),
+                ("value label", value),
+            ] {
+                assert!(
+                    r[0] >= row[0] - 0.5
+                        && r[0] + r[2] <= row_right + 0.5
+                        && r[1] >= row[1] - 0.5
+                        && r[1] + r[3] <= row_bottom + 0.5,
+                    "{name} escapes crossfade row at width {width}: row={row:?} rect={r:?}"
+                );
+            }
+            let overlaps = |a: [f32; 4], b: [f32; 4]| {
+                a[0] < b[0] + b[2] - 0.5
+                    && b[0] < a[0] + a[2] - 0.5
+                    && a[1] < b[1] + b[3] - 0.5
+                    && b[1] < a[1] + a[3] - 0.5
+            };
+            for (name, r) in [
+                ("controls", controls),
+                ("slider", slider),
+                ("1 s label", min),
+                ("12 s label", max),
+                ("value label", value),
+            ] {
+                assert!(
+                    !overlaps(note, r),
+                    "crossfade note overlaps {name} at width {width}: note={note:?} other={r:?}"
+                );
+            }
+            assert!(note_el.wrap, "crossfade note must wrap at width {width}");
+            assert_eq!(elem("crossfade-length-slider").role, "slider");
+            assert_eq!(
+                elem("crossfade-length-slider").label,
+                Some(tr!("sound.crossfade_length").to_string())
+            );
+        }
     }
 
     #[test]
