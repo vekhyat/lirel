@@ -1,12 +1,12 @@
 //! Saving a long list of songs as one Apple Music playlist.
 //!
-//! Apple takes 100 songs a request and has no request to delete a playlist. When one in the
+//! Apple takes 100 songs a request. When one in the
 //! middle fails, the playlist stays with the first songs, and Lyra offers to add the rest.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use lyra_core::{Error, Playlist, Track};
+use lyra_core::{CreatePlaylistOutcome, Error, Playlist, Track};
 
 use super::account::AccountEpoch;
 use super::{Load, Lyra, Toast, ToastAction, ToastKind};
@@ -28,7 +28,32 @@ pub struct Unfinished {
     failed_at: Instant,
 }
 
-type Missing = Option<(Unfinished, Error)>;
+impl Unfinished {
+    pub(super) fn playlist_id(&self) -> &str {
+        &self.id
+    }
+
+    /// A created playlist whose initial tracks failed or could not be confirmed. All requested
+    /// tracks remain unconfirmed until a fresh server read reconciles them.
+    pub(super) fn created_incomplete(id: String, title: String, tracks: Vec<Track>) -> Self {
+        Self {
+            id,
+            title,
+            confirmed: Vec::new(),
+            left: tracks,
+            failed_at: Instant::now(),
+        }
+    }
+}
+
+pub(super) type Missing = Option<(Unfinished, Error)>;
+
+/// Result of saving a playlist: a known created playlist (possibly with missing tracks), or a
+/// server-accepted create whose response was unreadable and must be refreshed instead.
+pub(super) enum SaveOutcome {
+    Created(Box<Playlist>, Missing),
+    ResponseUncertain(Error),
+}
 
 /// Creates a library playlist with all of `tracks`, or with the first ones and what is missing.
 pub(super) fn create(
@@ -37,15 +62,47 @@ pub(super) fn create(
     name: &str,
     description: Option<&str>,
     tracks: &[Track],
-) -> lyra_core::Result<(Playlist, Missing)> {
+) -> lyra_core::Result<SaveOutcome> {
     let (first, left) = tracks.split_at(tracks.len().min(BATCH));
-    let mut created =
-        epoch.request(|| be.catalog.create_library_playlist(name, description, first))?;
+    let outcome = epoch.request(|| {
+        be.catalog
+            .create_library_playlist_outcome(name, description, first)
+    })?;
+    let mut created = match outcome {
+        CreatePlaylistOutcome::Complete(created) => created,
+        CreatePlaylistOutcome::TracksIncomplete {
+            mut playlist,
+            error,
+        } => {
+            if playlist.id.trim().is_empty() {
+                return Ok(SaveOutcome::ResponseUncertain(Error::Other(
+                    "missing playlist id".into(),
+                )));
+            }
+            if playlist.title.trim().is_empty() {
+                playlist.title = name.trim().to_string();
+            }
+            let list = Unfinished::created_incomplete(
+                playlist.id.clone(),
+                playlist.title.clone(),
+                tracks.to_vec(),
+            );
+            return Ok(SaveOutcome::Created(
+                Box::new(playlist),
+                Some((list, error)),
+            ));
+        }
+        CreatePlaylistOutcome::ResponseUnreadable(error) => {
+            return Ok(SaveOutcome::ResponseUncertain(error));
+        }
+    };
     if created.id.trim().is_empty() {
-        return Err(Error::Other("missing playlist id".into()));
+        return Ok(SaveOutcome::ResponseUncertain(Error::Other(
+            "missing playlist id".into(),
+        )));
     }
     if left.is_empty() {
-        return Ok((created, None));
+        return Ok(SaveOutcome::Created(Box::new(created), None));
     }
     let missing = add(
         be,
@@ -62,7 +119,7 @@ pub(super) fn create(
         Some((list, _)) => list.confirmed.clone(),
         None => tracks.to_vec(),
     };
-    Ok((created, missing))
+    Ok(SaveOutcome::Created(Box::new(created), missing))
 }
 
 fn add(be: &Backend, epoch: &AccountEpoch, mut list: Unfinished) -> Missing {
@@ -83,24 +140,46 @@ fn add(be: &Backend, epoch: &AccountEpoch, mut list: Unfinished) -> Missing {
     None
 }
 
-/// Adds the songs that the playlist doesn't show. Call it `SETTLE` after the failure.
+/// Adds the songs that the playlist doesn't show. Call it `SETTLE` after an ambiguous write.
+///
+/// The fresh complete snapshot is authoritative: existing requested copies are preserved,
+/// missing copies are appended, and unexpected changes make the snapshot conflict instead of
+/// triggering a blind append. A playlist whose initial append failed may still be empty; an
+/// explicit Add Rest can recover it because it has no previously confirmed batch to wait for.
 fn finish(be: &Backend, epoch: &AccountEpoch, mut list: Unfinished) -> Missing {
-    let shown = match epoch.request(|| be.catalog.playlist(&list.id)) {
-        Ok(playlist) => playlist.tracks,
+    let shown = match epoch.request(|| be.catalog.playlist_for_update(&list.id)) {
+        Ok((playlist, _)) => playlist.tracks,
         Err(err) => return Some((list, err)),
     };
-    if shown.is_empty() {
+    if !list.confirmed.is_empty() && shown.is_empty() {
         let err = Error::Other(tr!("playlist.still_saving").into());
         return Some((list, err));
     }
     let mut arrived = Copies::of(&shown);
-    // A song can be in the list twice: the confirmed copy is one of those shown.
+    // A song can be in the list twice: each confirmed copy must still be present in the fresh
+    // snapshot; a missing one is stale/conflicting, not something to append around.
     for track in &list.confirmed {
-        arrived.take(track);
+        if !arrived.take(track) {
+            return Some((list, Error::Conflict));
+        }
     }
-    let (arrived, left) = list.left.into_iter().partition(|t| arrived.take(t));
+    let mut received = list
+        .left
+        .iter()
+        .map(|t| arrived.take(t))
+        .collect::<Vec<_>>()
+        .into_iter();
+    // Any remaining server track is outside the requested/confirmed copies. Do not append
+    // blindly over a list that changed elsewhere.
+    if arrived.remaining() > 0 {
+        return Some((list, Error::Conflict));
+    }
+    let (arrived_tracks, left) = list
+        .left
+        .into_iter()
+        .partition(|_| received.next() == Some(true));
     list.left = left;
-    list.confirmed.extend::<Vec<Track>>(arrived);
+    list.confirmed.extend::<Vec<Track>>(arrived_tracks);
     add(be, epoch, list)
 }
 
@@ -136,6 +215,11 @@ impl<'a> Copies<'a> {
         }
         found.is_some()
     }
+
+    /// Copies from the snapshot not claimed by any expected or requested track.
+    fn remaining(&self) -> usize {
+        self.free.iter().filter(|&&free| free).count()
+    }
 }
 
 /// A song from the catalog has one ID there and another in the library.
@@ -158,9 +242,8 @@ impl Lyra {
         done: impl FnOnce(&mut Lyra, T) + Send + 'static,
         undo: impl FnOnce(&mut Lyra) + Send + 'static,
     ) {
-        // The old backend credentials can still exist while sign-out or linking
-        // runs off thread. Work begun during that transition must not use them.
-        if !self.be.mock && !self.settings.creds.signed_in() {
+        // Signed-out and relinking sessions must not use stale or missing credentials.
+        if !self.can_mutate_library_playlists() {
             undo(self);
             self.report_failure(failed, &Error::Unauthorized);
             return;
@@ -189,7 +272,8 @@ impl Lyra {
     /// Whether songs are missing in this playlist. Its menu offers to add them, also after the
     /// message is gone.
     pub fn can_add_rest(&self, id: &str) -> bool {
-        self.unfinished_playlists.iter().any(|list| list.id == id)
+        self.can_mutate_library_playlists()
+            && self.unfinished_playlists.iter().any(|list| list.id == id)
     }
 
     /// Says that a playlist is incomplete and why, with a button that adds the rest unless the
@@ -197,16 +281,26 @@ impl Lyra {
     pub(super) fn offer_rest(&mut self, list: Unfinished, err: &Error) {
         let epoch = self.settings.epoch();
         self.note_session_error(err);
-        // The rest can only be added in the session that made the playlist.
-        let can_add = epoch.current();
-        self.toast = Some(Toast {
-            text: tr!(
+        // The rest can only be added in the session that made the playlist and while the
+        // account session is settled.
+        let can_add = epoch.current() && self.can_mutate_library_playlists();
+        let text = if list.confirmed.is_empty() {
+            tr!(
+                "playlist.created_tracks_uncertain",
+                title = list.title,
+                error = crate::i18n::error(err)
+            )
+        } else {
+            tr!(
                 "playlist.confirmed_only",
                 confirmed = list.confirmed.len(),
                 total = list.confirmed.len() + list.left.len(),
                 title = list.title,
                 error = crate::i18n::error(err)
-            ),
+            )
+        };
+        self.toast = Some(Toast {
+            text,
             kind: ToastKind::Error,
             until: self.clock + 20.0,
             action: can_add.then_some(ToastAction::AddRest),
@@ -214,6 +308,25 @@ impl Lyra {
         if can_add {
             self.unfinished_playlists.push(list);
         }
+    }
+
+    /// The server accepted creating a playlist, but its response could not be read. Refresh
+    /// the library instead of reopening a draft that would invite a duplicate create.
+    pub(super) fn handle_playlist_create_uncertain(&mut self, title: &str, err: &Error) {
+        self.note_session_error(err);
+        let before = std::mem::replace(&mut self.startup.force_refresh, true);
+        let on_playlists = self.page == super::Page::Library(super::LibTab::Playlists);
+        self.library_changed();
+        if !on_playlists {
+            self.load_library_playlists();
+        }
+        self.startup.force_refresh = before;
+        self.toast = Some(Toast {
+            text: tr!("playlist.create_response_uncertain", title = title),
+            kind: ToastKind::Error,
+            until: self.clock + 20.0,
+            action: None,
+        });
     }
 
     /// For the button in the message.
@@ -224,64 +337,103 @@ impl Lyra {
     }
 
     pub fn add_rest_of_playlist(&mut self, id: &str) {
+        if !self.can_mutate_library_playlists() {
+            return;
+        }
         let Some(at) = self.unfinished_playlists.iter().position(|l| l.id == id) else {
             return;
         };
-        let list = self.unfinished_playlists.remove(at);
+        if self.is_playlist_write_pending(id) {
+            self.show_playlist_busy();
+            return;
+        }
         if self.offline_mode {
+            let list = self.unfinished_playlists.remove(at);
             self.offer_rest(list, &Error::Other(tr!("playlist.offline_on").into()));
             return;
         }
+        let Some(token) = self.begin_playlist_write(id) else {
+            self.show_playlist_busy();
+            return;
+        };
+        let list = self.unfinished_playlists.remove(at);
         self.show_info_toast(tr!("playlist.adding_rest", title = list.title));
         let wait = SETTLE.saturating_sub(list.failed_at.elapsed());
         if let Some(toast) = &mut self.toast {
             toast.until += wait.as_secs_f64();
         }
         let epoch = self.settings.epoch();
+        let target = id.to_string();
         self.spawn(
             "wait for Apple Music",
             move |_| std::thread::sleep(wait),
             move |s, ()| {
-                if !epoch.current() {
+                if !epoch.current() || !s.playlist_write_is_current(&target, token) {
                     return false;
                 }
                 if s.offline_mode {
+                    if s.end_playlist_write(&target, token).is_none() {
+                        return false;
+                    }
                     s.offer_rest(list, &Error::Other(tr!("playlist.offline_on").into()));
                 } else {
-                    s.finish_playlist(list);
+                    s.finish_playlist(list, token);
                 }
                 true
             },
         );
     }
 
-    fn finish_playlist(&mut self, list: Unfinished) {
+    fn finish_playlist(&mut self, list: Unfinished, token: u64) {
         let before = list.confirmed.len();
         let (id, title) = (list.id.clone(), list.title.clone());
         let all: Vec<Track> = list.confirmed.iter().chain(&list.left).cloned().collect();
         let epoch = self.settings.epoch();
         let worker_epoch = epoch.clone();
+        let id_done = id.clone();
         self.spawn(
             "add the rest of a playlist",
             move |be| finish(be, &worker_epoch, list),
             move |s, missing| {
-                if !epoch.current() {
+                if !epoch.current() || !s.playlist_write_is_current(&id_done, token) {
                     return false;
                 }
                 let now = missing.as_ref().map_or(&all, |(list, _)| &list.confirmed);
                 let mut added = now[before..].to_vec();
                 // The user may have added some of them here in the meantime.
-                if let Some(playlist) = s.playlists.get(&id).and_then(Load::ready) {
+                if let Some(playlist) = s.playlists.get(&id_done).and_then(Load::ready) {
                     let mut listed = Copies::of(&playlist.tracks);
                     for track in &now[..before] {
                         listed.take(track);
                     }
                     added.retain(|track| !listed.take(track));
                 }
-                s.append_tracks(&id, &added);
+                s.append_tracks(&id_done, &added);
+                let Some(reload_after) = s.end_playlist_write(&id_done, token) else {
+                    return false;
+                };
+                let epoch_before = s.settings.epoch();
+                let mut reloaded = false;
                 match missing {
-                    Some((list, err)) => s.offer_rest(list, &err),
-                    None => s.show_toast(tr!("playlist.added_rest", title = title)),
+                    Some((list, err)) => {
+                        if matches!(err, Error::Conflict) && !s.offline_mode {
+                            s.reload_playlist_from_server(&id_done);
+                            reloaded = true;
+                        }
+                        s.offer_rest(list, &err);
+                    }
+                    None => {
+                        s.show_toast(tr!("playlist.added_rest", title = title));
+                        // The fresh server snapshot is authoritative; reload it so a different
+                        // server-side order replaces the locally appended requested order.
+                        if !s.offline_mode && (reload_after || s.playlists.contains_key(&id_done)) {
+                            s.reload_playlist_from_server(&id_done);
+                            reloaded = true;
+                        }
+                    }
+                }
+                if reload_after && !reloaded && epoch_before.current() {
+                    s.reload_playlist_from_server(&id_done);
                 }
                 true
             },
@@ -315,6 +467,198 @@ mod tests {
             left: tracks[BATCH..].to_vec(),
             failed_at: Instant::now(),
         }
+    }
+
+    #[test]
+    fn create_preserves_partial_playlist_and_reports_unconfirmed_tracks() {
+        let be = Backend::mock();
+        let epoch = AccountEpoch::default();
+        let tracks = songs(0..3);
+        let outcome = create(
+            &be,
+            &epoch,
+            lyra_core::mock::CREATE_TRACKS_INCOMPLETE,
+            None,
+            &tracks,
+        )
+        .unwrap();
+        let SaveOutcome::Created(playlist, Some((list, err))) = outcome else {
+            panic!("expected created playlist with unconfirmed tracks");
+        };
+        assert_eq!(list.playlist_id(), playlist.id);
+        assert!(playlist.tracks.is_empty());
+        assert!(list.confirmed.is_empty());
+        assert_eq!(list.left.len(), 3);
+        assert!(matches!(err, Error::NotConfirmed));
+        assert_eq!(
+            be.catalog
+                .library_playlists()
+                .unwrap()
+                .iter()
+                .filter(|playlist| playlist.title == lyra_core::mock::CREATE_TRACKS_INCOMPLETE)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn create_unreadable_response_is_uncertain_and_not_retried() {
+        let be = Backend::mock();
+        let epoch = AccountEpoch::default();
+        let outcome = create(
+            &be,
+            &epoch,
+            lyra_core::mock::CREATE_RESPONSE_UNREADABLE,
+            None,
+            &songs(0..2),
+        )
+        .unwrap();
+        assert!(matches!(outcome, SaveOutcome::ResponseUncertain(_)));
+        assert_eq!(
+            be.catalog
+                .library_playlists()
+                .unwrap()
+                .iter()
+                .filter(|playlist| playlist.title == lyra_core::mock::CREATE_RESPONSE_UNREADABLE)
+                .count(),
+            1
+        );
+    }
+
+    fn named(id: &str) -> Track {
+        Track {
+            id: id.into(),
+            title: id.into(),
+            ..Track::default()
+        }
+    }
+
+    fn created_incomplete(be: &Backend, tracks: &[Track]) -> Unfinished {
+        let outcome = create(
+            be,
+            &AccountEpoch::default(),
+            lyra_core::mock::CREATE_TRACKS_INCOMPLETE,
+            None,
+            tracks,
+        )
+        .unwrap();
+        let SaveOutcome::Created(_, Some((list, _))) = outcome else {
+            panic!("expected an incomplete created playlist");
+        };
+        list
+    }
+
+    fn track_ids(tracks: &[Track]) -> Vec<&str> {
+        tracks.iter().map(|track| track.id.as_str()).collect()
+    }
+
+    #[test]
+    fn created_incomplete_explicit_add_rest_recovers_empty_snapshot() {
+        let be = Backend::mock();
+        let wanted = songs(0..3);
+        let list = created_incomplete(&be, &wanted);
+        let id = list.id.clone();
+        assert!(be.catalog.playlist(&id).unwrap().tracks.is_empty());
+        // No automatic retry happened during creation; finishing explicitly appends all.
+        assert!(finish(&be, &AccountEpoch::default(), list).is_none());
+        assert_eq!(be.catalog.playlist(&id).unwrap().tracks, wanted);
+    }
+
+    #[test]
+    fn created_incomplete_partial_snapshot_preserves_copies_and_adds_missing() {
+        let be = Backend::mock();
+        let wanted = vec![named("a"), named("a"), named("b")];
+        let list = created_incomplete(&be, &wanted);
+        let id = list.id.clone();
+        be.catalog
+            .add_playlist_tracks(&id, &[named("b"), named("a")])
+            .unwrap();
+        assert!(finish(&be, &AccountEpoch::default(), list).is_none());
+        assert_eq!(
+            track_ids(&be.catalog.playlist(&id).unwrap().tracks),
+            ["b", "a", "a"]
+        );
+
+        // Already-complete duplicates are preserved without appending extra copies.
+        let be = Backend::mock();
+        let list = created_incomplete(&be, &wanted);
+        let id = list.id.clone();
+        be.catalog.add_playlist_tracks(&id, &wanted).unwrap();
+        assert!(finish(&be, &AccountEpoch::default(), list).is_none());
+        assert_eq!(
+            track_ids(&be.catalog.playlist(&id).unwrap().tracks),
+            ["a", "a", "b"]
+        );
+    }
+
+    #[test]
+    fn created_incomplete_conflicting_snapshots_are_not_appended() {
+        // An unexpected server track means the playlist changed elsewhere.
+        let be = Backend::mock();
+        let wanted = songs(0..2);
+        let list = created_incomplete(&be, &wanted);
+        let id = list.id.clone();
+        be.catalog
+            .add_playlist_tracks(&id, &[named("extra")])
+            .unwrap();
+        let (list, err) = finish(&be, &AccountEpoch::default(), list).expect("still unfinished");
+        assert!(matches!(err, Error::Conflict));
+        assert_eq!(list.left.len(), 2);
+        assert_eq!(
+            track_ids(&be.catalog.playlist(&id).unwrap().tracks),
+            ["extra"]
+        );
+
+        // More copies on the server than we requested is also a conflict.
+        let be = Backend::mock();
+        let wanted = vec![named("a")];
+        let list = created_incomplete(&be, &wanted);
+        let id = list.id.clone();
+        be.catalog
+            .add_playlist_tracks(&id, &[named("a"), named("a")])
+            .unwrap();
+        let (list, err) = finish(&be, &AccountEpoch::default(), list).expect("still unfinished");
+        assert!(matches!(err, Error::Conflict));
+        assert_eq!(list.left.len(), 1);
+        assert_eq!(
+            track_ids(&be.catalog.playlist(&id).unwrap().tracks),
+            ["a", "a"]
+        );
+    }
+
+    #[test]
+    fn stale_or_missing_snapshots_do_not_append_rest() {
+        let be = Backend::mock();
+        let wanted = songs(0..2);
+        let list = created_incomplete(&be, &wanted);
+        let id = list.id.clone();
+        be.catalog.delete_library_playlist(&id).unwrap();
+        let (list, err) = finish(&be, &AccountEpoch::default(), list).expect("still unfinished");
+        assert!(matches!(err, Error::NotFound));
+        assert_eq!(list.left.len(), 2);
+
+        // A batch whose confirmed tracks vanished from the fresh snapshot is conflicting too.
+        let be = Backend::mock();
+        let list = cut_off(&be, songs(0..100), 99);
+        let id = list.id.clone();
+        let (list, err) = finish(&be, &AccountEpoch::default(), list).expect("still unfinished");
+        assert!(matches!(err, Error::Conflict));
+        assert!(list.left.is_empty());
+        assert_eq!(be.catalog.playlist(&id).unwrap().tracks.len(), 99);
+    }
+
+    #[test]
+    fn offer_rest_explains_created_playlist_with_unconfirmed_tracks() {
+        let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+        app.sync = true;
+        app.boot();
+        let list =
+            Unfinished::created_incomplete("p.mock-partial".into(), "New Mix".into(), songs(0..2));
+        app.offer_rest(list, &Error::NotConfirmed);
+        assert!(app.can_add_rest("p.mock-partial"));
+        let toast = app.toast.as_ref().expect("partial create toast");
+        assert!(toast.text.contains("Created") && toast.text.contains("New Mix"));
+        assert_eq!(toast.action, Some(ToastAction::AddRest));
     }
 
     #[test]
@@ -361,6 +705,36 @@ mod tests {
         let at_apple = s.be.catalog.playlist(&id).unwrap().tracks;
         assert_eq!(on_screen.len(), 250);
         assert!(at_apple.iter().map(|t| t.id.as_str()).eq(on_screen));
+    }
+
+    #[test]
+    fn recovery_refreshes_the_displayed_playlist_from_the_authoritative_server_order() {
+        let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+        app.sync = true;
+        app.boot();
+        let wanted = vec![named("a"), named("a"), named("b")];
+        let list = created_incomplete(&app.be, &wanted);
+        let id = list.id.clone();
+        // Apple already has b before a, unlike the requested order.
+        app.be
+            .catalog
+            .add_playlist_tracks(&id, &[named("b"), named("a")])
+            .unwrap();
+        // The create response's playlist is on screen with no tracks yet.
+        let mut displayed = app.be.catalog.playlist(&id).unwrap();
+        displayed.tracks.clear();
+        app.playlists.insert(id.clone(), Load::Ready(displayed));
+        app.offer_rest(list, &Error::NotConfirmed);
+        app.add_rest_of_playlist(&id);
+
+        let server = app.be.catalog.playlist(&id).unwrap();
+        let at_apple = track_ids(&server.tracks);
+        assert_eq!(at_apple, ["b", "a", "a"]);
+        let on_screen = track_ids(&app.playlists[&id].ready().unwrap().tracks);
+        assert_eq!(
+            on_screen, at_apple,
+            "recovery must show Apple's actual order, not the requested append order"
+        );
     }
 
     #[test]
@@ -447,7 +821,8 @@ mod tests {
         let list = cut_off(&app.be, tracks, 100);
         let id = list.id.clone();
         app.defer_spawns = true;
-        app.finish_playlist(list);
+        let token = app.begin_playlist_write(&id).expect("write token");
+        app.finish_playlist(list, token);
         let callback = app.deferred_spawns.remove(0);
         app.sign_out();
         let toast_before = app.toast.clone();
@@ -505,5 +880,188 @@ mod tests {
         unseen.id = "p.not-yet".into();
         let (list, _) = finish(&be, &AccountEpoch::default(), unseen).unwrap();
         assert_eq!(list.left.len(), 150);
+    }
+
+    #[test]
+    fn add_rest_serializes_wait_verification_and_append_under_write_token() {
+        let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+        app.sync = true;
+        app.boot();
+        let list = cut_off(&app.be, songs(0..250), 100);
+        let id = list.id.clone();
+        app.load_library_playlists();
+        app.load_playlist(&id);
+        app.go(super::super::Page::Playlist(id.clone()));
+        app.offer_rest(list, &Error::NotFound);
+        assert!(app.can_add_rest(&id));
+
+        app.defer_spawns = true;
+        app.add_rest_of_playlist(&id);
+        assert!(
+            app.is_playlist_write_pending(&id),
+            "Add Rest holds the playlist write token while waiting"
+        );
+        assert!(!app.can_add_rest(&id));
+        assert_eq!(app.deferred_spawns.len(), 1);
+        let wait = app.deferred_spawns.remove(0);
+
+        // Another mutation cannot overlap while Add Rest waits for Apple to settle.
+        app.add_tracks_to_playlist(&id, vec![named("blocked")]);
+        app.move_playlist_track(&id, 0, 1);
+        assert!(app.deferred_spawns.is_empty());
+        assert!(app.is_playlist_write_pending(&id));
+        assert_eq!(app.playlists[&id].ready().unwrap().tracks.len(), 100);
+        assert_eq!(app.be.catalog.playlist(&id).unwrap().tracks.len(), 100);
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("still being saved"))
+        );
+
+        // Verification and append remain under the same token after the wait finishes.
+        wait(&mut app);
+        assert!(app.is_playlist_write_pending(&id));
+        assert_eq!(app.deferred_spawns.len(), 1);
+        let finish = app.deferred_spawns.remove(0);
+        app.add_tracks_to_playlist(&id, vec![named("blocked")]);
+        assert!(app.deferred_spawns.is_empty());
+        assert!(app.is_playlist_write_pending(&id));
+
+        app.defer_spawns = false;
+        finish(&mut app);
+        assert!(!app.is_playlist_write_pending(&id));
+        let server = app.be.catalog.playlist(&id).unwrap();
+        assert_eq!(server.tracks.len(), 250);
+        let on_screen = track_ids(&app.playlists[&id].ready().unwrap().tracks);
+        assert_eq!(on_screen.len(), 250);
+        assert_eq!(on_screen, track_ids(&server.tracks));
+    }
+
+    #[test]
+    fn add_rest_contention_keeps_unfinished_recovery_for_retry() {
+        let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+        app.sync = true;
+        app.boot();
+        let list = cut_off(&app.be, songs(0..250), 100);
+        let id = list.id.clone();
+        app.load_library_playlists();
+        app.load_playlist(&id);
+        app.go(super::super::Page::Playlist(id.clone()));
+        app.offer_rest(list, &Error::NotFound);
+        assert!(app.can_add_rest(&id));
+
+        app.defer_spawns = true;
+        app.move_playlist_track(&id, 0, 1);
+        assert!(app.is_playlist_write_pending(&id));
+        let rewrite = app.deferred_spawns.remove(0);
+
+        app.add_rest_of_playlist(&id);
+        assert!(
+            app.deferred_spawns.is_empty(),
+            "Add Rest waits for the active playlist write"
+        );
+        assert!(app.can_add_rest(&id), "unfinished recovery stays available");
+        assert!(app.is_playlist_write_pending(&id));
+        assert_eq!(app.be.catalog.playlist(&id).unwrap().tracks.len(), 100);
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("still being saved"))
+        );
+
+        app.defer_spawns = false;
+        rewrite(&mut app);
+        assert!(!app.is_playlist_write_pending(&id));
+        assert!(app.can_add_rest(&id));
+        app.add_rest_of_playlist(&id);
+        assert!(!app.is_playlist_write_pending(&id));
+        assert!(!app.can_add_rest(&id));
+        assert_eq!(app.be.catalog.playlist(&id).unwrap().tracks.len(), 250);
+        assert_eq!(app.playlists[&id].ready().unwrap().tracks.len(), 250);
+    }
+
+    #[test]
+    fn refresh_during_add_rest_defers_reload_and_preserves_conflict_recovery() {
+        let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+        app.sync = true;
+        app.boot();
+        let wanted = vec![named("a"), named("b")];
+        let list = created_incomplete(&app.be, &wanted);
+        let id = list.id.clone();
+        let mut displayed = app.be.catalog.playlist(&id).unwrap();
+        displayed.tracks.clear();
+        app.playlists.insert(id.clone(), Load::Ready(displayed));
+        app.go(super::super::Page::Playlist(id.clone()));
+        app.offer_rest(list, &Error::NotConfirmed);
+
+        app.defer_spawns = true;
+        app.add_rest_of_playlist(&id);
+        assert!(app.is_playlist_write_pending(&id));
+        let wait = app.deferred_spawns.remove(0);
+        app.be
+            .catalog
+            .add_playlist_tracks(&id, &[named("other")])
+            .unwrap();
+
+        app.defer_spawns = false;
+        app.refresh();
+        assert!(app.is_playlist_write_pending(&id));
+        assert!(app.playlists[&id].ready().unwrap().tracks.is_empty());
+
+        wait(&mut app);
+        assert!(!app.is_playlist_write_pending(&id));
+        assert!(app.can_add_rest(&id), "conflicting rest stays recoverable");
+        assert_eq!(
+            track_ids(&app.playlists[&id].ready().unwrap().tracks),
+            ["other"]
+        );
+        assert_eq!(
+            track_ids(&app.be.catalog.playlist(&id).unwrap().tracks),
+            ["other"]
+        );
+    }
+
+    #[test]
+    fn signed_out_or_relinking_rejects_add_rest_and_create() {
+        let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+        app.sync = true;
+        app.boot();
+        let list = cut_off(&app.be, songs(0..250), 100);
+        let id = list.id.clone();
+        app.offer_rest(list, &Error::NotFound);
+        assert!(app.can_add_rest(&id));
+
+        app.defer_spawns = true;
+        app.be.mock = false;
+        app.settings.account = super::super::AccountUi::SignedOut;
+        app.settings.creds = lyra_core::Credentials::default();
+        assert!(!app.can_add_rest(&id));
+        app.add_rest_of_playlist(&id);
+        assert!(app.deferred_spawns.is_empty());
+        assert!(!app.is_playlist_write_pending(&id));
+        assert_eq!(app.be.catalog.playlist(&id).unwrap().tracks.len(), 100);
+
+        app.settings.creds = lyra_core::Credentials {
+            developer_token: "dev".into(),
+            media_user_token: "old".into(),
+            storefront: "us".into(),
+        };
+        app.settings.account = super::super::AccountUi::Linking;
+        assert!(!app.can_add_rest(&id));
+        app.add_rest_of_playlist(&id);
+        assert!(app.deferred_spawns.is_empty());
+        assert!(!app.is_playlist_write_pending(&id));
+        assert_eq!(app.be.catalog.playlist(&id).unwrap().tracks.len(), 100);
+
+        app.spawn_playlist_create(
+            "create playlist test",
+            "create failed",
+            move |_, _| -> lyra_core::Result<()> {
+                panic!("must not run without a settled account")
+            },
+            |_, ()| panic!("stale success callback"),
+            |_| {},
+        );
+        assert!(app.deferred_spawns.is_empty());
     }
 }

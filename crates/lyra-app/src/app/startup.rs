@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use lyra_core::{Album, Artist, Item, Playlist, Shelf, Track};
+use lyra_core::{Album, AlbumCore, Artist, Item, Playlist, Shelf, Track};
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{LibTab, Load, Lyra, Page};
@@ -34,6 +34,9 @@ pub(super) struct Snapshots {
     directory: Option<PathBuf>,
     sequence: Arc<Mutex<HashMap<&'static str, u64>>>,
     pub force_refresh: bool,
+    /// Cached album pages whose secondary details have not completed yet, by page key.
+    /// Kept across a catalog refresh so reopening the page can request them again.
+    pub(super) pending_album_details: HashMap<String, AlbumCore>,
 }
 
 impl Snapshots {
@@ -47,14 +50,26 @@ impl Snapshots {
         }
     }
 
-    pub fn read<T: DeserializeOwned>(&self, name: &str) -> Load<T> {
-        self.directory
-            .as_ref()
-            .and_then(|dir| {
-                let bytes = fs::read(dir.join(format!("{name}.json"))).ok()?;
-                serde_json::from_slice(&bytes).ok().map(Load::Ready)
-            })
+    fn read_bytes(&self, name: &str) -> Option<Vec<u8>> {
+        let dir = self.directory.as_ref()?;
+        fs::read(dir.join(format!("{name}.json"))).ok()
+    }
+
+    fn decode<T: DeserializeOwned>(bytes: Option<Vec<u8>>) -> Load<T> {
+        bytes
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .map(Load::Ready)
             .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn read<T: DeserializeOwned>(&self, name: &str) -> Load<T> {
+        Self::decode(self.read_bytes(name))
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_directory(&mut self, directory: PathBuf) {
+        self.directory = Some(directory);
     }
 
     /// Reads all startup snapshots in parallel when the cache directory exists.
@@ -62,28 +77,36 @@ impl Snapshots {
         if !self.directory.as_ref().is_some_and(|dir| dir.is_dir()) {
             return Loaded::default();
         }
-        std::thread::scope(|s| {
-            let (songs, albums) = (
-                s.spawn(|| self.read("songs")),
-                s.spawn(|| self.read("albums")),
-            );
-            let (playlists, artists) = (
-                s.spawn(|| self.read("playlists")),
-                s.spawn(|| self.read("artists")),
-            );
+        self.load_all_with(|name| self.read_bytes(name))
+    }
+
+    fn load_all_with<F>(&self, read: F) -> Loaded
+    where
+        F: Fn(&str) -> Option<Vec<u8>> + Sync,
+    {
+        std::thread::scope(|scope| {
+            let home = scope.spawn(|| Self::decode::<Vec<Shelf>>(read("home")));
+            let albums = scope.spawn(|| Self::decode::<Vec<Album>>(read("albums")));
+            let songs = scope.spawn(|| Self::decode::<Vec<Track>>(read("songs")));
+            let playlists = scope.spawn(|| Self::decode::<Vec<Playlist>>(read("playlists")));
+            let artists = scope.spawn(|| Self::decode::<Vec<Artist>>(read("artists")));
+            let made_for_you = scope.spawn(|| Self::decode::<Vec<Playlist>>(read("made-for-you")));
+            let heavy_rotation = scope.spawn(|| Self::decode::<Vec<Item>>(read("heavy-rotation")));
+            let recent = scope.spawn(|| Self::decode::<Vec<Item>>(read("recent")));
             Loaded {
-                home: self.read("home"),
-                made_for_you: self.read("made-for-you"),
-                heavy_rotation: self
-                    .read::<Vec<Item>>("heavy-rotation")
-                    .ready()
-                    .cloned()
-                    .unwrap_or_default(),
-                recent: self.read("recent"),
+                home: home.join().unwrap_or_default(),
                 albums: albums.join().unwrap_or_default(),
                 songs: songs.join().unwrap_or_default(),
                 playlists: playlists.join().unwrap_or_default(),
                 artists: artists.join().unwrap_or_default(),
+                made_for_you: made_for_you.join().unwrap_or_default(),
+                heavy_rotation: heavy_rotation
+                    .join()
+                    .unwrap_or_default()
+                    .ready()
+                    .cloned()
+                    .unwrap_or_default(),
+                recent: recent.join().unwrap_or_default(),
             }
         })
     }
@@ -99,6 +122,55 @@ impl Snapshots {
             name,
             id: *current,
         })
+    }
+
+    /// Bumps the snapshot ticket and removes its file under the same lock, so an older
+    /// response cannot put a stale snapshot back after this returns.
+    pub fn invalidate(&self, name: &'static str) {
+        let Some(dir) = &self.directory else {
+            return;
+        };
+        let mut sequence = self.sequence.lock().unwrap_or_else(|e| e.into_inner());
+        let current = sequence.entry(name).or_default();
+        *current = current.wrapping_add(1);
+        let _ = fs::remove_file(dir.join(format!("{name}.json")));
+    }
+
+    /// Bumps the snapshot ticket and rewrites the persisted value under the same lock.
+    /// Missing or unreadable files are left absent; a failed write removes the stale file.
+    pub fn update<T>(&self, name: &'static str, update: impl FnOnce(&mut T))
+    where
+        T: DeserializeOwned + Serialize,
+    {
+        let Some(dir) = &self.directory else {
+            return;
+        };
+        let mut sequence = self.sequence.lock().unwrap_or_else(|e| e.into_inner());
+        let current = sequence.entry(name).or_default();
+        *current = current.wrapping_add(1);
+        let path = dir.join(format!("{name}.json"));
+        let Ok(bytes) = fs::read(&path) else {
+            let _ = fs::remove_file(&path);
+            return;
+        };
+        let Ok(mut value) = serde_json::from_slice::<T>(&bytes) else {
+            let _ = fs::remove_file(&path);
+            return;
+        };
+        update(&mut value);
+        let write = || -> io::Result<()> {
+            fs::create_dir_all(dir)?;
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            {
+                let mut writer = BufWriter::with_capacity(64 * 1024, file.as_file_mut());
+                serde_json::to_writer(&mut writer, &value)?;
+                writer.flush()?;
+            }
+            lyra_core::persist(file, &path)
+        };
+        if write().is_err() {
+            let _ = fs::remove_file(&path);
+        }
     }
 
     /// Clear snapshots when the catalog account changes. In-flight responses from the
@@ -129,7 +201,7 @@ pub(super) struct Ticket {
 }
 
 impl Ticket {
-    fn write<T: Serialize>(&self, value: &T) -> io::Result<()> {
+    pub(super) fn write<T: Serialize>(&self, value: &T) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
         let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
         {
@@ -179,6 +251,8 @@ fn reset_loading_map<T>(map: &mut std::collections::HashMap<String, Load<T>>) {
 impl Lyra {
     pub(super) fn refresh_startup_catalog(&mut self) {
         self.catalog_gen = self.catalog_gen.wrapping_add(1);
+        self.favorite_hydrate_epoch = self.favorite_hydrate_epoch.wrapping_add(1);
+        self.favorite_hydrate_ids.clear();
         self.pending_play = None;
         // Any in-flight loads from the previous `catalog_gen` will drop their responses, so
         // reset `Loading` slots back to `Idle` before re-evaluating `ensure_page` (preventing
@@ -195,6 +269,14 @@ impl Lyra {
         reset_loading(&mut self.lib_artists);
         reset_loading(&mut self.results);
         reset_loading_map(&mut self.albums);
+        // Album details from the previous catalog generation must not merge later, but a
+        // cached partial album must be able to reissue them when it is reopened.
+        self.album_loads.clear();
+        self.album_loading_more.clear();
+        let albums = &self.albums;
+        self.startup
+            .pending_album_details
+            .retain(|id, _| matches!(albums.get(id), Some(Load::Ready(_))));
         reset_loading_map(&mut self.playlists);
         // Never merge a previous storefront's summary with the new catalog.
         self.artists.retain(|_, load| {
@@ -321,6 +403,76 @@ mod tests {
         cache.clear();
         expired.write(&vec!["obsolete account"]).unwrap();
         assert!(reopened.read::<Vec<String>>("songs").is_idle());
+    }
+
+    #[test]
+    fn load_all_reads_every_snapshot_in_parallel() {
+        use std::{
+            sync::{
+                Mutex,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let cache = Snapshots {
+            directory: Some(temp.path().to_owned()),
+            ..Snapshots::default()
+        };
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let names = Mutex::new(Vec::new());
+        let started = Instant::now();
+        let loaded = cache.load_all_with(|name| {
+            names.lock().unwrap().push(name.to_string());
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(40));
+            active.fetch_sub(1, Ordering::SeqCst);
+            Some(b"[]".to_vec())
+        });
+        let elapsed = started.elapsed();
+        let mut names = names.into_inner().unwrap();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "albums",
+                "artists",
+                "heavy-rotation",
+                "home",
+                "made-for-you",
+                "playlists",
+                "recent",
+                "songs",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            8,
+            "every snapshot read must overlap (elapsed {elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "snapshot reads did not overlap: {elapsed:?}"
+        );
+        assert!(loaded.home.ready().is_some());
+        assert!(loaded.albums.ready().is_some());
+        assert!(loaded.songs.ready().is_some());
+        assert!(loaded.playlists.ready().is_some());
+        assert!(loaded.artists.ready().is_some());
+        assert!(loaded.made_for_you.ready().is_some());
+        assert!(loaded.recent.ready().is_some());
+        assert!(loaded.heavy_rotation.is_empty());
+        println!(
+            "startup snapshots: 8 reads, peak concurrency {}, wall {:.1} ms",
+            peak.load(Ordering::SeqCst),
+            elapsed.as_secs_f64() * 1000.0
+        );
     }
 
     #[test]

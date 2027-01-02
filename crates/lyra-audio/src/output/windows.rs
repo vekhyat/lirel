@@ -9,8 +9,8 @@ use super::{
 };
 use crate::devices::{self, Com};
 use crate::{
-    Controls, EqFilter, Equalizer, Error, GainNormalizer, Output, Result, SingAlongSettings,
-    VocalReducer, lock, volume_gain,
+    Controls, EqFilter, Error, GainNormalizer, Output, PreparedEqualizer, Result,
+    SingAlongSettings, VocalReducer, lock, volume_gain,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::cell::Cell;
@@ -670,14 +670,14 @@ impl Ramp<'_> {
 struct Settings {
     norm: (Producer<LoudnessUpdate>, u64),
     sing: (Producer<SingAlongSettings>, u64),
-    eq: (Producer<Option<Equalizer>>, u64),
+    eq: (Producer<Option<PreparedEqualizer>>, u64),
 }
 
 impl Settings {
     /// Hands changed settings to the realtime thread, which takes them up at its next buffer.
     fn sync(&mut self, controls: &Controls) {
         let version = controls.loudness_version.load(Ordering::Acquire);
-        if version != self.norm.1 && self.norm.0.push(controls.loudness_update()).is_ok() {
+        if version != self.norm.1 && self.norm.0.push(controls.loudness_update_for_rt()).is_ok() {
             self.norm.1 = version;
         }
         let version = controls.sing_along_version.load(Ordering::Acquire);
@@ -685,7 +685,7 @@ impl Settings {
             self.sing.1 = version;
         }
         let version = controls.equalizer_version.load(Ordering::Acquire);
-        if version != self.eq.1 && self.eq.0.push(controls.equalizer()).is_ok() {
+        if version != self.eq.1 && self.eq.0.push(controls.prepared_equalizer()).is_ok() {
             self.eq.1 = version;
         }
     }
@@ -708,7 +708,8 @@ impl RtState {
     ) -> (RtState, Settings, Rc<Cell<Option<ReturnedRt>>>) {
         let norm_seen = controls.loudness_version.load(Ordering::Acquire);
         let (norm_enabled, norm_gain_db) = controls.effective_loudness();
-        let normalizer = GainNormalizer::new(rate, norm_enabled, norm_gain_db);
+        let mut normalizer = GainNormalizer::new(rate, norm_enabled, norm_gain_db);
+        normalizer.set_linear(controls.loudness_linear());
         let (norm_tx, norm_rx) = RingBuffer::<LoudnessUpdate>::new(16);
 
         let sing_seen = controls.sing_along_version.load(Ordering::Acquire);
@@ -720,8 +721,8 @@ impl RtState {
         let (sing_tx, sing_rx) = RingBuffer::<SingAlongSettings>::new(16);
 
         let eq_seen = controls.equalizer_version.load(Ordering::Acquire);
-        eq.set(controls.equalizer().as_ref());
-        let (eq_tx, eq_rx) = RingBuffer::<Option<Equalizer>>::new(16);
+        eq.set_prepared(controls.prepared_equalizer().as_ref());
+        let (eq_tx, eq_rx) = RingBuffer::<Option<PreparedEqualizer>>::new(16);
 
         let returned = Rc::new(Cell::new(None));
         let state = RtState {
@@ -784,7 +785,7 @@ impl RtState {
         }
         let eq = rt.eq.as_mut().expect("equalizer lives until disconnect");
         if let Some(next_eq) = latest_eq {
-            eq.set(next_eq.as_ref());
+            eq.set_prepared(next_eq.as_ref());
         }
         if held || s.hold.load(Ordering::Acquire) {
             // Pausing: buffers still queued are dropped when the stream goes inactive, so let

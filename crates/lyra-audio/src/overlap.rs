@@ -114,6 +114,7 @@ mod tests {
             format: format(RATE as u32),
             duration: None,
             loudness: None,
+            loudness_match: None,
         });
     }
 
@@ -219,6 +220,7 @@ mod tests {
             format: format(RATE as u32),
             duration: None,
             loudness: None,
+            loudness_match: None,
         });
         play_to(&c, 1_500);
         assert_eq!(c.active_track_id().as_deref(), Some("b"));

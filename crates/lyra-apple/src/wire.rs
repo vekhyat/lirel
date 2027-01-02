@@ -133,6 +133,12 @@ pub(crate) fn de_bool<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error>
     )
 }
 
+pub(crate) fn de_opt_bool<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    lenient_visit!(d, Option<bool>, None => [null, str, num, seq, map]
+        fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> { Ok(Some(v)) }
+    )
+}
+
 struct OptMap<T>(Option<T>);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for OptMap<T> {
@@ -252,6 +258,12 @@ fn de_editorial_artwork<'de, D: Deserializer<'de>>(
     )
 }
 
+fn de_editorial_video<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<RawEditorialVideo>, D::Error> {
+    de_opt_map(d)
+}
+
 // ── Shared JSON:API envelopes & resources ────────────────────────────────────
 
 #[derive(serde::Deserialize)]
@@ -359,6 +371,8 @@ wire_struct!(
         pub is_live: bool = "de_bool",
         pub is_group: bool = "de_bool",
         pub can_edit: bool = "de_bool",
+        pub has_catalog: Option<bool> = "de_opt_bool",
+        pub in_favorites: Option<bool> = "de_opt_bool",
         #[serde(alias = "popular")]
         pub is_popular: bool = "de_bool",
         pub genre_names: Vec<String> = "de_str_vec",
@@ -367,6 +381,8 @@ wire_struct!(
         pub play_params: Option<RawPlayParams> = "de_opt_map",
         pub artwork: Option<RawArtwork> = "de_opt_map",
         pub editorial_artwork: Vec<(String, RawArtwork)> = "de_editorial_artwork",
+        #[serde(deserialize_with = "de_editorial_video")]
+        pub editorial_video: Option<RawEditorialVideo>,
         pub editorial_notes: Option<RawNotes>,
         pub description: Option<RawNotes>,
         pub artist_bio: Option<RawNotes>,
@@ -394,6 +410,25 @@ wire_struct!(
         pub bg_color: Option<String> = "de_trimmed",
         pub text_color1: Option<String> = "de_trimmed",
         pub text_color2: Option<String> = "de_trimmed",
+    }
+);
+
+wire_struct!(
+    #[serde(default, rename_all = "camelCase")]
+    pub(crate) struct RawEditorialVideoEntry {
+        pub video: Option<String> = "de_raw_str",
+    }
+);
+
+wire_struct!(
+    #[serde(default)]
+    pub(crate) struct RawEditorialVideo {
+        #[serde(rename = "motionDetailSquare")]
+        pub motion_detail_square: Option<RawEditorialVideoEntry> = "de_opt_map",
+        #[serde(rename = "motionSquareVideo1x1")]
+        pub motion_square_video1x1: Option<RawEditorialVideoEntry> = "de_opt_map",
+        #[serde(rename = "motionArtistSquare1x1")]
+        pub motion_artist_square1x1: Option<RawEditorialVideoEntry> = "de_opt_map",
     }
 );
 
@@ -509,6 +544,14 @@ pub(crate) struct RawSearchSections {
     pub top_results: RawSection,
     #[serde(alias = "song")]
     pub songs: RawSection,
+    #[serde(
+        alias = "music-videos",
+        alias = "music-video",
+        alias = "musicVideo",
+        alias = "music_videos",
+        alias = "music_video"
+    )]
+    pub music_videos: RawSection,
     #[serde(alias = "album")]
     pub albums: RawSection,
     #[serde(alias = "artist")]
@@ -526,6 +569,14 @@ pub(crate) struct RawSearchEnvelope {
     pub results: Option<RawSearchSections>,
     pub top_results: RawSection,
     pub songs: RawSection,
+    #[serde(
+        alias = "music-videos",
+        alias = "music-video",
+        alias = "musicVideo",
+        alias = "music_videos",
+        alias = "music_video"
+    )]
+    pub music_videos: RawSection,
     pub albums: RawSection,
     pub artists: RawSection,
     pub playlists: RawSection,

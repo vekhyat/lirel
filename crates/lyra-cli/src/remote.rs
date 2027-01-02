@@ -381,9 +381,6 @@ mod platform {
         pub fn play(&self) -> Result<(), String> {
             Err("D-Bus remote control is only available on Linux".to_string())
         }
-        pub fn play_track(&self, _track_id: &str) -> Result<(), String> {
-            Err("D-Bus remote control is only available on Linux".to_string())
-        }
         pub fn play_tracks(&self, _track_ids: &[String], _start: usize) -> Result<(), String> {
             Err("D-Bus remote control is only available on Linux".to_string())
         }
@@ -406,9 +403,6 @@ mod platform {
             Err("D-Bus remote control is only available on Linux".to_string())
         }
         pub fn seek(&self, _target: SeekTarget) -> Result<(), String> {
-            Err("D-Bus remote control is only available on Linux".to_string())
-        }
-        pub fn volume(&self) -> Result<u8, String> {
             Err("D-Bus remote control is only available on Linux".to_string())
         }
         pub fn set_volume(&self, _target: VolumeTarget) -> Result<u8, String> {

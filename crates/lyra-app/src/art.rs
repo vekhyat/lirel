@@ -32,6 +32,23 @@ pub const FULLSCREEN: u32 = 1600;
 pub const ARTIST_MAX: u32 = 2880;
 const BANNER_MAX: u32 = 4320;
 const ARTIST_PREFIX: &str = "artist:";
+/// Account avatars use their own cache namespace, never shared with artists or covers.
+pub const ACCOUNT_AVATAR_PREFIX: &str = "account:";
+
+pub fn account_avatar_key(epoch: u64, art: &Artwork) -> String {
+    let digest = Sha256::digest(art.url_template.as_bytes());
+    let hex = crate::setup::hex(digest.as_slice());
+    format!("{ACCOUNT_AVATAR_PREFIX}{epoch}:{hex}")
+}
+
+/// Account avatars stay in memory only: never read or write them in the persistent cache.
+fn disk_cache_eligible(template: &str) -> bool {
+    !is_account_avatar_key(template)
+}
+
+pub fn is_account_avatar_key(key: &str) -> bool {
+    key.starts_with(ACCOUNT_AVATAR_PREFIX)
+}
 
 fn artist_bounds(side: u32) -> (u32, u32) {
     // Both boxes cap RGBA memory at the same 6,635,520 pixels, even
@@ -204,6 +221,13 @@ impl ArtDeliveryQueue {
         s.wake_scheduled = false;
         std::mem::take(&mut s.pending)
     }
+
+    /// Drops pending completions whose cache key has `prefix` (used on sign-out/account switch).
+    pub fn discard_prefix(&self, prefix: &str) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.pending
+            .retain(|(template, _, _)| !template.starts_with(prefix));
+    }
 }
 
 #[derive(Default)]
@@ -275,6 +299,7 @@ impl Entry {
 
 #[derive(Default)]
 pub struct ArtCache {
+    revision: u64,
     /// Keyed by `Artwork::url_template` so lookups need zero string formatting or allocation.
     map: HashMap<String, Entry>,
     /// Lazy generation-stamped LRU queue: `(template, stamp)`. Stale stamps are skipped in O(1).
@@ -288,6 +313,11 @@ pub struct ArtCache {
 }
 
 impl ArtCache {
+    /// Changes on completion or eviction, but never on an LRU touch.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Marks `template` at size `px` as wanted. True when the caller should fetch it; a repeat
     /// request for a ready image only refreshes its place in the LRU in O(1).
     pub fn claim(&mut self, template: &str, px: u32) -> bool {
@@ -406,6 +436,7 @@ impl ArtCache {
             self.lru_entries += 1;
         }
         self.lru.push_back((template, stamp));
+        self.revision = self.revision.wrapping_add(1);
         self.evict_if_needed();
         self.maybe_compact_lru();
         true
@@ -415,6 +446,24 @@ impl ArtCache {
     pub fn get(&self, art: Option<&Artwork>) -> Option<&Art> {
         let art = art.filter(|a| !a.url_template.is_empty())?;
         self.map.get(&art.url_template)?.best()
+    }
+
+    /// The best decoded image for an explicitly namespaced cache key.
+    pub fn get_key(&self, key: &str) -> Option<&Art> {
+        self.map.get(key)?.best()
+    }
+
+    /// Forgets one cache key and releases its decoded image memory immediately.
+    pub fn forget_key(&mut self, key: &str) -> bool {
+        let Some(removed) = self.map.remove(key) else {
+            return false;
+        };
+        self.revision = self.revision.wrapping_add(1);
+        if removed.in_lru {
+            self.lru_entries = self.lru_entries.saturating_sub(1);
+        }
+        self.bytes = self.bytes.saturating_sub(removed.bytes());
+        true
     }
 
     fn artist_target_side(art: &Artwork, has_image: bool, display_px: f32) -> u32 {
@@ -624,6 +673,15 @@ fn default_disk_cache() -> Option<&'static DiskArtCache> {
     CACHE
         .get_or_init(|| disk_cache_dir().map(|dir| DiskArtCache::new(dir, DISK_CACHE_MAX_BYTES)))
         .as_ref()
+}
+
+/// Removes one cache key's persisted variants (used when clearing account avatars).
+pub(crate) fn forget_disk_art(template: &str) {
+    if let Some(cache) = default_disk_cache() {
+        for side in [THUMB, SMALL, LARGE, FULLSCREEN, ARTIST_MAX, BANNER_MAX] {
+            let _ = fs::remove_file(cache.entry_path(template, side));
+        }
+    }
 }
 
 fn read_cached_image_file(path: &Path) -> Option<Vec<u8>> {
@@ -889,16 +947,45 @@ pub(crate) fn fetch_http_bytes(
     limit: u64,
     allow: impl Fn(&str) -> bool,
 ) -> Option<Vec<u8>> {
+    fetch_http_inner(agent, start_url, limit, allow, None)
+}
+
+/// Fetches `length` bytes starting at `start` with a bounded HTTP Range request. Servers that
+/// ignore Range are accepted only if their complete response is bounded by `max_end`.
+#[cfg(feature = "real")]
+pub(crate) fn fetch_http_range(
+    agent: &ureq::Agent,
+    start_url: &str,
+    start: u64,
+    length: u64,
+    max_end: u64,
+    allow: impl Fn(&str) -> bool,
+) -> Option<Vec<u8>> {
+    if length == 0 || start.checked_add(length)? > max_end {
+        return None;
+    }
+    fetch_http_inner(agent, start_url, max_end, allow, Some((start, length)))
+}
+
+fn fetch_http_inner(
+    agent: &ureq::Agent,
+    start_url: &str,
+    limit: u64,
+    allow: impl Fn(&str) -> bool,
+    range: Option<(u64, u64)>,
+) -> Option<Vec<u8>> {
     if !allow(start_url) {
         return None;
     }
     let mut url = start_url.to_string();
     for _ in 0..=MAX_REDIRECTS {
-        let mut response = agent
-            .get(&url)
-            .header("User-Agent", ART_USER_AGENT)
-            .call()
-            .ok()?;
+        let mut request = agent.get(&url).header("User-Agent", ART_USER_AGENT);
+        if let Some((start, length)) = range {
+            let end = start.checked_add(length)?.checked_sub(1)?;
+            let header = format!("bytes={start}-{end}");
+            request = request.header("Range", header.as_str());
+        }
+        let mut response = request.call().ok()?;
         let status = response.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let location = response
@@ -926,6 +1013,31 @@ pub(crate) fn fetch_http_bytes(
                 .limit(16 * 1024)
                 .read_to_vec();
             return None;
+        }
+        if let Some((start, length)) = range {
+            let end = start.checked_add(length)?;
+            if status == 206 {
+                let bytes = response
+                    .body_mut()
+                    .with_config()
+                    .limit(length.saturating_add(1))
+                    .read_to_vec()
+                    .ok()?;
+                return (bytes.len() as u64 == length).then_some(bytes);
+            }
+            if status != 200 {
+                return None;
+            }
+            let bytes = response
+                .body_mut()
+                .with_config()
+                .limit(limit)
+                .read_to_vec()
+                .ok()?;
+            if (bytes.len() as u64) < end {
+                return None;
+            }
+            return Some(bytes[start as usize..end as usize].to_vec());
         }
         return response
             .body_mut()
@@ -1408,12 +1520,15 @@ pub fn fetch(
         }
         return decode(&be.catalog.image(url).ok()?);
     }
-    if let Some(bytes) = local_artwork_bytes(be, template, check_downloads)
+    if disk_cache_eligible(template)
+        && let Some(bytes) = local_artwork_bytes(be, template, check_downloads)
         && let Some(decoded) = decode(&bytes)
     {
         return Some(decoded);
     }
-    let disk = default_disk_cache();
+    let disk = disk_cache_eligible(template)
+        .then(default_disk_cache)
+        .flatten();
     if let Some(cache) = disk
         && let Some(bytes) = cache.read(template, side)
         && let Some(decoded) = decode(&bytes)
@@ -1603,8 +1718,9 @@ mod tests {
     use rune::Pixels;
 
     use super::{
-        ArtCache, ArtDeliveryQueue, CAP, Decoded, DiskArtCache, FULLSCREEN, LARGE, SMALL, SizeTier,
-        Slot, THUMB, art_side,
+        ACCOUNT_AVATAR_PREFIX, ArtCache, ArtDeliveryQueue, CAP, Decoded, DiskArtCache, FULLSCREEN,
+        LARGE, SMALL, SizeTier, Slot, THUMB, account_avatar_key, art_side, disk_cache_eligible,
+        is_account_avatar_key,
     };
     use crate::theme::Palette;
 
@@ -1943,6 +2059,55 @@ mod tests {
             cache.map["cover"].slot(SizeTier::Large),
             Slot::Ready(_)
         ));
+    }
+
+    #[test]
+    fn account_avatar_cache_keys_are_isolated_and_forgettable() {
+        let art = Artwork {
+            url_template: "https://cdn.example/avatar/{w}x{h}cc.jpg".into(),
+            width: 640,
+            height: 640,
+            ..Artwork::default()
+        };
+        let first = account_avatar_key(1, &art);
+        let second = account_avatar_key(2, &art);
+        assert_ne!(first, second);
+        assert_ne!(first, art.url_template);
+        assert!(is_account_avatar_key(&first));
+        assert!(!is_account_avatar_key(&art.url_template));
+        assert!(!first.contains("https://"));
+        assert!(!first.contains("cdn.example"));
+        assert!(!first.contains("avatar"));
+        let hex = first
+            .strip_prefix(ACCOUNT_AVATAR_PREFIX)
+            .and_then(|rest| rest.split_once(':'))
+            .map(|(_, hash)| hash)
+            .expect("epoch and digest");
+        assert_eq!(
+            hex.len(),
+            64,
+            "avatar URL is represented by a SHA-256 digest"
+        );
+        assert!(
+            hex.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        assert!(!disk_cache_eligible(&first));
+        assert!(disk_cache_eligible(&art.url_template));
+        assert!(disk_cache_eligible(&super::artist_key(&art)));
+        let mut cache = ArtCache::default();
+        assert!(cache.claim(&first, SMALL));
+        cache.finish(first.clone(), SMALL, dummy(4));
+        assert!(cache.claim(&art.url_template, SMALL));
+        cache.finish(art.url_template.clone(), SMALL, dummy(4));
+        assert!(cache.get_key(&first).is_some());
+        assert!(cache.get_key(&art.url_template).is_some());
+        assert!(cache.forget_key(&first));
+        assert!(cache.get_key(&first).is_none());
+        assert!(
+            cache.get_key(&art.url_template).is_some(),
+            "forgetting an account avatar must not evict ordinary artwork"
+        );
     }
 
     #[test]
@@ -2445,24 +2610,71 @@ mod tests {
         }
     }
 
-    fn loopback_test_loader(
-        max_workers: usize,
-        max_queued: usize,
-        offline_mode: bool,
-    ) -> super::ArtLoader {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+    fn loopback_agent(max_idle_per_host: usize) -> ureq::Agent {
+        ureq::Agent::config_builder()
             .https_only(false)
             .proxy(None)
             .http_status_as_error(false)
             .max_redirects(0)
             .max_idle_connections(16)
-            .max_idle_connections_per_host(max_workers)
+            .max_idle_connections_per_host(max_idle_per_host)
             .max_idle_age(Duration::from_secs(30))
             .timeout_connect(Some(Duration::from_secs(5)))
             .timeout_recv_response(Some(Duration::from_secs(10)))
             .timeout_global(Some(Duration::from_secs(15)))
             .build()
-            .into();
+            .into()
+    }
+
+    #[cfg(feature = "real")]
+    fn serve_http_status(
+        status_line: &'static str,
+        body: Vec<u8>,
+        requests: usize,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..requests {
+                let (mut stream, _) = listener.accept().expect("accept request");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).expect("read request");
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let header = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if stream.write_all(header.as_bytes()).is_err()
+                    || stream.write_all(&body).is_err()
+                    || stream.flush().is_err()
+                {
+                    continue;
+                }
+            }
+        });
+        (format!("http://{addr}/asset.bin"), handle)
+    }
+
+    #[cfg(feature = "real")]
+    fn serve_http_200(body: Vec<u8>, requests: usize) -> (String, std::thread::JoinHandle<()>) {
+        serve_http_status("200 OK", body, requests)
+    }
+
+    fn loopback_test_loader(
+        max_workers: usize,
+        max_queued: usize,
+        offline_mode: bool,
+    ) -> super::ArtLoader {
+        let agent = loopback_agent(max_workers);
         super::ArtLoader::with_runner(
             max_workers,
             max_queued,
@@ -2929,6 +3141,59 @@ mod tests {
         assert_eq!(server.total_requests(), 3);
         let order = server.request_order();
         assert_eq!(order, ["/blocker-evict", "/s-5-large", "/s-4"]);
+    }
+
+    #[cfg(feature = "real")]
+    #[test]
+    fn fetch_http_range_accepts_200_fallback_within_max_end_and_extracts_requested_slice() {
+        let body: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let (url, server) = serve_http_200(body.clone(), 2);
+        let agent = loopback_agent(2);
+        let allow = |u: &str| u.starts_with("http://127.0.0.1:");
+
+        let first = super::fetch_http_range(&agent, &url, 0, 512, 8192, allow)
+            .expect("200 fallback should return the requested prefix slice");
+        assert_eq!(first.as_slice(), &body[..512]);
+
+        let second = super::fetch_http_range(&agent, &url, 512, 512, 8192, allow)
+            .expect("200 fallback should return the requested interior slice");
+        assert_eq!(second.as_slice(), &body[512..1024]);
+
+        server.join().unwrap();
+    }
+
+    #[cfg(feature = "real")]
+    #[test]
+    fn fetch_http_range_rejects_200_fallback_exceeding_max_end() {
+        let body = vec![0xAB; 4096];
+        let (url, server) = serve_http_200(body, 1);
+        let agent = loopback_agent(1);
+
+        let result = super::fetch_http_range(&agent, &url, 0, 512, 1024, |u| {
+            u.starts_with("http://127.0.0.1:")
+        });
+        assert!(
+            result.is_none(),
+            "a 200 response larger than max_end must be rejected"
+        );
+        server.join().unwrap();
+    }
+
+    #[cfg(feature = "real")]
+    #[test]
+    fn fetch_http_range_rejects_non_200_or_206_statuses() {
+        let agent = loopback_agent(2);
+        let allow = |u: &str| u.starts_with("http://127.0.0.1:");
+
+        for status_line in ["204 No Content", "416 Range Not Satisfiable"] {
+            let (url, server) = serve_http_status(status_line, Vec::new(), 1);
+            let result = super::fetch_http_range(&agent, &url, 0, 512, 4096, allow);
+            assert!(
+                result.is_none(),
+                "a {status_line} response must be rejected"
+            );
+            server.join().unwrap();
+        }
     }
 
     #[test]

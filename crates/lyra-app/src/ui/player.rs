@@ -2,7 +2,9 @@
 //! inspector for lyrics and the queue, and full-screen Now Playing with an artwork-driven blur.
 
 use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::PI;
+use std::hash::{Hash, Hasher};
 
 use lyra_core::{StreamQuality, Track};
 use rune::{
@@ -20,6 +22,7 @@ use crate::ui::kit::{
     self, ChildOpt, Tint, artwork, button_box, flex_col, glass, ic, icon_btn, pin_fill,
 };
 use crate::ui::lyrics_options;
+use crate::ui::marquee::Slot as MarqueeSlot;
 use crate::ui::menu::{self, MenuTarget};
 use crate::ui::{BAR_H, INSET, PANEL_R, TOP};
 
@@ -963,7 +966,7 @@ fn bar_cover(s: &Lyra, side: f32, radius: f32, t: Theme) -> El {
     if s.fullscreen {
         return el().key("bar-cover-gap").size(side, side);
     }
-    automix::cover(s, side, side, 0.0, false, t)
+    automix::cover(s, side, side, 0.0, false, "player-bar", t)
         .key("bar-cover")
         .radius(radius)
         .clip_rounded(radius)
@@ -1040,7 +1043,9 @@ fn tahoe_now_playing(s: &Lyra, art_gap: f32, t: Theme) -> El {
         );
 
     let is_fav = s.is_favorite(tr);
-    let title_row = kit::title_with_explicit(
+    let title_row = kit::title_with_explicit_marquee(
+        s,
+        MarqueeSlot::Bar,
         &tr.title,
         theme::SMALL_STRONG,
         t.text,
@@ -1722,6 +1727,7 @@ pub(super) fn bar_favorite_btn_sized(
     t: Theme,
 ) -> El {
     let fav = s.is_favorite(tr);
+    let pending = s.is_song_rating_pending(tr);
     let track = tr.clone();
     button_box(
         "bar-favorite",
@@ -1729,17 +1735,18 @@ pub(super) fn bar_favorite_btn_sized(
         side,
         side / 2.0,
         if fav {
-            tr!("action.favourited")
+            tr!("action.unfavourite")
         } else {
             tr!("action.favourite")
         },
     )
     .checked(fav)
+    .opacity(if pending { 0.6 } else { 1.0 })
     .hover(t.glass.hover)
     .press(t.press)
     .press_scale(0.90)
     .motion(theme::SNAP)
-    .on_press(move |s: &mut Lyra| s.favorite(&track))
+    .on_press(move |s: &mut Lyra| s.toggle_favorite(&track))
     .child(ic(
         if fav { &HEART_FILLED } else { &HEART_OUTLINE },
         icon_size,
@@ -1808,7 +1815,7 @@ fn bar_now(s: &Lyra, show_favorite: bool, t: Theme) -> El {
                 .group_opacity(0.0, 1.0)
                 .child(ic(&icons::EXPAND, 13.0, Color::WHITE)),
         );
-    let can_fav = show_favorite && s.can_favorite(tr);
+    let can_fav = show_favorite && s.favorite_action_available(tr);
     let meta = col()
         .key("bar-meta")
         .shrink()
@@ -1820,7 +1827,9 @@ fn bar_now(s: &Lyra, show_favorite: bool, t: Theme) -> El {
         .on_press(|s: &mut Lyra| s.open_fullscreen())
         .child(automix::handover(
             s,
-            kit::title_with_explicit(
+            kit::title_with_explicit_marquee(
+                s,
+                MarqueeSlot::Bar,
                 &tr.title,
                 theme::SMALL_STRONG,
                 t.text,
@@ -2589,11 +2598,16 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
                 .on_press(|s: &mut Lyra| s.toggle_autoplay()),
         );
     }
-    c = c.child(header).child_opt(
-        s.now
-            .as_ref()
-            .map(|tr| queue_row(s, tr, None, w, true, t, on_dark)),
-    );
+    let surface = queue_surface_version(s, w, t, on_dark);
+    c = c.child(header).child_opt(s.now.as_ref().map(|tr| {
+        let key = queue_row_key(tr, None);
+        let version = queue_row_version(s, surface, tr, None, true);
+        queue_row_memo(key, version, || {
+            #[cfg(test)]
+            note_queue_row_build();
+            queue_row(s, tr, None, w, true, t, on_dark)
+        })
+    }));
 
     let up = s.queue.upcoming_refs(QUEUE_LIMIT);
     let explicit = s.queue.remaining();
@@ -2762,7 +2776,13 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
         } else if is_station && station_user_queued > 0 && k == station_user_queued {
             c = c.child(section(tr!("player.station_up_next")));
         }
-        c = c.child(queue_row(s, tr, Some(k), w, false, t, on_dark));
+        let key = queue_row_key(tr, Some(k));
+        let version = queue_row_version(s, surface, tr, Some(k), false);
+        c = c.child(queue_row_memo(key, version, || {
+            #[cfg(test)]
+            note_queue_row_build();
+            queue_row(s, tr, Some(k), w, false, t, on_dark)
+        }));
     }
     let hidden = if is_station {
         0
@@ -2777,6 +2797,124 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
             .px(8.0)
             .pt(8.0)
     }))
+}
+
+fn queue_row_key(tr: &Track, k: Option<usize>) -> String {
+    format!("q-{}-{}", tr.id, k.map_or(-1, |k| k as i64))
+}
+
+/// Queue-wide inputs that a row's memoized subtree can depend on. Per-row track fields, art
+/// loading state and drag position join this in [`queue_row_version`].
+fn queue_surface_version(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> u64 {
+    let mut h = DefaultHasher::new();
+    crate::i18n::revision().hash(&mut h);
+    w.to_bits().hash(&mut h);
+    on_dark.hash(&mut h);
+    match s.repeat() {
+        Repeat::Off => 0u8,
+        Repeat::All => 1,
+        Repeat::One => 2,
+    }
+    .hash(&mut h);
+    (
+        s.queue.station().is_some(),
+        s.queue.is_track_station(),
+        s.queue.remaining(),
+        s.queue.suggestion_count(),
+        s.queue.station_user_queued(),
+        s.queue.station_user_queued_count(),
+    )
+        .hash(&mut h);
+    (
+        t.hair.to_bits(),
+        t.surface,
+        t.sidebar_sel,
+        t.hover,
+        t.press,
+        t.sep_subtle,
+        t.art_border,
+        t.text,
+        t.text2,
+        t.text3,
+        t.accent,
+        t.accent_text,
+    )
+        .hash(&mut h);
+    h.finish()
+}
+
+fn queue_row_version(s: &Lyra, surface: u64, tr: &Track, k: Option<usize>, current: bool) -> u64 {
+    let mut h = DefaultHasher::new();
+    surface.hash(&mut h);
+    k.hash(&mut h);
+    current.hash(&mut h);
+    tr.id.hash(&mut h);
+    tr.title.hash(&mut h);
+    tr.artist.hash(&mut h);
+    tr.duration_ms.hash(&mut h);
+    tr.artwork
+        .as_ref()
+        .map(|a| {
+            (
+                a.url_template.as_str(),
+                a.width,
+                a.height,
+                a.bg_color.as_deref(),
+            )
+        })
+        .hash(&mut h);
+    s.art
+        .get(tr.artwork.as_ref())
+        .map(|a| rune::Pixels::signature(&a.px))
+        .hash(&mut h);
+    if current {
+        s.is_playing().hash(&mut h);
+    } else if let Some(k) = k {
+        let drag = match &s.queue_drag {
+            Some(d) if d.from == k && d.dy.abs() >= super::playlists::REORDER_SLOP => {
+                (1u8, d.dy.to_bits())
+            }
+            Some(d) if d.from < k && k <= d.to => (2u8, 0),
+            Some(d) if d.to <= k && k < d.from => (3u8, 0),
+            _ => (0u8, 0),
+        };
+        drag.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn queue_row_memo<H: std::hash::Hash>(key: String, version: H, build: impl FnOnce() -> El) -> El {
+    #[cfg(test)]
+    if !queue_memo_enabled() {
+        return build().key(key);
+    }
+    memo(key, version, build)
+}
+
+#[cfg(test)]
+thread_local! {
+    static QUEUE_MEMO_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static QUEUE_ROW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn queue_memo_enabled() -> bool {
+    !QUEUE_MEMO_OFF.with(|off| off.get())
+}
+
+#[cfg(test)]
+fn set_queue_memo_off(off: bool) {
+    QUEUE_MEMO_OFF.with(|cell| cell.set(off));
+}
+
+#[cfg(test)]
+fn note_queue_row_build() {
+    QUEUE_ROW_BUILDS.with(|builds| builds.set(builds.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+fn take_queue_row_builds() -> usize {
+    QUEUE_ROW_BUILDS.with(|builds| builds.replace(0))
 }
 
 fn draggable_song(mut row: El, s: &Lyra, k: usize, id: String, start: usize, end: usize) -> El {
@@ -2864,7 +3002,6 @@ fn queue_row(
     };
 
     let mut r = row()
-        .key(format!("q-{}-{}", tr.id, k.map_or(-1, |k| k as i64)))
         .w(w)
         .h(QUEUE_ROW_HEIGHT)
         .px(8.0)
@@ -3200,7 +3337,7 @@ fn fs_art(s: &Lyra, side: f32, compact: bool, t: Theme) -> El {
     } else {
         (12.0, 22.0, 60.0, 0.48)
     };
-    automix::cover(s, side, side, 0.0, false, t)
+    automix::cover(s, side, side, 0.0, false, "player-fs-art", t)
         .key("fs-art")
         .radius(radius)
         .clip_rounded(radius)
@@ -3225,7 +3362,9 @@ fn fs_meta(s: &Lyra, tr: &Track, width: f32, t: Theme) -> El {
     automix::handover(s, col().key("fs-meta"))
         .min_w(0.0)
         .gap(gap)
-        .child(kit::title_with_explicit(
+        .child(kit::title_with_explicit_marquee(
+            s,
+            MarqueeSlot::Fullscreen,
             &tr.title,
             title,
             Color::WHITE,
@@ -3379,9 +3518,9 @@ pub(crate) fn fs_panel_box(s: &Lyra, w: f32, h: f32) -> (f32, f32) {
     match s.fullscreen_layout {
         FullscreenLayout::Immersive if fs_halves(w, h) => {
             let half = (w * 0.5).min(h * 1.2);
-            let overhang = (half * FS_DISSOLVE_OVERHANG).round();
+            let inset = (half * FS_PANEL_INSET).round();
             (
-                (half - 2.0 * overhang).min(1024.0).floor(),
+                (half - 2.0 * inset).min(1024.0).floor(),
                 h - FS_BAR_H - (h * 0.035).clamp(16.0, 48.0),
             )
         }
@@ -3651,11 +3790,11 @@ fn fs_centred_cover(s: &Lyra, mid: f32, top: f32, side: f32, scale: f32, t: Them
         .child(fs_detail(s, fs_art(s, side, false, t), side * scale))
 }
 
-/// Right-edge dissolve fractions of `half` for the fullscreen Immersive split.
-/// The ramp starts and ends equally far from the window centre so its middle lands on the
-/// midline, and the panel starts where the dissolve ends with a mirrored right margin.
-const FS_DISSOLVE_LEAD: f32 = 0.08;
-const FS_DISSOLVE_OVERHANG: f32 = 0.08;
+// Fractions of the immersive stage's half-width. The panel keeps its mirrored
+// margins while the artwork fades from 42% to 53%, just clear of the text at 54%.
+const FS_PANEL_INSET: f32 = 0.08;
+const FS_DISSOLVE_LEAD: f32 = 0.16;
+const FS_DISSOLVE_OVERHANG: f32 = 0.06;
 
 fn fs_immersive(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> El {
     let open = s.fs_panel != Panel::None;
@@ -3663,10 +3802,8 @@ fn fs_immersive(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> E
     // Keep the two halves equally far from the middle, even when an ultrawide display
     // leaves more room than a square sleeve can fill.
     let half = mid.min(h * 1.2);
-    let lead = (half * FS_DISSOLVE_LEAD).round();
-    let overhang = (half * FS_DISSOLVE_OVERHANG).round();
-    let fade_w = lead + overhang;
-    let sleeve_w = (half + overhang).min(h * 1.08);
+    let inset = (half * FS_PANEL_INSET).round();
+    let sleeve_w = (half + inset).min(h * 1.08);
     let sleeve_y = (FS_BAR_H - h.min(sleeve_w) * 0.085).max(0.0).round();
     let sleeve_h = (h - sleeve_y).min(sleeve_w * 1.08).floor();
 
@@ -3683,8 +3820,8 @@ fn fs_immersive(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> E
     let side = inner.min(h - FS_BAR_H - card_h - 16.0).floor();
     let top = ((h - side - card_h) * 0.5).max(FS_BAR_H).round();
     let (art, cx, cy) = if open {
-        let x = mid + overhang - sleeve_w;
-        let sleeve = fs_sleeve(s, [x, sleeve_y, sleeve_w, sleeve_h], fade_w, scale, t);
+        let x = mid + inset - sleeve_w;
+        let sleeve = fs_sleeve(s, [x, sleeve_y, sleeve_w, sleeve_h], half, scale, t);
         let bottom = (h * 0.055)
             .clamp(22.0, 80.0)
             .max((h - sleeve_h - sleeve_y) * 0.5);
@@ -3721,20 +3858,20 @@ fn fs_immersive(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> E
                 .center_y()
                 .child(fs_meta(s, tr, inner, t).grow(1.0).shrink())
                 .child_opt(
-                    s.can_favorite(tr)
+                    s.favorite_action_available(tr)
                         .then(|| bar_favorite_btn_sized(s, tr, 32.0, 17.0, g)),
                 ),
         )
         .child(fs_controls(s, inner, 8.0));
 
     let panel = open.then(|| {
-        let panel_w = (half - 2.0 * overhang).min(1024.0).floor();
+        let panel_w = (half - 2.0 * inset).min(1024.0).floor();
         let panel_h = h - FS_BAR_H - (h * 0.035).clamp(16.0, 48.0);
         let x = mid + (half - panel_w) * 0.5;
         el().key("fs-panel-area")
             .absolute(x, FS_BAR_H)
             .size(panel_w, panel_h)
-            .transition(Transition::offset(overhang, 0.0).combined(Transition::opacity()))
+            .transition(Transition::offset(inset, 0.0).combined(Transition::opacity()))
             .transition_motion(FS_SLIDE, FS_SLIDE)
             .transition_opacity_motion(fs_panel_fade_in(s), FS_FADE)
             .child(fs_panel_view(s, panel_w, panel_h, t))
@@ -3748,20 +3885,21 @@ fn fs_immersive(s: &Lyra, tr: &Track, w: f32, h: f32, scale: f32, t: Theme) -> E
         .child_opt(panel)
 }
 
-/// Soft-clip the sleeve into the backdrop. The right-edge dissolve starts ahead of the
-/// window centre and finishes just past it so the perceptual blend lands on the midline.
-/// Put it on the parent so the matched cover blends back into a crisp square as it travels.
-fn fs_sleeve(s: &Lyra, [x, y, w, h]: [f32; 4], right_fade: f32, scale: f32, t: Theme) -> El {
-    let cover = automix::cover(s, w, h, 0.0, false, t)
+/// Shorten only the clip so the matched artwork keeps its crop and flight geometry.
+fn fs_sleeve(s: &Lyra, [x, y, w, h]: [f32; 4], half: f32, scale: f32, t: Theme) -> El {
+    let lead = (half * FS_DISSOLVE_LEAD).round();
+    let overhang = (half * FS_DISSOLVE_OVERHANG).round();
+    let clip_w = w - (half * FS_PANEL_INSET).round() + overhang;
+    let cover = automix::cover(s, w, h, 0.0, false, "player-fs-sleeve", t)
         .key("fs-art")
         .matched(NP_ART)
         .matched_motion(fs_art_flight(s).completion(FS_LANDED_TOKEN))
         .on_anim_complete(note_cover_landed);
     el().key("fs-sleeve")
         .absolute(x, y)
-        .size(w, h)
+        .size(clip_w, h)
         .transition(Transition::none())
-        .clip_fade((x * 2.0).min(w * 0.14), y * 2.0, right_fade, h * 0.26)
+        .clip_fade((x * 2.0).min(w * 0.14), y * 2.0, lead + overhang, h * 0.26)
         .child(fs_detail(s, cover, w.max(h) * scale))
 }
 
@@ -4039,7 +4177,7 @@ mod tests {
         let mut s = Lyra::new(Backend::mock(), Saved::default());
         s.sync = true;
         s.fullscreen = true;
-        s.now = Some(Track {
+        let now = Track {
             id: "t1".into(),
             title: "BOOMERAN".into(),
             artist: "Jaze".into(),
@@ -4047,7 +4185,9 @@ mod tests {
             artist_id: Some("artist-2".into()),
             album_id: Some("album-0".into()),
             ..Default::default()
-        });
+        };
+        s.hydrate_song_favorites(std::iter::once(&now));
+        s.now = Some(now);
         s
     }
 
@@ -4365,12 +4505,9 @@ mod tests {
     }
 
     #[test]
-    fn immersive_split_optically_centres_dissolve_and_balances_both_halves() {
-        let smoothstep = |t: f32| {
-            let t = t.clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        };
+    fn immersive_sleeve_fades_before_the_panel_without_reframing_art() {
         for (w, h, uncapped_panel) in [
+            (1024.0, 768.0, true),
             (1440.0, 900.0, true),
             (1920.0, 1080.0, true),
             (2560.0, 1080.0, false),
@@ -4381,8 +4518,6 @@ mod tests {
                 let mut rt = Runtime::new(s, crate::ui::view, (w, h), Env::default());
                 rt.frame(0.0);
 
-                let mid = w * 0.5;
-                let half = mid.min(h * 1.2);
                 let sleeve = rt.presented("fs-sleeve").expect("fs-sleeve").0;
                 let sleeve_right = sleeve[0] + sleeve[2];
                 let panel_rect = rt.presented("fs-panel-area").expect("fs-panel-area").0;
@@ -4403,33 +4538,15 @@ mod tests {
                     .expect("fs-sleeve right-edge dissolve instance");
 
                 let fade_start = sleeve_right - right_fade;
-                let lead = mid - fade_start;
-                let overhang = sleeve_right - mid;
-                let alpha_mid = smoothstep(overhang / right_fade);
                 let at = format!("{panel:?} at {w}x{h}");
-
-                // Dissolve is centred on the midline, and ends symmetrically past it.
-                let fade_mid = (fade_start + sleeve_right) * 0.5;
+                let art = rt.presented("fs-art").expect("fs-art").0;
+                assert!((fade_start - w * 0.42).abs() < 1.0, "{at}: fade start");
+                assert!((sleeve_right - w * 0.53).abs() < 1.0, "{at}: fade end");
                 assert!(
-                    (lead - overhang).abs() <= 1.0,
-                    "{at}: lead ({lead}) and overhang ({overhang}) must match"
+                    (art[0] + art[2] - w * 0.54).abs() < 1.0,
+                    "{at}: preserve the cover's original right edge"
                 );
-                assert!(
-                    (fade_mid - mid).abs() < 1.0,
-                    "{at}: fade middle ({fade_mid}) must lie on the screen middle ({mid})"
-                );
-                assert!(
-                    overhang > 0.0 && overhang <= half * 0.09,
-                    "{at}: overhang ({overhang}) should finish just past mid"
-                );
-                assert!(
-                    right_fade > half * 0.14,
-                    "{at}: dissolve ({right_fade}) should be at least 14% of half"
-                );
-                assert!(
-                    (0.45..=0.55).contains(&alpha_mid),
-                    "{at}: alpha at mid ({alpha_mid:.4}) should be halfway through the fade"
-                );
+                assert!(panel_rect[0] > sleeve_right, "{at}: fade clears panel");
 
                 // Controls and lyrics/queue centres remain symmetric at 25% and 75%.
                 assert!(
@@ -4446,15 +4563,9 @@ mod tests {
                 );
 
                 if uncapped_panel {
-                    // Panel starts right where the dissolve hits 0% alpha and mirrors the margin.
                     assert!(
-                        (panel_rect[0] - sleeve_right).abs() < 1.0,
-                        "{at}: panel start {} != dissolve end {sleeve_right}",
-                        panel_rect[0]
-                    );
-                    assert!(
-                        ((w - (panel_rect[0] + panel_rect[2])) - overhang).abs() < 1.0,
-                        "{at}: right panel margin mirrors overhang"
+                        (panel_rect[0] - w * 0.54).abs() < 1.0,
+                        "{at}: preserve the panel inset"
                     );
                     assert!(
                         panel_rect[2] > w * 0.41,
@@ -4465,10 +4576,6 @@ mod tests {
                     assert!(
                         sleeve[0] > 0.0,
                         "{at}: ultrawide sleeve stays inset from left"
-                    );
-                    assert!(
-                        panel_rect[0] >= sleeve_right - 0.5,
-                        "{at}: ultrawide panel clears dissolve end"
                     );
                     assert!(
                         (panel_rect[2] - 1024.0).abs() < 0.5,
@@ -5754,7 +5861,7 @@ mod tests {
     }
 
     #[test]
-    fn bar_favorite_toggles_catalog_tracks_and_hides_for_uploads_or_narrow_bars() {
+    fn bar_favorite_toggles_catalog_and_library_tracks_and_hides_on_narrow_bars() {
         let mut s = fullscreen_player();
         s.fullscreen = false;
         let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::default());
@@ -5768,31 +5875,34 @@ mod tests {
         let idle = fav_btn(&rt).expect("bar-favorite mounted for catalog track");
         assert_eq!(idle.label.as_deref(), Some("Favourite"));
 
-        // Clicking invokes `favorite` (in mock mode the cloud call errors and reverts,
-        // while positive recommender signal confirms the click reached `favorite`).
         rt.click("bar-favorite");
         rt.frame(0.1);
         assert!(
-            rt.state.recommender.artist_affinity_score("Jaze") > 0.0,
-            "clicking bar-favorite should invoke favorite"
+            rt.state.is_favorite(rt.state.now.as_ref().unwrap()),
+            "clicking bar-favorite should add the favorite"
         );
-
-        // When favourited, the heart reflects active state & label.
-        rt.update(|s, _| {
-            s.favorites.insert("t1".into());
-        });
-        rt.frame(0.1);
         let active = fav_btn(&rt).expect("bar-favorite mounted when favourited");
-        assert_eq!(active.label.as_deref(), Some("Favourited"));
+        assert_eq!(active.label.as_deref(), Some("Remove from Favourites"));
 
-        // Library-only uploads (i.*) cannot be favourited via the catalog API.
+        rt.click("bar-favorite");
+        rt.frame(0.1);
+        assert!(
+            !rt.state.is_favorite(rt.state.now.as_ref().unwrap()),
+            "clicking the active heart should remove the favorite"
+        );
+        let idle = fav_btn(&rt).expect("bar-favorite remains mounted");
+        assert_eq!(idle.label.as_deref(), Some("Favourite"));
+
+        // Library-only uploads use the library-songs rating resource and keep the control.
         rt.update(|s, _| {
             if let Some(now) = s.now.as_mut() {
                 now.id = "i.upload123".into();
             }
+            let now = s.now.clone().expect("current track");
+            s.hydrate_song_favorites(std::iter::once(&now));
         });
         rt.frame(0.1);
-        assert!(fav_btn(&rt).is_none());
+        assert!(fav_btn(&rt).is_some());
 
         // Restore a catalog track and verify the quick heart hides cleanly at narrow widths.
         rt.update(|s, _| {
@@ -5803,6 +5913,30 @@ mod tests {
         let mut narrow = Runtime::new(rt.state, crate::ui::view, (640.0, 600.0), Env::default());
         narrow.frame(0.0);
         assert!(narrow.find("bar-favorite").is_none());
+    }
+
+    #[test]
+    fn bar_menu_offers_suggest_less_and_click_runs_it() {
+        let mut s = fullscreen_player();
+        s.fullscreen = false;
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.click("bar-more");
+        rt.frame(0.1);
+        assert!(rt.find("menu-suggest-less").is_some());
+        rt.click("menu-suggest-less");
+        rt.frame(0.1);
+        let now = rt.state.now.clone().expect("current song");
+        assert_eq!(
+            rt.state.favorite_state(&now),
+            lyra_core::FavoriteState::NotFavorite
+        );
+        assert!(
+            rt.state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("fewer"))
+        );
     }
 
     #[test]
@@ -6693,21 +6827,32 @@ mod tests {
 
             assert!(rt.find("bar-favorite").is_none());
             assert!(rt.find("bar-favorite-star").is_none());
+            // A refused request rolls the optimistic mark back and reports an error.
+            rt.update(|s, _| {
+                if let Some(now) = s.now.as_mut() {
+                    now.id = lyra_core::mock::FAIL_FAVORITE_SONG.into();
+                }
+                let now = s.now.clone().expect("current track");
+                s.hydrate_song_favorites(std::iter::once(&now));
+            });
             rt.click("bar-more");
             settle(&mut rt);
             assert!(
                 rt.find("menu-fav").is_some(),
                 "Favourite missing from '...' menu at {w}px"
             );
-            // The synchronous mock backend refuses the request. Verify it reached
-            // the favourite handler and the optimistic mark was rolled back.
             rt.click("menu-fav");
             settle(&mut rt);
-            assert!(rt.state.recommender.artist_affinity_score("Jaze") > 0.0);
             assert!(!rt.state.is_favorite(rt.state.now.as_ref().unwrap()));
             assert!(rt.find("bar-favorite-star").is_none());
+            assert!(rt.state.toast.is_some());
 
-            // Retry with the response pending to observe the optimistic frame.
+            // Keep the response pending to observe the optimistic frame.
+            rt.update(|s, _| {
+                if let Some(now) = s.now.as_mut() {
+                    now.id = "t1".into();
+                }
+            });
             rt.click("bar-more");
             settle(&mut rt);
             rt.state.sync = false;
@@ -7303,5 +7448,181 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn queue_panel_app(upcoming: usize) -> Lyra {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.autoplay = false;
+        let tracks: Vec<Track> = (0..=upcoming)
+            .map(|i| Track {
+                id: format!("q{i}"),
+                title: format!("Queue Track {i}"),
+                artist: format!("Artist {}", i % 3),
+                album: "Queue Album".into(),
+                duration_ms: 180_000 + i as u64 * 1_000,
+                ..Default::default()
+            })
+            .collect();
+        app.play_tracks(tracks, crate::queue::Start::Track(0));
+        app.status.state = lyra_core::PlayerState::Paused;
+        app.panel = Panel::Queue;
+        app
+    }
+
+    #[test]
+    fn queue_panel_memoizes_fifty_rows_and_preserves_clicks_drag_and_menu() {
+        set_queue_memo_off(false);
+        take_queue_row_builds();
+        let app = queue_panel_app(50);
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..120 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(rt.find("q-q1-0").is_some());
+        assert!(
+            rt.find("q-q50-49").is_some(),
+            "all 50 upcoming rows stay mounted"
+        );
+        let mounted_rows = rt
+            .elements()
+            .iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("q-")))
+            .count();
+        assert!(
+            mounted_rows >= 51,
+            "expected current + 50 rows, got {mounted_rows}"
+        );
+
+        take_queue_row_builds();
+        rt.invalidate();
+        rt.frame(0.016);
+        assert_eq!(
+            take_queue_row_builds(),
+            0,
+            "an unrelated rebuild must reuse all queue row memos"
+        );
+
+        // Dragging past the slop threshold rebuilds only the dragged row and rows whose
+        // offset changes.
+        let (from_x, from_y) = rt.find("q-q1-0").unwrap();
+        let (_, dest_y) = rt.find("q-q3-2").unwrap();
+        rt.pointer_move(from_x, from_y);
+        rt.pointer_down(from_x, from_y);
+        rt.frame(0.05);
+        take_queue_row_builds();
+        rt.pointer_move(from_x, dest_y);
+        rt.frame(0.05);
+        let drag = rt.state.queue_drag.as_ref().expect("drag is active");
+        assert_eq!((drag.from, drag.to), (0, 2));
+        let drag_builds = take_queue_row_builds();
+        assert!(
+            (1..=8).contains(&drag_builds),
+            "only the dragged and shifted rows should rebuild, got {drag_builds}"
+        );
+
+        rt.pointer_up(from_x, dest_y);
+        rt.frame(0.05);
+        assert!(rt.state.queue_drag.is_none());
+        assert!(rt.find("q-q2-0").is_some(), "queue row keys follow reorder");
+        assert!(rt.find("q-q1-2").is_some());
+
+        // The reordered row's menu still targets the track now at index 0.
+        rt.click("queue-more-0");
+        rt.frame(0.05);
+        match rt.state.menu.as_ref().map(|m| &m.target) {
+            Some(MenuTarget::Queue { k, id }) => {
+                assert_eq!(*k, 0);
+                assert_eq!(id, "q2");
+            }
+            other => panic!("expected queue menu for the reordered row, got {other:?}"),
+        }
+        rt.update(|s, _| s.menu = None);
+        rt.frame(0.05);
+
+        // Clicking the reordered row jumps to the track now in that slot.
+        rt.click("q-q2-0");
+        rt.frame(0.05);
+        assert_eq!(rt.state.queue.current().map(|t| t.id.as_str()), Some("q2"));
+        set_queue_memo_off(false);
+    }
+
+    #[test]
+    fn queue_row_memo_tracks_theme_and_play_state() {
+        set_queue_memo_off(false);
+        take_queue_row_builds();
+        let app = queue_panel_app(3);
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..120 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+
+        take_queue_row_builds();
+        rt.update(|s, _| s.accent = crate::theme::Accent::Blue);
+        rt.frame(0.016);
+        let theme_builds = take_queue_row_builds();
+        assert!(
+            theme_builds >= 4,
+            "theme change must rebuild current and upcoming rows, got {theme_builds}"
+        );
+
+        take_queue_row_builds();
+        rt.update(|s, _| s.status.state = lyra_core::PlayerState::Playing);
+        rt.frame(0.016);
+        let play_builds = take_queue_row_builds();
+        assert_eq!(
+            play_builds, 1,
+            "play state should only rebuild the current row"
+        );
+        set_queue_memo_off(false);
+    }
+
+    #[test]
+    #[ignore = "headless queue panel 50-row build timing benchmark"]
+    fn bench_queue_50_rows_headless_build_timing() {
+        use std::time::Instant;
+
+        for memoized in [false, true] {
+            set_queue_memo_off(!memoized);
+            let app = queue_panel_app(50);
+            let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+            rt.frame(0.0);
+            for _ in 0..120 {
+                if !rt.frame(1.0 / 60.0) {
+                    break;
+                }
+            }
+            take_queue_row_builds();
+            let frames = 60usize;
+            let mut ms = Vec::with_capacity(frames);
+            for _ in 0..frames {
+                rt.invalidate();
+                let t0 = Instant::now();
+                rt.frame(1.0 / 60.0);
+                ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            let row_builds = take_queue_row_builds();
+            ms.sort_by(|a, b| a.total_cmp(b));
+            let p50 = ms[ms.len() / 2];
+            let p99 = ms[((ms.len() - 1) as f64 * 0.99).round() as usize];
+            let mean = ms.iter().sum::<f64>() / ms.len() as f64;
+            let mounted_rows = rt
+                .elements()
+                .iter()
+                .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("q-")))
+                .count();
+            println!(
+                "queue-50 memo={memoized} row_builds={row_builds} mounted_rows={mounted_rows} layout_nodes={} text_nodes={} p50_ms={p50:.3} p99_ms={p99:.3} mean_ms={mean:.3}",
+                rt.stats.layout_total_nodes, rt.stats.layout_text_visited_nodes
+            );
+        }
+        set_queue_memo_off(false);
     }
 }

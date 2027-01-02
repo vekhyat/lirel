@@ -7,6 +7,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+/// Some mock artists and playlist covers advertise an animated loop in their metadata.
+fn mock_motion(kind: &str, index: usize) -> Option<MotionCover> {
+    index.is_multiple_of(2).then(|| MotionCover {
+        master: format!("mock://motion/{kind}/{index}"),
+    })
+}
+
 fn art(i: usize) -> Option<Artwork> {
     let (bg, fg, ink) = mock_art::palette_hex(i);
     Some(Artwork {
@@ -377,6 +384,25 @@ fn simple_artist(j: usize) -> Artist {
     }
 }
 
+fn mock_artist_videos(i: usize) -> Vec<Track> {
+    let (primary_title, name, _) = ALBUMS[i % ALBUMS.len()];
+    let artist_id = format!("artist-{i}");
+    (0..3)
+        .map(|n| Track {
+            // Numeric catalog ids so the same explicit Apple Music validator serves mock cards.
+            id: format!("{}{:02}", 1_800_000_000 + i * 100, n),
+            title: format!("{} (Video)", SONG_WORDS[(i + n) % SONG_WORDS.len()]),
+            artist: name.into(),
+            album: primary_title.into(),
+            artist_id: Some(artist_id.clone()),
+            duration_ms: 180_000 + n as u64 * 15_000,
+            artwork: art((i + n) % ALBUMS.len()),
+            is_music_video: true,
+            ..Track::default()
+        })
+        .collect()
+}
+
 fn shelf(id: impl Into<String>, title: &str, items: Vec<Item>) -> Shelf {
     Shelf {
         id: id.into(),
@@ -391,7 +417,6 @@ fn mock_artist(i: usize) -> Artist {
     let id = format!("artist-{i}");
     let genre = primary.genre.clone();
     let city = CITIES[i % CITIES.len()];
-    let primary_title = primary.title.clone();
     let word = |k: usize| SONG_WORDS[(i + k) % SONG_WORDS.len()];
     let other_artist = |k: usize| {
         let j = (i + k) % ALBUMS.len();
@@ -483,22 +508,11 @@ fn mock_artist(i: usize) -> Artist {
             ..Playlist::default()
         })
         .collect(),
-        music_videos: (0..3)
-            .map(|n| Track {
-                id: format!("mv-{i}-{n}"),
-                title: format!("{} (Video)", word(n)),
-                artist: name.clone(),
-                album: primary_title.clone(),
-                artist_id: Some(id.clone()),
-                duration_ms: 180_000 + n as u64 * 15_000,
-                artwork: art((i + n) % ALBUMS.len()),
-                is_music_video: true,
-                ..Track::default()
-            })
-            .collect(),
+        music_videos: mock_artist_videos(i),
         similar_artists: (1..5)
             .map(|k| simple_artist((i + k) % ALBUMS.len()))
             .collect(),
+        favorite: FavoriteState::NotFavorite,
     }
 }
 
@@ -518,6 +532,32 @@ pub fn playlist(i: usize) -> Playlist {
 
 const FAIL_CREATE: &str = "fail-create";
 const FAIL_TRACK: &str = "fail-track";
+/// Mock song ID whose account favorite/rating mutations fail deterministically.
+pub const FAIL_FAVORITE_SONG: &str = "fail-favorite";
+/// Mock song ID whose Suggest Less mutation fails deterministically.
+pub const FAIL_SUGGEST_LESS: &str = "fail-suggest-less";
+/// Mock artist ID whose account favorite mutation fails deterministically.
+pub const FAIL_ARTIST_FAVORITE: &str = "fail-artist-favorite";
+/// Mock playlist title whose track rewrite fails deterministically.
+pub const FAIL_PLAYLIST_REPLACE: &str = "fail-replace";
+/// Mock playlist title whose deletion fails deterministically.
+pub const FAIL_PLAYLIST_DELETE: &str = "fail-delete";
+/// Mock playlist title whose server tracks change just before a rewrite is checked.
+pub const FAIL_PLAYLIST_CONFLICT: &str = "fail-conflict";
+/// Mock playlist title whose pin write fails deterministically.
+pub const FAIL_PLAYLIST_PIN: &str = "fail-pin";
+/// Mock playlist title whose pin write is accepted (202) but never appears on refresh.
+pub const FAIL_PLAYLIST_PIN_PENDING: &str = "fail-pin-pending";
+/// Mock playlist title whose catalog link fails deterministically.
+pub const FAIL_PLAYLIST_LINK: &str = "fail-link";
+/// Mock playlist title that is created on the server but reports unconfirmed tracks.
+pub const CREATE_TRACKS_INCOMPLETE: &str = "create-tracks-incomplete";
+/// Mock playlist title whose create succeeds on the server but returns an unreadable response.
+pub const CREATE_RESPONSE_UNREADABLE: &str = "create-response-unreadable";
+/// Mock library song ID whose pin write fails deterministically.
+pub const FAIL_SONG_PIN: &str = "i.fail-pin";
+/// Mock library song ID whose pin write is accepted (202) but never appears on refresh.
+pub const FAIL_SONG_PIN_PENDING: &str = "i.fail-pin-pending";
 
 fn library_playlist(i: usize) -> Playlist {
     let mut pl = playlist(i);
@@ -552,6 +592,20 @@ struct LibraryEdits {
     next: u64,
     created: Vec<Playlist>,
     appended: HashMap<String, Vec<Track>>,
+    playlist_tracks: HashMap<String, Vec<Track>>,
+    deleted_playlists: HashSet<String>,
+    folders: Vec<PlaylistFolder>,
+    fail_folders: bool,
+    profile: AccountProfile,
+    fail_profile: bool,
+    pins: Vec<LibraryPin>,
+    next_pin_position: u64,
+    /// Accepted pin mutations that only become visible after `pending_pin_reads_left`
+    /// `library_pins` reads, for exercising asynchronous 202 confirmation.
+    pending_pins: Vec<(LibraryPinKind, String, bool)>,
+    pending_pin_reads_left: usize,
+    song_favorites: HashMap<String, FavoriteState>,
+    artist_favorites: HashMap<String, FavoriteState>,
 }
 
 const STATION_PAGE: usize = 8;
@@ -747,6 +801,13 @@ pub struct MockCatalog {
     added: Mutex<Vec<AddedRecord>>,
     library: Mutex<LibraryEdits>,
     art_cache: Mutex<HashMap<(usize, u32, u32), Vec<u8>>>,
+    pin_reads: std::sync::atomic::AtomicUsize,
+    playlist_pin_writes: std::sync::atomic::AtomicUsize,
+    playlist_pin_moves: std::sync::atomic::AtomicUsize,
+    song_pin_writes: std::sync::atomic::AtomicUsize,
+    catalog_link_calls: std::sync::atomic::AtomicUsize,
+    local_only_pins: std::sync::atomic::AtomicBool,
+    pin_confirmation_delay: std::sync::atomic::AtomicUsize,
 }
 
 impl MockCatalog {
@@ -760,6 +821,97 @@ impl MockCatalog {
             .filter(|row| row.kind == kind)
             .map(|row| row.id.clone())
             .collect()
+    }
+
+    /// Replaces the mock account's nested playlist folder tree.
+    pub fn set_playlist_folders(&self, folders: Vec<PlaylistFolder>) {
+        self.edits().folders = folders;
+    }
+
+    /// Makes the mock folder read fail deterministically.
+    pub fn set_playlist_folders_failure(&self, fail: bool) {
+        self.edits().fail_folders = fail;
+    }
+
+    /// Replaces the mock account profile returned by the catalog.
+    pub fn set_account_profile(&self, profile: AccountProfile) {
+        self.edits().profile = profile;
+    }
+
+    /// Makes the mock account profile read fail deterministically.
+    pub fn set_account_profile_failure(&self, fail: bool) {
+        self.edits().fail_profile = fail;
+    }
+
+    /// How many times pin state was read from this mock catalog.
+    pub fn library_pin_reads(&self) -> usize {
+        self.pin_reads.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// How many playlist pin writes were attempted through this mock catalog.
+    pub fn playlist_pin_writes(&self) -> usize {
+        self.playlist_pin_writes
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// How many playlist pin moves were attempted through this mock catalog.
+    pub fn playlist_pin_moves(&self) -> usize {
+        self.playlist_pin_moves
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// How many song pin writes were attempted through this mock catalog.
+    pub fn song_pin_writes(&self) -> usize {
+        self.song_pin_writes
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// How many catalog-link requests this mock catalog received.
+    pub fn catalog_link_calls(&self) -> usize {
+        self.catalog_link_calls
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Makes the mock report whether its catalog has server-backed library pins.
+    pub fn set_library_pins_supported(&self, supported: bool) {
+        self.local_only_pins
+            .store(!supported, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Makes accepted pin writes stay invisible for `reads` `library_pins` reads.
+    pub fn set_pin_confirmation_delay(&self, reads: usize) {
+        self.pin_confirmation_delay
+            .store(reads, std::sync::atomic::Ordering::Release);
+    }
+
+    fn apply_pin(edits: &mut LibraryEdits, kind: LibraryPinKind, id: &str, pinned: bool) {
+        let existing = edits
+            .pins
+            .iter()
+            .position(|pin| pin.kind == kind && pin.id == id);
+        if pinned {
+            if existing.is_none() {
+                edits.next_pin_position += 1;
+                let position = format!("pin-pos-{:04}", edits.next_pin_position);
+                edits.pins.push(LibraryPin::new(id, kind, Some(position)));
+            }
+        } else if let Some(index) = existing {
+            edits.pins.remove(index);
+        }
+    }
+
+    fn set_pin(&self, kind: LibraryPinKind, id: &str, pinned: bool) -> Result<()> {
+        let delay = self
+            .pin_confirmation_delay
+            .load(std::sync::atomic::Ordering::Acquire);
+        let mut edits = self.edits();
+        if delay > 0 {
+            edits.pending_pins.push((kind, id.to_string(), pinned));
+            edits.pending_pin_reads_left = delay;
+            return Ok(());
+        }
+        Self::apply_pin(&mut edits, kind, id, pinned);
+        Ok(())
     }
 
     fn added_items(&self) -> Vec<Item> {
@@ -854,6 +1006,20 @@ impl Catalog for MockCatalog {
         let matched: Vec<usize> = (0..ALBUMS.len())
             .filter(|&i| contains_ci(ALBUMS[i].0, q) || contains_ci(ALBUMS[i].1, q))
             .collect();
+        let mut music_videos = Vec::new();
+        let mut seen_videos = HashSet::new();
+        for i in 0..ALBUMS.len() {
+            let album_or_artist = matched.contains(&i);
+            for video in mock_artist_videos(i) {
+                if (album_or_artist
+                    || contains_ci(&video.title, q)
+                    || contains_ci(&video.artist, q))
+                    && seen_videos.insert(video.id.clone())
+                {
+                    music_videos.push(video);
+                }
+            }
+        }
         Ok(SearchResults {
             top: matched
                 .first()
@@ -864,6 +1030,7 @@ impl Catalog for MockCatalog {
                 .copied()
                 .flat_map(|i| (0..3).map(move |n| album_track(i, n)))
                 .collect(),
+            music_videos,
             albums: matched.iter().copied().map(album_summary).collect(),
             artists: (0..ALBUMS.len())
                 .filter(|&i| contains_ci(ALBUMS[i].1, q))
@@ -994,30 +1161,43 @@ impl Catalog for MockCatalog {
         if let Some(pl) = made_for_you_list().into_iter().find(|p| p.id == id) {
             return Ok(pl);
         }
-        if let Some(pl) = self.edits().created.iter().find(|p| p.id == id) {
+        let edits = self.edits();
+        if edits.deleted_playlists.contains(id) {
+            return Err(Error::NotFound);
+        }
+        if let Some(pl) = edits.created.iter().find(|p| p.id == id) {
             return Ok(pl.clone());
         }
         let mut pl = if id == "pl-fav" {
             favorite_songs()
         } else {
-            playlist(
-                id.trim_start_matches("pl-")
-                    .parse()
-                    .map_err(|_| Error::NotFound)?,
-            )
+            let i = id
+                .trim_start_matches("pl-")
+                .parse()
+                .map_err(|_| Error::NotFound)?;
+            library_playlist(i)
         };
-        if let Some(extra) = self.edits().appended.get(id) {
+        if let Some(tracks) = edits.playlist_tracks.get(id) {
+            pl.tracks = tracks.clone();
+        } else if let Some(extra) = edits.appended.get(id) {
             pl.tracks.extend(extra.iter().cloned());
         }
         Ok(pl)
     }
 
     fn artist(&self, id: &str) -> Result<Artist> {
-        Ok(mock_artist(
-            id.trim_start_matches("artist-")
-                .parse()
-                .map_err(|_| Error::NotFound)?,
-        ))
+        let i: usize = id
+            .trim_start_matches("artist-")
+            .parse()
+            .map_err(|_| Error::NotFound)?;
+        let mut artist = mock_artist(i);
+        artist.favorite = self
+            .edits()
+            .artist_favorites
+            .get(id.trim())
+            .copied()
+            .unwrap_or(FavoriteState::NotFavorite);
+        Ok(artist)
     }
 
     fn artist_top_songs(&self, id: &str) -> Result<Vec<Track>> {
@@ -1072,20 +1252,47 @@ impl Catalog for MockCatalog {
         })
     }
 
+    fn motion_cover(&self, target: &MotionTarget) -> Result<Option<MotionCover>> {
+        match target {
+            MotionTarget::Song(_) => Ok(None),
+            MotionTarget::Artist(id) => Ok(id
+                .strip_prefix("artist-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|i| mock_motion("artist", i))),
+            MotionTarget::Playlist(id) => Ok(id
+                .strip_prefix("pl-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|i| mock_motion("playlist", i))),
+        }
+    }
+
     fn library_playlists(&self) -> Result<Vec<Playlist>> {
-        let mut list = self.edits().created.clone();
+        let edits = self.edits();
+        let mut list = edits.created.clone();
         for id in self.ids(LibraryAdd::Playlist) {
-            if !list.iter().any(|p| p.id == id) {
+            if !edits.deleted_playlists.contains(&id) && !list.iter().any(|p| p.id == id) {
                 list.push(added_playlist(&id));
             }
         }
-        list.extend((0..5).map(library_playlist));
-        list.push(favorite_songs());
-        let edits = self.edits();
-        for pl in &mut list {
-            if let Some(extra) = edits.appended.get(&pl.id) {
+        for i in 0..5 {
+            let id = format!("pl-{i}");
+            if edits.deleted_playlists.contains(&id) {
+                continue;
+            }
+            let mut pl = library_playlist(i);
+            if let Some(tracks) = edits.playlist_tracks.get(&id) {
+                pl.tracks = tracks.clone();
+            } else if let Some(extra) = edits.appended.get(&id) {
                 pl.tracks.extend(extra.iter().cloned());
             }
+            list.push(pl);
+        }
+        if !edits.deleted_playlists.contains("pl-fav") {
+            let mut pl = favorite_songs();
+            if let Some(tracks) = edits.playlist_tracks.get("pl-fav") {
+                pl.tracks = tracks.clone();
+            }
+            list.push(pl);
         }
         Ok(list)
     }
@@ -1120,10 +1327,36 @@ impl Catalog for MockCatalog {
             can_edit: true,
             date_added: Some(format!("2026-12-14T18:{:02}:00Z", seq.min(59))),
             is_favorites: false,
+            has_catalog: Some(false),
             tracks: tracks.to_vec(),
         };
         edits.created.insert(0, pl.clone());
         Ok(pl)
+    }
+
+    fn create_library_playlist_outcome(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        tracks: &[Track],
+    ) -> Result<CreatePlaylistOutcome> {
+        let name = name.trim();
+        if name == CREATE_RESPONSE_UNREADABLE {
+            // The server created the playlist, but the response was unreadable.
+            Catalog::create_library_playlist(self, name, description, tracks)?;
+            return Ok(CreatePlaylistOutcome::ResponseUnreadable(Error::Other(
+                "invalid JSON response".into(),
+            )));
+        }
+        if name == CREATE_TRACKS_INCOMPLETE {
+            let playlist = Catalog::create_library_playlist(self, name, description, &[])?;
+            return Ok(CreatePlaylistOutcome::TracksIncomplete {
+                playlist,
+                error: Error::NotConfirmed,
+            });
+        }
+        Catalog::create_library_playlist(self, name, description, tracks)
+            .map(CreatePlaylistOutcome::Complete)
     }
 
     fn add_playlist_tracks(&self, id: &str, tracks: &[Track]) -> Result<()> {
@@ -1141,12 +1374,15 @@ impl Catalog for MockCatalog {
         {
             let mut edits = self.edits();
             if let Some(pl) = edits.created.iter_mut().find(|p| p.id == id) {
-                if !pl.can_edit {
-                    return Err(Error::Other("this playlist cannot be edited".into()));
+                if !pl.can_edit || pl.is_favorite_songs() {
+                    return Err(Error::ReadOnly);
                 }
                 pl.tracks.extend(tracks);
                 return Ok(());
             }
+        }
+        if self.edits().deleted_playlists.contains(id) {
+            return Err(Error::NotFound);
         }
         let target = if id == "pl-fav" {
             favorite_songs()
@@ -1158,14 +1394,248 @@ impl Catalog for MockCatalog {
                 .ok_or(Error::NotFound)?;
             library_playlist(i)
         };
-        if !target.can_edit {
-            return Err(Error::Other("this playlist cannot be edited".into()));
+        if !target.can_edit || target.is_favorite_songs() {
+            return Err(Error::ReadOnly);
         }
-        self.edits()
-            .appended
-            .entry(id.into())
-            .or_default()
-            .extend(tracks);
+        let mut edits = self.edits();
+        if let Some(edited) = edits.playlist_tracks.get_mut(id) {
+            edited.extend(tracks);
+        } else {
+            edits.appended.entry(id.into()).or_default().extend(tracks);
+        }
+        Ok(())
+    }
+
+    fn edit_library_playlist_tracks_guarded(
+        &self,
+        id: &str,
+        expected: &[PlaylistTrackRef],
+        desired: &[PlaylistTrackRef],
+        guard: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let id = id.trim();
+        let (playlist, current) = self.playlist_for_update(id)?;
+        if !playlist.is_library || !playlist.can_edit || playlist.is_favorite_songs() {
+            return Err(Error::ReadOnly);
+        }
+        if playlist.title == FAIL_PLAYLIST_CONFLICT {
+            let mut edits = self.edits();
+            if let Some(pl) = edits.created.iter_mut().find(|pl| pl.id == id) {
+                pl.tracks.reverse();
+            } else {
+                let mut tracks = playlist.tracks.clone();
+                tracks.reverse();
+                edits.playlist_tracks.insert(id.to_string(), tracks);
+                edits.appended.remove(id);
+            }
+            return Err(Error::Conflict);
+        }
+        if current != expected || !crate::playlist_rewrite_preserves_contents(expected, desired) {
+            return Err(Error::Conflict);
+        }
+        guard()?;
+        self.replace_library_playlist_tracks(id, desired)
+    }
+
+    fn replace_library_playlist_tracks(
+        &self,
+        id: &str,
+        desired: &[PlaylistTrackRef],
+    ) -> Result<()> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(Error::NotFound);
+        }
+        let current = self.playlist(id)?;
+        if current.title == FAIL_PLAYLIST_REPLACE {
+            return Err(Error::Other("mock playlist rewrite failed".into()));
+        }
+        if !current.is_library || !current.can_edit || current.is_favorite_songs() {
+            return Err(Error::ReadOnly);
+        }
+        let mut used = vec![false; current.tracks.len()];
+        let mut next = Vec::with_capacity(desired.len());
+        for want in desired {
+            let found = current.tracks.iter().enumerate().find_map(|(i, track)| {
+                (!used[i] && PlaylistTrackRef::from_track(track).as_ref() == Some(want))
+                    .then_some((i, track.clone()))
+            });
+            let Some((index, track)) = found else {
+                return Err(Error::Conflict);
+            };
+            used[index] = true;
+            next.push(track);
+        }
+        let mut edits = self.edits();
+        if let Some(pl) = edits.created.iter_mut().find(|pl| pl.id == id) {
+            if !pl.can_edit || pl.is_favorite_songs() {
+                return Err(Error::ReadOnly);
+            }
+            pl.tracks = next;
+        } else if edits.deleted_playlists.contains(id) {
+            return Err(Error::NotFound);
+        } else {
+            edits.playlist_tracks.insert(id.to_string(), next);
+            edits.appended.remove(id);
+        }
+        Ok(())
+    }
+
+    fn delete_library_playlist(&self, id: &str) -> Result<()> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(Error::NotFound);
+        }
+        let current = self.playlist(id)?;
+        if current.title == FAIL_PLAYLIST_DELETE {
+            return Err(Error::Other("mock playlist delete failed".into()));
+        }
+        if !current.is_library || !current.can_edit || current.is_favorite_songs() {
+            return Err(Error::ReadOnly);
+        }
+        let mut edits = self.edits();
+        edits.deleted_playlists.insert(id.to_string());
+        edits.playlist_tracks.remove(id);
+        edits.appended.remove(id);
+        edits.created.retain(|pl| pl.id != id);
+        edits
+            .pins
+            .retain(|pin| !(pin.kind == LibraryPinKind::Playlist && pin.id == id));
+        Ok(())
+    }
+
+    fn supports_account_profile(&self) -> bool {
+        true
+    }
+
+    fn account_profile(&self) -> Result<AccountProfile> {
+        let edits = self.edits();
+        if edits.fail_profile {
+            return Err(Error::Other("mock account profile failed".into()));
+        }
+        Ok(edits.profile.clone())
+    }
+
+    fn supports_playlist_folders(&self) -> bool {
+        true
+    }
+
+    fn library_playlist_folders(&self) -> Result<Vec<PlaylistFolder>> {
+        let edits = self.edits();
+        if edits.fail_folders {
+            return Err(Error::Other("mock playlist folders failed".into()));
+        }
+        Ok(edits.folders.clone())
+    }
+
+    fn supports_library_pins(&self) -> bool {
+        !self
+            .local_only_pins
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn library_pins(&self) -> Result<Vec<LibraryPin>> {
+        self.pin_reads
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let mut edits = self.edits();
+        if edits.pending_pin_reads_left > 0 {
+            edits.pending_pin_reads_left -= 1;
+        } else if !edits.pending_pins.is_empty() {
+            let pending = std::mem::take(&mut edits.pending_pins);
+            for (kind, id, pinned) in pending {
+                Self::apply_pin(&mut edits, kind, &id, pinned);
+            }
+        }
+        Ok(edits.pins.clone())
+    }
+
+    fn set_playlist_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        self.playlist_pin_writes
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let id = id.trim();
+        if id.is_empty() || id.starts_with("i.") || self.edits().deleted_playlists.contains(id) {
+            return Err(Error::NotFound);
+        }
+        if let Ok(playlist) = self.playlist(id) {
+            if playlist.title == FAIL_PLAYLIST_PIN {
+                return Err(Error::Other("mock playlist pin failed".into()));
+            }
+            if playlist.title == FAIL_PLAYLIST_PIN_PENDING {
+                return Ok(());
+            }
+        }
+        self.set_pin(LibraryPinKind::Playlist, id, pinned)
+    }
+
+    fn move_playlist_pin(&self, id: &str, after: &str) -> Result<()> {
+        self.playlist_pin_moves
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let id = id.trim();
+        let after = after.trim();
+        if id.is_empty() || after.is_empty() {
+            return Err(Error::NotFound);
+        }
+        let mut edits = self.edits();
+        let Some(pos) = edits
+            .pins
+            .iter()
+            .position(|pin| pin.kind == LibraryPinKind::Playlist && pin.id == id)
+        else {
+            return Err(Error::NotFound);
+        };
+        let mut pin = edits.pins.remove(pos);
+        let insert_at = if after == "top" {
+            0
+        } else {
+            let Some(anchor) = edits
+                .pins
+                .iter()
+                .position(|candidate| candidate.position_uuid.as_deref() == Some(after))
+            else {
+                edits.pins.insert(pos, pin);
+                return Err(Error::NotFound);
+            };
+            anchor + 1
+        };
+        pin.position_uuid = Some(format!("pin-pos-{:04}", edits.next_pin_position + 1));
+        edits.next_pin_position += 1;
+        edits.pins.insert(insert_at, pin);
+        Ok(())
+    }
+
+    fn set_song_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        self.song_pin_writes
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let id = id.trim();
+        if !id.starts_with("i.") || id.len() <= 2 {
+            return Err(Error::NotFound);
+        }
+        if id == FAIL_SONG_PIN {
+            return Err(Error::Other("mock song pin failed".into()));
+        }
+        if id == FAIL_SONG_PIN_PENDING {
+            return Ok(());
+        }
+        self.set_pin(LibraryPinKind::Song, id, pinned)
+    }
+
+    fn link_library_playlist_catalog(&self, id: &str) -> Result<()> {
+        self.catalog_link_calls
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(Error::NotFound);
+        }
+        let mut edits = self.edits();
+        if edits.deleted_playlists.contains(id) {
+            return Err(Error::NotFound);
+        }
+        if let Some(playlist) = edits.created.iter_mut().find(|playlist| playlist.id == id) {
+            if playlist.title == FAIL_PLAYLIST_LINK {
+                return Err(Error::Other("mock playlist catalog link failed".into()));
+            }
+            playlist.has_catalog = Some(true);
+        }
         Ok(())
     }
 
@@ -1244,12 +1714,21 @@ impl Catalog for MockCatalog {
     }
 
     fn library_artists(&self) -> Result<Vec<Artist>> {
+        let edits = self.edits();
         let mut seen = HashSet::with_capacity(ALBUMS.len());
         Ok(ALBUMS
             .iter()
             .enumerate()
             .filter(|(_, (_, artist, _))| seen.insert(*artist))
-            .map(|(i, _)| simple_artist(i))
+            .map(|(i, _)| {
+                let mut artist = simple_artist(i);
+                artist.favorite = edits
+                    .artist_favorites
+                    .get(&artist.id)
+                    .copied()
+                    .unwrap_or(FavoriteState::NotFavorite);
+                artist
+            })
             .collect())
     }
 
@@ -1270,6 +1749,12 @@ impl Catalog for MockCatalog {
             .chain((0..4).map(|n| album_track(i + 3, n)))
             .collect();
         artist.albums = vec![primary, extra];
+        artist.favorite = self
+            .edits()
+            .artist_favorites
+            .get(id.trim())
+            .copied()
+            .unwrap_or(FavoriteState::NotFavorite);
         Ok(artist)
     }
 
@@ -1323,6 +1808,79 @@ impl Catalog for MockCatalog {
 
     fn song(&self, id: &str) -> Result<Track> {
         mock_track(id).ok_or(Error::NotFound)
+    }
+
+    fn song_favorites(&self, ids: &[String]) -> Result<Vec<(String, FavoriteState)>> {
+        let edits = self.edits();
+        let mut seen = HashSet::new();
+        Ok(ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty() && seen.insert(id.to_string()))
+            .map(|id| {
+                (
+                    id.to_string(),
+                    edits
+                        .song_favorites
+                        .get(id)
+                        .copied()
+                        .unwrap_or(FavoriteState::NotFavorite),
+                )
+            })
+            .collect())
+    }
+
+    fn supports_song_favorites(&self) -> bool {
+        true
+    }
+
+    fn set_song_favorite(&self, id: &str, favorite: bool) -> Result<()> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(Error::NotFound);
+        }
+        if id == FAIL_FAVORITE_SONG {
+            return Err(Error::Other("mock song favorite failed".into()));
+        }
+        self.edits()
+            .song_favorites
+            .insert(id.to_string(), FavoriteState::from_bool(favorite));
+        Ok(())
+    }
+
+    fn suggest_less(&self, id: &str) -> Result<()> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(Error::NotFound);
+        }
+        if id == FAIL_SUGGEST_LESS {
+            return Err(Error::Other("mock suggest less failed".into()));
+        }
+        self.edits()
+            .song_favorites
+            .insert(id.to_string(), FavoriteState::NotFavorite);
+        Ok(())
+    }
+
+    fn set_artist_favorite(&self, id: &str, favorite: bool) -> Result<()> {
+        let id = id.trim();
+        if id.is_empty() || id.starts_with("r.") {
+            return Err(Error::NotFound);
+        }
+        if id == FAIL_ARTIST_FAVORITE {
+            return Err(Error::Other("mock artist favorite failed".into()));
+        }
+        let valid = id
+            .strip_prefix("artist-")
+            .and_then(|n| n.parse::<usize>().ok())
+            .is_some_and(|n| n < ALBUMS.len());
+        if !valid {
+            return Err(Error::NotFound);
+        }
+        self.edits()
+            .artist_favorites
+            .insert(id.to_string(), FavoriteState::from_bool(favorite));
+        Ok(())
     }
 
     fn radio(&self) -> Result<RadioHome> {
@@ -1550,7 +2108,20 @@ impl MockPlayback {
                     || t.output_device.contains("usb")
             }
         };
-        if pref.for_output(spatial, false).dolby_atmos && track.traits.atmos {
+        let output = pref.for_output(spatial, false);
+        if output.dolby_atmos
+            && output.apple_binaural
+            && (track.traits.atmos || track.traits.dolby_audio)
+        {
+            return Ok(StreamQuality {
+                codec: "aac".into(),
+                bitrate_kbps: Some(256),
+                channels: Some(2),
+                spatial: true,
+                ..Default::default()
+            });
+        }
+        if output.dolby_atmos && track.traits.atmos {
             return Ok(StreamQuality {
                 codec: "atmos".into(),
                 sample_rate: Some(48_000),
@@ -1952,6 +2523,11 @@ mod tests {
         assert!(!artist.appears_on.is_empty());
         assert!(!artist.playlists.is_empty());
         assert!(artist.music_videos.iter().all(|t| t.is_music_video));
+        assert!(artist.music_videos.iter().all(|video| !video.id.is_empty()
+            && video.id.bytes().all(|byte| byte.is_ascii_digit())
+            && video.artwork.is_some()
+            && !video.title.is_empty()
+            && !video.artist.is_empty()));
         assert!(!artist.similar_artists.is_empty());
         assert!(artist.bio.is_some());
         assert!(artist.origin.is_some());
@@ -1963,6 +2539,22 @@ mod tests {
         };
         assert!(bare.singles.is_empty());
         assert!(bare.latest_release.is_none());
+    }
+
+    #[test]
+    fn search_exposes_numeric_music_video_previews_separately_from_songs() {
+        let cat = MockCatalog::default();
+        let results = cat.search("Neon Tides").unwrap();
+        assert!(!results.music_videos.is_empty());
+        assert!(results.music_videos.iter().all(|video| {
+            video.is_music_video
+                && !video.is_playable_song()
+                && video.id.bytes().all(|byte| byte.is_ascii_digit())
+                && video.artwork.is_some()
+                && !video.title.is_empty()
+                && video.artist == "Neon Tides"
+        }));
+        assert!(results.songs.iter().all(|track| !track.is_music_video));
     }
 
     fn song(dur: u64) -> Track {
@@ -2185,6 +2777,292 @@ mod tests {
     }
 
     #[test]
+    fn mock_playlist_edits_preserve_duplicates_and_remove_one_occurrence() {
+        let cat = MockCatalog::default();
+        let song = Track {
+            id: "42".into(),
+            title: "Halo".into(),
+            cloud_id: Some("i.halo".into()),
+            ..Track::default()
+        };
+        let other = Track {
+            id: "43".into(),
+            title: "Signal".into(),
+            ..Track::default()
+        };
+        let made = cat
+            .create_library_playlist(
+                "Duplicates",
+                None,
+                &[song.clone(), other.clone(), song.clone()],
+            )
+            .unwrap();
+        let (_, refs) = cat.playlist_for_update(&made.id).unwrap();
+        assert_eq!(refs.len(), 3);
+        assert_eq!(refs[0], refs[2]);
+        // Reorder one copy, then remove a single copy.
+        let reordered = [refs[1].clone(), refs[0].clone(), refs[2].clone()];
+        cat.edit_library_playlist_tracks(&made.id, &refs, &reordered)
+            .unwrap();
+        let (_, now) = cat.playlist_for_update(&made.id).unwrap();
+        assert_eq!(now, reordered);
+        let removed = [now[1].clone(), now[2].clone()];
+        cat.edit_library_playlist_tracks(&made.id, &now, &removed)
+            .unwrap();
+        let tracks = cat.playlist(&made.id).unwrap().tracks;
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].id, "42");
+        assert_eq!(tracks[1].id, "42");
+
+        // Adding an occurrence or changing its identity is rejected.
+        let mut extra = removed.to_vec();
+        extra.push(PlaylistTrackRef {
+            id: "43".into(),
+            kind: PlaylistTrackKind::Song,
+        });
+        assert!(matches!(
+            cat.edit_library_playlist_tracks(&made.id, &removed, &extra),
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(
+            cat.edit_library_playlist_tracks("pl-fav", &[], &[]),
+            Err(Error::ReadOnly)
+        ));
+        assert!(matches!(
+            cat.edit_library_playlist_tracks("pl-3", &[], &[]),
+            Err(Error::ReadOnly)
+        ));
+        assert!(matches!(
+            cat.replace_library_playlist_tracks(
+                &made.id,
+                &[PlaylistTrackRef {
+                    id: "new".into(),
+                    kind: PlaylistTrackKind::Song,
+                }]
+            ),
+            Err(Error::Conflict)
+        ));
+        assert_eq!(cat.playlist(&made.id).unwrap().tracks.len(), 2);
+    }
+
+    #[test]
+    fn mock_guarded_rewrite_honors_guard_without_bypassing_conflict() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cat = MockCatalog::default();
+        let tracks = [
+            Track {
+                id: "a".into(),
+                ..Track::default()
+            },
+            Track {
+                id: "b".into(),
+                ..Track::default()
+            },
+        ];
+        let made = cat
+            .create_library_playlist("Guarded", None, &tracks)
+            .unwrap();
+        let (_, refs) = cat.playlist_for_update(&made.id).unwrap();
+        let reordered = [refs[1].clone(), refs[0].clone()];
+        let calls = AtomicUsize::new(0);
+        cat.edit_library_playlist_tracks_guarded(&made.id, &refs, &reordered, &|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<(), Error>(())
+        })
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cat.playlist_for_update(&made.id).unwrap().1, reordered);
+
+        // A cancelled guard after the fresh GET/compare must not replace the server list.
+        let (_, current) = cat.playlist_for_update(&made.id).unwrap();
+        let back = [current[1].clone(), current[0].clone()];
+        assert!(matches!(
+            cat.edit_library_playlist_tracks_guarded(&made.id, &current, &back, &|| {
+                Err(Error::Unauthorized)
+            }),
+            Err(Error::Unauthorized)
+        ));
+        assert_eq!(cat.playlist_for_update(&made.id).unwrap().1, current);
+
+        // FAIL_PLAYLIST_CONFLICT still models a competing server change and never calls the guard.
+        let conflict = cat
+            .create_library_playlist(FAIL_PLAYLIST_CONFLICT, None, &tracks)
+            .unwrap();
+        let (_, refs) = cat.playlist_for_update(&conflict.id).unwrap();
+        let calls = AtomicUsize::new(0);
+        assert!(matches!(
+            cat.edit_library_playlist_tracks_guarded(
+                &conflict.id,
+                &refs,
+                &[refs[1].clone(), refs[0].clone()],
+                &|| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok::<(), Error>(())
+                }
+            ),
+            Err(Error::Conflict)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let after = cat.playlist(&conflict.id).unwrap().tracks;
+        assert_eq!(
+            after.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["b", "a"]
+        );
+    }
+
+    #[test]
+    fn mock_playlist_conflicts_failures_and_delete_are_deterministic() {
+        let cat = MockCatalog::default();
+        let tracks = [
+            Track {
+                id: "a".into(),
+                ..Track::default()
+            },
+            Track {
+                id: "b".into(),
+                ..Track::default()
+            },
+        ];
+        let conflict = cat
+            .create_library_playlist(FAIL_PLAYLIST_CONFLICT, None, &tracks)
+            .unwrap();
+        let (_, refs) = cat.playlist_for_update(&conflict.id).unwrap();
+        assert!(matches!(
+            cat.edit_library_playlist_tracks(
+                &conflict.id,
+                &refs,
+                &[refs[1].clone(), refs[0].clone()]
+            ),
+            Err(Error::Conflict)
+        ));
+        let after = cat.playlist(&conflict.id).unwrap().tracks;
+        assert_eq!(
+            after.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["b", "a"]
+        );
+
+        let replace = cat
+            .create_library_playlist(FAIL_PLAYLIST_REPLACE, None, &tracks)
+            .unwrap();
+        let (_, refs) = cat.playlist_for_update(&replace.id).unwrap();
+        assert!(matches!(
+            cat.edit_library_playlist_tracks(
+                &replace.id,
+                &refs,
+                &[refs[1].clone(), refs[0].clone()]
+            ),
+            Err(Error::Other(_))
+        ));
+        assert_eq!(
+            cat.playlist(&replace.id)
+                .unwrap()
+                .tracks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+
+        let delete = cat
+            .create_library_playlist(FAIL_PLAYLIST_DELETE, None, &tracks)
+            .unwrap();
+        assert!(cat.delete_library_playlist(&delete.id).is_err());
+        assert!(cat.playlist(&delete.id).is_ok());
+
+        let made = cat
+            .create_library_playlist("Delete me", None, &tracks)
+            .unwrap();
+        cat.delete_library_playlist(&made.id).unwrap();
+        assert!(matches!(cat.playlist(&made.id), Err(Error::NotFound)));
+        assert!(
+            !cat.library_playlists()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == made.id)
+        );
+        assert!(matches!(
+            cat.delete_library_playlist("pl-3"),
+            Err(Error::ReadOnly)
+        ));
+        assert!(matches!(
+            cat.delete_library_playlist("pl-fav"),
+            Err(Error::ReadOnly)
+        ));
+        cat.delete_library_playlist("pl-0").unwrap();
+        assert!(
+            !cat.library_playlists()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == "pl-0")
+        );
+        assert!(matches!(cat.playlist("pl-0"), Err(Error::NotFound)));
+        assert!(cat.add_playlist_tracks("pl-0", &tracks[..1]).is_err());
+    }
+
+    #[test]
+    fn mock_pins_are_ordered_movable_and_can_fail_or_stay_unconfirmed() {
+        let cat = MockCatalog::default();
+        assert!(cat.supports_library_pins());
+        let reads = cat.library_pin_reads();
+        cat.set_playlist_pinned("p.a", true).unwrap();
+        cat.set_song_pinned("i.song", true).unwrap();
+        cat.set_playlist_pinned("p.b", true).unwrap();
+        let pins = cat.library_pins().unwrap();
+        assert_eq!(cat.library_pin_reads(), reads + 1);
+        assert_eq!(
+            pins.iter()
+                .filter(|p| p.kind == LibraryPinKind::Playlist)
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["p.a", "p.b"]
+        );
+        assert_eq!(LibraryPin::song_ids(&pins), ["i.song"]);
+        let a_pos = pins[0].position_uuid.clone().unwrap();
+        cat.move_playlist_pin("p.b", "top").unwrap();
+        let pins = cat.library_pins().unwrap();
+        assert_eq!(LibraryPin::playlist_ids(&pins), ["p.b", "p.a"]);
+        let b_pos = pins[0].position_uuid.clone().unwrap();
+        cat.move_playlist_pin("p.a", &b_pos).unwrap();
+        let pins = cat.library_pins().unwrap();
+        assert_eq!(LibraryPin::playlist_ids(&pins), ["p.b", "p.a"]);
+        assert!(pins[0].position_uuid.is_some());
+        assert_ne!(a_pos, b_pos);
+        cat.set_playlist_pinned("p.a", false).unwrap();
+        cat.set_song_pinned("i.song", false).unwrap();
+        let pins = cat.library_pins().unwrap();
+        assert_eq!(LibraryPin::playlist_ids(&pins), ["p.b"]);
+        assert!(LibraryPin::song_ids(&pins).is_empty());
+
+        assert!(matches!(
+            cat.set_song_pinned("123", true),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            cat.set_playlist_pinned("i.x", true),
+            Err(Error::NotFound)
+        ));
+        assert!(cat.set_song_pinned("i.fail-pin", true).is_err());
+        let before = cat.library_pins().unwrap();
+        cat.set_song_pinned("i.fail-pin-pending", true).unwrap();
+        assert_eq!(cat.library_pins().unwrap(), before, "202 not yet reflected");
+        let made = cat
+            .create_library_playlist(FAIL_PLAYLIST_PIN, None, &[])
+            .unwrap();
+        assert!(cat.set_playlist_pinned(&made.id, true).is_err());
+        let pending = cat
+            .create_library_playlist(FAIL_PLAYLIST_PIN_PENDING, None, &[])
+            .unwrap();
+        cat.set_playlist_pinned(&pending.id, true).unwrap();
+        assert!(
+            !cat.library_pins()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == pending.id)
+        );
+    }
+
+    #[test]
     fn mock_playback_reports_track_id_and_stores_transition_mode() {
         let pb = MockPlayback::default();
         assert_eq!(pb.transition_mode(), TransitionMode::Gapless);
@@ -2307,5 +3185,99 @@ mod tests {
         })
         .unwrap();
         assert_eq!(pb.sing_along().vocal_level, 0.0);
+    }
+
+    #[test]
+    fn mock_catalog_tracks_song_and_artist_favorite_state() {
+        let catalog = MockCatalog::default();
+        let ids = vec!["101".to_string(), "i.uploaded".to_string()];
+        assert_eq!(
+            catalog.song_favorites(&ids).unwrap(),
+            [
+                ("101".to_string(), FavoriteState::NotFavorite),
+                ("i.uploaded".to_string(), FavoriteState::NotFavorite),
+            ]
+        );
+        catalog.set_song_favorite("101", true).unwrap();
+        catalog.set_song_favorite("i.uploaded", true).unwrap();
+        assert_eq!(
+            catalog.song_favorites(&ids).unwrap(),
+            [
+                ("101".to_string(), FavoriteState::Favorite),
+                ("i.uploaded".to_string(), FavoriteState::Favorite),
+            ]
+        );
+        catalog.suggest_less("101").unwrap();
+        assert_eq!(
+            catalog.song_favorites(&ids).unwrap()[0].1,
+            FavoriteState::NotFavorite
+        );
+        assert!(catalog.set_song_favorite(FAIL_FAVORITE_SONG, true).is_err());
+        assert!(catalog.suggest_less(FAIL_SUGGEST_LESS).is_err());
+
+        assert_eq!(
+            catalog.artist("artist-1").unwrap().favorite,
+            FavoriteState::NotFavorite
+        );
+        catalog.set_artist_favorite("artist-1", true).unwrap();
+        assert_eq!(
+            catalog.artist("artist-1").unwrap().favorite,
+            FavoriteState::Favorite
+        );
+        assert_eq!(
+            catalog.library_artists().unwrap()[1].favorite,
+            FavoriteState::Favorite
+        );
+        assert!(catalog.set_artist_favorite("r.library", true).is_err());
+        assert!(
+            catalog
+                .set_artist_favorite(FAIL_ARTIST_FAVORITE, true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn mock_motion_metadata_is_typed_and_deterministic() {
+        let catalog = MockCatalog::default();
+        assert_eq!(
+            catalog
+                .motion_cover(&MotionTarget::Song("170000000000".into()))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            catalog
+                .motion_cover(&MotionTarget::Artist("artist-0".into()))
+                .unwrap(),
+            Some(MotionCover {
+                master: "mock://motion/artist/0".into()
+            })
+        );
+        assert_eq!(
+            catalog
+                .motion_cover(&MotionTarget::Artist("artist-1".into()))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            catalog
+                .motion_cover(&MotionTarget::Playlist("pl-0".into()))
+                .unwrap(),
+            Some(MotionCover {
+                master: "mock://motion/playlist/0".into()
+            })
+        );
+        assert_eq!(
+            catalog
+                .motion_cover(&MotionTarget::Playlist("pl-fav".into()))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            catalog
+                .motion_cover(&MotionTarget::Artist("r.1".into()))
+                .unwrap(),
+            None
+        );
     }
 }

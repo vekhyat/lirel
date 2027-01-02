@@ -144,6 +144,7 @@ pub enum SearchFilter {
     Songs,
     Albums,
     Artists,
+    Videos,
     Playlists,
     Stations,
 }
@@ -155,6 +156,7 @@ impl SearchFilter {
             Self::Songs => tr!("label.songs"),
             Self::Albums => tr!("label.albums"),
             Self::Artists => tr!("label.artists"),
+            Self::Videos => tr!("label.music_videos"),
             Self::Playlists => tr!("label.playlists"),
             Self::Stations => tr!("label.stations"),
         }
@@ -196,6 +198,7 @@ impl LibrarySearchResults {
 pub fn results_empty(r: &SearchResults) -> bool {
     r.top.is_empty()
         && r.songs.is_empty()
+        && r.music_videos.is_empty()
         && r.albums.is_empty()
         && r.artists.is_empty()
         && r.playlists.is_empty()
@@ -257,57 +260,27 @@ fn within_edit_distance_one(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    let ac: Vec<char> = a.chars().collect();
-    let bc: Vec<char> = b.chars().collect();
-    if ac.len() < 4 || bc.len() < 4 {
+    let (na, nb) = (a.chars().count(), b.chars().count());
+    if na < 4 || nb < 4 || na.abs_diff(nb) > 1 {
         return false;
     }
-    let diff = ac.len().abs_diff(bc.len());
-    if diff > 1 {
-        return false;
-    }
-    if ac.len() == bc.len() {
-        let mut first_diff = None;
-        let mut mismatches = 0usize;
-        for i in 0..ac.len() {
-            if ac[i] != bc[i] {
-                mismatches += 1;
-                if first_diff.is_none() {
-                    first_diff = Some(i);
-                }
-                if mismatches > 2 {
-                    return false;
-                }
-            }
-        }
-        if mismatches == 1 {
-            return true;
-        }
-        if mismatches == 2
-            && let Some(i) = first_diff
-            && i + 1 < ac.len()
-        {
-            return ac[i] == bc[i + 1] && ac[i + 1] == bc[i];
-        }
-        return false;
-    }
-    // Length differs by 1: single insertion/deletion.
-    let (short, long) = if ac.len() < bc.len() {
-        (&ac, &bc)
+    // The first mismatch must consume the only edit. Compare the remaining
+    // UTF-8 slices directly instead of allocating two character arrays per word.
+    let (mut short, mut long) = if na <= nb {
+        (a.chars(), b.chars())
     } else {
-        (&bc, &ac)
+        (b.chars(), a.chars())
     };
-    let (mut i, mut j) = (0, 0);
-    let mut skipped = false;
-    while i < short.len() && j < long.len() {
-        if short[i] == long[j] {
-            i += 1;
-            j += 1;
-        } else if !skipped {
-            skipped = true;
-            j += 1;
-        } else {
-            return false;
+    while let Some(x) = short.next() {
+        let y = long.next().unwrap();
+        if x != y {
+            if na != nb {
+                return long.next() == Some(x) && short.as_str() == long.as_str();
+            }
+            return short.as_str() == long.as_str()
+                || (short.next() == Some(y)
+                    && long.next() == Some(x)
+                    && short.as_str() == long.as_str());
         }
     }
     true
@@ -327,11 +300,11 @@ fn token_matches_haystack_word(q_tok: &str, h_tok: &str) -> Option<f32> {
         return Some(0.68);
     }
     // Prefix typo tolerance for longer tokens (e.g. "radiohed" vs "radiohead", "blnding" vs "blinding").
-    if q_tok.len() >= 5 && h_tok.chars().count() > q_tok.chars().count() {
-        let prefix: String = h_tok.chars().take(q_tok.chars().count()).collect();
-        if within_edit_distance_one(q_tok, &prefix) {
-            return Some(0.60);
-        }
+    if q_tok.len() >= 5
+        && let Some((end, _)) = h_tok.char_indices().nth(q_tok.chars().count())
+        && within_edit_distance_one(q_tok, &h_tok[..end])
+    {
+        return Some(0.60);
     }
     None
 }
@@ -384,14 +357,14 @@ pub fn match_tier_score_norm(norm_h: &str, norm_q: &str) -> Option<f32> {
     }
     // Multi-word / fuzzy token matching.
     if !single_tok {
-        let q_toks = query_tokens(norm_q);
-        let h_toks = query_tokens(norm_h);
-        if q_toks.len() >= 2 && !h_toks.is_empty() {
+        let q_toks = norm_q.split_whitespace();
+        let count = q_toks.clone().count();
+        if count >= 2 {
             let mut total = 0.0f32;
             let mut matched_all = true;
-            for &qt in &q_toks {
-                if let Some(best) = h_toks
-                    .iter()
+            for qt in q_toks {
+                if let Some(best) = norm_h
+                    .split_whitespace()
                     .filter_map(|ht| token_matches_haystack_word(qt, ht))
                     .fold(None, |acc: Option<f32>, v| {
                         Some(acc.map_or(v, |a| a.max(v)))
@@ -404,7 +377,7 @@ pub fn match_tier_score_norm(norm_h: &str, norm_q: &str) -> Option<f32> {
                 }
             }
             if matched_all {
-                let avg = total / q_toks.len() as f32;
+                let avg = total / count as f32;
                 return Some(48.0 + avg * 14.0 + brevity);
             }
         }
@@ -843,6 +816,21 @@ fn dedupe_stations(stations: Vec<Station>) -> Vec<Station> {
     out
 }
 
+fn dedupe_videos(videos: Vec<Track>) -> Vec<Track> {
+    let mut seen_ids = HashSet::with_capacity(videos.len());
+    let mut out = Vec::with_capacity(videos.len());
+    for mut video in videos {
+        video.is_music_video = true;
+        if video.id.trim().is_empty() || video.title.trim().is_empty() {
+            continue;
+        }
+        if seen_ids.insert(video.id.clone()) {
+            out.push(video);
+        }
+    }
+    out
+}
+
 fn dedupe_items_with(items: Vec<Item>, keep_editions: bool) -> Vec<Item> {
     let artist_has_art: HashSet<String> = items
         .iter()
@@ -1061,7 +1049,17 @@ pub fn refine_catalog_results(
     let norm_q = normalize_query(query);
     let keep_editions = query_names_edition(&norm_q);
 
-    let mut songs = dedupe_songs(raw.songs, keep_editions);
+    let mut raw_songs = Vec::with_capacity(raw.songs.len());
+    let mut raw_videos = raw.music_videos;
+    for track in raw.songs {
+        if track.is_music_video {
+            raw_videos.push(track);
+        } else {
+            raw_songs.push(track);
+        }
+    }
+    let mut songs = dedupe_songs(raw_songs, keep_editions);
+    let mut music_videos = dedupe_videos(raw_videos);
     let mut albums = dedupe_albums(raw.albums, keep_editions);
     let mut artists = dedupe_artists(raw.artists);
     let playlists = dedupe_playlists(raw.playlists);
@@ -1072,6 +1070,7 @@ pub fn refine_catalog_results(
         return SearchResults {
             top,
             songs,
+            music_videos,
             albums,
             artists,
             playlists,
@@ -1101,6 +1100,24 @@ pub fn refine_catalog_results(
                 .then_with(|| a.1.cmp(&b.1))
         });
         songs = scored.into_iter().map(|(_, _, tr)| tr).collect();
+    }
+
+    // Re-rank music videos without mixing them into the audio song list.
+    {
+        let mut scored: Vec<(f32, usize, Track)> = music_videos
+            .into_iter()
+            .enumerate()
+            .map(|(i, video)| {
+                let s = apple_rank_prior(i) + song_lexical_boost(&norm_q, &video);
+                (s, i, video)
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        music_videos = scored.into_iter().map(|(_, _, video)| video).collect();
     }
 
     // Re-rank albums.
@@ -1248,6 +1265,7 @@ pub fn refine_catalog_results(
     SearchResults {
         top,
         songs,
+        music_videos,
         albums,
         artists,
         playlists,
@@ -1401,6 +1419,7 @@ pub fn search_library_indexed(
                 .take(100)
                 .map(|(_, tr)| tr.clone())
                 .collect(),
+            music_videos: Vec::new(),
             albums: scored_albums
                 .into_iter()
                 .take(50)
@@ -1910,6 +1929,22 @@ mod tests {
     use super::*;
     use lyra_core::{Artwork, Availability};
 
+    #[test]
+    fn fuzzy_edits_use_character_boundaries() {
+        for (a, b) in [
+            ("café", "cafe"),
+            ("東京音楽", "東音京楽"),
+            ("abcd", "abçcd"),
+            ("abcd", "abcdé"),
+        ] {
+            assert!(within_edit_distance_one(a, b));
+            assert!(within_edit_distance_one(b, a));
+        }
+        assert!(!within_edit_distance_one("猫猫猫", "猫猫犬"));
+        assert!(!within_edit_distance_one("abcd", "dbca"));
+        assert_eq!(token_matches_haystack_word("café", "cafeine"), Some(0.60));
+    }
+
     fn mk_track(id: &str, title: &str, artist: &str, album: &str) -> Track {
         Track {
             id: id.into(),
@@ -2003,6 +2038,26 @@ mod tests {
         let refined = refine_catalog_results("blinding lights", raw, &HashSet::new());
         let ids: Vec<&str> = refined.songs.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, ["2", "3", "4"]);
+    }
+
+    #[test]
+    fn music_videos_stay_separate_from_songs_and_are_deduplicated() {
+        let mut video = mk_track("v1", "Signal (Video)", "Neon Tides", "Midnight Arcade");
+        video.is_music_video = true;
+        let mut duplicate = video.clone();
+        duplicate.is_music_video = false;
+        let song = mk_track("s1", "Signal", "Neon Tides", "Midnight Arcade");
+        let raw = SearchResults {
+            songs: vec![song],
+            music_videos: vec![video, duplicate],
+            ..Default::default()
+        };
+        let refined = refine_catalog_results("Signal", raw, &HashSet::new());
+        assert_eq!(refined.songs.len(), 1);
+        assert_eq!(refined.songs[0].id, "s1");
+        assert_eq!(refined.music_videos.len(), 1);
+        assert_eq!(refined.music_videos[0].id, "v1");
+        assert!(refined.music_videos[0].is_music_video);
     }
 
     #[test]

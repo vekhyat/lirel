@@ -249,7 +249,8 @@ type LibraryQueryKey = (String, LibraryIndexKey, u64, usize, usize, usize);
 pub(super) struct SearchEvalCache {
     index_key: Option<LibraryIndexKey>,
     index: LibrarySearchIndex,
-    library_results: Option<(LibraryQueryKey, LibrarySearchResults)>,
+    library_results: Option<(LibraryQueryKey, Arc<LibrarySearchResults>)>,
+    library_results_generation: u64,
     quick_hits: Option<(LibraryQueryKey, Vec<LibraryHit>)>,
     local_suggest: Option<(LibraryQueryKey, Vec<String>, SearchSuggestions)>,
 }
@@ -375,7 +376,7 @@ impl Lyra {
 
     /// Instant zero-network search over all loaded library songs, albums, artists, playlists,
     /// and smart playlists (memoized per query + library state so redraws are O(1)).
-    pub fn library_search_results(&self, query: &str) -> LibrarySearchResults {
+    pub(crate) fn library_search_results(&self, query: &str) -> (Arc<LibrarySearchResults>, u64) {
         let sources = self.local_search_sources();
         let index_key = self.library_index_key(&sources);
         let qkey = self.library_query_key(query, index_key);
@@ -383,14 +384,20 @@ impl Lyra {
         if let Some((ref k, ref cached)) = cache.library_results
             && *k == qkey
         {
-            return cached.clone();
+            return (Arc::clone(cached), cache.library_results_generation);
         }
         let result = {
             let index = Self::ensure_search_index(&mut cache, index_key, &sources);
-            search_library_indexed(query, &sources, index, &self.recommender)
+            Arc::new(search_library_indexed(
+                query,
+                &sources,
+                index,
+                &self.recommender,
+            ))
         };
-        cache.library_results = Some((qkey, result.clone()));
-        result
+        cache.library_results_generation = cache.library_results_generation.wrapping_add(1);
+        cache.library_results = Some((qkey, Arc::clone(&result)));
+        (result, cache.library_results_generation)
     }
 
     /// High-signal library matches surfaced in the "In Your Library" shelf during Apple Music
@@ -584,7 +591,7 @@ impl Lyra {
                 self.ensure_library_loaded_for_search();
                 let q = self.query.text.trim().to_string();
                 if !q.is_empty() {
-                    let lib = self.library_search_results(&q);
+                    let (lib, _) = self.library_search_results(&q);
                     self.prefetch_results_art(&lib.results);
                 }
             }
@@ -703,7 +710,7 @@ impl Lyra {
         if self.search_scope == SearchScope::Library {
             self.searcher.cancel();
             self.ensure_library_loaded_for_search();
-            let lib = self.library_search_results(&q);
+            let (lib, _) = self.library_search_results(&q);
             self.prefetch_results_art(&lib.results);
             return;
         }
@@ -784,7 +791,7 @@ impl Lyra {
         if self.search_scope == SearchScope::Library {
             self.searcher.cancel();
             self.ensure_library_loaded_for_search();
-            let lib = self.library_search_results(&q);
+            let (lib, _) = self.library_search_results(&q);
             self.prefetch_results_art(&lib.results);
             return;
         }
@@ -1087,6 +1094,7 @@ impl Lyra {
             .map(Item::artwork)
             .chain(res.albums.iter().take(10).map(|a| a.artwork.as_ref()))
             .chain(res.songs.iter().take(8).map(|t| t.artwork.as_ref()))
+            .chain(res.music_videos.iter().take(8).map(|v| v.artwork.as_ref()))
             .chain(res.playlists.iter().take(8).map(|p| p.artwork.as_ref()))
             .chain(res.artists.iter().take(8).map(|a| a.artwork.as_ref()))
             .chain(res.stations.iter().take(6).map(|st| st.artwork.as_ref()));
@@ -1096,7 +1104,15 @@ impl Lyra {
     fn install_ready_results(&mut self, q: String, res: SearchResults) {
         self.record_popular_search(&res);
         self.prefetch_results_art(&res);
+        self.hydrate_song_favorites(res.songs.iter().chain(res.top.iter().filter_map(|item| {
+            match item {
+                lyra_core::Item::Track(track) if !track.is_music_video => Some(track),
+                _ => None,
+            }
+        })));
         self.results = Load::Ready(res);
+        self.catalog_search_results_generation =
+            self.catalog_search_results_generation.wrapping_add(1);
         self.results_for = q;
     }
 
@@ -1477,6 +1493,104 @@ mod tests {
         rt.frame(0.1);
         assert!(rt.find("suggestions").is_none());
         assert_eq!(rt.state.query.text, "ne");
+    }
+
+    #[test]
+    fn library_song_search_reuses_results_and_scrolls_to_the_final_virtual_row() {
+        let mut app = player();
+        app.boot();
+        app.go(Page::Search);
+        app.search_scope = SearchScope::Library;
+        app.query = TextEdit::new("neon");
+        app.search_filter = SearchFilter::Songs;
+        app.lib_songs = Load::Ready(
+            (0..100)
+                .map(|i| lyra_core::Track {
+                    id: format!("song{i:02}"),
+                    title: format!("Neon {i:02}"),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        let (results, generation) = app.library_search_results("neon");
+        assert_eq!(results.results.songs.len(), 100);
+        let (cached, cached_generation) = app.library_search_results("neon");
+        assert!(Arc::ptr_eq(&results, &cached));
+        assert_eq!(generation, cached_generation);
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1200.0, 700.0), Env::default());
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.find("row-song00-0").is_some());
+        assert!(rt.find("row-song99-99").is_none());
+
+        let (x, y) = rt.find("scroll").expect("search scroll viewport");
+        let ([_, top, _, height], _) = rt.presented("scroll").expect("search scroll viewport");
+        let viewport_y = top..top + height;
+        for _ in 0..40 {
+            rt.wheel_event(rune::WheelEvent::new(0.0, -240.0).at(x, y).precise(true));
+            rt.frame(1.0 / 60.0);
+            if rt
+                .find("row-song99-99")
+                .is_some_and(|(_, y)| viewport_y.contains(&y))
+            {
+                break;
+            }
+        }
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.find("row-song00-0").is_none());
+        let (_, y) = rt.find("row-song99-99").expect("final song row mounted");
+        assert!(viewport_y.contains(&y));
+    }
+
+    #[test]
+    fn catalog_song_search_rekeys_a_replacement_of_the_same_query_and_size() {
+        let mut app = player();
+        app.page = Page::Search;
+        app.query = TextEdit::new("neon");
+        app.search_filter = SearchFilter::Songs;
+        app.install_ready_results(
+            "neon".into(),
+            SearchResults {
+                songs: vec![
+                    lyra_core::Track {
+                        id: "first".into(),
+                        title: "Neon First".into(),
+                        ..Default::default()
+                    },
+                    lyra_core::Track {
+                        id: "second".into(),
+                        title: "Neon Second".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let mut rt = Runtime::new(app, crate::ui::view, (1200.0, 700.0), Env::default());
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.find("row-first-0").is_some());
+
+        rt.update(|s, _| {
+            // Reuse the allocation to exercise invalidation independently of the address.
+            let Load::Ready(mut res) = std::mem::replace(&mut s.results, Load::Idle) else {
+                panic!("expected the initial catalog result");
+            };
+            res.songs[0].id = "replacement".into();
+            res.songs[0].title = "Neon Replacement".into();
+            res.songs[1].title = "Neon Updated".into();
+            s.install_ready_results("neon".into(), res);
+        });
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.find("row-first-0").is_none());
+        assert!(rt.find("row-replacement-0").is_some());
+        assert!(rt.elements().into_iter().any(|element| {
+            element.key.as_deref() == Some("row-second-1")
+                && element.label.as_deref() == Some("Neon Updated")
+        }));
     }
 
     #[test]

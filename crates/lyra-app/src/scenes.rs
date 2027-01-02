@@ -261,6 +261,10 @@ pub static SCENES: &[Scene] = &[
     }),
     ("equalizer", eq_scene),
     ("equalizer-light", |s| light(s, eq_scene)),
+    ("equalizer-parametric", eq_parametric_scene),
+    ("equalizer-parametric-light", |s| {
+        light(s, eq_parametric_scene)
+    }),
     ("get-info", get_info_scene),
     ("get-info-light", |s| light(s, get_info_scene)),
     ("search-library-partial", |s| {
@@ -777,6 +781,67 @@ fn home_macos_scene(s: &mut Lyra) {
 fn eq_scene(s: &mut Lyra) {
     play72(s, Some(Page::Settings));
     s.select_equalizer_preset(lyra_core::EqualizerPreset::Electronic);
+    s.open_equalizer();
+}
+
+/// A mixed peak/shelf parametric curve with one disabled bell, manual preamp and the main
+/// presence boost selected for narrow and desktop visual QA.
+fn eq_parametric_scene(s: &mut Lyra) {
+    use lyra_core::{EqualizerMode, EqualizerPreset, ParamFilter, ParamFilterKind};
+    play72(s, Some(Page::Settings));
+    s.equalizer.enabled = true;
+    s.equalizer.mode = EqualizerMode::Parametric;
+    s.equalizer.preset = EqualizerPreset::Custom;
+    s.equalizer.auto_preamp = false;
+    s.equalizer.preamp = -5.5;
+    s.equalizer.parametric.clear();
+    for filter in [
+        ParamFilter {
+            kind: ParamFilterKind::LowShelf,
+            frequency: 105.0,
+            gain: 4.5,
+            q: 0.70,
+            ..ParamFilter::default()
+        },
+        ParamFilter {
+            kind: ParamFilterKind::Peak,
+            frequency: 280.0,
+            gain: -2.5,
+            q: 1.40,
+            ..ParamFilter::default()
+        },
+        ParamFilter {
+            kind: ParamFilterKind::Peak,
+            frequency: 1_100.0,
+            gain: 2.0,
+            q: 1.10,
+            ..ParamFilter::default()
+        },
+        ParamFilter {
+            kind: ParamFilterKind::Peak,
+            frequency: 3_300.0,
+            gain: -1.5,
+            q: 2.20,
+            ..ParamFilter::default()
+        },
+        ParamFilter {
+            kind: ParamFilterKind::HighShelf,
+            frequency: 10_000.0,
+            gain: 3.0,
+            q: 0.70,
+            ..ParamFilter::default()
+        },
+        ParamFilter {
+            enabled: false,
+            kind: ParamFilterKind::Peak,
+            frequency: 6_200.0,
+            gain: -3.0,
+            q: 1.80,
+        },
+    ] {
+        s.equalizer.parametric.push(filter);
+    }
+    s.eq_param_selected = 2;
     s.open_equalizer();
 }
 

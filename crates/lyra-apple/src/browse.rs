@@ -111,6 +111,21 @@ pub(crate) fn browse_home(client: &AppleMusic) -> lyra_core::Result<BrowseHome> 
     }
 }
 
+fn suggestion_query(query: &str) -> [(&str, &str); 8] {
+    // Keep the `library` includes: the suggestions popover uses each hit's `in_library` flag
+    // (from `item_in_library` / `label.library_suffix`) to show the Library suffix.
+    [
+        ("term", query),
+        ("kinds", SUGGESTION_KINDS),
+        ("types", "songs,albums,artists,playlists,stations"),
+        ("limit", "10"),
+        ("platform", "web"),
+        ("include[songs]", "albums,artists,library"),
+        ("include[albums]", "library"),
+        ("include[playlists]", "library"),
+    ]
+}
+
 pub(crate) fn search_suggestions(
     client: &AppleMusic,
     query: &str,
@@ -118,16 +133,7 @@ pub(crate) fn search_suggestions(
     let storefront = client.storefront()?;
     let env: RawSuggestionsEnvelope = client.get_catalog_typed(
         &format!("/v1/catalog/{storefront}/search/suggestions"),
-        &[
-            ("term", query),
-            ("kinds", SUGGESTION_KINDS),
-            ("types", "songs,albums,artists,playlists,stations"),
-            ("limit", "10"),
-            ("platform", "web"),
-            ("include[songs]", "albums,artists,library"),
-            ("include[albums]", "library"),
-            ("include[playlists]", "library"),
-        ],
+        &suggestion_query(query),
     )?;
     Ok(into_search_suggestions(env))
 }
@@ -281,6 +287,71 @@ mod tests {
         let parsed = into_search_suggestions(terms_only);
         assert_eq!(parsed.terms, ["weeknd"]);
         assert!(parsed.top.is_empty());
+    }
+
+    #[test]
+    fn suggestion_query_fields_keep_library_includes_for_popup_suffix() {
+        let query = suggestion_query("daft punk");
+        assert!(query.contains(&("term", "daft punk")));
+        assert!(query.contains(&("kinds", SUGGESTION_KINDS)));
+        assert!(
+            query.contains(&("include[songs]", "albums,artists,library")),
+            "suggestion popover reads song in_library from include=library"
+        );
+        assert!(
+            query.contains(&("include[albums]", "library")),
+            "suggestion popover reads album in_library from include=library"
+        );
+        assert!(
+            query.contains(&("include[playlists]", "library")),
+            "suggestion popover reads playlist in_library from include=library"
+        );
+    }
+
+    #[test]
+    fn suggestion_top_results_keep_included_library_membership() {
+        let env: RawSuggestionsEnvelope = serde_json::from_str(
+            r#"{
+              "results": {"suggestions": [{
+                "kind": "topResults",
+                "content": {"data": [
+                  {
+                    "id": "697194953",
+                    "type": "albums",
+                    "attributes": {"name": "Discovery", "artistName": "Daft Punk"},
+                    "relationships": {"library": {"data": [{"id": "l.album"}]}}
+                  },
+                  {
+                    "id": "pl.1",
+                    "type": "playlists",
+                    "attributes": {"name": "Road Trip"},
+                    "relationships": {"library": {"data": [{"id": "l.playlist"}]}}
+                  },
+                  {
+                    "id": "101",
+                    "type": "songs",
+                    "attributes": {"name": "One More Time", "artistName": "Daft Punk"},
+                    "relationships": {"library": {"data": [{"id": "i.song"}]}}
+                  }
+                ]}
+              }]}
+            }"#,
+        )
+        .unwrap();
+        let parsed = into_search_suggestions(env);
+        assert_eq!(parsed.top.len(), 3);
+        assert!(matches!(
+            &parsed.top[0],
+            Item::Album(album) if album.title == "Discovery" && album.in_library
+        ));
+        assert!(matches!(
+            &parsed.top[1],
+            Item::Playlist(playlist) if playlist.title == "Road Trip" && playlist.in_library
+        ));
+        assert!(matches!(
+            &parsed.top[2],
+            Item::Track(track) if track.title == "One More Time" && track.in_library
+        ));
     }
 
     #[test]

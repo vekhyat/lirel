@@ -12,7 +12,7 @@ use crate::app::{Load, Lyra, Page};
 use crate::icons;
 use crate::queue::Start;
 use crate::theme::{self, Theme};
-use crate::ui::kit::{self, ItemRef, artwork, ic, rise, section_title};
+use crate::ui::kit::{self, ChildOpt, ItemRef, artwork, ic, rise, section_title};
 use crate::ui::pages::{self, failed};
 use crate::ui::{BOTTOM_CLEAR, TOP};
 
@@ -249,16 +249,23 @@ fn ready(s: &Lyra, artist: &Artist, header: Header<'_>, w: f32, t: Theme) -> El 
     }
 
     let shelf_prefix = format!("artist-{}", artist.id);
-    let albums = studio_albums(artist);
-    if !albums.is_empty() {
+    let albums_idx = studio_album_indices(artist);
+    if !albums_idx.is_empty() {
         let key = format!("{shelf_prefix}-albums");
+        let artist_id: Rc<str> = Rc::from(artist.id.as_str());
+        let order: Rc<[usize]> = Rc::from(albums_idx);
         push(
             &mut sections,
-            pages::shelf_row(
+            pages::shelf_row_at(
                 s,
                 &key,
                 tr!("label.albums"),
-                albums.into_iter().map(ItemRef::Album),
+                order.len(),
+                move |s: &Lyra, idx| {
+                    let artist = s.artists.get(artist_id.as_ref()).and_then(Load::ready)?;
+                    let album = artist.albums.get(*order.get(idx)?)?;
+                    Some(ItemRef::Album(album))
+                },
                 168.0,
                 w,
                 0,
@@ -277,13 +284,29 @@ fn ready(s: &Lyra, artist: &Artist, header: Header<'_>, w: f32, t: Theme) -> El 
     ] {
         if !list.is_empty() {
             let key = format!("{shelf_prefix}-{suffix}");
+            let artist_id: Rc<str> = Rc::from(artist.id.as_str());
+            let list_kind = match suffix {
+                "singles" => 0u8,
+                "compilations" => 1,
+                _ => 2,
+            };
+            let count = list.len();
             push(
                 &mut sections,
-                pages::shelf_row(
+                pages::shelf_row_at(
                     s,
                     &key,
                     title,
-                    list.iter().map(ItemRef::Album),
+                    count,
+                    move |s: &Lyra, idx| {
+                        let artist = s.artists.get(artist_id.as_ref()).and_then(Load::ready)?;
+                        let list = match list_kind {
+                            0 => &artist.singles,
+                            1 => &artist.compilations,
+                            _ => &artist.appears_on,
+                        };
+                        list.get(idx).map(ItemRef::Album)
+                    },
                     168.0,
                     w,
                     0,
@@ -294,13 +317,19 @@ fn ready(s: &Lyra, artist: &Artist, header: Header<'_>, w: f32, t: Theme) -> El 
     }
     if !artist.playlists.is_empty() {
         let key = format!("{shelf_prefix}-playlists");
+        let artist_id: Rc<str> = Rc::from(artist.id.as_str());
+        let count = artist.playlists.len();
         push(
             &mut sections,
-            pages::shelf_row(
+            pages::shelf_row_at(
                 s,
                 &key,
                 tr!("artist.artist_playlists"),
-                artist.playlists.iter().map(ItemRef::Playlist),
+                count,
+                move |s: &Lyra, idx| {
+                    let artist = s.artists.get(artist_id.as_ref()).and_then(Load::ready)?;
+                    artist.playlists.get(idx).map(ItemRef::Playlist)
+                },
                 168.0,
                 w,
                 0,
@@ -313,13 +342,19 @@ fn ready(s: &Lyra, artist: &Artist, header: Header<'_>, w: f32, t: Theme) -> El 
     }
     if !artist.similar_artists.is_empty() {
         let key = format!("{shelf_prefix}-similar");
+        let artist_id: Rc<str> = Rc::from(artist.id.as_str());
+        let count = artist.similar_artists.len();
         push(
             &mut sections,
-            pages::shelf_row(
+            pages::shelf_row_at(
                 s,
                 &key,
                 tr!("artist.similar"),
-                artist.similar_artists.iter().map(ItemRef::Artist),
+                count,
+                move |s: &Lyra, idx| {
+                    let artist = s.artists.get(artist_id.as_ref()).and_then(Load::ready)?;
+                    artist.similar_artists.get(idx).map(ItemRef::Artist)
+                },
                 132.0,
                 w,
                 0,
@@ -489,6 +524,20 @@ fn crop(px: &rune::Pixels, width: f32, height: f32, square: bool) -> El {
         .surface_anchor(rune::Align::Center, rune::Align::Start)
 }
 
+pub(crate) fn portrait_surface_id(id: &str) -> String {
+    format!("artist-{id}-portrait")
+}
+
+fn motion_target(artist: &Artist) -> Option<lyra_core::MotionTarget> {
+    let id = artist
+        .catalog_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .unwrap_or(artist.id.as_str());
+    (!id.is_empty() && !id.starts_with("r."))
+        .then(|| lyra_core::MotionTarget::Artist(id.to_string()))
+}
+
 fn media(s: &Lyra, artist: &Artist, header: Header<'_>, t: Theme) -> El {
     let Header {
         width,
@@ -638,19 +687,24 @@ fn media(s: &Lyra, artist: &Artist, header: Header<'_>, t: Theme) -> El {
         } else {
             (0.0, 0.0)
         };
-        image = image.child(
-            moving(
-                el().key("artist-photo")
-                    .size(stage, photo_h)
-                    .frame_motion(theme::GLIDE),
-            )
-            .mask_fade_x(left_feather, right_feather)
-            .child(
-                crop(&a.px, stage, photo_h, square_only)
-                    .key("artist-crop")
-                    .frame_motion(theme::GLIDE),
-            ),
+        let mut photo = moving(
+            el().key("artist-photo")
+                .size(stage, photo_h)
+                .frame_motion(theme::GLIDE),
+        )
+        .mask_fade_x(left_feather, right_feather)
+        .child(
+            crop(&a.px, stage, photo_h, square_only)
+                .key("artist-crop")
+                .frame_motion(theme::GLIDE),
         );
+        if (square_only || square)
+            && let (Some(art), Some(target)) = (artist.artwork.as_ref(), motion_target(artist))
+        {
+            let surface = portrait_surface_id(&artist.id);
+            photo = photo.child_opt(kit::motion_cover(s, Some(art), &target, &surface, 0.0, t));
+        }
+        image = image.child(photo);
     }
     if !artist.id.is_empty() {
         let mid = s
@@ -691,7 +745,7 @@ fn more(artist: &Artist, key: &'static str, ink: Color, t: Theme) -> El {
     )
 }
 
-fn actions(artist: &Artist, ink: Color, t: Theme) -> El {
+fn actions(s: &Lyra, artist: &Artist, ink: Color, t: Theme) -> El {
     let fill = if t.glass.solid {
         t.glass.opaque
     } else if t.dark {
@@ -740,6 +794,26 @@ fn actions(artist: &Artist, ink: Color, t: Theme) -> El {
                     s.play_artist_top_songs(&shuffle_id, false, Start::Shuffle)
                 }),
             );
+    }
+    if s.artist_favorite_available(&artist.id) {
+        let favorite = s.artist_favorite_state(&artist.id) == lyra_core::FavoriteState::Favorite;
+        let pending = s.is_artist_favorite_pending(&artist.id);
+        let id = artist.id.clone();
+        let (icon, color, label) = if favorite {
+            (&icons::STAR, t.accent, tr!("action.unfavourite_artist"))
+        } else {
+            (&icons::STAR_OUTLINE, ink, tr!("action.favourite_artist"))
+        };
+        actions = actions.child(
+            kit::icon_btn("artist-favorite", icon, 17.0, color, label, t)
+                .size(36.0, 36.0)
+                .radius(18.0)
+                .fill(fill)
+                .border(t.hair, rim)
+                .checked(favorite)
+                .opacity(if pending { 0.6 } else { 1.0 })
+                .on_press(move |s: &mut Lyra| s.toggle_artist_favorite(&id)),
+        );
     }
     actions.child(
         more(artist, "artist-more", ink, t)
@@ -795,7 +869,7 @@ fn hero(s: &Lyra, artist: &Artist, header: Header<'_>, t: Theme) -> El {
     }
     .key("artist-caption")
     .live_opacity(&s.artist_scroll.caption)
-    .child(actions(artist, ink, t));
+    .child(actions(s, artist, ink, t));
 
     // Anchor the fade to the top of the actual caption. Wrapping the name
     // adds another protected line without changing the crop or moving the buttons.
@@ -1110,7 +1184,7 @@ fn release_line(album: &Album) -> String {
     }
 }
 
-fn studio_albums(artist: &Artist) -> Vec<&Album> {
+fn studio_album_indices(artist: &Artist) -> Vec<usize> {
     let skip: HashSet<&str> = artist
         .singles
         .iter()
@@ -1121,13 +1195,22 @@ fn studio_albums(artist: &Artist) -> Vec<&Album> {
     artist
         .albums
         .iter()
-        .filter(|album| !album.title.is_empty() && !skip.contains(album.id.as_str()))
+        .enumerate()
+        .filter(|(_, album)| !album.title.is_empty() && !skip.contains(album.id.as_str()))
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+#[cfg(test)]
+fn studio_albums(artist: &Artist) -> Vec<&Album> {
+    studio_album_indices(artist)
+        .into_iter()
+        .filter_map(|idx| artist.albums.get(idx))
         .collect()
 }
 
 fn videos(s: &Lyra, artist: &Artist, w: f32, t: Theme) -> El {
     let tile: f32 = if w < 560.0 { 210.0 } else { 248.0 };
-    let h = (tile * 9.0 / 16.0).round();
     let mut strip = row().key("strip").gap(16.0).pt(4.0).pb(8.0).pr(8.0);
     let mut seen = HashSet::with_capacity(artist.music_videos.len());
     for (index, track) in artist.music_videos.iter().enumerate() {
@@ -1136,44 +1219,7 @@ fn videos(s: &Lyra, artist: &Artist, w: f32, t: Theme) -> El {
         } else {
             format!("video-{}-{index}", track.id)
         };
-        strip = strip.child(
-            col()
-                .key(key)
-                .w(tile)
-                .gap(7.0)
-                .hover_group()
-                .role("button")
-                .label(track.title.as_str())
-                .focusable(true)
-                .on_press({
-                    let video = track.clone();
-                    move |s: &mut Lyra| s.open_video(&video)
-                })
-                .child(
-                    el().key("video-art")
-                        .size(tile, h)
-                        .radius(8.0)
-                        .clip_rounded(8.0)
-                        .shadow(3.0, 12.0, t.shadow_soft)
-                        .child(artwork(s, track.artwork.as_ref(), tile, h, 8.0, t))
-                        .child(
-                            el().key("video-mark")
-                                .pin(Some(8.0), None, None, Some(8.0))
-                                .px(6.0)
-                                .py(2.0)
-                                .radius(4.0)
-                                .fill(Color::BLACK.alpha(0.62))
-                                .child(kit::label(tr!("label.video"), theme::TINY, Color::WHITE)),
-                        ),
-                )
-                .child(kit::card_meta(
-                    &track.title,
-                    &track.artist,
-                    tile,
-                    t.text2,
-                    t,
-                )),
-        );
+        strip = strip.child(crate::ui::videos::card(s, track, key, tile, t));
     }
     col()
         .key("artist-videos")
@@ -1406,6 +1452,31 @@ fn loading(s: &Lyra, id: &str, pad: f32, trail: f32, w: f32, t: Theme) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn motion_target_prefers_catalog_id_and_skips_library_only_ids() {
+        let library = Artist {
+            id: "r.42".into(),
+            catalog_id: Some("5468295".into()),
+            ..Artist::default()
+        };
+        assert_eq!(
+            motion_target(&library),
+            Some(lyra_core::MotionTarget::Artist("5468295".into()))
+        );
+        let catalog = Artist {
+            id: "5468295".into(),
+            ..Artist::default()
+        };
+        assert_eq!(
+            motion_target(&catalog),
+            Some(lyra_core::MotionTarget::Artist("5468295".into()))
+        );
+        let library_only = Artist {
+            id: "r.42".into(),
+            ..Artist::default()
+        };
+        assert_eq!(motion_target(&library_only), None);
+    }
 
     fn sample_artist() -> Lyra {
         let mut app = Lyra::new(
@@ -2552,6 +2623,58 @@ mod tests {
     }
 
     #[test]
+    fn switching_top_songs_keeps_both_thumbnails_square() {
+        use rune::{Env, Runtime};
+
+        let mut rt = Runtime::new(
+            sample_artist(),
+            crate::ui::view,
+            (1440.0, 1600.0),
+            Env::default(),
+        );
+        rt.settle_all();
+        rt.frame(0.0);
+        let songs = &rt.state.artists["artist-2"].ready().unwrap().top_songs;
+        let rows = [0, 1].map(|i| format!("row-{}-{i}", songs[i].id));
+        let elements = rt.elements();
+        let covers = rows.each_ref().map(|key| {
+            let row = elements
+                .iter()
+                .find(|e| e.key.as_ref() == Some(key))
+                .unwrap();
+            elements
+                .iter()
+                .find(|e| {
+                    e.path
+                        .rsplit_once('/')
+                        .is_some_and(|(parent, _)| parent == row.path)
+                        && e.rect[2..] == [34.0, 34.0]
+                })
+                .expect("row thumbnail")
+                .path
+                .clone()
+        });
+
+        for i in [0, 1, 0] {
+            rt.click(&rows[i]);
+            for _ in 0..18 {
+                rt.frame(1.0 / 60.0);
+                for path in &covers {
+                    let ([_, _, w, h], _) = rt.presented(path).expect("thumbnail stays mounted");
+                    assert!(
+                        (w - 34.0).abs() < 0.5 && (h - 34.0).abs() < 0.5,
+                        "{path} stretched to {w}x{h}"
+                    );
+                }
+            }
+            assert_eq!(
+                rt.state.now.as_ref().unwrap().id,
+                rt.state.artists["artist-2"].ready().unwrap().top_songs[i].id
+            );
+        }
+    }
+
+    #[test]
     fn artist_top_songs_expands_fetches_more_plays_expanded_track_and_collapses() {
         use crate::app::Saved;
         use crate::backend::Backend;
@@ -3691,5 +3814,131 @@ mod tests {
                 .len(),
             6
         );
+    }
+
+    #[test]
+    fn artist_favorite_button_toggles_and_hides_when_unknown() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Artist("artist-2".into()));
+        assert_eq!(
+            app.artist_favorite_state("artist-2"),
+            lyra_core::FavoriteState::NotFavorite
+        );
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+        assert!(rt.find("artist-favorite").is_some());
+        let before = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("artist-favorite") && !e.exiting)
+            .expect("artist favorite button");
+        assert_eq!(before.label.as_deref(), Some("Favourite Artist"));
+
+        rt.click("artist-favorite");
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.artist_favorite_state("artist-2"),
+            lyra_core::FavoriteState::Favorite
+        );
+        let active = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("artist-favorite") && !e.exiting)
+            .expect("active artist favorite button");
+        assert_eq!(active.label.as_deref(), Some("Unfavourite Artist"));
+
+        rt.click("artist-favorite");
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.artist_favorite_state("artist-2"),
+            lyra_core::FavoriteState::NotFavorite
+        );
+
+        rt.update(|s, _| {
+            if let Some(Load::Ready(artist)) = s.artists.get_mut("artist-2") {
+                artist.favorite = lyra_core::FavoriteState::Unknown;
+            }
+        });
+        rt.frame(0.1);
+        assert!(
+            rt.find("artist-favorite").is_none(),
+            "unknown state must not be shown as not favourite"
+        );
+    }
+
+    #[test]
+    fn artist_video_card_opens_validated_apple_link_without_interrupting_playback() {
+        use crate::app::Saved;
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        let video = Track {
+            id: "1445892385".into(),
+            title: "Signal (Video)".into(),
+            artist: "Neon Tides".into(),
+            artwork: lyra_core::mock::album(0).artwork,
+            is_music_video: true,
+            ..Default::default()
+        };
+        app.artists.insert(
+            "artist-video".into(),
+            Load::Ready(Artist {
+                id: "artist-video".into(),
+                name: "Neon Tides".into(),
+                music_videos: vec![video.clone()],
+                ..Artist::default()
+            }),
+        );
+        app.go(Page::Artist("artist-video".into()));
+        app.play_album("album-0", Start::Play);
+        let playing = app.queue.current().map(|track| track.id.clone());
+        let now = app.now.as_ref().map(|track| track.id.clone());
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        for _ in 0..80 {
+            if !rt.frame(0.02) {
+                break;
+            }
+        }
+        let key = format!("video-{}", video.id);
+        assert!(
+            rt.find(&key).is_some(),
+            "video card {key} is not discoverable"
+        );
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        for expected in [
+            video.title.as_str(),
+            video.artist.as_str(),
+            "Watch on Apple Music",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?}: {texts:?}"
+            );
+        }
+        rt.click(&key);
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.queue.current().map(|track| track.id.clone()),
+            playing
+        );
+        assert_eq!(rt.state.now.as_ref().map(|track| track.id.clone()), now);
+        let link = rt.state.open_link.as_deref().expect("validated video link");
+        let expected = format!(
+            "https://music.apple.com/us/music-video/{}/{}",
+            crate::share::slug(&video.title),
+            video.id
+        );
+        assert_eq!(link, expected.as_str());
+        assert!(crate::share::validate_music_video_url(link).is_ok());
     }
 }

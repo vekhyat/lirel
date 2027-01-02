@@ -14,6 +14,7 @@ use super::{Load, Lyra};
 /// Cached sidebar playlist indices so unchanged frames avoid rebuilding HashMaps/HashSets.
 #[derive(Default)]
 pub(crate) struct PlaylistOrderCache {
+    pub(crate) revision: u64,
     ptr: usize,
     len: usize,
     first_id: String,
@@ -25,7 +26,10 @@ pub(crate) struct PlaylistOrderCache {
 
 impl PlaylistOrderCache {
     pub fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            revision: self.revision.wrapping_add(1),
+            ..Self::default()
+        };
     }
 
     fn matches(&self, list: &[Playlist], pinned: &[String], order: &[String]) -> bool {
@@ -108,17 +112,20 @@ impl Lyra {
             || self.library_sort.playlist_tracks_desc
     }
 
-    /// Whether Lyra lets you reorder playlist `id`: your own library playlists, not Apple's
-    /// catalogue playlists or Favourite Songs, which Apple keeps in its own order.
-    /// Disabled while filtering or sorting inside a playlist so drag-reorder cannot corrupt order.
+    /// Whether Lyra lets you reorder playlist `id`: your own editable library playlists,
+    /// not Apple's catalogue playlists, read-only mixes, or Favourite Songs. Disabled while
+    /// filtering/sorting, offline, or while a server save is in flight.
     pub fn can_reorder(&self, id: &str) -> bool {
-        if self.is_playlist_view_transformed() {
+        if self.offline_mode || self.is_playlist_view_transformed() {
             return false;
         }
-        self.playlists
-            .get(id)
-            .and_then(Load::ready)
-            .is_some_and(|p| p.is_library && !is_favorite_songs(p) && p.tracks.len() > 1)
+        self.can_edit_playlist(id)
+            && !self.is_playlist_write_pending(id)
+            && self
+                .playlists
+                .get(id)
+                .and_then(Load::ready)
+                .is_some_and(|p| p.tracks.len() > 1)
     }
 
     pub fn toggle_playlist_sort_menu(&mut self) {
@@ -220,28 +227,12 @@ impl Lyra {
         self.track_order.contains_key(id)
     }
 
-    /// Moves row `from` of playlist `id` to row `to` and remembers the new order. Playing the
-    /// playlist follows it.
-    pub fn move_playlist_track(&mut self, id: &str, from: usize, to: usize) {
-        if !self.can_reorder(id) {
-            return;
-        }
-        let Some(Load::Ready(p)) = self.playlists.get_mut(id) else {
-            return;
-        };
-        if from == to || from >= p.tracks.len() || to >= p.tracks.len() {
-            return;
-        }
-        let t = p.tracks.remove(from);
-        p.tracks.insert(to, t);
-        let order = p.tracks.iter().map(|t| t.id.clone()).collect();
-        self.track_order.insert(id.to_string(), order);
-        self.lib_view_cache.get_mut().clear();
-        self.save_soon();
-    }
-
     /// Forgets Lyra's order for playlist `id` and reloads it in Apple Music's.
     pub fn reset_track_order(&mut self, id: &str) {
+        if self.is_playlist_write_pending(id) {
+            self.show_playlist_busy();
+            return;
+        }
         if self.track_order.remove(id).is_some() {
             self.playlists.remove(id);
             self.lib_view_cache.get_mut().clear();
@@ -257,9 +248,23 @@ impl Lyra {
         !self.pinned_playlists.is_empty() && self.pinned_playlists.iter().any(|p| p == id)
     }
 
-    /// Pins `id` at the end of Pins, or unpins it. The detail "…" menu passes the playlist id.
+    /// Pins `id` at the end of Pins, or unpins it. With account pins supported this
+    /// writes to Apple's servers and reconciles against a fresh pins read; catalogs
+    /// without pins keep the local-only preference.
     pub fn toggle_playlist_pin(&mut self, id: &str) {
+        let id = id.trim();
         if id.is_empty() {
+            return;
+        }
+        if self.be.catalog.supports_library_pins() {
+            if self.offline_mode {
+                self.show_info_toast(tr!("toast.pins_offline"));
+                return;
+            }
+            if !self.uses_server_pins() || !self.can_spawn() {
+                return;
+            }
+            self.toggle_server_playlist_pin(id);
             return;
         }
         if self.is_playlist_pinned(id) {
@@ -271,24 +276,56 @@ impl Lyra {
     }
 
     /// Moves `id` by `delta` places in its section. Negative is up, positive is down.
-    /// Pins move among pins; everything else moves in the unpinned order. Clamped.
+    /// Pinned playlists move on the account; unpinned playlists keep local order.
     /// Unknown ids and a zero delta do nothing.
     pub fn move_playlist(&mut self, id: &str, delta: i32) {
+        let id = id.trim();
         if delta == 0 || id.is_empty() {
             return;
         }
         if self.is_playlist_pinned(id) {
+            if self.be.catalog.supports_library_pins() {
+                if self.offline_mode {
+                    self.show_info_toast(tr!("toast.pins_offline"));
+                    return;
+                }
+                if !self.uses_server_pins() || !self.can_spawn() {
+                    return;
+                }
+                self.move_server_playlist_pin(id, delta);
+                return;
+            }
             if shift_id(&mut self.pinned_playlists, id, delta) {
                 self.save_soon();
             }
             return;
         }
-        let mut rest = self.rest_ids();
+        let mut rest = self.playlist_section_ids(false);
         if !rest.iter().any(|p| p == id) || !shift_id(&mut rest, id, delta) {
             return;
         }
-        self.write_rest_order(&rest);
+        self.write_visible_rest_order(&rest);
         self.save_soon();
+    }
+
+    /// Playlist ids shown in a sidebar section (pins, or unfiled unpinned playlists) in display
+    /// order. Playlists filed in folders keep their hidden slots when visible rows move.
+    pub fn playlist_section_ids(&self, pinned: bool) -> Vec<String> {
+        let filed: HashSet<&str> = if !pinned && self.playlist_folders_shown() {
+            self.filed_playlist_ids()
+        } else {
+            HashSet::new()
+        };
+        self.ordered_playlists()
+            .into_iter()
+            .filter(|p| self.is_playlist_pinned(&p.id) == pinned)
+            .filter(|p| !filed.contains(p.id.as_str()))
+            .map(|p| p.id.clone())
+            .collect()
+    }
+
+    fn playlist_folders_shown(&self) -> bool {
+        self.lib_playlists.ready().is_some() && self.has_playlist_folders()
     }
 
     /// Library playlists in sidebar order: pins first, then the user order, then any
@@ -320,6 +357,7 @@ impl Lyra {
                 }
             }
             *cache = PlaylistOrderCache {
+                revision: cache.revision,
                 ptr: list.as_ptr() as usize,
                 len: list.len(),
                 first_id: list.first().map_or_else(String::new, |p| p.id.clone()),
@@ -348,6 +386,33 @@ impl Lyra {
             }
         }
         out
+    }
+
+    /// Applies `visible` order to the shown unpinned rows while leaving hidden folder-filed
+    /// playlists (and any other hidden entries) in their existing slots.
+    fn write_visible_rest_order(&mut self, visible: &[String]) {
+        let current = self.rest_ids();
+        let visible_set: HashSet<&str> = visible.iter().map(String::as_str).collect();
+        let mut next_visible = visible.iter();
+        let mut full = Vec::with_capacity(current.len().max(visible.len()));
+        let mut placed = HashSet::new();
+        for id in current {
+            if visible_set.contains(id.as_str()) {
+                if let Some(next) = next_visible.next()
+                    && placed.insert(next.clone())
+                {
+                    full.push(next.clone());
+                }
+            } else if placed.insert(id.clone()) {
+                full.push(id);
+            }
+        }
+        for id in next_visible {
+            if placed.insert(id.clone()) {
+                full.push(id.clone());
+            }
+        }
+        self.write_rest_order(&full);
     }
 
     /// Writes the unpinned sequence back into `playlist_order`, keeping pin slots.
@@ -414,15 +479,19 @@ mod tests {
     fn reorder_only_touches_your_playlists_and_drives_playback() {
         let mut s = Lyra::new(Backend::mock(), Saved::default());
         s.sync = true;
-        let mut mine = Playlist {
-            id: "p.mine".into(),
-            is_library: true,
-            tracks: vec![track("1", ""), track("2", ""), track("1", "")],
-            ..Default::default()
-        };
-        s.playlists
-            .insert(mine.id.clone(), Load::Ready(mine.clone()));
-        s.move_playlist_track("p.mine", 0, 2);
+        s.boot();
+        let made =
+            s.be.catalog
+                .create_library_playlist(
+                    "Mine",
+                    None,
+                    &[track("1", ""), track("2", ""), track("1", "")],
+                )
+                .unwrap();
+        let id = made.id.clone();
+        s.load_library_playlists();
+        s.load_playlist(&id);
+        s.move_playlist_track(&id, 0, 2);
         let ids = |s: &Lyra, id: &str| -> Vec<String> {
             s.playlists[id]
                 .ready()
@@ -432,23 +501,58 @@ mod tests {
                 .map(|t| t.id.clone())
                 .collect()
         };
-        assert_eq!(ids(&s, "p.mine"), ["2", "1", "1"]);
-        assert_eq!(s.track_order["p.mine"], ["2", "1", "1"]);
+        assert_eq!(ids(&s, &id), ["2", "1", "1"]);
+        assert_eq!(
+            s.be.catalog
+                .playlist(&id)
+                .unwrap()
+                .tracks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["2", "1", "1"]
+        );
+        assert!(
+            !s.has_custom_order(&id),
+            "server-backed playlists do not keep a competing local order"
+        );
+        s.play_playlist(&id, crate::queue::Start::Play);
+        assert_eq!(s.now.as_ref().map(|t| t.id.as_str()), Some("2"));
 
-        mine.id = "p.fav".into();
-        mine.title = "Favourite Songs".into();
-        s.playlists
-            .insert(mine.id.clone(), Load::Ready(mine.clone()));
-        s.move_playlist_track("p.fav", 0, 2);
-        assert_eq!(ids(&s, "p.fav"), ["1", "2", "1"]);
-        assert!(!s.has_custom_order("p.fav"));
+        // Favorite Songs and read-only mixes never reorder.
+        s.load_playlist("pl-fav");
+        let fav_before = ids(&s, "pl-fav");
+        s.move_playlist_track("pl-fav", 0, 2);
+        assert_eq!(ids(&s, "pl-fav"), fav_before);
+        assert!(!s.can_reorder("pl-fav"));
 
-        mine.id = "p.favorites".into();
-        mine.title = "喜爱的歌曲".into();
-        s.playlists.insert(mine.id.clone(), Load::Ready(mine));
-        s.move_playlist_track("p.favorites", 0, 2);
-        assert_eq!(ids(&s, "p.favorites"), ["1", "2", "1"]);
-        assert!(!s.has_custom_order("p.favorites"));
+        s.load_playlist("pl-3");
+        let curated_before = ids(&s, "pl-3");
+        s.move_playlist_track("pl-3", 0, 2);
+        assert_eq!(ids(&s, "pl-3"), curated_before);
+        assert!(!s.can_reorder("pl-3"));
+    }
+
+    #[test]
+    fn legacy_local_order_is_pruned_for_editable_playlists() {
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        s.boot();
+        s.load_playlist("pl-0");
+        s.track_order
+            .insert("pl-0".into(), vec!["old".into(), "order".into()]);
+        let mut fresh = s.be.catalog.playlist("pl-0").unwrap();
+        let original: Vec<String> = fresh.tracks.iter().map(|t| t.id.clone()).collect();
+        s.apply_saved_playlist_order("pl-0", &mut fresh);
+        assert_eq!(
+            fresh
+                .tracks
+                .iter()
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>(),
+            original
+        );
+        assert!(!s.has_custom_order("pl-0"));
     }
 
     fn sample_playlist(id: &str, title: &str) -> Playlist {
@@ -519,6 +623,37 @@ mod tests {
     }
 
     #[test]
+    fn moving_unfiled_playlists_skips_hidden_filed_slots() {
+        use lyra_core::PlaylistFolder;
+
+        let mut s = with_playlists(&[
+            ("a", "Alpha"),
+            ("f", "Filed"),
+            ("b", "Beta"),
+            ("g", "Filed Again"),
+            ("c", "Gamma"),
+        ]);
+        s.playlist_folders = Load::Ready(vec![PlaylistFolder {
+            id: "folder".into(),
+            name: "Folder".into(),
+            parent: None,
+            playlists: vec!["f".into(), "g".into()],
+        }]);
+        assert_eq!(s.playlist_section_ids(false), ["a", "b", "c"]);
+        assert_eq!(ids(&s), ["a", "f", "b", "g", "c"]);
+
+        // Moving up skips the hidden filed slot: visible a b c -> a c b, filed slots stay put.
+        s.move_playlist("c", -1);
+        assert_eq!(s.playlist_section_ids(false), ["a", "c", "b"]);
+        assert_eq!(ids(&s), ["a", "f", "c", "g", "b"]);
+
+        // A multi-slot move reorders only visible rows and leaves both filed slots intact.
+        s.move_playlist("b", -2);
+        assert_eq!(s.playlist_section_ids(false), ["b", "a", "c"]);
+        assert_eq!(ids(&s), ["b", "f", "a", "g", "c"]);
+    }
+
+    #[test]
     fn saved_order_survives_a_restart_and_new_playlists_append() {
         let saved = Saved {
             pinned_playlists: vec!["b".into()],
@@ -533,7 +668,12 @@ mod tests {
         assert!(bare.pinned_playlists.is_empty());
         assert!(bare.playlist_order.is_empty());
 
-        let mut s = Lyra::new(Backend::mock(), saved);
+        // Local-only catalogs keep saved pins across restarts.
+        let mock = std::sync::Arc::new(lyra_core::mock::MockCatalog::default());
+        mock.set_library_pins_supported(false);
+        let mut be = Backend::mock();
+        be.catalog = mock;
+        let mut s = Lyra::new(be, saved.clone());
         s.sync = true;
         s.lib_playlists = Load::Ready(vec![
             sample_playlist("a", "Alpha"),
@@ -543,6 +683,18 @@ mod tests {
         ]);
         assert!(s.is_playlist_pinned("b"));
         assert_eq!(ids(&s), ["b", "c", "a", "d"]);
+
+        // Server-backed account pins are never restored from disk before hydration.
+        let mut s = Lyra::new(Backend::mock(), saved);
+        s.sync = true;
+        s.lib_playlists = Load::Ready(vec![
+            sample_playlist("a", "Alpha"),
+            sample_playlist("b", "Beta"),
+            sample_playlist("c", "Gamma"),
+            sample_playlist("d", "Delta"),
+        ]);
+        assert!(!s.is_playlist_pinned("b"));
+        assert_eq!(ids(&s), ["c", "a", "b", "d"]);
     }
 
     #[test]
@@ -553,6 +705,7 @@ mod tests {
             id: "p.mine".into(),
             title: "Mine".into(),
             is_library: true,
+            can_edit: true,
             tracks: vec![track("1", "Zebra"), track("2", "Alpha"), track("3", "Beta")],
             ..Default::default()
         };
@@ -611,5 +764,30 @@ mod tests {
         assert!(s.library_sort.playlists_desc);
         s.set_playlists_view(PlaylistsViewMode::List);
         assert_eq!(s.library_sort.playlists_view, PlaylistsViewMode::List);
+    }
+
+    #[test]
+    fn reset_track_order_waits_for_a_pending_playlist_write() {
+        let mut s = with_playlists(&[("p.mine", "Mine")]);
+        s.playlists.insert(
+            "p.mine".into(),
+            Load::Ready(Playlist {
+                id: "p.mine".into(),
+                title: "Mine".into(),
+                is_library: true,
+                can_edit: true,
+                tracks: vec![track("1", "One"), track("2", "Two")],
+                ..Default::default()
+            }),
+        );
+        s.track_order
+            .insert("p.mine".into(), vec!["2".into(), "1".into()]);
+        let token = s.begin_playlist_write("p.mine").expect("write token");
+        s.reset_track_order("p.mine");
+        assert!(s.is_playlist_write_pending("p.mine"));
+        assert!(s.has_custom_order("p.mine"));
+        assert!(s.playlists["p.mine"].ready().is_some());
+        assert_eq!(s.end_playlist_write("p.mine", token), Some(false));
+        assert!(!s.is_playlist_write_pending("p.mine"));
     }
 }

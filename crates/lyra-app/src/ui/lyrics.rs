@@ -58,6 +58,18 @@ struct Column {
     heights: Arc<[f32]>,
     tops: Arc<[f32]>,
     wraps: Arc<[f32]>,
+    ends_right: Arc<[bool]>,
+}
+
+impl Column {
+    fn new(lines: &[LyricLine], heights: Vec<f32>, wraps: Vec<f32>, gap: f32) -> Self {
+        Self {
+            tops: column_tops(lines, &heights, gap).into(),
+            heights: heights.into(),
+            wraps: wraps.into(),
+            ends_right: ends_right(lines).into(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -245,11 +257,7 @@ fn column_layout(
         heights.push(height);
         wraps.push(wrap);
     }
-    let column = Column {
-        tops: column_tops(&ly.lines, &heights, b.gap).into(),
-        heights: heights.into(),
-        wraps: wraps.into(),
-    };
+    let column = Column::new(&ly.lines, heights, wraps, b.gap);
     lru_put(
         &COLUMN_MEMO,
         ColumnMemo {
@@ -324,13 +332,7 @@ pub(crate) fn prepare_big(s: &Lyra, budget: std::time::Duration) -> bool {
         prep.index += 1;
     }
     if prep.index >= ly.lines.len() {
-        let heights: Arc<[f32]> = prep.heights.into();
-        let wraps: Arc<[f32]> = prep.wraps.into();
-        let column = Column {
-            tops: column_tops(&ly.lines, &heights, gap).into(),
-            heights,
-            wraps,
-        };
+        let column = Column::new(&ly.lines, prep.heights, prep.wraps, gap);
         lru_put(&COLUMN_MEMO, ColumnMemo { key, column });
         COLUMN_PREP.with(|p| *p.borrow_mut() = None);
         true
@@ -986,7 +988,9 @@ fn drawer_lines(s: &Lyra, w: f32, t: Theme) -> El {
     let ty = s.lyrics_type();
     let style = ty.drawer_style();
     let fp = lyrics_fingerprint(ly);
-    let wraps = column_layout(
+    let Column {
+        wraps, ends_right, ..
+    } = column_layout(
         ly,
         fp,
         ty,
@@ -997,13 +1001,11 @@ fn drawer_lines(s: &Lyra, w: f32, t: Theme) -> El {
             blank_h: drawer_blank_h(),
             scale: s.ui_scale.get(),
         },
-    )
-    .wraps;
-    let ends_right = ends_right(&ly.lines);
+    );
     let mut c = col().key("lyric-rows").w_full();
     for (i, l) in ly.lines.iter().enumerate() {
         c = c.child(el().h(gap_above(&ly.lines, i, DRAWER_GAP)));
-        let light = s.lyric_light(i);
+        let light = s.lyric_light(ly, i, ty);
         if l.text.trim().is_empty() {
             c = c.child(break_dots(s, i, l, light.text, DRAWER_DOT, t.text));
             continue;
@@ -1093,7 +1095,12 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
     let layout = s.fullscreen_lyrics_layout();
     let (style, big_gap, anchor_frac) = fs_metrics(w, h, ty, layout);
     let fp = lyrics_fingerprint(ly);
-    let Column { heights, wraps, .. } = column_layout(
+    let Column {
+        heights,
+        wraps,
+        ends_right,
+        ..
+    } = column_layout(
         ly,
         fp,
         ty,
@@ -1106,7 +1113,7 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
         },
     );
     if !ly.synced {
-        let ends_right = ends_right(&ly.lines);
+        let style_key = style_hash(style);
         let ink = |i: usize, l: &LyricLine, lit, note, opacity, line_light| Ink {
             lit,
             dim: Color::WHITE.alpha(0.58),
@@ -1122,7 +1129,7 @@ pub fn big(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
         for (i, l) in ly.lines.iter().enumerate() {
             c = c.child(memo(
                 format!("L{i}"),
-                (fp, i, w.to_bits(), ty, style_hash(style), layout),
+                (fp, i, w.to_bits(), ty, style_key, layout),
                 || {
                     let white = Color::WHITE.alpha(0.82);
                     ink(i, l, white, white, 1.0, 1.0)
@@ -1177,7 +1184,9 @@ fn big_lines(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
     let layout = s.fullscreen_lyrics_layout();
     let (style, big_gap, _) = fs_metrics(w, h, ty, layout);
     let fp = lyrics_fingerprint(ly);
-    let Column { wraps, .. } = column_layout(
+    let Column {
+        wraps, ends_right, ..
+    } = column_layout(
         ly,
         fp,
         ty,
@@ -1189,7 +1198,7 @@ fn big_lines(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
             scale: s.ui_scale.get(),
         },
     );
-    let ends_right = ends_right(&ly.lines);
+    let style_key = style_hash(style);
     let ink = |i: usize, l: &LyricLine, lit, note, opacity, line_light| Ink {
         lit,
         dim: Color::WHITE.alpha(0.58),
@@ -1205,7 +1214,7 @@ fn big_lines(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
     let mut c = col().key("lyric-rows").w_full();
     for (i, l) in ly.lines.iter().enumerate() {
         c = c.child(el().h(gap_above(&ly.lines, i, big_gap)));
-        let light = s.lyric_light(i);
+        let light = s.lyric_light(ly, i, ty);
         if l.text.trim().is_empty() {
             c = c.child(break_dots(s, i, l, light.text, BIG_DOT, Color::WHITE));
             continue;
@@ -1221,7 +1230,7 @@ fn big_lines(s: &Lyra, w: f32, h: f32, reduced: bool) -> El {
                 i,
                 w.to_bits(),
                 ty,
-                style_hash(style),
+                style_key,
                 layout,
                 opacity.to_bits(),
                 blur.to_bits(),
@@ -1665,6 +1674,71 @@ mod tests {
         let lines = vec![a.clone(), b, a];
         assert_eq!(ends_right(&lines), vec![false, true, false]);
         assert!(ends_right(&lines[..1]).is_empty());
+    }
+
+    #[test]
+    fn immediate_and_sliced_columns_cache_the_same_duet_alignment() {
+        use std::time::Duration;
+
+        use crate::app::{Load, Saved};
+        use crate::backend::Backend;
+
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        s.play_tracks(
+            vec![lyra_core::Track {
+                id: "duet".into(),
+                duration_ms: 180_000,
+                ..Default::default()
+            }],
+            Start::Track(0),
+        );
+        s.lyrics.insert(
+            "duet".into(),
+            Load::Ready(Lyrics {
+                synced: true,
+                lines: ["v1", "v2", "v1", "v2"]
+                    .map(|agent| LyricLine {
+                        agent: Some(agent.into()),
+                        ..line()
+                    })
+                    .into(),
+                ..Default::default()
+            }),
+        );
+        s.window_size.set((1200.0, 800.0));
+        let (w, h) = super::super::player::fs_panel_box(&s, 1200.0, 800.0);
+        let ly = s.current_lyrics().unwrap();
+        let ty = s.lyrics_type();
+        let (style, gap, _) = fs_metrics(w, h, ty, s.fullscreen_lyrics_layout());
+        let blank_h = big_blank_h();
+        let scale = s.ui_scale.get();
+        let fp = lyrics_fingerprint(ly);
+        COLUMN_MEMO.with(|m| m.take());
+        let immediate = column_layout(
+            ly,
+            fp,
+            ty,
+            style,
+            ColumnBox {
+                w,
+                gap,
+                blank_h,
+                scale,
+            },
+        );
+        assert_eq!(&*immediate.ends_right, &[false, true, false, true]);
+
+        COLUMN_MEMO.with(|m| m.take());
+        COLUMN_PREP.with(|p| *p.borrow_mut() = None);
+        assert!(!prepare_big(&s, Duration::ZERO));
+        assert!(prepare_big(&s, Duration::MAX));
+        let key = column_key(fp, ty, style, w, gap, blank_h, scale);
+        let prepared = lru_get(&COLUMN_MEMO, |c| c.key == key).unwrap().column;
+        assert_eq!(prepared.ends_right, immediate.ends_right);
+        assert_eq!(prepared.heights, immediate.heights);
+        assert_eq!(prepared.tops, immediate.tops);
+        assert_eq!(prepared.wraps, immediate.wraps);
     }
 
     #[test]
@@ -2213,6 +2287,73 @@ mod tests {
         assert!(
             rt.layer_masks().is_empty(),
             "fs-lyric-scroll must fade inline without a linear mask layer"
+        );
+    }
+
+    #[test]
+    fn long_lyrics_keep_every_line_mounted_and_clickable() {
+        use std::collections::HashSet;
+
+        use crate::app::{Load, Panel, Saved};
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        s.fullscreen = true;
+        s.fs_panel = Panel::Lyrics;
+        s.play_tracks(
+            vec![lyra_core::Track {
+                id: "t1".into(),
+                title: "Long Song".into(),
+                duration_ms: 400_000,
+                ..Default::default()
+            }],
+            Start::Track(0),
+        );
+        let lines: Vec<LyricLine> = (0..80)
+            .map(|i| LyricLine {
+                start_ms: i * 4_000,
+                end_ms: i * 4_000 + 3_500,
+                text: format!("Lyric line {i} stays mounted"),
+                ..Default::default()
+            })
+            .collect();
+        s.lyrics.insert(
+            "t1".into(),
+            Load::Ready(Lyrics {
+                synced: true,
+                lines,
+                ..Default::default()
+            }),
+        );
+        let mut rt = Runtime::new(s, crate::ui::view, (1280.0, 800.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..120 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+
+        // Every line (including offscreen ones) stays mounted so keyboard focus, text
+        // selection and scroll anchoring keep seeing the full lyric column.
+        let keys: HashSet<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.key)
+            .collect();
+        for i in 0..80 {
+            let key = format!("L{i}");
+            assert!(keys.contains(&key), "line {i} must stay mounted");
+        }
+
+        // Hit-testing a visible line still seeks to its start time.
+        rt.click("L1");
+        assert_eq!(
+            rt.state.status.position,
+            std::time::Duration::from_millis(4_000),
+            "clicking L1 seeks to its lyric start"
         );
     }
 }

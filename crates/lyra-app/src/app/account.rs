@@ -276,6 +276,16 @@ impl Lyra {
             .store(self.settings.account_epoch, Ordering::Release);
         self.unfinished_playlists.clear();
         self.export_busy = false;
+        self.playlist_write_pending.clear();
+        self.playlist_loads.clear();
+        self.album_loads.clear();
+        self.album_loading_more.clear();
+        self.playlist_write_seq = self.playlist_write_seq.wrapping_add(1);
+        self.delete_playlist_prompt = None;
+        self.reset_pin_state_for_account();
+        self.reset_playlist_folder_state_for_account();
+        self.reset_account_profile_state_for_account();
+        self.reset_favorite_state_for_account();
         // The duplicate finder owns a snapshot of this account and may be
         // waiting for a save callback that will now be deliberately ignored.
         self.duplicates = None;
@@ -454,7 +464,7 @@ impl Lyra {
             || self
                 .quality
                 .as_ref()
-                .is_none_or(|q| !q.codec.eq_ignore_ascii_case("aac"))
+                .is_none_or(|q| !q.codec.eq_ignore_ascii_case("aac") || q.is_binaural())
             || self.queue.current().is_none_or(|t| t.id != track.id)
         {
             return;
@@ -470,6 +480,8 @@ impl Lyra {
     }
 
     /// Cancels any running first-run download and hides the setup screen; Settings still offers it.
+    /// This is only for the setup screen's own dismiss action: external link routing must leave
+    /// setup and any running download intact instead of calling this.
     pub fn dismiss_setup(&mut self) {
         if let Some(progress) = &self.settings.install {
             progress
@@ -872,17 +884,26 @@ impl Lyra {
     }
 
     pub(super) fn restore_account(&mut self) {
+        self.restore_account_from(|be| {
+            if be.mock {
+                None
+            } else {
+                crate::account::load()
+            }
+        });
+    }
+
+    fn restore_account_from(
+        &mut self,
+        load: impl FnOnce(&crate::backend::Backend) -> Option<Credentials> + Send + 'static,
+    ) {
         let epoch = self.settings.account_epoch;
         let guard = Arc::clone(&self.settings.account_epoch_guard);
         let offline = self.offline_mode;
-        self.spawn(
+        self.spawn_with_tx(
             "restore account",
             move |be| {
-                let stored = if be.mock {
-                    None
-                } else {
-                    crate::account::load()
-                };
+                let stored = load(be);
                 let creds = match stored {
                     Some(c) => c,
                     None if offline => Credentials::default(),
@@ -891,21 +912,13 @@ impl Lyra {
                         ..Default::default()
                     },
                 };
-                let applied = crate::account::install_session(
+                let _ = crate::account::install_session(
                     || guard.load(Ordering::Acquire) == epoch,
                     || be.apply_credentials(&creds),
                 );
-                if applied.is_some()
-                    && guard.load(Ordering::Acquire) == epoch
-                    && creds.signed_in()
-                    && !offline
-                {
-                    // The player needs a web token that is still good for its first song.
-                    be.renew_web_token();
-                }
                 creds
             },
-            move |s, creds| {
+            move |s, creds, tx| {
                 if epoch != s.settings.account_epoch {
                     return false;
                 }
@@ -919,15 +932,37 @@ impl Lyra {
                 s.configure_history();
                 s.settings.restored = true;
                 if s.offline_mode {
+                    s.finish_apple_link_startup(tx);
                     return true;
+                }
+                // Overlap the existing web-token refresh with startup catalog loading. The
+                // player still gets a web token that is good for its first song, and a late
+                // answer after an account change is ignored.
+                if signed_in {
+                    let guard = Arc::clone(&s.settings.account_epoch_guard);
+                    s.spawn(
+                        "renew web token",
+                        move |be| {
+                            if guard.load(Ordering::Acquire) == epoch {
+                                be.renew_web_token();
+                            }
+                        },
+                        |_, _| false,
+                    );
                 }
                 // Signed out still needs the developer token applied before charts load.
                 if s.be.mock {
                     s.reload_for_account();
                 } else {
                     s.refresh_startup_catalog();
+                    if signed_in {
+                        s.load_account_profile();
+                    } else {
+                        s.reset_account_profile_state_for_account();
+                    }
                 }
                 s.maybe_auto_link();
+                s.finish_apple_link_startup(tx);
                 true
             },
         );
@@ -965,6 +1000,8 @@ impl Lyra {
         self.heavy_rotation.clear();
         self.recent = Load::Idle;
         self.albums.clear();
+        self.album_loads.clear();
+        self.album_loading_more.clear();
         self.playlists.clear();
         self.artists.clear();
         self.artist_load = None;
@@ -982,11 +1019,14 @@ impl Lyra {
             self.lyric_scroll_pending = true;
             self.load_lyrics(&id);
         }
-        self.favorites.clear();
-        self.favorited_here.clear();
-        self.favorited_unsure.clear();
-        self.favorites_from.clear();
-        self.favorites_stale.clear();
+        self.playlist_write_pending.clear();
+        self.playlist_loads.clear();
+        self.playlist_write_seq = self.playlist_write_seq.wrapping_add(1);
+        self.delete_playlist_prompt = None;
+        self.reset_pin_state_for_account();
+        self.reset_playlist_folder_state_for_account();
+        self.reset_account_profile_state_for_account();
+        self.reset_favorite_state_for_account();
         self.library_added.clear();
         self.popular_track_ids.clear();
         self.popular_track_keys.clear();
@@ -1002,6 +1042,7 @@ impl Lyra {
         self.searcher.cancel();
         self.load_home();
         self.load_library_playlists();
+        self.load_account_profile();
         let page = self.page.clone();
         self.ensure_page(&page);
         if !self.query.text.trim().is_empty() {
@@ -1023,7 +1064,7 @@ mod tests {
 
     use lyra_core::{
         Credentials, DrmAuthStep, LosslessStatus, PlaybackPref, PlayerState, PlayerStatus,
-        QualityPref, StreamQuality, Track,
+        QualityPref, SpatialMode, StreamQuality, Track,
     };
     use rune::TextEdit;
     use rune::edit::SecretInput;
@@ -1549,6 +1590,39 @@ mod tests {
     }
 
     #[test]
+    fn fairplay_restore_does_not_reopen_the_selected_binaural_mix() {
+        let (mut app, fake) = with_drm(restoring_fake());
+        app.pref = QualityPref::HiResLossless;
+        app.dolby_atmos = true;
+        app.spatial_audio = SpatialMode::On;
+        app.apple_binaural = true;
+        app.play_tracks(vec![long_track("a")], Start::Track(0));
+        // Pretend the restoring engine started on the selected binaural AAC rendition.
+        app.quality = Some(StreamQuality {
+            codec: "aac".into(),
+            sample_rate: Some(48_000),
+            bitrate_kbps: Some(256),
+            channels: Some(2),
+            spatial: true,
+            ..Default::default()
+        });
+        assert!(app.quality.as_ref().unwrap().is_binaural());
+        assert!(app.lossless_upgrade_pending);
+
+        set_drm(&fake, drm_state(true, "FairPlay ready"));
+        app.clock = 40.0;
+        app.poll_drm_restore();
+        assert!(app.lossless_active());
+        assert_eq!(
+            fake.plays.lock().unwrap().len(),
+            1,
+            "binaural mix stays put"
+        );
+        let quality = app.quality.as_ref().unwrap();
+        assert!(quality.codec.eq_ignore_ascii_case("aac") && quality.is_binaural());
+    }
+
+    #[test]
     fn saved_session_restore_is_not_signed_out_and_upgrades_to_lossless_once_ready() {
         let (mut app, fake) = with_drm(restoring_fake());
         assert!(
@@ -1691,6 +1765,71 @@ mod tests {
         app.reload_for_account();
         assert!(app.current_lyrics().is_some());
         assert!(app.lyric_scroll_pending);
+    }
+
+    #[test]
+    fn restored_session_schedules_token_refresh_without_blocking_restore() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.defer_spawns = true;
+        let creds = Credentials {
+            developer_token: "old-web-token".into(),
+            media_user_token: "mut-account".into(),
+            storefront: "in".into(),
+        };
+        app.restore_account_from(move |_| Some(creds));
+        assert_eq!(app.deferred_spawns.len(), 1);
+        assert_eq!(app.deferred_spawn_log, vec!["restore account"]);
+        // The restore completion has not run and the refresh is not part of its worker.
+        assert!(matches!(app.settings.account, AccountUi::SignedOut));
+
+        let complete = app.deferred_spawns.remove(0);
+        complete(&mut app);
+        assert_eq!(
+            app.settings.account,
+            AccountUi::SignedIn {
+                storefront: "in".into()
+            }
+        );
+        assert_eq!(app.settings.creds.media_user_token, "mut-account");
+        assert_eq!(
+            app.deferred_spawn_log
+                .iter()
+                .filter(|name| **name == "renew web token")
+                .count(),
+            1,
+            "the saved session's web token refresh runs as one separate job"
+        );
+        assert_eq!(
+            app.deferred_spawn_log.get(1),
+            Some(&"renew web token"),
+            "refresh starts alongside catalog loading, not inside account restore"
+        );
+    }
+
+    #[test]
+    fn stale_restore_completion_does_not_show_account_or_refresh_token() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.defer_spawns = true;
+        let creds = Credentials {
+            developer_token: "old-web-token".into(),
+            media_user_token: "mut-account".into(),
+            storefront: "gb".into(),
+        };
+        app.restore_account_from(move |_| Some(creds));
+        let stale = app.deferred_spawns.remove(0);
+        let next = app.settings.account_epoch.wrapping_add(1);
+        app.settings.account_epoch = next;
+        app.settings
+            .account_epoch_guard
+            .store(next, Ordering::Release);
+
+        stale(&mut app);
+        assert!(matches!(app.settings.account, AccountUi::SignedOut));
+        assert!(!app.settings.creds.signed_in());
+        assert!(
+            !app.deferred_spawn_log.contains(&"renew web token"),
+            "a stale restore must not schedule a token refresh"
+        );
     }
 
     #[test]

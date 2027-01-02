@@ -2,7 +2,9 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::PI;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -16,7 +18,7 @@ use crate::app::{Load, Lyra, Page, PageTransition};
 use crate::i18n;
 use crate::icons;
 use crate::queue::Start;
-use crate::search::{LibraryHit, SearchFilter, SearchScope, results_empty};
+use crate::search::{LibraryHit, LibrarySearchResults, SearchFilter, SearchScope, results_empty};
 use crate::smart_playlist::SmartPlaylist;
 use crate::sort::PlaylistSort;
 use crate::theme::{self, Theme, fmt_time, fmt_total, parse_hex};
@@ -27,9 +29,11 @@ use crate::ui::kit::{
     section_title,
 };
 use crate::ui::menu::{self, MenuTarget};
+use crate::ui::videos;
 use crate::ui::{BOTTOM_CLEAR, INSET, TOP};
 
 const PAD: f32 = 32.0;
+const THUMBNAIL_SONG_ROW_H: f32 = 48.0;
 
 fn page_pad(avail_w: f32) -> f32 {
     if avail_w < 700.0 { 20.0 } else { PAD }
@@ -478,6 +482,237 @@ pub(crate) fn shelf(
     )
 }
 
+const VIRTUAL_SHELF_MIN: usize = 24;
+const VIRTUAL_GRID_MIN: usize = 32;
+
+trait ShelfSource {
+    fn count(&self) -> usize;
+    fn item<'a>(&'a self, s: &'a Lyra, index: usize) -> Option<ItemRef<'a>>;
+}
+
+struct ShelfAt<F> {
+    count: usize,
+    item_at: F,
+}
+
+impl<F> ShelfSource for ShelfAt<F>
+where
+    F: for<'a> Fn(&'a Lyra, usize) -> Option<ItemRef<'a>>,
+{
+    fn count(&self) -> usize {
+        self.count
+    }
+
+    fn item<'a>(&'a self, s: &'a Lyra, index: usize) -> Option<ItemRef<'a>> {
+        (self.item_at)(s, index)
+    }
+}
+
+fn state_source<F>(count: usize, item_at: F) -> Rc<dyn ShelfSource>
+where
+    F: for<'a> Fn(&'a Lyra, usize) -> Option<ItemRef<'a>> + 'static,
+{
+    Rc::new(ShelfAt { count, item_at })
+}
+
+struct HomeShelfSource {
+    shelf_index: usize,
+    count: usize,
+}
+
+impl ShelfSource for HomeShelfSource {
+    fn count(&self) -> usize {
+        self.count
+    }
+
+    fn item<'a>(&'a self, s: &'a Lyra, index: usize) -> Option<ItemRef<'a>> {
+        s.home
+            .ready()
+            .and_then(|shelves| shelves.get(self.shelf_index))
+            .and_then(|sh| sh.items.get(index))
+            .map(ItemRef::from)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SearchShelfKind {
+    Albums,
+    Artists,
+    Playlists,
+    Stations,
+}
+
+struct SearchStateSource {
+    count: usize,
+    kind: SearchShelfKind,
+}
+
+impl ShelfSource for SearchStateSource {
+    fn count(&self) -> usize {
+        self.count
+    }
+
+    fn item<'a>(&'a self, s: &'a Lyra, index: usize) -> Option<ItemRef<'a>> {
+        let r = s.results.ready()?;
+        match self.kind {
+            SearchShelfKind::Albums => r.albums.get(index).map(ItemRef::Album),
+            SearchShelfKind::Artists => r.artists.get(index).map(ItemRef::Artist),
+            SearchShelfKind::Playlists => r.playlists.get(index).map(ItemRef::Playlist),
+            SearchShelfKind::Stations => r.stations.get(index).map(ItemRef::Station),
+        }
+    }
+}
+
+struct SearchArcSource {
+    results: Arc<LibrarySearchResults>,
+    count: usize,
+    kind: SearchShelfKind,
+}
+
+impl ShelfSource for SearchArcSource {
+    fn count(&self) -> usize {
+        self.count
+    }
+
+    fn item<'a>(&'a self, _: &'a Lyra, index: usize) -> Option<ItemRef<'a>> {
+        let r = &self.results.results;
+        match self.kind {
+            SearchShelfKind::Albums => r.albums.get(index).map(ItemRef::Album),
+            SearchShelfKind::Artists => r.artists.get(index).map(ItemRef::Artist),
+            SearchShelfKind::Playlists => r.playlists.get(index).map(ItemRef::Playlist),
+            SearchShelfKind::Stations => r.stations.get(index).map(ItemRef::Station),
+        }
+    }
+}
+
+struct ShelfMeta {
+    unique: Rc<[bool]>,
+    featured_idx: Option<usize>,
+    ids_hash: u64,
+}
+
+fn hash_artwork_ref(h: &mut DefaultHasher, art: Option<&lyra_core::Artwork>) {
+    match art {
+        Some(a) => {
+            1u8.hash(h);
+            a.url_template.hash(h);
+            a.width.hash(h);
+            a.height.hash(h);
+            a.bg_color.hash(h);
+            a.text_color1.hash(h);
+            a.text_color2.hash(h);
+        }
+        None => 0u8.hash(h),
+    }
+}
+
+fn hash_item_ref(h: &mut DefaultHasher, it: ItemRef<'_>) {
+    match it {
+        ItemRef::Album(_) => 0u8,
+        ItemRef::Playlist(_) => 1u8,
+        ItemRef::Artist(_) => 2u8,
+        ItemRef::Station(_) => 3u8,
+        ItemRef::Track(_) => 4u8,
+    }
+    .hash(h);
+    it.id().hash(h);
+    it.title().hash(h);
+    it.subtitle().hash(h);
+    hash_artwork_ref(h, it.artwork());
+    match it {
+        ItemRef::Album(a) => {
+            a.explicit.hash(h);
+            a.in_library.hash(h);
+            a.artist_id.hash(h);
+            a.tracks.len().hash(h);
+            a.tracks.first().map(|t| t.id.as_str()).hash(h);
+        }
+        ItemRef::Playlist(p) => {
+            p.is_library.hash(h);
+            p.in_library.hash(h);
+            p.can_edit.hash(h);
+            p.is_favorites.hash(h);
+            p.tracks.len().hash(h);
+            p.tracks.first().map(|t| t.id.as_str()).hash(h);
+        }
+        ItemRef::Artist(a) => {
+            a.partial.hash(h);
+            a.genre.hash(h);
+            a.favorite.hash(h);
+        }
+        ItemRef::Station(st) => {
+            st.is_live.hash(h);
+            st.tagline.hash(h);
+        }
+        ItemRef::Track(t) => {
+            match t.availability {
+                Availability::Available => 0u8,
+                Availability::Unavailable => 1u8,
+                Availability::Unreleased => 2u8,
+            }
+            .hash(h);
+            t.playable().hash(h);
+            t.is_music_video.hash(h);
+            t.explicit.hash(h);
+            t.in_library.hash(h);
+            t.album_id.hash(h);
+            t.artist_id.hash(h);
+            t.duration_ms.hash(h);
+        }
+    }
+}
+
+fn shelf_meta<'a>(
+    source: &'a dyn ShelfSource,
+    s: &'a Lyra,
+    feature_first_album: bool,
+) -> ShelfMeta {
+    let count = source.count();
+    let mut unique = Vec::with_capacity(count);
+    let mut seen: HashSet<&'a str> = HashSet::with_capacity(count);
+    let mut featured_idx = None;
+    let mut ids = DefaultHasher::new();
+    for idx in 0..count {
+        let Some(it) = source.item(s, idx) else {
+            unique.push(false);
+            idx.hash(&mut ids);
+            0u8.hash(&mut ids);
+            continue;
+        };
+        let id = it.id();
+        let is_unique = !id.trim().is_empty() && seen.insert(id);
+        if feature_first_album && featured_idx.is_none() && it.is_album() {
+            featured_idx = Some(idx);
+        }
+        idx.hash(&mut ids);
+        hash_item_ref(&mut ids, it);
+        unique.push(is_unique);
+    }
+    let mut framed = DefaultHasher::new();
+    count.hash(&mut framed);
+    ids.finish().hash(&mut framed);
+    ShelfMeta {
+        unique: Rc::from(unique),
+        featured_idx,
+        ids_hash: framed.finish(),
+    }
+}
+
+fn attach_flight_stage_fallback(s: &Lyra, card_el: El) -> El {
+    if !s.flight_stage_fallback_mount() {
+        return card_el;
+    }
+    let seq = s.page_seq();
+    card_el.on_mount(move |s: &mut Lyra, tx: &mut rune::Tx| {
+        if let Some(target_y) = s.finish_flight_stage(seq) {
+            tx.animated();
+            tx.scroll_to_instant_f64(Lyra::scroll_anchor_key(seq), 0.0, target_y);
+        } else {
+            tx.live_only();
+        }
+    })
+}
+
 /// Shelf builder accepting any exact-size iterator of [`ItemRef`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shelf_iter<'a, I>(
@@ -498,44 +733,9 @@ where
 {
     let iter = items.into_iter();
     let count = iter.len();
-    let card = if width < 460.0 {
-        card.min(((width - 18.0) / 2.2).max(132.0))
-    } else {
-        card
-    };
+    let card = shelf_card_width(card, width);
     let expanded = expandable && s.expanded_shelf.as_deref() == Some(key);
-    let mut hdr = row().w_full().min_w(0.0).center_y().gap(8.0).child(
-        section_title(title, t)
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .truncate(),
-    );
-    if expandable && count as f32 * (card + 18.0) > width + 18.0 {
-        let id = key.to_owned();
-        let label = if expanded {
-            tr!("action.show_less")
-        } else {
-            tr!("action.see_all")
-        };
-        hdr = hdr.child(
-            row()
-                .key("expand")
-                .gap(3.0)
-                .center_y()
-                .px(6.0)
-                .py(3.0)
-                .radius(5.0)
-                .hover(t.hover)
-                .press(t.press)
-                .role("button")
-                .label(label)
-                .focusable(true)
-                .on_press(move |s: &mut Lyra| s.expanded_shelf = (!expanded).then(|| id.clone()))
-                .child(text(label).font(theme::SMALL).color(t.text2))
-                .child(ic(&icons::CHEVRON_RIGHT, 12.0, t.text3)),
-        );
-    }
+    let hdr = shelf_header(key, title, expandable, expanded, count, card, width, t);
     let body = if expanded {
         grid_iter_scoped(s, "expanded-grid", key, iter, width, true, t)
     } else {
@@ -573,23 +773,431 @@ where
     rise(col().key(key).w_full().gap(10.0).child(hdr).child(body), i)
 }
 
-/// Standard expandable horizontal shelf (`card` width, non-featured).
+/// Live-indexed shelf builder. Large state-backed shelves window with [`El::virtual_cols`];
+/// small ones keep the original eager rendering exact.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn shelf_row<'a, I>(
+pub(crate) fn shelf_iter_at<F>(
     s: &Lyra,
     key: &str,
     title: &str,
-    items: I,
+    count: usize,
+    item_at: F,
+    card: f32,
+    width: f32,
+    feature_first_album: bool,
+    expandable: bool,
+    i: usize,
+    t: Theme,
+) -> El
+where
+    F: for<'a> Fn(&'a Lyra, usize) -> Option<ItemRef<'a>> + 'static,
+{
+    let source = state_source(count, item_at);
+    shelf_from_source(
+        s,
+        key,
+        title,
+        source,
+        card,
+        width,
+        feature_first_album,
+        expandable,
+        i,
+        t,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shelf_from_source(
+    s: &Lyra,
+    key: &str,
+    title: &str,
+    source: Rc<dyn ShelfSource>,
+    card: f32,
+    width: f32,
+    feature_first_album: bool,
+    expandable: bool,
+    i: usize,
+    t: Theme,
+) -> El {
+    let count = source.count();
+    let card = shelf_card_width(card, width);
+    let expanded = expandable && s.expanded_shelf.as_deref() == Some(key);
+    let hdr = shelf_header(key, title, expandable, expanded, count, card, width, t);
+    let meta = shelf_meta(&*source, s, feature_first_album);
+    let body = if expanded {
+        grid_from_source(
+            s,
+            "expanded-grid",
+            key,
+            Rc::clone(&source),
+            &meta,
+            width,
+            true,
+            t,
+        )
+    } else if count == 0 {
+        let strip = row()
+            .key("strip")
+            .gap(18.0)
+            .pb(8.0)
+            .pt(4.0)
+            .pr(if expandable { PAD } else { 8.0 });
+        kit::horizontal_strip("strip-scroll", strip, 20.0)
+    } else if count >= VIRTUAL_SHELF_MIN {
+        shelf_virtual_strip(
+            key,
+            count,
+            card,
+            width,
+            expandable,
+            feature_first_album,
+            &meta,
+            t,
+            Rc::clone(&source),
+        )
+    } else {
+        shelf_original_strip(
+            s,
+            &*source,
+            count,
+            key,
+            card,
+            expandable,
+            feature_first_album,
+            t,
+        )
+    };
+    rise(col().key(key).w_full().gap(10.0).child(hdr).child(body), i)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shelf_original_strip<'a>(
+    s: &'a Lyra,
+    source: &'a dyn ShelfSource,
+    count: usize,
+    key: &str,
+    card: f32,
+    expandable: bool,
+    feature_first_album: bool,
+    t: Theme,
+) -> El {
+    let mut strip = row()
+        .key("strip")
+        .gap(18.0)
+        .pb(8.0)
+        .pt(4.0)
+        .pr(if expandable { PAD } else { 8.0 });
+    let mut featured_used = false;
+    let mut seen: HashSet<&'a str> = HashSet::with_capacity(count);
+    for idx in 0..count {
+        let Some(it) = source.item(s, idx) else {
+            continue;
+        };
+        let unique = !it.id().trim().is_empty() && seen.insert(it.id());
+        let featured = if feature_first_album && !featured_used && it.is_album() {
+            featured_used = true;
+            Some("featured")
+        } else {
+            None
+        };
+        let dup_key =
+            (featured.is_none() && !unique).then(|| format!("card-{key}-{}#{idx}", it.id()));
+        let key_override = featured.or(dup_key.as_deref());
+        strip = strip.child(kit::item_card_ref_guarded(
+            s,
+            it,
+            key,
+            card,
+            key_override,
+            unique,
+            t,
+        ));
+    }
+    kit::horizontal_strip("strip-scroll", strip, 20.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shelf_virtual_strip(
+    key: &str,
+    count: usize,
+    card: f32,
+    width: f32,
+    expandable: bool,
+    feature_first_album: bool,
+    meta: &ShelfMeta,
+    t: Theme,
+    source: Rc<dyn ShelfSource>,
+) -> El {
+    let key_scope: Rc<str> = Rc::from(key);
+    let build_scope = Rc::clone(&key_scope);
+    let key_source = Rc::clone(&source);
+    let build_source = Rc::clone(&source);
+    let unique = Rc::clone(&meta.unique);
+    let build_unique = Rc::clone(&meta.unique);
+    let featured_idx = meta.featured_idx;
+    let version = (
+        crate::i18n::revision(),
+        card.to_bits(),
+        width.to_bits(),
+        feature_first_album,
+        featured_idx,
+        meta.ids_hash,
+    );
+    let strip = row()
+        .key("strip")
+        .gap(18.0)
+        .pb(8.0)
+        .pt(4.0)
+        .pr(if expandable { PAD } else { 8.0 })
+        .virtual_cols(
+            count,
+            card,
+            move |s: &Lyra, idx| {
+                let Some(item) = key_source.item(s, idx) else {
+                    return Cow::Owned(format!("card-{}-missing-{idx}", key_scope.as_ref()));
+                };
+                if featured_idx == Some(idx) {
+                    Cow::Borrowed("featured")
+                } else if unique.get(idx).copied().unwrap_or(false) {
+                    Cow::Owned(format!("card-{}-{}", key_scope.as_ref(), item.id()))
+                } else {
+                    Cow::Owned(format!("card-{}-{}#{idx}", key_scope.as_ref(), item.id()))
+                }
+            },
+            move |s: &Lyra, idx| {
+                let Some(it) = build_source.item(s, idx) else {
+                    return el();
+                };
+                let unique = build_unique.get(idx).copied().unwrap_or(false);
+                let featured = (featured_idx == Some(idx)).then_some("featured");
+                let dup_key = (featured.is_none() && !unique)
+                    .then(|| format!("card-{}-{}#{idx}", build_scope.as_ref(), it.id()));
+                let key_override = featured.or(dup_key.as_deref());
+                let card_el = kit::item_card_ref_guarded(
+                    s,
+                    it,
+                    build_scope.as_ref(),
+                    card,
+                    key_override,
+                    unique,
+                    t,
+                );
+                attach_flight_stage_fallback(s, card_el)
+            },
+        )
+        .virtual_rows_version(version)
+        .virtual_overscan(1.0, 0.5)
+        .virtual_fill(VirtualFill::Lazy);
+    kit::horizontal_strip("strip-scroll", strip, 20.0)
+}
+
+fn shelf_card_width(card: f32, width: f32) -> f32 {
+    if width < 460.0 {
+        card.min(((width - 18.0) / 2.2).max(132.0))
+    } else {
+        card
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shelf_header(
+    key: &str,
+    title: &str,
+    expandable: bool,
+    expanded: bool,
+    count: usize,
+    card: f32,
+    width: f32,
+    t: Theme,
+) -> El {
+    let mut hdr = row().w_full().min_w(0.0).center_y().gap(8.0).child(
+        section_title(title, t)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .truncate(),
+    );
+    if expandable && count as f32 * (card + 18.0) > width + 18.0 {
+        let id = key.to_owned();
+        let label = if expanded {
+            tr!("action.show_less")
+        } else {
+            tr!("action.see_all")
+        };
+        hdr = hdr.child(
+            row()
+                .key("expand")
+                .gap(3.0)
+                .center_y()
+                .px(6.0)
+                .py(3.0)
+                .radius(5.0)
+                .hover(t.hover)
+                .press(t.press)
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .on_press(move |s: &mut Lyra| s.expanded_shelf = (!expanded).then(|| id.clone()))
+                .child(text(label).font(theme::SMALL).color(t.text2))
+                .child(ic(&icons::CHEVRON_RIGHT, 12.0, t.text3)),
+        );
+    }
+    hdr
+}
+
+/// Home shelf whose horizontal strip windows its cards. Only cards near the strip viewport are
+/// built, laid out and shaped; horizontal scrolling takes Rune's remount fast path without
+/// rebuilding the page. The expanded grid above remains a separate full layout.
+#[allow(clippy::too_many_arguments)]
+fn home_shelf(
+    s: &Lyra,
+    shelf_index: usize,
+    key: &str,
+    title: &str,
+    items: &[Item],
+    card: f32,
+    width: f32,
+    feature_first_album: bool,
+    t: Theme,
+) -> El {
+    let card = shelf_card_width(card, width);
+    let count = items.len();
+    let expanded = s.expanded_shelf.as_deref() == Some(key);
+    let hdr = shelf_header(key, title, true, expanded, count, card, width, t);
+    let body = if expanded {
+        let source: Rc<dyn ShelfSource> = Rc::new(HomeShelfSource { shelf_index, count });
+        let meta = shelf_meta(&*source, s, false);
+        grid_from_source(s, "expanded-grid", key, source, &meta, width, true, t)
+    } else if items.is_empty() {
+        let strip = row().key("strip").gap(18.0).pb(8.0).pt(4.0).pr(PAD);
+        kit::horizontal_strip("strip-scroll", strip, 20.0)
+    } else {
+        // Precompute per-index uniqueness for key/action stability and a version covering the
+        // exact row keys (item id + position), so horizontal scroll remounts never rehash rows.
+        let mut seen = HashSet::with_capacity(count);
+        let mut unique = Vec::with_capacity(count);
+        let mut featured_idx = None;
+        let mut hasher = DefaultHasher::new();
+        count.hash(&mut hasher);
+        for (idx, item) in items.iter().enumerate() {
+            let id = item.id();
+            unique.push(!id.trim().is_empty() && seen.insert(id));
+            if feature_first_album && featured_idx.is_none() && matches!(item, Item::Album(_)) {
+                featured_idx = Some(idx);
+            }
+            idx.hash(&mut hasher);
+            id.hash(&mut hasher);
+        }
+        let build_unique: Arc<[bool]> = Arc::from(unique);
+        let version = (
+            crate::i18n::revision(),
+            card.to_bits(),
+            width.to_bits(),
+            featured_idx,
+            hasher.finish(),
+        );
+        let key_unique = Arc::clone(&build_unique);
+        let build_scope = key.to_owned();
+        let key_scope = build_scope.clone();
+        let strip = row()
+            .key("strip")
+            .gap(18.0)
+            .pb(8.0)
+            .pt(4.0)
+            .pr(PAD)
+            .virtual_cols(
+                count,
+                card,
+                move |s: &Lyra, idx| {
+                    let id = s
+                        .home
+                        .ready()
+                        .and_then(|shelves| shelves.get(shelf_index))
+                        .and_then(|sh| sh.items.get(idx))
+                        .map(|item| item.id())
+                        .unwrap_or("");
+                    if featured_idx == Some(idx) {
+                        Cow::Borrowed("featured")
+                    } else if key_unique[idx] {
+                        Cow::Owned(format!("card-{key_scope}-{id}"))
+                    } else {
+                        Cow::Owned(format!("card-{key_scope}-{id}#{idx}"))
+                    }
+                },
+                move |s: &Lyra, idx| {
+                    let Some(item) = s
+                        .home
+                        .ready()
+                        .and_then(|shelves| shelves.get(shelf_index))
+                        .and_then(|sh| sh.items.get(idx))
+                    else {
+                        return el();
+                    };
+                    let it = ItemRef::from(item);
+                    let unique = build_unique.get(idx).copied().unwrap_or(false);
+                    let featured = (featured_idx == Some(idx)).then_some("featured");
+                    let dup_key = (featured.is_none() && !unique)
+                        .then(|| format!("card-{build_scope}-{}#{idx}", it.id()));
+                    let key_override = featured.or(dup_key.as_deref());
+                    let mut card_el = kit::item_card_ref_guarded(
+                        s,
+                        it,
+                        &build_scope,
+                        card,
+                        key_override,
+                        unique,
+                        t,
+                    );
+                    if s.flight_stage_fallback_mount() {
+                        let seq = s.page_seq();
+                        card_el = card_el.on_mount(move |s: &mut Lyra, tx: &mut rune::Tx| {
+                            if let Some(target_y) = s.finish_flight_stage(seq) {
+                                tx.animated();
+                                tx.scroll_to_instant_f64(
+                                    Lyra::scroll_anchor_key(seq),
+                                    0.0,
+                                    target_y,
+                                );
+                            } else {
+                                tx.live_only();
+                            }
+                        });
+                    }
+                    card_el
+                },
+            )
+            .virtual_rows_version(version)
+            .virtual_overscan(1.0, 0.5)
+            .virtual_fill(VirtualFill::Lazy);
+        kit::horizontal_strip("strip-scroll", strip, 20.0)
+    };
+    rise(
+        col().key(key).w_full().gap(10.0).child(hdr).child(body),
+        shelf_index,
+    )
+}
+
+/// Reads items live by index from state, so large shelves can window
+/// without cloning their payloads. Small shelves keep the original eager rendering.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shelf_row_at<F>(
+    s: &Lyra,
+    key: &str,
+    title: &str,
+    count: usize,
+    item_at: F,
     card: f32,
     width: f32,
     i: usize,
     t: Theme,
 ) -> El
 where
-    I: IntoIterator<Item = ItemRef<'a>>,
-    I::IntoIter: ExactSizeIterator,
+    F: for<'a> Fn(&'a Lyra, usize) -> Option<ItemRef<'a>> + 'static,
 {
-    shelf_iter(s, key, title, items, card, width, false, true, i, t)
+    shelf_iter_at(
+        s, key, title, count, item_at, card, width, false, true, i, t,
+    )
 }
 
 /// Keep the original grid at the default zoom. On either side, gain or
@@ -666,8 +1274,185 @@ fn grid_iter_scoped<'a>(
     g
 }
 
+#[allow(clippy::too_many_arguments)]
+fn grid_from_source(
+    s: &Lyra,
+    container_key: &str,
+    first_row_scope: &str,
+    source: Rc<dyn ShelfSource>,
+    meta: &ShelfMeta,
+    w: f32,
+    skip_first_row_rise: bool,
+    t: Theme,
+) -> El {
+    let library = matches!(s.page, Page::Library(_));
+    let zoom = if library { s.library_sort.grid_zoom } else { 0 };
+    let (cols, card, gap) = library_grid(w, zoom);
+    let count = source.count();
+    if count < VIRTUAL_GRID_MIN {
+        let mut g = row()
+            .key(container_key)
+            .w_full()
+            .flex_wrap()
+            .gaps(24.0, gap);
+        if library {
+            g = g.on_magnify(Lyra::magnify_grid);
+        }
+        let share_first_row = first_row_scope != container_key;
+        for idx in 0..count {
+            let Some(it) = source.item(s, idx) else {
+                continue;
+            };
+            let unique = meta.unique.get(idx).copied().unwrap_or(false);
+            let in_first_row = idx < cols;
+            let scope = if share_first_row && in_first_row {
+                first_row_scope
+            } else {
+                container_key
+            };
+            let dup_key = (!unique).then(|| format!("card-{scope}-{}#{idx}", it.id()));
+            let card_el =
+                kit::item_card_ref_guarded(s, it, scope, card, dup_key.as_deref(), unique, t);
+            let child = if skip_first_row_rise && in_first_row {
+                card_el
+            } else {
+                let step = if skip_first_row_rise { idx - cols } else { idx };
+                rise(card_el, step.min(10))
+            };
+            g = g.child(child);
+        }
+        return g;
+    }
+    grid_items_scoped_source(
+        s,
+        container_key,
+        first_row_scope,
+        source,
+        meta,
+        w,
+        skip_first_row_rise,
+        t,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grid_items_scoped_source(
+    s: &Lyra,
+    container_key: &str,
+    first_row_scope: &str,
+    source: Rc<dyn ShelfSource>,
+    meta: &ShelfMeta,
+    w: f32,
+    skip_first_row_rise: bool,
+    t: Theme,
+) -> El {
+    let library = matches!(s.page, Page::Library(_));
+    let zoom = if library { s.library_sort.grid_zoom } else { 0 };
+    let (cols, card, gap) = library_grid(w, zoom);
+    let count = source.count();
+    let share_first_row = first_row_scope != container_key;
+    let container: Rc<str> = Rc::from(container_key);
+    let first_scope: Rc<str> = Rc::from(first_row_scope);
+    let version = (
+        cols,
+        w.to_bits(),
+        card.to_bits(),
+        skip_first_row_rise,
+        meta.ids_hash,
+        container.as_ref(),
+        first_scope.as_ref(),
+    );
+    let key_container = Rc::clone(&container);
+    let key_first = Rc::clone(&first_scope);
+    let key_source = Rc::clone(&source);
+    let key_unique = Rc::clone(&meta.unique);
+    let missing_scope = Rc::clone(&container);
+    let build_container = Rc::clone(&container);
+    let build_first = Rc::clone(&first_scope);
+    let build_source = Rc::clone(&source);
+    let build_unique = Rc::clone(&meta.unique);
+    let ready = Rc::new(std::cell::Cell::new(false));
+    let ready_build = Rc::clone(&ready);
+    let ready_layout = Rc::clone(&ready);
+    let grid = virtual_card_grid_with(
+        Rc::clone(&container),
+        count,
+        cols,
+        card,
+        gap,
+        library,
+        zoom,
+        version,
+        move |s: &Lyra, idx| {
+            let Some(item) = key_source.item(s, idx) else {
+                return Cow::Owned(format!("card-{}-missing-{idx}", missing_scope.as_ref()));
+            };
+            let scope = if share_first_row && idx < cols {
+                key_first.as_ref()
+            } else {
+                key_container.as_ref()
+            };
+            if key_unique.get(idx).copied().unwrap_or(false) {
+                Cow::Owned(format!("card-{scope}-{}", item.id()))
+            } else {
+                Cow::Owned(format!("card-{scope}-{}#{idx}", item.id()))
+            }
+        },
+        move |s: &Lyra, idx| {
+            let Some(it) = build_source.item(s, idx) else {
+                return el();
+            };
+            let unique = build_unique.get(idx).copied().unwrap_or(false);
+            let scope = if share_first_row && idx < cols {
+                build_first.as_ref()
+            } else {
+                build_container.as_ref()
+            };
+            let dup_key = (!unique).then(|| format!("card-{scope}-{}#{idx}", it.id()));
+            let mut card_el =
+                kit::item_card_ref_guarded(s, it, scope, card, dup_key.as_deref(), unique, t)
+                    .h(card + GRID_CAPTION_H);
+            card_el = attach_flight_stage_fallback(s, card_el);
+            if !ready_build.get() && !(skip_first_row_rise && idx < cols) {
+                let step = if skip_first_row_rise { idx - cols } else { idx };
+                card_el = rise(card_el, step.min(10));
+            }
+            card_el
+        },
+    );
+    grid.on_layout_tx(move |_: &mut Lyra, _, tx| {
+        ready_layout.set(true);
+        tx.live_only();
+    })
+}
+
 pub(super) const GRID_ROW_GAP: f32 = 24.0;
 pub(super) const GRID_CAPTION_H: f32 = 46.0;
+
+#[allow(clippy::too_many_arguments)]
+fn virtual_card_grid_with<H: Hash>(
+    key: Rc<str>,
+    count: usize,
+    cols: usize,
+    card: f32,
+    gap: f32,
+    magnify: bool,
+    zoom: i8,
+    version: H,
+    key_at: impl for<'a> Fn(&'a Lyra, usize) -> Cow<'a, str> + 'static,
+    build_at: impl Fn(&Lyra, usize) -> El + 'static,
+) -> El {
+    let mut grid = col().key(key).w_full();
+    if magnify {
+        grid = grid.on_magnify(Lyra::magnify_grid);
+    }
+    grid.gaps(GRID_ROW_GAP, gap)
+        .virtual_grid(count, (card, card + GRID_CAPTION_H), key_at, build_at)
+        .virtual_grid_cols(cols)
+        .virtual_rows_version((crate::i18n::revision(), version, zoom))
+        .virtual_overscan(1.0, 0.5)
+        .virtual_fill(VirtualFill::Lazy)
+}
 
 /// Virtualized 2D card grid for large library collections (only visible rows mount).
 pub(super) fn virtual_card_grid(
@@ -680,47 +1465,32 @@ pub(super) fn virtual_card_grid(
     item_at: impl for<'a> Fn(&'a Lyra, usize) -> Option<ItemRef<'a>> + Clone + 'static,
 ) -> El {
     let (cols, card, gap) = library_grid(w, zoom);
+    let key_rc: Rc<str> = Rc::from(key);
+    let key_for_key = Rc::clone(&key_rc);
+    let key_for_build = Rc::clone(&key_rc);
     let item_for_key = item_at.clone();
-    col()
-        .key(key)
-        .w_full()
-        .on_magnify(Lyra::magnify_grid)
-        .gaps(GRID_ROW_GAP, gap)
-        .virtual_grid(
-            count,
-            (card, card + GRID_CAPTION_H),
-            move |s: &Lyra, i| match item_for_key(s, i) {
-                Some(it) => Cow::Owned(format!("card-{key}-{}-{i}", it.id())),
-                None => Cow::Owned(format!("card-{key}-missing-{i}")),
-            },
-            move |s: &Lyra, i| match item_at(s, i) {
-                Some(it) => {
-                    let mut card_el =
-                        item_card_ref(s, it, key, card, None, t).h(card + GRID_CAPTION_H);
-                    if s.flight_stage_fallback_mount() {
-                        let seq = s.page_seq();
-                        card_el = card_el.on_mount(move |s: &mut Lyra, tx: &mut rune::Tx| {
-                            if let Some(target_y) = s.finish_flight_stage(seq) {
-                                tx.animated();
-                                tx.scroll_to_instant_f64(
-                                    Lyra::scroll_anchor_key(seq),
-                                    0.0,
-                                    target_y,
-                                );
-                            } else {
-                                tx.live_only();
-                            }
-                        });
-                    }
-                    card_el
-                }
-                None => el(),
-            },
-        )
-        .virtual_grid_cols(cols)
-        .virtual_rows_version((crate::i18n::revision(), version, zoom))
-        .virtual_overscan(1.0, 0.5)
-        .virtual_fill(VirtualFill::Lazy)
+    virtual_card_grid_with(
+        key_rc,
+        count,
+        cols,
+        card,
+        gap,
+        true,
+        zoom,
+        version,
+        move |s: &Lyra, i| match item_for_key(s, i) {
+            Some(it) => Cow::Owned(format!("card-{}-{}-{i}", key_for_key.as_ref(), it.id())),
+            None => Cow::Owned(format!("card-{}-missing-{i}", key_for_key.as_ref())),
+        },
+        move |s: &Lyra, i| match item_at(s, i) {
+            Some(it) => {
+                let card_el = item_card_ref(s, it, key_for_build.as_ref(), card, None, t)
+                    .h(card + GRID_CAPTION_H);
+                attach_flight_stage_fallback(s, card_el)
+            }
+            None => el(),
+        },
+    )
 }
 
 // ── Home ─────────────────────────────────────────────────────────────────────
@@ -748,19 +1518,20 @@ fn home(s: &Lyra, w: f32, t: Theme) -> El {
         }
         Load::Ready(shelves) => {
             let mut featured_assigned = false;
-            for (i, sh) in shelves.iter().enumerate() {
+            for (shelf_index, sh) in shelves.iter().enumerate() {
                 let feature_here =
                     !featured_assigned && sh.items.iter().any(|it| matches!(it, Item::Album(_)));
                 featured_assigned |= feature_here;
-                c = c.child(shelf(
+                let key = format!("shelf-{}", sh.id);
+                c = c.child(home_shelf(
                     s,
-                    &format!("shelf-{}", sh.id),
+                    shelf_index,
+                    &key,
                     &sh.title,
                     &sh.items,
                     176.0,
                     w,
                     feature_here,
-                    i,
                     t,
                 ));
             }
@@ -860,6 +1631,13 @@ fn search_filter_pills(
             "search-filter-artists",
             SearchFilter::Artists,
             Some(r.artists.len()),
+        ));
+    }
+    if !r.music_videos.is_empty() {
+        tabs.push((
+            "search-filter-videos",
+            SearchFilter::Videos,
+            Some(r.music_videos.len()),
         ));
     }
     let pl_total = r.playlists.len() + smart_count;
@@ -1057,7 +1835,7 @@ fn search(s: &Lyra, w: f32, sidebar_docked: bool, t: Theme) -> El {
     }
 
     if s.search_scope == SearchScope::Library {
-        let lib = s.library_search_results(query);
+        let (lib, generation) = s.library_search_results(query);
         if lib.is_empty() {
             match s.library_search_gap() {
                 Some(Load::Failed(why)) => {
@@ -1113,7 +1891,7 @@ fn search(s: &Lyra, w: f32, sidebar_docked: bool, t: Theme) -> El {
                     ),
             );
         }
-        return search_results_body(c, s, &lib.results, &lib.smart_playlists, &[], w, t);
+        return search_results_body(c, s, &lib.results, Some((&lib, generation)), &[], w, t);
     }
 
     match &s.results {
@@ -1128,7 +1906,7 @@ fn search(s: &Lyra, w: f32, sidebar_docked: bool, t: Theme) -> El {
                     t,
                 ));
             }
-            search_results_body(c, s, r, &[], &lib_hits, w, t)
+            search_results_body(c, s, r, None, &lib_hits, w, t)
         }
         Load::Failed(e) => {
             let mut block = col()
@@ -1155,19 +1933,72 @@ fn search(s: &Lyra, w: f32, sidebar_docked: bool, t: Theme) -> El {
     }
 }
 
+fn search_source(
+    library: Option<&Arc<LibrarySearchResults>>,
+    kind: SearchShelfKind,
+    count: usize,
+) -> Rc<dyn ShelfSource> {
+    match library {
+        Some(lib) => Rc::new(SearchArcSource {
+            results: Arc::clone(lib),
+            count,
+            kind,
+        }),
+        None => Rc::new(SearchStateSource { count, kind }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_shelf_row(
+    s: &Lyra,
+    key: &str,
+    title: &str,
+    library: Option<&Arc<LibrarySearchResults>>,
+    kind: SearchShelfKind,
+    count: usize,
+    card: f32,
+    w: f32,
+    i: usize,
+    t: Theme,
+) -> El {
+    let source = search_source(library, kind, count);
+    shelf_from_source(s, key, title, source, card, w, false, true, i, t)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_grid(
+    s: &Lyra,
+    container_key: &str,
+    first_row_scope: &str,
+    library: Option<&Arc<LibrarySearchResults>>,
+    kind: SearchShelfKind,
+    count: usize,
+    w: f32,
+    t: Theme,
+) -> El {
+    let source = search_source(library, kind, count);
+    let meta = shelf_meta(&*source, s, false);
+    grid_from_source(s, container_key, first_row_scope, source, &meta, w, true, t)
+}
+
 fn search_results_body(
     mut c: El,
     s: &Lyra,
     r: &lyra_core::SearchResults,
-    smart_playlists: &[SmartPlaylist],
+    library: Option<(&Arc<LibrarySearchResults>, u64)>,
     lib_hits: &[LibraryHit],
     w: f32,
     t: Theme,
 ) -> El {
+    let lib_snapshot = library.map(|(lib, _)| Arc::clone(lib));
+    let smart_playlists = lib_snapshot
+        .as_ref()
+        .map_or(&[][..], |lib| lib.smart_playlists.as_slice());
     let filter = match s.search_filter {
         SearchFilter::Songs if r.songs.is_empty() => SearchFilter::All,
         SearchFilter::Albums if r.albums.is_empty() => SearchFilter::All,
         SearchFilter::Artists if r.artists.is_empty() => SearchFilter::All,
+        SearchFilter::Videos if r.music_videos.is_empty() => SearchFilter::All,
         SearchFilter::Playlists if r.playlists.is_empty() && smart_playlists.is_empty() => {
             SearchFilter::All
         }
@@ -1202,7 +2033,10 @@ fn search_results_body(
         SearchFilter::All => {
             let mut idx = 1;
             if !r.top.is_empty() || !r.songs.is_empty() {
-                c = c.child(rise(top_results(s, &r.top, &r.songs, w, t), idx));
+                c = c.child(rise(
+                    top_results(s, &r.top, &r.songs, lib_snapshot.as_ref(), w, t),
+                    idx,
+                ));
                 idx += 1;
             }
             let companions = top_companions(&r.top);
@@ -1219,11 +2053,13 @@ fn search_results_body(
                 idx += 1;
             }
             if !r.albums.is_empty() {
-                c = c.child(shelf_row(
+                c = c.child(search_shelf_row(
                     s,
                     "res-albums",
                     tr!("label.albums"),
-                    r.albums.iter().map(ItemRef::Album),
+                    lib_snapshot.as_ref(),
+                    SearchShelfKind::Albums,
+                    r.albums.len(),
                     168.0,
                     w,
                     idx,
@@ -1232,11 +2068,13 @@ fn search_results_body(
                 idx += 1;
             }
             if !r.artists.is_empty() {
-                c = c.child(shelf_row(
+                c = c.child(search_shelf_row(
                     s,
                     "res-artists",
                     tr!("label.artists"),
-                    r.artists.iter().map(ItemRef::Artist),
+                    lib_snapshot.as_ref(),
+                    SearchShelfKind::Artists,
+                    r.artists.len(),
                     152.0,
                     w,
                     idx,
@@ -1244,12 +2082,28 @@ fn search_results_body(
                 ));
                 idx += 1;
             }
+            if !r.music_videos.is_empty() {
+                c = c.child(rise(
+                    videos::shelf(
+                        s,
+                        "res-videos",
+                        tr!("label.music_videos"),
+                        &r.music_videos,
+                        w,
+                        t,
+                    ),
+                    idx,
+                ));
+                idx += 1;
+            }
             if !r.playlists.is_empty() {
-                c = c.child(shelf_row(
+                c = c.child(search_shelf_row(
                     s,
                     "res-playlists",
                     tr!("label.playlists"),
-                    r.playlists.iter().map(ItemRef::Playlist),
+                    lib_snapshot.as_ref(),
+                    SearchShelfKind::Playlists,
+                    r.playlists.len(),
                     168.0,
                     w,
                     idx,
@@ -1258,11 +2112,13 @@ fn search_results_body(
                 idx += 1;
             }
             if !r.stations.is_empty() {
-                c = c.child(shelf_row(
+                c = c.child(search_shelf_row(
                     s,
                     "res-stations",
                     tr!("label.stations"),
-                    r.stations.iter().map(ItemRef::Station),
+                    lib_snapshot.as_ref(),
+                    SearchShelfKind::Stations,
+                    r.stations.len(),
                     168.0,
                     w,
                     idx,
@@ -1273,24 +2129,72 @@ fn search_results_body(
         }
         SearchFilter::Songs => {
             let album_w = album_col_width(w);
-            let mut list = col().key("search-all-songs").w_full().gap(0.0).child(
+            let list = col().key("search-all-songs").w_full().gap(0.0).child(
                 section_title(&tr!("search.count_songs", count = r.songs.len()), t).pb(10.0),
             );
-            for (i, tr) in r.songs.iter().enumerate() {
-                let selected = tr.clone();
-                list = list.child(song_row(
-                    s,
-                    tr,
-                    i,
-                    true,
-                    album_w,
-                    false,
-                    None,
-                    t,
-                    move |s: &mut Lyra| s.play_tracks(vec![selected.clone()], Start::Track(0)),
-                ));
+            // Keep the library snapshot alive for lazy rows. Catalog results
+            // already live on the app and can be read directly at mount time.
+            fn song<'a>(
+                s: &'a Lyra,
+                lib: Option<&'a LibrarySearchResults>,
+                i: usize,
+            ) -> Option<&'a Track> {
+                let result = match lib {
+                    Some(lib) => &lib.results,
+                    None => s.results.ready()?,
+                };
+                result.songs.get(i)
             }
-            c.child(list)
+            let (snapshot, generation) = library
+                .map(|(lib, generation)| (Some(Arc::clone(lib)), generation))
+                .unwrap_or((None, s.catalog_search_results_generation));
+            let keys = snapshot.clone();
+            let songs = col()
+                .key("search-song-rows")
+                .w_full()
+                .growth(GrowthSpec::default())
+                .virtual_rows_key_with(
+                    r.songs.len(),
+                    THUMBNAIL_SONG_ROW_H,
+                    move |s: &Lyra, i, emit| match song(s, keys.as_deref(), i) {
+                        Some(tr) => kit::emit_indexed_key("row-", &tr.id, i, emit),
+                        None => kit::emit_indexed_key("row-missing-", "", i, emit),
+                    },
+                    move |s: &Lyra, i| {
+                        let Some(tr) = song(s, snapshot.as_deref(), i) else {
+                            return el();
+                        };
+                        let press_snapshot = snapshot.clone();
+                        song_row(
+                            s,
+                            tr,
+                            i,
+                            true,
+                            album_w,
+                            false,
+                            None,
+                            t,
+                            move |s: &mut Lyra| {
+                                let played = match &press_snapshot {
+                                    Some(lib) => lib.results.songs.get(i).cloned(),
+                                    None => s.results.ready().and_then(|r| r.songs.get(i)).cloned(),
+                                };
+                                if let Some(track) = played {
+                                    s.play_tracks(vec![track], Start::Track(0));
+                                }
+                            },
+                        )
+                    },
+                )
+                .virtual_rows_version((
+                    crate::i18n::revision(),
+                    s.search_scope,
+                    generation,
+                    album_w.map(f32::to_bits),
+                ))
+                .virtual_overscan(1.0, 0.5)
+                .virtual_fill(VirtualFill::Lazy);
+            c.child(list.child(songs))
         }
         SearchFilter::Albums => c.child(
             col()
@@ -1301,13 +2205,14 @@ fn search_results_body(
                     &tr!("search.count_albums", count = r.albums.len()),
                     t,
                 ))
-                .child(grid_iter_scoped(
+                .child(search_grid(
                     s,
                     "grid-res-albums",
                     "res-albums",
-                    r.albums.iter().map(ItemRef::Album),
+                    lib_snapshot.as_ref(),
+                    SearchShelfKind::Albums,
+                    r.albums.len(),
                     w,
-                    true,
                     t,
                 )),
         ),
@@ -1320,15 +2225,27 @@ fn search_results_body(
                     &tr!("search.count_artists", count = r.artists.len()),
                     t,
                 ))
-                .child(grid_iter_scoped(
+                .child(search_grid(
                     s,
                     "grid-res-artists",
                     "res-artists",
-                    r.artists.iter().map(ItemRef::Artist),
+                    lib_snapshot.as_ref(),
+                    SearchShelfKind::Artists,
+                    r.artists.len(),
                     w,
-                    true,
                     t,
                 )),
+        ),
+        SearchFilter::Videos => c.child(
+            col()
+                .key("search-all-videos")
+                .w_full()
+                .gap(12.0)
+                .child(section_title(
+                    &tr!("search.count_videos", count = r.music_videos.len()),
+                    t,
+                ))
+                .child(videos::grid(s, "grid-res-videos", &r.music_videos, w, t)),
         ),
         SearchFilter::Playlists => {
             let mut section = col().key("search-all-playlists").w_full().gap(20.0);
@@ -1344,13 +2261,14 @@ fn search_results_body(
                             &tr!("search.count_playlists", count = r.playlists.len()),
                             t,
                         ))
-                        .child(grid_iter_scoped(
+                        .child(search_grid(
                             s,
                             "grid-res-playlists",
                             "res-playlists",
-                            r.playlists.iter().map(ItemRef::Playlist),
+                            lib_snapshot.as_ref(),
+                            SearchShelfKind::Playlists,
+                            r.playlists.len(),
                             w,
-                            true,
                             t,
                         )),
                 );
@@ -1366,13 +2284,14 @@ fn search_results_body(
                     &tr!("search.count_stations", count = r.stations.len()),
                     t,
                 ))
-                .child(grid_iter_scoped(
+                .child(search_grid(
                     s,
                     "grid-res-stations",
                     "res-stations",
-                    r.stations.iter().map(ItemRef::Station),
+                    lib_snapshot.as_ref(),
+                    SearchShelfKind::Stations,
+                    r.stations.len(),
                     w,
-                    true,
                     t,
                 )),
         ),
@@ -1431,6 +2350,7 @@ fn top_companions_row(s: &Lyra, items: &[&Item], w: f32, t: Theme) -> El {
             Item::Playlist(_) => tr!("label.playlist"),
             Item::Station(st) if st.is_live => tr!("label.live_radio"),
             Item::Station(_) => tr!("label.station"),
+            Item::Track(track) if track.is_music_video => tr!("label.music_video"),
             Item::Track(_) => tr!("label.song"),
         };
         let explicit = match item {
@@ -1746,6 +2666,7 @@ fn play_top_result(s: &mut Lyra, item: &Item, fallback_songs: &[Track]) {
         Item::Album(a) => s.play_album(&a.id, Start::Play),
         Item::Playlist(p) => s.play_playlist(&p.id, Start::Play),
         Item::Station(st) => s.open_station(st.clone()),
+        Item::Track(tr) if tr.is_music_video => s.open_video(tr),
         Item::Track(tr) => s.play_tracks(vec![tr.clone()], Start::Track(0)),
         Item::Artist(a) => {
             if s.artists
@@ -1774,7 +2695,14 @@ fn play_top_result(s: &mut Lyra, item: &Item, fallback_songs: &[Track]) {
     }
 }
 
-fn top_results(s: &Lyra, top: &[Item], songs: &[Track], w: f32, t: Theme) -> El {
+fn top_results(
+    s: &Lyra,
+    top: &[Item],
+    songs: &[Track],
+    lib_snapshot: Option<&Arc<LibrarySearchResults>>,
+    w: f32,
+    t: Theme,
+) -> El {
     let stacked = w < 690.0;
     let left_w = if stacked { w } else { 320.0f32.min(w * 0.42) };
     let mut r = if stacked { col() } else { row() }
@@ -1792,6 +2720,7 @@ fn top_results(s: &Lyra, top: &[Item], songs: &[Track], w: f32, t: Theme) -> El 
             Item::Playlist(_) => tr!("label.playlist"),
             Item::Station(st) if st.is_live => tr!("label.live_radio"),
             Item::Station(_) => tr!("label.station"),
+            Item::Track(track) if track.is_music_video => tr!("label.music_video"),
             Item::Track(_) => tr!("label.song"),
         };
         let in_lib = match first {
@@ -1816,33 +2745,65 @@ fn top_results(s: &Lyra, top: &[Item], songs: &[Track], w: f32, t: Theme) -> El 
         };
         let round = matches!(first, Item::Artist(_));
         let disabled = ItemRef::from(first).disabled();
-        let play_btn = (!disabled).then(|| {
-            let play_item = first.clone();
-            let play_songs: Vec<Track> = songs.iter().take(5).cloned().collect();
-            row()
-                .key("top-card-play")
-                .h(32.0)
-                .px(13.0)
-                .gap(6.0)
-                .center()
-                .radius(16.0)
-                .fill(t.accent)
-                .role("button")
-                .label(tr!("action.play_item", title = first.title()))
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .hover(Color::WHITE.alpha(0.12))
-                .press(Color::BLACK.alpha(0.14))
-                .press_scale(0.95)
-                .motion(theme::SNAP)
-                .on_press(move |s: &mut Lyra| play_top_result(s, &play_item, &play_songs))
-                .child(ic(&icons::PLAY, 11.5, Color::WHITE).offset(0.5, 0.0))
-                .child(
-                    text(tr!("action.play"))
-                        .font(theme::SMALL_STRONG)
-                        .color(Color::WHITE),
-                )
-        });
+        let video_first = match first {
+            Item::Track(track) if track.is_music_video => Some(track.clone()),
+            _ => None,
+        };
+        let play_btn = if let Some(video) = video_first {
+            Some(
+                row()
+                    .key("top-card-watch")
+                    .h(32.0)
+                    .px(13.0)
+                    .gap(6.0)
+                    .center()
+                    .radius(16.0)
+                    .fill(t.accent)
+                    .role("button")
+                    .label(tr!("action.watch_video", title = video.title))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .hover(Color::WHITE.alpha(0.12))
+                    .press(Color::BLACK.alpha(0.14))
+                    .press_scale(0.95)
+                    .motion(theme::SNAP)
+                    .on_press(move |s: &mut Lyra| s.open_video(&video))
+                    .child(ic(&icons::EXTERNAL, 11.5, Color::WHITE))
+                    .child(
+                        text(tr!("action.watch_on_apple_music"))
+                            .font(theme::SMALL_STRONG)
+                            .color(Color::WHITE),
+                    ),
+            )
+        } else {
+            (!disabled).then(|| {
+                let play_item = first.clone();
+                let play_songs: Vec<Track> = songs.iter().take(5).cloned().collect();
+                row()
+                    .key("top-card-play")
+                    .h(32.0)
+                    .px(13.0)
+                    .gap(6.0)
+                    .center()
+                    .radius(16.0)
+                    .fill(t.accent)
+                    .role("button")
+                    .label(tr!("action.play_item", title = first.title()))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .hover(Color::WHITE.alpha(0.12))
+                    .press(Color::BLACK.alpha(0.14))
+                    .press_scale(0.95)
+                    .motion(theme::SNAP)
+                    .on_press(move |s: &mut Lyra| play_top_result(s, &play_item, &play_songs))
+                    .child(ic(&icons::PLAY, 11.5, Color::WHITE).offset(0.5, 0.0))
+                    .child(
+                        text(tr!("action.play"))
+                            .font(theme::SMALL_STRONG)
+                            .color(Color::WHITE),
+                    )
+            })
+        };
         let meta = col()
             .grow(1.0)
             .shrink()
@@ -2000,7 +2961,7 @@ fn top_results(s: &Lyra, top: &[Item], songs: &[Track], w: f32, t: Theme) -> El 
         list = list.w_full();
     }
     for (i, tr) in songs.iter().take(5).enumerate() {
-        let selected = tr.clone();
+        let press_lib = lib_snapshot.cloned();
         list = list.child(song_row(
             s,
             tr,
@@ -2010,7 +2971,15 @@ fn top_results(s: &Lyra, top: &[Item], songs: &[Track], w: f32, t: Theme) -> El 
             false,
             None,
             t,
-            move |s: &mut Lyra| s.play_tracks(vec![selected.clone()], Start::Track(0)),
+            move |s: &mut Lyra| {
+                let played = match &press_lib {
+                    Some(lib) => lib.results.songs.get(i).cloned(),
+                    None => s.results.ready().and_then(|r| r.songs.get(i)).cloned(),
+                };
+                if let Some(track) = played {
+                    s.play_tracks(vec![track], Start::Track(0));
+                }
+            },
         ));
     }
     r.child(list)
@@ -2027,7 +2996,7 @@ struct Hero<'a> {
     notes: Option<&'a str>,
     art: Option<&'a lyra_core::Artwork>,
     favorite_art: bool,
-    song: Option<&'a str>,
+    motion: Option<lyra_core::MotionTarget>,
     traits: lyra_core::AudioTraits,
     menu: MenuTarget,
     explicit: bool,
@@ -2062,13 +3031,15 @@ fn hero(
         s.note_hero_bottom(TOP + 8.0 + side);
     }
     let mid = hero_matched_id_for(page, hero_match);
+    let surface = format!("hero-{}", page.key());
     let art_base = if h.favorite_art {
         kit::favorite_songs_artwork(side, side, 10.0, true, t)
     } else {
         kit::artwork_surface(s, h.art, side, side, 10.0, false, t)
             .child_opt(
-                h.song
-                    .and_then(|id| kit::motion_cover(s, h.art, id, 10.0, t)),
+                h.motion
+                    .as_ref()
+                    .and_then(|target| kit::motion_cover(s, h.art, target, &surface, 10.0, t)),
             )
             .child(kit::artwork_border(10.0, t))
     }
@@ -2293,13 +3264,46 @@ pub(crate) fn song_row(
     t: Theme,
     on_press: impl Fn(&mut Lyra) + 'static,
 ) -> El {
+    let reorder_allowed = in_playlist.is_some_and(|p| s.can_reorder(p));
+    song_row_inner(
+        s,
+        tr,
+        i,
+        with_thumb,
+        album_col_w,
+        show_number,
+        in_playlist,
+        reorder_allowed,
+        t,
+        on_press,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn song_row_inner(
+    s: &Lyra,
+    tr: &Track,
+    i: usize,
+    with_thumb: bool,
+    album_col_w: Option<f32>,
+    show_number: bool,
+    in_playlist: Option<&str>,
+    reorder_allowed: bool,
+    t: Theme,
+    on_press: impl Fn(&mut Lyra) + 'static,
+) -> El {
     let playable = tr.playable();
     let current = playable && s.now.as_ref().is_some_and(|n| n.id == tr.id);
     let playing = current && s.is_playing();
     let is_album_row = !with_thumb && in_playlist.is_none();
+    let linked = is_album_row && s.linked_album_song.as_deref() == Some(tr.id.as_str());
     let is_popular = is_album_row && s.is_popular_track(tr);
     let is_unplayed = playable && !current && s.play_stats.is_unplayed(tr);
-    let row_h = if with_thumb { 48.0 } else { 42.0 };
+    let row_h = if with_thumb {
+        THUMBNAIL_SONG_ROW_H
+    } else {
+        42.0
+    };
     let active_fill = if t.dark {
         Color::WHITE.alpha(0.08)
     } else {
@@ -2371,7 +3375,7 @@ pub(crate) fn song_row(
         track: Box::new(tr.clone()),
         playlist: in_playlist.map(|p| (p.to_string(), i)),
     });
-    let reorder = in_playlist.filter(|p| s.can_reorder(p));
+    let reorder = in_playlist.filter(|_| reorder_allowed);
     let drag = s
         .row_drag
         .as_ref()
@@ -2417,21 +3421,55 @@ pub(crate) fn song_row(
         .on_secondary_press(move |s: &mut Lyra, _, tx: &mut rune::Tx| {
             menu::open(s, tx, (*sec_target).clone(), sec_anchor.to_string());
         })
-        .child_opt((!current).then(|| {
+        // Removing the divider shifts every unkeyed child by one, so a track
+        // switch interpolates the thumbnail into a row-wide hairline.
+        .child(
             el().pin(Some(12.0), None, Some(12.0), Some(0.0))
                 .h(t.hair)
-                .fill(t.sep_subtle)
-                .a11y_hidden()
-        }));
+                .fill(if current {
+                    Color::TRANSPARENT
+                } else {
+                    t.sep_subtle
+                })
+                .a11y_hidden(),
+        );
     r = if playable {
-        r.hover(t.hover)
-            .press(t.press)
-            .role("button")
-            .on_press(on_press)
+        if tr.is_music_video {
+            let video_target = Rc::clone(&target);
+            r.hover(t.hover)
+                .press(t.press)
+                .role("button")
+                .label(tr!("action.watch_video", title = tr.title))
+                .on_press(move |s: &mut Lyra| {
+                    if let MenuTarget::Track { track, .. } = &*video_target {
+                        s.open_video(track.as_ref());
+                    }
+                })
+        } else {
+            r.hover(t.hover)
+                .press(t.press)
+                .role("button")
+                .on_press(on_press)
+        }
     } else {
         r.opacity(0.5)
     }
+    .child_opt(linked.then(|| {
+        pin_fill(el().key(format!("row-linked-{}", tr.id)))
+            .radius(8.0)
+            .fill(if t.dark {
+                Color::WHITE.alpha(0.11)
+            } else {
+                Color::BLACK.alpha(0.075)
+            })
+            .a11y_hidden()
+    }))
     .child_opt(lead);
+    if linked {
+        r = r
+            .description_static(tr!("collection.linked_song"))
+            .a11y_selected(true);
+    }
 
     let dragging_this = drag.is_some_and(|d| d.from == i);
     if current {
@@ -2491,7 +3529,7 @@ pub(crate) fn song_row(
 
     let title_col = if with_thumb {
         let artist_el = if !tr.artist.is_empty() && s.can_open_track_artist(tr) {
-            let artist_track = tr.clone();
+            let artist_target = Rc::clone(&target);
             row().w_full().min_w(0.0).child(
                 row()
                     .key(format!("row-artist-{}-{i}", tr.id))
@@ -2502,7 +3540,11 @@ pub(crate) fn song_row(
                     .focusable(true)
                     .cursor(Cursor::Pointer)
                     .hover_group()
-                    .on_press(move |s: &mut Lyra| s.open_track_artist(&artist_track))
+                    .on_press(move |s: &mut Lyra| {
+                        if let MenuTarget::Track { track, .. } = &*artist_target {
+                            s.open_track_artist(track.as_ref());
+                        }
+                    })
                     .child(
                         text(tr.artist.as_str())
                             .font(theme::SMALL)
@@ -2533,7 +3575,7 @@ pub(crate) fn song_row(
 
     let album_col = album_col_w.map(|aw| {
         if !tr.album.is_empty() && s.can_open_track_album(tr) {
-            let album_track = tr.clone();
+            let album_target = Rc::clone(&target);
             row().w(aw).min_w(0.0).child(
                 row()
                     .key(format!("row-album-{}-{i}", tr.id))
@@ -2544,7 +3586,11 @@ pub(crate) fn song_row(
                     .focusable(true)
                     .cursor(Cursor::Pointer)
                     .hover_group()
-                    .on_press(move |s: &mut Lyra| s.open_track_album(&album_track))
+                    .on_press(move |s: &mut Lyra| {
+                        if let MenuTarget::Track { track, .. } = &*album_target {
+                            s.open_track_album(track.as_ref());
+                        }
+                    })
                     .child(
                         text(tr.album.as_str())
                             .font(theme::SMALL)
@@ -2931,25 +3977,28 @@ fn album_shelf_titles(album: &Album) -> Vec<String> {
     titles
 }
 
-fn album_shelves(s: &Lyra, album: &Album, w: f32, t: Theme) -> Option<El> {
+fn album_shelves(s: &Lyra, page_key: &str, album: &Album, w: f32, t: Theme) -> Option<El> {
     if album.more_by.is_empty() && album.related.is_empty() && album.other_versions.is_empty() {
         return None;
     }
     let mut body = col().key("album-shelves").w_full().pt(28.0).gap(28.0);
     let mut i = 0usize;
     let more_title = (!album.more_by.is_empty()).then(|| more_by_title(&album.artist));
-    for (base_key, title, list) in [
+    for (list_kind, base_key, title, list) in [
         (
+            0usize,
             "more-by",
             more_title.as_deref().unwrap_or(""),
             &album.more_by,
         ),
         (
+            1,
             "related-albums",
             tr!("collection.also_like"),
             &album.related,
         ),
         (
+            2,
             "other-versions",
             tr!("collection.other_versions"),
             &album.other_versions,
@@ -2957,11 +4006,23 @@ fn album_shelves(s: &Lyra, album: &Album, w: f32, t: Theme) -> Option<El> {
     ] {
         if !list.is_empty() {
             let key = format!("{base_key}-{}", album.id);
-            body = body.child(shelf_row(
+            // Linked library albums resolve to a catalog ID, but stay cached under the
+            // requested page key, so the live shelf lookup must use that key.
+            let page_key: Rc<str> = Rc::from(page_key);
+            body = body.child(shelf_row_at(
                 s,
                 &key,
                 title,
-                list.iter().map(ItemRef::Album),
+                list.len(),
+                move |s: &Lyra, idx| {
+                    let album = s.albums.get(page_key.as_ref()).and_then(Load::ready)?;
+                    let list = match list_kind {
+                        0 => &album.more_by,
+                        1 => &album.related,
+                        _ => &album.other_versions,
+                    };
+                    list.get(idx).map(ItemRef::Album)
+                },
                 168.0,
                 w,
                 i,
@@ -3045,11 +4106,11 @@ fn album_page(
                     notes: a.editorial_notes.as_deref(),
                     art: a.artwork.as_ref(),
                     favorite_art: false,
-                    song: a
+                    motion: a
                         .tracks
                         .iter()
                         .find(|tr| !lyra_core::is_library_song_id(&tr.id))
-                        .map(|tr| tr.id.as_str()),
+                        .map(|tr| lyra_core::MotionTarget::Song(tr.id.clone())),
                     traits: a.traits,
                     menu: MenuTarget::Album(a.id.clone()),
                     explicit: a.explicit,
@@ -3073,7 +4134,7 @@ fn album_page(
                 is_departing_stage,
                 h,
                 Some(foot),
-                album_shelves(s, a, w, t),
+                album_shelves(s, id, a, w, t),
                 &a.tracks,
                 false,
                 None,
@@ -3129,6 +4190,8 @@ fn playlist_page(
             let favorite_art = kit::is_favorite_playlist_art(p)
                 && p.artwork.as_ref().is_none_or(|a| a.url_template.is_empty())
                 && s.art.get(p.artwork.as_ref()).is_none();
+            let motion = (!favorite_art && !p.is_library && !p.id.starts_with("p."))
+                .then(|| lyra_core::MotionTarget::Playlist(p.id.clone()));
             let h = hero(
                 s,
                 target_page,
@@ -3143,7 +4206,7 @@ fn playlist_page(
                     notes: p.description.as_deref(),
                     art: p.artwork.as_ref(),
                     favorite_art,
-                    song: None,
+                    motion,
                     traits,
                     menu: MenuTarget::Playlist(p.id.clone()),
                     explicit: false,
@@ -3361,6 +4424,7 @@ fn playlist_track_scroller(
     t: Theme,
 ) -> El {
     let empty_filter = filtered && !tracks.is_empty() && indices.is_empty();
+    let can_reorder = s.can_reorder(playlist_id);
     let list_body = if empty_filter {
         kit::empty_state(
             "playlist-filter-empty",
@@ -3429,7 +4493,7 @@ fn playlist_track_scroller(
                     };
                     let play_pid = Arc::clone(&row_pid);
                     let play_indices = Arc::clone(&row_indices);
-                    song_row(
+                    song_row_inner(
                         s,
                         tr,
                         i,
@@ -3437,18 +4501,19 @@ fn playlist_track_scroller(
                         album_col_w,
                         true,
                         Some(&row_pid),
+                        can_reorder,
                         t,
                         move |s: &mut Lyra| s.play_playlist_filtered(&play_pid, &play_indices, i),
                     )
                 },
             )
-            .virtual_rows_version((crate::i18n::revision(), version))
+            .virtual_rows_version((crate::i18n::revision(), can_reorder, version))
             .virtual_overscan(1.0, 0.5)
             .virtual_fill(VirtualFill::Lazy);
         let drag_proxy = s
             .row_drag
             .as_ref()
-            .filter(|d| d.armed && d.playlist == playlist_id && s.can_reorder(playlist_id))
+            .filter(|d| d.armed && d.playlist == playlist_id && can_reorder)
             .and_then(|d| {
                 let tr = tracks.get(*indices.get(d.from)?)?;
                 Some(
@@ -3487,7 +4552,7 @@ fn playlist_track_scroller(
         .child(head)
         .child(tools)
         .child(if !empty_filter && album_col_w.is_some() {
-            tracklist_head(album_col_w, s.can_reorder(playlist_id), t)
+            tracklist_head(album_col_w, can_reorder, t)
         } else {
             kit::divider(t)
         })
@@ -3496,7 +4561,7 @@ fn playlist_track_scroller(
 
     let inner = attach_scroll_restore_body(s, inner, is_departing_stage);
 
-    let mut viewport = col()
+    let viewport = col()
         .key("scroll")
         .w_full()
         .h_full()
@@ -3511,13 +4576,6 @@ fn playlist_track_scroller(
                 .child(header_tint(tint, t))
                 .child(inner),
         );
-    if !is_departing_stage && s.can_reorder(playlist_id) {
-        viewport = viewport.scroll_drag_auto_scroll(
-            rune::DragAutoScroll::new(BOTTOM_CLEAR, 720.0)
-                .min_speed(90.0)
-                .on_pointer_drag(true),
-        );
-    }
     attach_scroll_restore_viewport(s, viewport, is_departing_stage)
 }
 
@@ -3697,6 +4755,52 @@ mod tests {
     }
 
     #[test]
+    fn linked_library_album_shelves_render_from_the_requested_page_key() {
+        use rune::{Env, Runtime};
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.boot();
+        app.albums.insert(
+            "l.library-album".into(),
+            Load::Ready(Album {
+                id: "catalog-album-1".into(),
+                title: "Library Copy".into(),
+                artist: "Library Artist".into(),
+                more_by: vec![Album {
+                    id: "album-0".into(),
+                    title: "After Hours".into(),
+                    ..Album::default()
+                }],
+                related: vec![Album {
+                    id: "album-1".into(),
+                    title: "City Static".into(),
+                    ..Album::default()
+                }],
+                other_versions: vec![Album {
+                    id: "album-2".into(),
+                    title: "Deluxe".into(),
+                    ..Album::default()
+                }],
+                ..Album::default()
+            }),
+        );
+        app.go(Page::Album("l.library-album".into()));
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+        for prefix in [
+            "card-more-by-",
+            "card-related-albums-",
+            "card-other-versions-",
+        ] {
+            assert!(
+                keys.iter().any(|key| key.starts_with(prefix)),
+                "linked library album shelf {prefix} is missing: {keys:?}"
+            );
+        }
+    }
+
+    #[test]
     fn album_shelves_hide_when_empty_and_name_the_artist() {
         assert!(album_shelf_titles(&Album::default()).is_empty());
         let album = Album {
@@ -3804,6 +4908,159 @@ mod tests {
         rt.frame(0.1);
         assert!(rt.state.now.is_none(), "clicking album should not play");
         assert_eq!(rt.state.page, Page::Album("album-0".into()));
+    }
+
+    #[test]
+    fn album_link_highlights_the_named_song_until_navigation() {
+        let mut rt = nav_runtime((1280.0, 800.0), false);
+        rt.update(|s, _| {
+            s.open_linked_album("album-0".into(), Some("170000000000".into()));
+        });
+        settle_nav(&mut rt);
+        assert_eq!(rt.state.page, Page::Album("album-0".into()));
+        assert!(
+            rt.find("row-linked-170000000000").is_some(),
+            "album ?i= song should be visibly marked"
+        );
+        assert!(rt.find("row-linked-170000000001").is_none());
+
+        rt.update(|s, _| s.go(Page::Home));
+        settle_nav(&mut rt);
+        assert_eq!(rt.state.linked_album_song, None);
+        assert!(rt.find("row-linked-170000000000").is_none());
+    }
+
+    #[test]
+    fn album_link_reveals_late_virtualized_track_with_focus_and_accessible_feedback() {
+        use rune::{Env, Runtime};
+
+        let tracks: Vec<Track> = (0..120)
+            .map(|i| Track {
+                id: format!("late-{i:03}"),
+                title: format!("Late Track {i:03}"),
+                artist: "Neon Tides".into(),
+                album: "Long Album".into(),
+                duration_ms: 180_000,
+                track_number: Some((i + 1) as u32),
+                ..Default::default()
+            })
+            .collect();
+        let album = Album {
+            id: "alb-long".into(),
+            title: "Long Album".into(),
+            artist: "Neon Tides".into(),
+            tracks,
+            ..Default::default()
+        };
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.reduce_motion = true;
+        app.boot();
+        app.albums.insert("alb-long".into(), Load::Loading);
+        app.go(Page::Album("alb-long".into()));
+        app.open_linked_album("alb-long".into(), Some("late-100".into()));
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 800.0), Env::default());
+        rt.poll = Some(|s, t, tx| s.tick(t, tx));
+        for _ in 0..4 {
+            rt.frame(0.02);
+        }
+        assert!(
+            rt.find("late-100-100").is_none(),
+            "the late track starts outside the album's first virtual viewport"
+        );
+
+        rt.update(|s, _| {
+            s.albums.insert("alb-long".into(), Load::Ready(album));
+            s.dirty = true;
+        });
+        for _ in 0..8 {
+            rt.frame(0.02);
+        }
+        assert!(
+            rt.find("late-100-100").is_some(),
+            "revealing the linked song must mount the late virtualized row"
+        );
+        assert!(
+            rt.find("row-linked-late-100").is_some(),
+            "revealed late song keeps its linked highlight"
+        );
+        let row = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("late-100-100") && !e.exiting)
+            .expect("late linked row");
+        assert!(row.focused, "linked track row receives keyboard focus");
+        assert_eq!(
+            row.description.as_deref(),
+            Some(tr!("collection.linked_song")),
+            "linked row explains its marker to assistive technology"
+        );
+        assert!(
+            !rt.state.linked_album_reveal,
+            "the reveal runs once after the album loads"
+        );
+        let rect = rt
+            .presented("late-100-100")
+            .expect("presented linked row")
+            .0;
+        assert!(
+            rect[1] >= 0.0 && rect[1] + rect[3] <= 800.5,
+            "revealed row must be on screen: {rect:?}"
+        );
+        let announcements = rt.take_announcements();
+        assert!(
+            announcements
+                .iter()
+                .any(|(text, kind)| *kind == rune::LiveRegion::Polite
+                    && text.contains("Late Track 100")
+                    && text.contains("Long Album")),
+            "revealed row announces song and album politely: {announcements:?}"
+        );
+
+        // The same album is already ready and laid out. A second `?i=` link must still reveal
+        // and focus its own row even though the track list's layout rect never changes.
+        rt.update(|s, _| {
+            s.open_linked_album("alb-long".into(), Some("late-110".into()));
+        });
+        for _ in 0..8 {
+            rt.frame(0.02);
+        }
+        assert!(
+            rt.find("row-linked-late-110").is_some(),
+            "second link moves the linked highlight"
+        );
+        let row = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("late-110-110") && !e.exiting)
+            .expect("second late linked row");
+        assert!(
+            row.focused,
+            "second linked track row receives keyboard focus"
+        );
+        assert_eq!(
+            row.description.as_deref(),
+            Some(tr!("collection.linked_song"))
+        );
+        assert!(!rt.state.linked_album_reveal);
+        let rect = rt
+            .presented("late-110-110")
+            .expect("presented second linked row")
+            .0;
+        assert!(
+            rect[1] >= 0.0 && rect[1] + rect[3] <= 800.5,
+            "second revealed row must be on screen: {rect:?}"
+        );
+        let announcements = rt.take_announcements();
+        assert!(
+            announcements
+                .iter()
+                .any(|(text, kind)| *kind == rune::LiveRegion::Polite
+                    && text.contains("Late Track 110")
+                    && text.contains("Long Album")),
+            "second revealed row announces song and album politely: {announcements:?}"
+        );
     }
 
     #[test]
@@ -4007,6 +5264,7 @@ mod tests {
                 title: "Night Drive".into(),
                 curator: "You".into(),
                 is_library: true,
+                can_edit: true,
                 tracks,
                 ..Default::default()
             }),
@@ -4183,6 +5441,7 @@ mod tests {
                 title: "Align Check".into(),
                 curator: "You".into(),
                 is_library: true,
+                can_edit: true,
                 tracks,
                 ..Default::default()
             }),
@@ -5775,8 +7034,15 @@ mod tests {
                     ..Track::default()
                 })
                 .collect();
+            let made = rt
+                .state
+                .be
+                .catalog
+                .create_library_playlist("Drag Mix", None, &tracks)
+                .unwrap();
+            let id = made.id.clone();
             let pl = lyra_core::Playlist {
-                id: "p.drag".into(),
+                id: id.clone(),
                 title: "Drag Mix".into(),
                 is_library: true,
                 can_edit: true,
@@ -5784,19 +7050,19 @@ mod tests {
                 ..Default::default()
             };
             rt.update(|s, _| {
-                s.playlists.insert("p.drag".into(), Load::Ready(pl));
-                s.go(Page::Playlist("p.drag".into()));
+                s.playlists.insert(id.clone(), Load::Ready(pl));
+                s.go(Page::Playlist(id.clone()));
             });
             settle_nav(&mut rt);
-            rt
+            (rt, id)
         };
 
-        let mut rt = setup(false);
+        let (mut rt, pid) = setup(false);
         let row0_start = rt.presented("pt-0-0").expect("row 0").0;
         let row1_start = rt.presented("pt-1-1").expect("row 1").0;
         let row2_start = rt.presented("pt-2-2").expect("row 2").0;
         let row3_start = rt.presented("pt-3-3").expect("row 3").0;
-        let grip = rt.presented("grip-p.drag-0").expect("grip 0").0;
+        let grip = rt.presented(&format!("grip-{pid}-0")).expect("grip 0").0;
         let gx = grip[0] + grip[2] * 0.5;
         let gy = grip[1] + grip[3] * 0.5;
 
@@ -5839,7 +7105,7 @@ mod tests {
         let ids: Vec<&str> = rt
             .state
             .playlists
-            .get("p.drag")
+            .get(&pid)
             .and_then(Load::ready)
             .expect("playlist")
             .tracks
@@ -5866,7 +7132,10 @@ mod tests {
         assert!(!rt.frame(0.02), "playlist must settle idle after drop");
 
         // Escape cancels drag without reordering and returns row + neighbors smoothly.
-        let grip0 = rt.presented("grip-p.drag-0").expect("new grip 0").0;
+        let grip0 = rt
+            .presented(&format!("grip-{pid}-0"))
+            .expect("new grip 0")
+            .0;
         let gx0 = grip0[0] + grip0[2] * 0.5;
         let gy0 = grip0[1] + grip0[3] * 0.5;
         let first_before = rt.presented("pt-1-0").expect("first row").0;
@@ -5893,11 +7162,11 @@ mod tests {
         assert!(!rt.frame(0.02), "playlist must settle idle after cancel");
 
         // Reduce Motion: dragged row still tracks 1:1, neighbors snap, and drop lands immediately.
-        let mut reduced = setup(true);
+        let (mut reduced, rid) = setup(true);
         let r0 = reduced.presented("pt-0-0").expect("r0").0;
         let r1 = reduced.presented("pt-1-1").expect("r1").0;
         let r2 = reduced.presented("pt-2-2").expect("r2").0;
-        let rg = reduced.presented("grip-p.drag-0").expect("rg").0;
+        let rg = reduced.presented(&format!("grip-{rid}-0")).expect("rg").0;
         let (rx, ry) = (rg[0] + rg[2] * 0.5, rg[1] + rg[3] * 0.5);
         reduced.pointer_down(rx, ry);
         reduced.frame(0.016);
@@ -5929,8 +7198,15 @@ mod tests {
                 ..Track::default()
             })
             .collect();
+        let made = rt
+            .state
+            .be
+            .catalog
+            .create_library_playlist("Long Playlist", None, &tracks)
+            .unwrap();
+        let pid = made.id.clone();
         let pl = lyra_core::Playlist {
-            id: "p.long".into(),
+            id: pid.clone(),
             title: "Long Playlist".into(),
             is_library: true,
             can_edit: true,
@@ -5938,8 +7214,8 @@ mod tests {
             ..Default::default()
         };
         rt.update(|s, _| {
-            s.playlists.insert("p.long".into(), Load::Ready(pl));
-            s.go(Page::Playlist("p.long".into()));
+            s.playlists.insert(pid.clone(), Load::Ready(pl));
+            s.go(Page::Playlist(pid.clone()));
         });
         settle_nav(&mut rt);
 
@@ -5958,7 +7234,7 @@ mod tests {
         assert!(rt.find("long-150-150").is_none());
 
         // Drag track 0 down into the bottom edge zone to trigger edge auto-scroll.
-        let grip = rt.presented("grip-p.long-0").expect("grip 0").0;
+        let grip = rt.presented(&format!("grip-{pid}-0")).expect("grip 0").0;
         let gx = grip[0] + grip[2] * 0.5;
         let gy = grip[1] + grip[3] * 0.5;
         let edge_y = 626.0;
@@ -6008,7 +7284,7 @@ mod tests {
         let pos = rt
             .state
             .playlists
-            .get("p.long")
+            .get(&pid)
             .and_then(Load::ready)
             .expect("playlist")
             .tracks
@@ -6016,6 +7292,226 @@ mod tests {
             .position(|t| t.id == "long-000")
             .expect("moved track");
         assert_eq!(pos, drag_to, "track 0 must commit at scrolled target index");
+    }
+
+    #[test]
+    fn playlist_track_drag_gates_edge_scroll_then_holds_at_both_edges_and_cancels_cleanly() {
+        let mut rt = nav_runtime((1280.0, 640.0), false);
+        let tracks: Vec<Track> = (0..200)
+            .map(|i| Track {
+                id: format!("edge-{i:03}"),
+                title: format!("Edge Track {i:03}"),
+                artist: "Neon Tides".into(),
+                album: "Extended Mix".into(),
+                duration_ms: 180_000,
+                ..Track::default()
+            })
+            .collect();
+        let pl = lyra_core::Playlist {
+            id: "p.edge".into(),
+            title: "Edge Playlist".into(),
+            is_library: true,
+            can_edit: true,
+            tracks,
+            ..Default::default()
+        };
+        rt.update(|s, _| {
+            s.playlists.insert("p.edge".into(), Load::Ready(pl));
+            s.go(Page::Playlist("p.edge".into()));
+        });
+        settle_nav(&mut rt);
+
+        let scroll_y = |rt: &rune::Runtime<Lyra>| {
+            rt.scroll_offset_f64("scroll")
+                .expect("playlist scroll viewport")
+                .1
+        };
+        let visible_grip = |rt: &rune::Runtime<Lyra>, min_y: f32, max_y: f32| {
+            rt.elements()
+                .into_iter()
+                .filter(|e| {
+                    !e.exiting
+                        && e.key
+                            .as_deref()
+                            .is_some_and(|k| k.starts_with("grip-p.edge-"))
+                })
+                .filter_map(|e| {
+                    let key = e.key?;
+                    let rect = rt.presented(&key)?.0;
+                    let cy = rect[1] + rect[3] * 0.5;
+                    (cy >= min_y && cy <= max_y).then_some((key, rect))
+                })
+                .next()
+        };
+
+        // Put a row's grip inside the bottom edge zone but clear of the floating play bar so it
+        // can receive the press. A press with drift below the reorder slop must not scroll.
+        rt.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 700.0));
+        rt.frame(0.016);
+        rt.frame(0.016);
+        let (grip_key, grip_rect) = visible_grip(&rt, 100.0, 540.0).expect("visible grip");
+        let current = scroll_y(&rt);
+        let target_y = 540.0;
+        let grip_cy = grip_rect[1] + grip_rect[3] * 0.5;
+        rt.update(|_, tx| {
+            // Content moves up as the scroll offset grows, so subtract the delta needed to
+            // move this grip down into the bottom edge zone.
+            tx.scroll_to_instant_f64(
+                "scroll",
+                0.0,
+                (current - f64::from(target_y - grip_cy)).max(0.0),
+            );
+        });
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        let grip = rt.presented(&grip_key).expect("aligned grip").0;
+        let gx = grip[0] + grip[2] * 0.5;
+        let gy = grip[1] + grip[3] * 0.5;
+        assert!(
+            (gy - target_y).abs() < 2.0,
+            "grip must align in edge zone: {gy}"
+        );
+
+        let before = scroll_y(&rt);
+        rt.pointer_down(gx, gy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(gx, gy + 2.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.row_drag.as_ref().is_some_and(|d| !d.armed),
+            "small drift below slop must keep the drag unarmed"
+        );
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            (scroll_y(&rt) - before).abs() < 0.5,
+            "unarmed grip press near an edge must not auto-scroll"
+        );
+        rt.pointer_up(gx, gy + 2.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.row_drag.is_none());
+
+        // Continued hold in the bottom edge zone scrolls down and advances the target.
+        let grip = rt.presented(&grip_key).expect("grip before bottom hold").0;
+        let gx = grip[0] + grip[2] * 0.5;
+        let gy = grip[1] + grip[3] * 0.5;
+        let before = scroll_y(&rt);
+        rt.pointer_down(gx, gy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(gx, 620.0);
+        for _ in 0..45 {
+            rt.frame(1.0 / 60.0);
+        }
+        let bottom_y = scroll_y(&rt);
+        assert!(
+            bottom_y > before + 30.0,
+            "holding armed drag at bottom edge must scroll down: before={before}, now={bottom_y}"
+        );
+        assert!(
+            rt.state.row_drag.as_ref().is_some_and(|d| d.to > d.from),
+            "bottom edge hold must advance the drop target"
+        );
+
+        // Escape cancels the drag and stops auto-scrolling without reordering.
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.row_drag.is_none());
+        assert!(
+            !rt.state.track_order.contains_key("p.edge"),
+            "cancelled drag must not reorder"
+        );
+        let cancelled_y = scroll_y(&rt);
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            (scroll_y(&rt) - cancelled_y).abs() < 0.5,
+            "cancelled drag must stop edge auto-scroll"
+        );
+
+        // Continued hold in the top edge zone scrolls back up.
+        let (top_key, _) = visible_grip(&rt, 80.0, 540.0).expect("visible grip for top hold");
+        let grip = rt.presented(&top_key).expect("top-hold grip").0;
+        let gx = grip[0] + grip[2] * 0.5;
+        let gy = grip[1] + grip[3] * 0.5;
+        let before = scroll_y(&rt);
+        rt.pointer_down(gx, gy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(gx, 8.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let top_y = scroll_y(&rt);
+        assert!(
+            top_y < before - 30.0,
+            "holding armed drag at top edge must scroll up: before={before}, now={top_y}"
+        );
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.row_drag.is_none());
+
+        // Touch drags the same grip handle and edge-scrolls; OS touch cancellation delivers a
+        // cancelled drag end, clears the drag state, and stops scrolling without reordering.
+        rt.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 700.0));
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        let (touch_key, touch_rect) = visible_grip(&rt, 100.0, 540.0).expect("touch grip");
+        let touch_current = scroll_y(&rt);
+        let touch_target_y = 540.0;
+        let touch_cy = touch_rect[1] + touch_rect[3] * 0.5;
+        rt.update(|_, tx| {
+            tx.scroll_to_instant_f64(
+                "scroll",
+                0.0,
+                (touch_current - f64::from(touch_target_y - touch_cy)).max(0.0),
+            );
+        });
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        let grip = rt.presented(&touch_key).expect("aligned touch grip").0;
+        let tx_x = grip[0] + grip[2] * 0.5;
+        let tx_y = grip[1] + grip[3] * 0.5;
+        let touch_before = scroll_y(&rt);
+        rt.touch(1, rune::TouchPhase::Started, tx_x, tx_y, 0.0);
+        rt.frame(1.0 / 60.0);
+        rt.touch(1, rune::TouchPhase::Moved, tx_x, 620.0, 0.05);
+        for _ in 0..35 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            scroll_y(&rt) > touch_before + 20.0,
+            "touch hold at bottom edge must auto-scroll: before={touch_before}, now={}",
+            scroll_y(&rt)
+        );
+        assert!(
+            rt.state.row_drag.as_ref().is_some_and(|d| d.armed),
+            "touch drag must arm the row reorder"
+        );
+        let touch_cancelled_y = scroll_y(&rt);
+        rt.touch(1, rune::TouchPhase::Cancelled, tx_x, 620.0, 0.75);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.row_drag.is_none(), "cancelled touch ends the drag");
+        assert!(
+            !rt.state.track_order.contains_key("p.edge"),
+            "cancelled touch drag must not reorder"
+        );
+        for _ in 0..12 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            (scroll_y(&rt) - touch_cancelled_y).abs() < 0.5,
+            "cancelled touch drag must stop auto-scrolling"
+        );
     }
 
     #[test]
@@ -6151,5 +7647,435 @@ mod tests {
             !matched_targets.iter().any(|p| p.contains('#')),
             "repeated/blank cards must never hand over: {matched_targets:?}"
         );
+    }
+
+    #[test]
+    fn home_shelves_window_long_strips_and_scroll_horizontally_without_view_rebuilds() {
+        let mut rt = nav_runtime((1280.0, 720.0), false);
+        rt.check_live_only(false);
+        let items = |prefix: &str, count: usize| -> Vec<Item> {
+            (0..count)
+                .map(|i| {
+                    let mut album = lyra_core::mock::album(i % 12);
+                    album.id = format!("{prefix}-{i:03}");
+                    album.title = format!("Album {prefix} {i:03}");
+                    Item::Album(album)
+                })
+                .collect()
+        };
+        rt.update(|s, _| {
+            s.home = Load::Ready(vec![
+                lyra_core::Shelf {
+                    id: "one".into(),
+                    title: "First Long Shelf".into(),
+                    items: items("one", 160),
+                },
+                lyra_core::Shelf {
+                    id: "two".into(),
+                    title: "Second Long Shelf".into(),
+                    items: items("two", 160),
+                },
+            ]);
+        });
+        settle_nav(&mut rt);
+
+        let mounted_cards = |rt: &rune::Runtime<Lyra>| {
+            rt.elements()
+                .into_iter()
+                .filter(|e| {
+                    !e.exiting
+                        && e.key.as_deref().is_some_and(|key| {
+                            key == "featured"
+                                || key.starts_with("card-shelf-one-")
+                                || key.starts_with("card-shelf-two-")
+                        })
+                })
+                .count()
+        };
+        let initial = mounted_cards(&rt);
+        assert!(
+            initial > 0 && initial < 80,
+            "Home must mount only cards near each strip viewport, got {initial} of 320"
+        );
+
+        let first = card_art_rect(&rt, "featured");
+        let second = card_art_rect(&rt, "card-shelf-one-one-001");
+        assert!(
+            (second[0] - first[0] - 194.0).abs() < 1.5,
+            "windowed cards must keep the 176pt card + 18pt gap slot: first={first:?}, second={second:?}"
+        );
+
+        let strip_path = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting
+                    && e.key.as_deref() == Some("strip-scroll")
+                    && e.path.contains("shelf-one")
+            })
+            .expect("first shelf strip")
+            .path;
+        let strip = rt.presented(&strip_path).expect("strip rect").0;
+        let at = (strip[0] + strip[2] * 0.5, strip[1] + 60.0);
+        let rebuilds0 = rt.stats.rebuilds;
+        let remounts0 = rt.stats.remounts;
+        for _ in 0..240 {
+            rt.wheel_event(
+                rune::WheelEvent::new(-80.0, 0.0)
+                    .at(at.0, at.1)
+                    .precise(true),
+            );
+            rt.frame(1.0 / 60.0);
+            if rt
+                .scroll_offset_f64(&strip_path)
+                .is_some_and(|(x, _)| x > 3200.0)
+            {
+                break;
+            }
+        }
+        for _ in 0..120 {
+            if !rt.frame(0.02) {
+                break;
+            }
+        }
+        let scrolled = rt.scroll_offset_f64(&strip_path).expect("scrolled strip").0;
+        assert!(
+            scrolled > 2400.0,
+            "expected the shelf to scroll past its first window, got {scrolled}"
+        );
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds0,
+            "horizontal shelf scrolling must not rebuild the Home view"
+        );
+        assert!(
+            rt.stats.remounts > remounts0,
+            "horizontal shelf scrolling should remount only its window"
+        );
+        assert!(
+            rt.find("card-shelf-one-one-001").is_none(),
+            "cards left behind the visible window must unmount"
+        );
+        let far_key = rt
+            .elements()
+            .into_iter()
+            .find_map(|e| {
+                if e.exiting {
+                    return None;
+                }
+                let key = e.key?;
+                let rect = rt.presented(&e.path)?.0;
+                (key.starts_with("card-shelf-one-one-")
+                    && rect[0] >= strip[0]
+                    && rect[0] + rect[2] <= strip[0] + strip[2])
+                    .then_some(key)
+            })
+            .expect("a far card must be mounted");
+        let expected_id = far_key
+            .strip_prefix("card-shelf-one-")
+            .expect("card key prefix")
+            .to_owned();
+        rt.click(&far_key);
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.page,
+            Page::Album(expected_id),
+            "clicking a lazily mounted shelf card must open its own album"
+        );
+    }
+
+    #[test]
+    fn home_vertical_scroll_with_long_shelves_stays_bounded_and_rebuild_free() {
+        let mut rt = nav_runtime((1280.0, 720.0), false);
+        rt.check_live_only(false);
+        let shelves: Vec<lyra_core::Shelf> = (0..4usize)
+            .map(|shelf| {
+                let items = (0..120usize)
+                    .map(|i| {
+                        let mut album = lyra_core::mock::album((shelf + i) % 12);
+                        album.id = format!("shelf-{shelf}-item-{i:03}");
+                        album.title = format!("Shelf {shelf} Item {i:03}");
+                        Item::Album(album)
+                    })
+                    .collect();
+                lyra_core::Shelf {
+                    id: format!("long-{shelf}"),
+                    title: format!("Long Shelf {shelf}"),
+                    items,
+                }
+            })
+            .collect();
+        rt.update(|s, _| s.home = Load::Ready(shelves));
+        settle_nav(&mut rt);
+        let count_cards = |rt: &rune::Runtime<Lyra>| {
+            rt.elements()
+                .into_iter()
+                .filter(|e| {
+                    !e.exiting
+                        && e.key.as_deref().is_some_and(|key| {
+                            key == "featured"
+                                || (key.starts_with("card-shelf-long-") && key.contains("-item-"))
+                        })
+                })
+                .count()
+        };
+        let before = count_cards(&rt);
+        assert!(
+            before > 0 && before < 160,
+            "Home must window each shelf instead of mounting all 480 cards, got {before}"
+        );
+        let y0 = rt.scroll_offset_f64("scroll").expect("home scroll").1;
+        let rebuilds0 = rt.stats.rebuilds;
+        for _ in 0..90 {
+            rt.wheel_event(
+                rune::WheelEvent::new(0.0, -72.0)
+                    .at(760.0, 360.0)
+                    .precise(true),
+            );
+            rt.frame(1.0 / 120.0);
+        }
+        for _ in 0..120 {
+            if !rt.frame(0.02) {
+                break;
+            }
+        }
+        let y1 = rt.scroll_offset_f64("scroll").expect("scrolled home").1;
+        assert!(
+            y1 > y0 + 200.0,
+            "expected Home to scroll vertically, got {y0} -> {y1}"
+        );
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds0,
+            "vertical Home scrolling must not rebuild the view"
+        );
+        let after = count_cards(&rt);
+        assert!(
+            after > 0 && after < 160,
+            "vertical Home scrolling must keep each shelf windowed, got {after} of 480"
+        );
+    }
+
+    #[test]
+    fn home_windowed_shelves_preserve_featured_and_deduplicated_card_keys() {
+        use lyra_core::Playlist;
+        let mut rt = nav_runtime((1800.0, 800.0), false);
+        rt.update(|s, _| {
+            s.home = Load::Ready(vec![lyra_core::Shelf {
+                id: "dedup".into(),
+                title: "Dedup Home Shelf".into(),
+                items: vec![
+                    Item::Album(Album {
+                        id: "hero".into(),
+                        title: "Featured Home Album".into(),
+                        ..Album::default()
+                    }),
+                    Item::Album(Album {
+                        id: String::new(),
+                        title: "Blank Empty".into(),
+                        ..Album::default()
+                    }),
+                    Item::Album(Album {
+                        id: "   ".into(),
+                        title: "Blank Space".into(),
+                        ..Album::default()
+                    }),
+                    Item::Album(Album {
+                        id: "dup".into(),
+                        title: "First Dup Album".into(),
+                        ..Album::default()
+                    }),
+                    Item::Playlist(Playlist {
+                        id: "dup".into(),
+                        title: "Second Dup Playlist".into(),
+                        ..Playlist::default()
+                    }),
+                    Item::Album(Album {
+                        id: "unique".into(),
+                        title: "Unique Home Album".into(),
+                        ..Album::default()
+                    }),
+                    Item::Album(Album {
+                        id: "dup".into(),
+                        title: "Third Dup Album".into(),
+                        ..Album::default()
+                    }),
+                ],
+            }]);
+        });
+        settle_nav(&mut rt);
+        assert!(
+            rt.duplicate_keys().is_empty(),
+            "Home virtual shelf produced duplicate keys: {:?}",
+            rt.duplicate_keys()
+        );
+        assert!(
+            rt.find("featured").is_some(),
+            "first album must keep its featured flight key"
+        );
+        assert!(
+            rt.find("card-shelf-dedup-dup#4").is_some(),
+            "duplicate card key must include its index"
+        );
+        assert!(
+            rt.find("card-shelf-dedup-dup#6").is_some(),
+            "later duplicate card key must include its index"
+        );
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.text)
+            .collect();
+        for title in [
+            "Featured Home Album",
+            "Blank Empty",
+            "Blank Space",
+            "First Dup Album",
+            "Second Dup Playlist",
+            "Unique Home Album",
+            "Third Dup Album",
+        ] {
+            assert_eq!(
+                texts.iter().filter(|t| t.as_str() == title).count(),
+                1,
+                "expected {title:?} once, texts={texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn large_non_home_shelf_and_expanded_grid_window_without_losing_keys() {
+        use lyra_core::Album;
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.boot();
+        let mut album = lyra_core::mock::album(0);
+        album.tracks.clear();
+        album.more_by.clear();
+        album.other_versions.clear();
+        album.related = (0..120)
+            .map(|i| Album {
+                id: format!("rel-{i:03}"),
+                title: format!("Related {i:03}"),
+                artist: "Neon Tides".into(),
+                ..Album::default()
+            })
+            .collect();
+        let album_id = album.id.clone();
+        let shelf_key = format!("related-albums-{album_id}");
+        app.albums.insert(album_id.clone(), Load::Ready(album));
+        app.go(Page::Album(album_id.clone()));
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 640.0), Env::default());
+        settle_nav(&mut rt);
+
+        let shelf_cards = |rt: &Runtime<Lyra>| {
+            let prefix = format!("card-{shelf_key}-");
+            rt.elements()
+                .into_iter()
+                .filter(|e| {
+                    !e.exiting && e.key.as_deref().is_some_and(|key| key.starts_with(&prefix))
+                })
+                .count()
+        };
+        let strip_cards = shelf_cards(&rt);
+        assert!(
+            strip_cards > 0 && strip_cards < 80,
+            "large related shelf must mount only its window, got {strip_cards} of 120"
+        );
+
+        rt.update(|s, _| s.expanded_shelf = Some(shelf_key.clone()));
+        settle_nav(&mut rt);
+        assert!(rt.find("expanded-grid").is_some());
+        let grid_prefix = format!("card-{shelf_key}-");
+        let grid_cards = rt
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                if e.exiting {
+                    return false;
+                }
+                let Some(key) = e.key.as_deref() else {
+                    return false;
+                };
+                key.starts_with(&grid_prefix) || key.starts_with("card-expanded-grid-")
+            })
+            .count();
+        assert!(
+            grid_cards < 80,
+            "expanded grid must mount only its window, got {grid_cards} of 120"
+        );
+        assert!(
+            rt.elements().iter().any(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with(&grid_prefix))
+            }),
+            "expanded first row must keep the shelf card keys for continuations"
+        );
+        assert!(rt.duplicate_keys().is_empty());
+    }
+
+    #[test]
+    fn search_video_cards_are_discoverable_explicit_and_leave_playback_alone() {
+        use rune::{Env, Runtime, TextEdit};
+
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.boot();
+        app.play_album("album-0", Start::Play);
+        let playing = app.queue.current().map(|track| track.id.clone());
+        let now = app.now.as_ref().map(|track| track.id.clone());
+        let video = Track {
+            id: "1445892385".into(),
+            title: "Signal (Video)".into(),
+            artist: "Neon Tides".into(),
+            artwork: lyra_core::mock::album(0).artwork,
+            is_music_video: true,
+            ..Default::default()
+        };
+        app.page = Page::Search;
+        app.query = TextEdit::new("neon");
+        app.results_for = "neon".into();
+        app.results = Load::Ready(lyra_core::SearchResults {
+            top: vec![Item::Track(video.clone())],
+            music_videos: vec![video],
+            ..Default::default()
+        });
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+        assert!(rt.find("res-videos").is_some());
+        assert!(rt.find("search-filter-videos").is_some());
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        for expected in ["Signal (Video)", "Neon Tides", "Watch on Apple Music"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?}: {texts:?}"
+            );
+        }
+
+        rt.click("search-filter-videos");
+        for _ in 0..40 {
+            if !rt.frame(0.02) {
+                break;
+            }
+        }
+        assert_eq!(rt.state.search_filter, SearchFilter::Videos);
+        assert!(rt.find("search-all-videos").is_some());
+        rt.click("video-1445892385");
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.queue.current().map(|track| track.id.clone()),
+            playing
+        );
+        assert_eq!(rt.state.now.as_ref().map(|track| track.id.clone()), now);
+        let link = rt.state.open_link.as_deref().expect("validated video link");
+        assert_eq!(
+            link,
+            "https://music.apple.com/us/music-video/signal-video/1445892385"
+        );
+        assert!(crate::share::validate_music_video_url(link).is_ok());
     }
 }

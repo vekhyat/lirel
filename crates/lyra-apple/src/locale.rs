@@ -1,9 +1,18 @@
 //! Storefront and catalog language (`GET /v1/storefronts/{id}`).
 
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+};
+
+use serde::{Deserialize, Serialize};
 
 use crate::wire::RawStorefront;
+
+const STOREFRONT_LANGUAGE_FILE: &str = "storefront-languages.json";
+const STOREFRONT_LANGUAGE_VERSION: u32 = 1;
 
 static SYSTEM_LANGUAGE_TAG: LazyLock<Option<String>> = LazyLock::new(|| {
     for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
@@ -16,16 +25,212 @@ static SYSTEM_LANGUAGE_TAG: LazyLock<Option<String>> = LazyLock::new(|| {
     None
 });
 
-static STOREFRONT_LANGS: LazyLock<Mutex<HashMap<String, String>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Default)]
+struct Languages {
+    loaded: bool,
+    system: Option<String>,
+    entries: HashMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LanguageFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    system: Option<String>,
+    #[serde(default)]
+    storefronts: HashMap<String, String>,
+}
+
+static STOREFRONT_LANGS: LazyLock<Mutex<Languages>> =
+    LazyLock::new(|| Mutex::new(Languages::default()));
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CACHE_FILE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+static TEST_CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct TestCacheFile {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: Option<PathBuf>,
+}
+
+#[cfg(test)]
+impl Drop for TestCacheFile {
+    fn drop(&mut self) {
+        TEST_CACHE_FILE.with(|slot| *slot.borrow_mut() = self.previous.take());
+        clear_memory();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn use_test_cache_file(path: PathBuf) -> TestCacheFile {
+    let lock = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = TEST_CACHE_FILE.with(|slot| slot.replace(Some(path)));
+    clear_memory();
+    TestCacheFile {
+        _lock: lock,
+        previous,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn clear_memory() {
+    *crate::lock(&STOREFRONT_LANGS) = Languages::default();
+}
+
+fn cache_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = TEST_CACHE_FILE.with(|slot| slot.borrow().clone()) {
+        return Some(path);
+    }
+    Some(
+        dirs::cache_dir()?
+            .join("lyra")
+            .join(STOREFRONT_LANGUAGE_FILE),
+    )
+}
+
+fn normalize_storefront(storefront: &str) -> String {
+    storefront.trim().to_ascii_lowercase()
+}
+
+fn decode_language_file(bytes: &[u8], system: Option<&str>) -> Option<HashMap<String, String>> {
+    let file: LanguageFile = serde_json::from_slice(bytes).ok()?;
+    if file.version != STOREFRONT_LANGUAGE_VERSION || file.system.as_deref() != system {
+        return None;
+    }
+    let mut entries = HashMap::new();
+    for (storefront, tag) in file.storefronts {
+        let storefront = normalize_storefront(&storefront);
+        let tag = tag.trim();
+        if !storefront.is_empty() && !tag.is_empty() {
+            entries.insert(storefront, tag.to_string());
+        }
+    }
+    Some(entries)
+}
+
+fn encode_language_file(
+    system: Option<&str>,
+    entries: &HashMap<String, String>,
+) -> Option<Vec<u8>> {
+    serde_json::to_vec(&LanguageFile {
+        version: STOREFRONT_LANGUAGE_VERSION,
+        system: system.map(str::to_string),
+        storefronts: entries.clone(),
+    })
+    .ok()
+}
+
+fn load_language_file(path: &Path, system: Option<&str>) -> HashMap<String, String> {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| decode_language_file(&bytes, system))
+        .unwrap_or_default()
+}
+
+fn write_language_file(
+    path: &Path,
+    system: Option<&str>,
+    entries: &HashMap<String, String>,
+) -> std::io::Result<()> {
+    let bytes = encode_language_file(system, entries)
+        .ok_or_else(|| std::io::Error::other("could not encode storefront languages"))?;
+    lyra_core::files::write_private_cache(path, &bytes)
+}
+
+fn update_entries(
+    entries: &mut HashMap<String, String>,
+    stored_system: &mut Option<String>,
+    system: Option<&str>,
+    storefront: &str,
+    tag: &str,
+) -> bool {
+    let mut changed = false;
+    if stored_system.as_deref() != system {
+        *stored_system = system.map(str::to_string);
+        entries.clear();
+        changed = true;
+    }
+    let storefront = normalize_storefront(storefront);
+    let tag = tag.trim();
+    if storefront.is_empty() || tag.is_empty() {
+        return changed;
+    }
+    if entries.get(&storefront).map(String::as_str) != Some(tag) {
+        entries.insert(storefront, tag.to_string());
+        changed = true;
+    }
+    changed
+}
+
+impl Languages {
+    /// Returns true when the system locale changed since this process loaded the cache.
+    fn prepare(&mut self, system: Option<&str>) -> bool {
+        if !self.loaded {
+            self.loaded = true;
+            self.system = system.map(str::to_string);
+            self.entries = cache_path()
+                .as_deref()
+                .map(|path| load_language_file(path, system))
+                .unwrap_or_default();
+            return false;
+        }
+        if self.system.as_deref() == system {
+            return false;
+        }
+        self.system = system.map(str::to_string);
+        self.entries.clear();
+        true
+    }
+}
 
 pub(crate) fn cached_storefront_language(storefront: &str) -> Option<String> {
-    crate::lock(&STOREFRONT_LANGS).get(storefront).cloned()
+    let storefront = normalize_storefront(storefront);
+    if storefront.is_empty() {
+        return None;
+    }
+    let system = system_language_tag();
+    let mut state = crate::lock(&STOREFRONT_LANGS);
+    if state.prepare(system) {
+        if let Some(path) = cache_path() {
+            let _ = fs::remove_file(path);
+        }
+        return None;
+    }
+    state.entries.get(&storefront).cloned()
 }
 
 pub(crate) fn remember_storefront_language(storefront: &str, tag: &str) {
-    if !storefront.is_empty() && !tag.is_empty() {
-        crate::lock(&STOREFRONT_LANGS).insert(storefront.to_string(), tag.to_string());
+    let storefront = normalize_storefront(storefront);
+    let tag = tag.trim();
+    if storefront.is_empty() || tag.is_empty() {
+        return;
+    }
+    let system = system_language_tag();
+    let mut state = crate::lock(&STOREFRONT_LANGS);
+    let state = &mut *state;
+    let mut changed = state.prepare(system);
+    if update_entries(
+        &mut state.entries,
+        &mut state.system,
+        system,
+        &storefront,
+        tag,
+    ) {
+        changed = true;
+    }
+    if changed
+        && let Some(path) = cache_path()
+        && let Err(err) = write_language_file(&path, system, &state.entries)
+    {
+        log::warn!("storefront language cache write failed: {err}");
     }
 }
 
@@ -248,6 +453,90 @@ pub(crate) fn catalog_pairs<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storefront_language_cache_is_scoped_to_locale_and_storefront() {
+        let mut entries = HashMap::new();
+        let mut system = None;
+        assert!(update_entries(
+            &mut entries,
+            &mut system,
+            Some("en-US"),
+            "in",
+            "en-IN"
+        ));
+        assert!(!update_entries(
+            &mut entries,
+            &mut system,
+            Some("en-US"),
+            "IN",
+            " en-IN "
+        ));
+        assert_eq!(entries.get("in").map(String::as_str), Some("en-IN"));
+        assert_eq!(entries.get("us"), None);
+
+        let bytes = encode_language_file(Some("en-US"), &entries).unwrap();
+        assert_eq!(
+            decode_language_file(&bytes, Some("en-US"))
+                .unwrap()
+                .get("in")
+                .map(String::as_str),
+            Some("en-IN")
+        );
+        assert!(
+            decode_language_file(&bytes, Some("en-GB")).is_none(),
+            "a changed system locale invalidates the persisted language"
+        );
+        assert!(decode_language_file(b"not json", Some("en-US")).is_none());
+
+        assert!(update_entries(
+            &mut entries,
+            &mut system,
+            Some("en-US"),
+            "us",
+            "en-US"
+        ));
+        assert_eq!(entries.get("in").map(String::as_str), Some("en-IN"));
+        assert_eq!(entries.get("us").map(String::as_str), Some("en-US"));
+
+        let mut memory = entries;
+        let mut memory_system = system;
+        assert!(update_entries(
+            &mut memory,
+            &mut memory_system,
+            Some("hi-IN"),
+            "in",
+            "hi-IN"
+        ));
+        assert_eq!(
+            memory.len(),
+            1,
+            "a changed system locale clears the old storefront selection"
+        );
+        assert_eq!(memory.get("in").map(String::as_str), Some("hi-IN"));
+    }
+
+    #[test]
+    fn storefront_language_survives_restart_and_ignores_other_storefronts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storefront-languages.json");
+        let _guard = use_test_cache_file(path.clone());
+        remember_storefront_language("IN", "hi-IN");
+        assert_eq!(cached_storefront_language("in").as_deref(), Some("hi-IN"));
+        assert_eq!(cached_storefront_language("gb"), None, "storefront changed");
+        assert!(path.exists());
+
+        clear_memory();
+        assert_eq!(
+            cached_storefront_language("in").as_deref(),
+            Some("hi-IN"),
+            "a new process reads the persisted language"
+        );
+
+        fs::write(&path, b"damaged").unwrap();
+        clear_memory();
+        assert_eq!(cached_storefront_language("in"), None);
+    }
 
     #[test]
     fn a_language_has_a_script() {

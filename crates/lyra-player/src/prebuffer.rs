@@ -8,7 +8,8 @@ use crate::{
     analysis::Lookup,
     lock,
     loudness_cache::{CacheSaver, LoudnessCache},
-    record_completed_if_eligible, resolve_known_loudness, stream_quality, track_want,
+    record_completed_if_eligible, resolve_known_loudness, resolve_loudness_match, stream_quality,
+    track_want,
 };
 use lyra_audio::{ChannelLayout, Decoder, Handoff, QueuedTrack};
 use lyra_core::{PlaybackPref, StreamQuality, TransitionMode};
@@ -122,8 +123,7 @@ impl Prebuffer {
         if !completed.is_empty() {
             let mut changed = false;
             for m in completed {
-                let has_sc = bridge.take_sound_check_flag(&m.track_id);
-                if record_completed_if_eligible(&self.loudness_cache, &m, has_sc) {
+                if record_completed_if_eligible(&self.loudness_cache, &m) {
                     changed = true;
                 }
             }
@@ -393,13 +393,14 @@ impl Prebuffer {
         }
 
         let mut decoder = opened.decoder;
+        decoder.set_sound_check(opened.sound_check.is_some());
+        let layout = decoder.layout();
+        let mix = decoder.format().mix();
         let handoff = decoder.handoff();
-        let loudness = resolve_known_loudness(
-            &self.loudness_cache,
-            &id,
-            decoder.format().mix(),
-            opened.sound_check,
-        );
+        let loudness =
+            resolve_known_loudness(&self.loudness_cache, &id, mix, layout, opened.sound_check);
+        let loudness_match = resolve_loudness_match(&self.loudness_cache, &id, mix, layout);
+        decoder.set_loudness_match(loudness_match);
         let live_update = LiveUpdate {
             want: opened.want,
             quality: opened.quality.clone(),
@@ -432,13 +433,7 @@ impl Prebuffer {
                 meta: next_meta.clone(),
                 duration: b_duration,
                 downloaded: opened.downloaded,
-                has_sound_check: opened.sound_check.is_some(),
             });
-            if opened.sound_check.is_some() {
-                st.sound_check_tracks.insert(id.clone());
-            } else {
-                st.sound_check_tracks.remove(&id);
-            }
             st.for_monitor.push_back(PromotedMonitor {
                 id: id.clone(),
                 meta: next_meta,

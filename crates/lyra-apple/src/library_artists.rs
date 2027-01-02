@@ -161,7 +161,7 @@ fn is_made_for_you_title(title: &str) -> bool {
         || title.eq_ignore_ascii_case("playlists made for you")
 }
 
-fn is_personal_playlist(name: &str) -> bool {
+pub(crate) fn is_personal_playlist(name: &str) -> bool {
     const MIXES: &[&str] = &[
         "favourites mix",
         "favorites mix",

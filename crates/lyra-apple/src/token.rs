@@ -53,6 +53,15 @@ pub(crate) fn fetch_developer_token_with(
     http: &ureq::Agent,
     refused: Option<&str>,
 ) -> lyra_core::Result<String> {
+    fetch_developer_token_with_cache(http, refused, cache_path(), scrape)
+}
+
+fn fetch_developer_token_with_cache(
+    http: &ureq::Agent,
+    refused: Option<&str>,
+    cache_path: Option<PathBuf>,
+    scrape: impl FnOnce(&ureq::Agent) -> lyra_core::Result<String>,
+) -> lyra_core::Result<String> {
     let cached = |now| memory_cached(now).filter(|token| Some(token.as_str()) != refused);
     if let Some(token) = cached(unix_now()) {
         return Ok(token);
@@ -62,7 +71,8 @@ pub(crate) fn fetch_developer_token_with(
     if let Some(token) = cached(now) {
         return Ok(token);
     }
-    if let Some(file) = read_cache()
+    if let Some(path) = cache_path.as_deref()
+        && let Some(file) = read_cache_at(path)
         && token_fresh(file.exp, now)
         && contains_jwt(&file.token)
         && Some(file.token.as_str()) != refused
@@ -73,7 +83,9 @@ pub(crate) fn fetch_developer_token_with(
     let token = scrape(http)?;
     if let Some(exp) = jwt_exp(&token) {
         remember(&token, exp);
-        if let Err(err) = write_cache(&token, exp) {
+        if let Some(path) = cache_path.as_deref()
+            && let Err(err) = write_cache_at(path, &token, exp)
+        {
             log::warn!("developer token cache write failed: {err}");
         }
     }
@@ -287,6 +299,7 @@ fn get_text(http: &ureq::Agent, url: &str, limit: u64) -> lyra_core::Result<Stri
         &[],
         limit,
         crate::browse_host_allowed,
+        false,
     )?;
     if let Some(err) = crate::map_http_status(fetched.status, fetched.retry_after) {
         return Err(err);
@@ -299,16 +312,9 @@ fn cache_path() -> Option<PathBuf> {
     Some(dirs::cache_dir()?.join("lyra").join("devtoken.json"))
 }
 
-fn read_cache() -> Option<TokenFile> {
-    let bytes = std::fs::read(cache_path()?).ok()?;
+fn read_cache_at(path: &Path) -> Option<TokenFile> {
+    let bytes = std::fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
-}
-
-fn write_cache(token: &str, exp: u64) -> std::io::Result<()> {
-    let Some(path) = cache_path() else {
-        return Ok(());
-    };
-    write_cache_at(&path, token, exp)
 }
 
 fn write_cache_at(path: &Path, token: &str, exp: u64) -> std::io::Result<()> {
@@ -316,7 +322,7 @@ fn write_cache_at(path: &Path, token: &str, exp: u64) -> std::io::Result<()> {
         token: token.to_string(),
         exp,
     })?;
-    lyra_core::files::write_private(path, &body)
+    lyra_core::files::write_private_cache(path, &body)
 }
 
 pub(crate) fn unix_now() -> u64 {
@@ -375,6 +381,56 @@ mod tests {
         assert!(reuse_stored_developer_token(token, "mut", exp - 3601));
         assert!(!reuse_stored_developer_token("", "mut", exp));
         assert!(reuse_stored_developer_token("not-a-jwt", "", exp));
+    }
+
+    #[test]
+    fn overlapping_refreshes_share_one_scrape_and_reuse_the_disk_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devtoken.json");
+        let token =
+            "eyJhbGciOiJub25lIn0.eyJpc3MiOiJBTVBXZWJQbGF5IiwiZXhwIjo0MTAyNDQ0ODAwfQ.sig".to_owned();
+        *crate::lock(&MEMORY) = None;
+
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(2);
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let path = path.clone();
+                    let token = token.clone();
+                    let calls = &calls;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        fetch_developer_token_with_cache(&SHARED_AGENT, None, Some(path), |_| {
+                            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            Ok(token)
+                        })
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "concurrent startup callers must share one web-bundle scrape"
+        );
+        for result in results {
+            assert_eq!(result.unwrap(), token);
+        }
+
+        *crate::lock(&MEMORY) = None;
+        let cached = fetch_developer_token_with_cache(&SHARED_AGENT, None, Some(path), |_| {
+            panic!("a fresh disk cache must not scrape")
+        })
+        .unwrap();
+        assert_eq!(cached, token);
+        *crate::lock(&MEMORY) = None;
     }
 
     #[test]

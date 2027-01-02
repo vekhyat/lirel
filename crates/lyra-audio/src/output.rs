@@ -2,8 +2,9 @@
 #![cfg_attr(windows, allow(dead_code, unused_imports))]
 
 use crate::{
-    Controls, Decoder, EqFilter, Equalizer, Error, GainNormalizer, InFlight, Join, LoudnessMeter,
-    Output, Overlap, QueuedTrack, Result, SingAlongSettings, TrackBoundary, VocalReducer,
+    Controls, Decoder, EqFilter, Error, GainNormalizer, InFlight, Join, LoudnessMeter,
+    MeasurementMeta, Output, Overlap, PreparedEqualizer, QueuedTrack, Result, SingAlongSettings,
+    TrackBoundary, VocalReducer,
     automix::{self, plan::MixPlan},
     lock, mixer,
 };
@@ -131,9 +132,9 @@ struct ScheduledGain {
     song_db: Option<f32>,
 }
 
-/// Sound Check for the RT thread: whether it is on, the gain of the song being heard, and that of
-/// the one behind it once its samples are queued.
-type LoudnessUpdate = (bool, f32, Option<f32>);
+/// Loudness settings for the RT thread: whether to process, the gain of the song being heard,
+/// that of the one behind it once its samples are queued, and whether gains are fixed matches.
+type LoudnessUpdate = (bool, f32, Option<f32>, bool);
 
 /// Fixed-capacity stack queue for pending [`ScheduledGain`] events on the RT audio thread
 /// (zero heap allocations on PipeWire's real-time data loop).
@@ -211,7 +212,8 @@ fn update_gains(
         latest = Some(update);
     }
     pending.drain_from(gain_rx);
-    if let Some((enabled, song_db, next_db)) = latest {
+    if let Some((enabled, song_db, next_db, linear)) = latest {
+        normalizer.set_linear(linear);
         normalizer.set(enabled, song_db);
         if let Some(next_db) = next_db {
             pending.set_next_song(next_db);
@@ -302,12 +304,14 @@ pub(super) fn play(mut decoder: Decoder, mut output: Output, controls: &Controls
                 start_offset,
                 duration,
                 meter: measured,
+                metadata_changed,
             } => {
                 result?;
                 if controls.is_stopped() {
                     return Ok(());
                 }
                 let next_format = next.format();
+                let next_layout = next.layout();
                 log::info!(
                     "lyra-audio: reopening the output at {} Hz {} ch (was {} Hz {} ch)",
                     next_format.rate,
@@ -316,8 +320,13 @@ pub(super) fn play(mut decoder: Decoder, mut output: Output, controls: &Controls
                     format.channels
                 );
                 controls.next_segment(next_format.rate, next_format.channels);
-                if measured.is_none() {
-                    controls.change_mix(next.loudness, next_format.mix());
+                if measured.is_none() || metadata_changed {
+                    controls.change_mix(
+                        next.loudness,
+                        next_format.mix(),
+                        next_layout,
+                        next.loudness_match(),
+                    );
                 }
                 decoder = next;
                 carry = samples;
@@ -356,6 +365,7 @@ pub(super) fn play(mut decoder: Decoder, mut output: Output, controls: &Controls
                     next_duration,
                     b_offset,
                     next.loudness,
+                    next.decoder.loudness_match(),
                 );
                 decoder = next.decoder;
                 carry = samples;
@@ -386,6 +396,8 @@ enum Fed {
         duration: Option<Duration>,
         /// What was measured so far, for more of the same mix.
         meter: Option<Box<LoudnessMeter>>,
+        /// The replacement source's loudness or match metadata differs from the old source's.
+        metadata_changed: bool,
     },
     /// Track A ended without overlap and Track B requires a different sample rate or channel layout.
     NextTrackFormat {
@@ -594,7 +606,21 @@ fn feed(
         || LoudnessMeter::new(rate, channels),
         |meter| meter.at_rate(rate),
     );
+    // The opening source carries known metadata only on the output controls. Keep the
+    // decoder's per-block metadata aligned with it so a later handoff that removes or
+    // changes that metadata is visible as a change.
+    if decoder.loudness.is_none() {
+        decoder.loudness = *lock(&controls.loudness);
+    }
+    if decoder.loudness_match().is_none() && !controls.bit_perfect {
+        decoder.set_loudness_match(*lock(&controls.loudness_match));
+    }
     let mut mix = decoder.format().mix();
+    let mut layout = decoder.layout();
+    let mut has_sound_check = decoder.has_sound_check();
+    let mut rate_matched = decoder.rate_matched();
+    let mut loudness = decoder.loudness;
+    let mut loudness_match = decoder.loudness_match();
     let meter_publish_step = (u64::from(rate) * 4 / 10).max(1);
     let mut next_meter_publish = meter.measured_frames() + meter_publish_step;
     let mut prefill = Prefill {
@@ -638,7 +664,12 @@ fn feed(
                         lufs,
                         meter.peak(),
                         meter.measured_secs(),
-                        mix,
+                        MeasurementMeta {
+                            mix,
+                            layout,
+                            has_sound_check,
+                            rate_matched,
+                        },
                     );
                 }
                 if !flush_deque(
@@ -652,7 +683,12 @@ fn feed(
                     return Ok(Fed::End);
                 }
                 let samples = block.samples.to_vec();
-                let meter = (block.mix == mix).then(|| Box::new(meter));
+                let metadata_changed =
+                    block.loudness != loudness || block.loudness_match != loudness_match;
+                let meter = (block.mix == mix
+                    && block.layout == layout
+                    && block.rate_matched == rate_matched)
+                    .then(|| Box::new(meter));
                 return Ok(Fed::Format {
                     decoder,
                     carry: samples,
@@ -662,25 +698,51 @@ fn feed(
                     start_offset: current_start_offset,
                     duration: current_duration,
                     meter,
+                    metadata_changed,
                 });
             }
 
-            if block.mix != mix {
-                // The network changed the rendition, and the other mix has another level.
-                mix = block.mix;
-                meter = LoudnessMeter::new(rate, channels);
-                next_meter_publish = meter_publish_step;
+            let mix_changed = block.mix != mix || block.layout != layout;
+            let metadata_changed =
+                block.loudness != loudness || block.loudness_match != loudness_match;
+            if mix_changed || metadata_changed {
+                if mix_changed {
+                    // The network changed the rendition, and the other mix or rendering has
+                    // another level.
+                    mix = block.mix;
+                    layout = block.layout;
+                    meter = LoudnessMeter::new(rate, channels);
+                    rate_matched = block.rate_matched;
+                    next_meter_publish = meter_publish_step;
+                } else {
+                    // The same mix and layout keep measuring the same rendition; a quality
+                    // handoff's metadata still takes effect where its samples begin.
+                    rate_matched |= block.rate_matched;
+                }
                 let at_frame = segment_produced + (tail_a.len() / ch) as u64;
-                // Without a known level the meter takes over once the mix is heard.
-                if block.loudness.is_some() {
+                // Without a known level the meter takes over once the rendition is heard.
+                if !controls.bit_perfect
+                    && (block.loudness.is_some() || !controls.loudness_norm_enabled())
+                {
                     let _ = gain_sched_tx.push(ScheduledGain {
                         at_frame,
                         mix_db: 0.0,
-                        song_db: Some(controls.gain_of(block.loudness)),
+                        song_db: Some(controls.gain_for(block.loudness, block.loudness_match)),
                     });
                 }
-                controls.push_mix_change(at_frame, block.loudness, mix);
+                controls.push_mix_change(
+                    at_frame,
+                    block.loudness,
+                    mix,
+                    layout,
+                    block.loudness_match,
+                );
+                loudness = block.loudness;
+                loudness_match = block.loudness_match;
+            } else {
+                rate_matched |= block.rate_matched;
             }
+            has_sound_check = block.has_sound_check;
             meter.add_frames(block.samples);
             if meter.measured_frames() >= next_meter_publish {
                 next_meter_publish = meter.measured_frames() + meter_publish_step;
@@ -690,7 +752,12 @@ fn feed(
                         lufs,
                         meter.peak(),
                         meter.measured_secs(),
-                        mix,
+                        MeasurementMeta {
+                            mix,
+                            layout,
+                            has_sound_check,
+                            rate_matched,
+                        },
                     );
                 }
             }
@@ -707,16 +774,16 @@ fn feed(
             let lookahead_frames = match &join {
                 Join::Gapless => 0,
                 Join::Tail(frames) => *frames,
-                Join::Planned(plan) | Join::Apart(plan) => mixer::planned_tail_frames(plan, rate),
+                Join::Planned(plan) => mixer::planned_tail_frames(plan, rate),
             };
-            if let Join::Planned(plan) | Join::Apart(plan) = &join {
+            if let Join::Planned(plan) = &join {
                 let stop = ((plan.last().from - start) * f64::from(rate)).round() as i64;
                 let past = track_frames_so_far as i64 - stop;
                 if past >= 0 {
                     let keep = block.samples.len() - (past as usize * ch).min(block.samples.len());
                     let whole =
                         past as u64 <= block_frames && tail_a.len() + keep >= lookahead_frames * ch;
-                    if whole && let Some(next) = controls.take_planned(plan) {
+                    if whole && let Some(next) = controls.take_planned(plan, rate) {
                         tail_a.extend(&block.samples[..keep]);
                         track_frames_so_far -= past as u64;
                         planned = Some((next, plan.clone(), block.samples[keep..].to_vec()));
@@ -792,31 +859,53 @@ fn feed(
                 lufs,
                 meter.peak(),
                 meter.measured_secs(),
-                mix,
+                MeasurementMeta {
+                    mix,
+                    layout,
+                    has_sound_check,
+                    rate_matched,
+                },
             );
         }
         // A song left early is only over once the blend with the next one is ready.
+        // AutoMix can leave early, a layout change resets only the meter, and a rate-matched
+        // rendition cannot certify the native track. None of those establish a peak bound
+        // for the entire native rendition.
+        let complete = planned.is_none()
+            && !rate_matched
+            && current_start_offset.is_zero()
+            && meter.measured_frames() == track_frames_so_far;
         let record = |meter: &LoudnessMeter| {
             controls.record_completed_measurement(
                 current_track_id.as_deref(),
                 meter,
-                mix,
+                MeasurementMeta {
+                    mix,
+                    layout,
+                    has_sound_check,
+                    rate_matched,
+                },
                 current_start_offset,
                 current_duration,
+                complete,
             );
         };
         if planned.is_none() {
             record(&meter);
         }
 
-        // Check for a prepared next track.
+        // Check for a prepared next track. The join decision is committed under
+        // the same lock as taking the track, so matching never uses a stale
+        // mode from an earlier peek.
         let position =
             current_start_offset.as_secs_f64() + track_frames_so_far as f64 / f64::from(rate);
-        let join = controls.peek_join(rate, channels, position);
-        let (next, plan, rest) = match planned {
-            Some((next, plan, rest)) => (Some(next), Some(plan), rest),
-            None if last => (None, None, Vec::new()),
-            None => (controls.take_next(), None, Vec::new()),
+        let (next, plan, rest, committed_join) = match planned {
+            Some((next, plan, rest)) => (Some(next), Some(plan), rest, Join::Gapless),
+            None if last => (None, None, Vec::new(), Join::Gapless),
+            None => match controls.take_next_joined(rate, channels, position) {
+                Some((next, join)) => (Some(next), None, Vec::new(), join),
+                None => (None, None, Vec::new(), Join::Gapless),
+            },
         };
         let Some(mut next) = next else {
             if !flush_deque(
@@ -836,9 +925,32 @@ fn feed(
             return Ok(Fed::End);
         }
 
-        let next_fmt = next.decoder.format();
+        let mut next_fmt = next.decoder.format();
+        let next_layout = next.decoder.layout();
+        let next_match = next.decoder.loudness_match();
+        let next_sound_check = next.decoder.has_sound_check();
         let next_gen = decode_track_gen + 1;
-        let need_overlap = plan.is_some() || join.is_some_and(|join| join != Join::Gapless);
+        let need_overlap = plan.is_some() || committed_join != Join::Gapless;
+
+        // Match an incoming track at another sample rate to the active output
+        // for a processed transition. Same-rate tracks are untouched, channel
+        // layouts are never remapped, gapless/bit-perfect outputs stay on the
+        // boundary-switch path, and exclusive output suppresses only the
+        // mixed-rate conversion.
+        if need_overlap
+            && controls.can_match_rate()
+            && next_fmt.channels == channels
+            && next_fmt.rate != rate
+        {
+            match next.decoder.matched_rate(rate) {
+                Ok(()) => next_fmt = next.decoder.format(),
+                Err(e) => log::warn!(
+                    "lyra-audio: cannot match next track {} Hz to active output {rate} Hz: {e}",
+                    next_fmt.rate
+                ),
+            }
+        }
+        let next_rate_matched = next.decoder.rate_matched();
 
         let same_format = next_fmt.rate == rate
             && next_fmt.channels == channels
@@ -885,7 +997,7 @@ fn feed(
                 let _ = gain_sched_tx.push(ScheduledGain {
                     at_frame: segment_produced,
                     mix_db: 0.0,
-                    song_db: Some(controls.gain_of(next.loudness)),
+                    song_db: Some(controls.gain_for(next.loudness, next_match)),
                 });
                 controls.push_boundary(TrackBoundary {
                     at_frame: segment_produced,
@@ -894,8 +1006,11 @@ fn feed(
                     format: next_fmt,
                     duration: next_duration,
                     loudness: next.loudness,
+                    loudness_match: next_match,
                 });
                 decoder = next.decoder;
+                decoder.loudness = next.loudness;
+                decoder.set_loudness_match(next_match);
                 track_frames_so_far = 0;
                 current_track_id = (!next_id.is_empty()).then_some(next_id);
                 decode_track_gen = next_gen;
@@ -903,6 +1018,11 @@ fn feed(
                 current_duration = next_duration;
                 meter = LoudnessMeter::new(rate, channels);
                 mix = next_fmt.mix();
+                layout = next_layout;
+                has_sound_check = next_sound_check;
+                rate_matched = next_rate_matched;
+                loudness = next.loudness;
+                loudness_match = next_match;
                 next_meter_publish = meter_publish_step;
                 any = true;
                 continue;
@@ -915,9 +1035,10 @@ fn feed(
             });
         }
 
-        // Crossfade or AutoMix transition using buffered Track A tail + Track B head (same rate & channels).
+        // Crossfade or AutoMix transition using buffered Track A tail + Track B head
+        // (Track B is already matched to the active rate; channels are unchanged).
         let (_, ov_gain_a) = controls.effective_loudness();
-        let ov_gain_b = controls.gain_of(next.loudness);
+        let ov_gain_b = controls.gain_for(next.loudness, next_match);
         let mut meter_b = LoudnessMeter::new(next_fmt.rate, next_fmt.channels);
         let tail_slice = tail_a.make_contiguous();
         let prepared = match &plan {
@@ -1025,6 +1146,7 @@ fn feed(
             format: next_fmt,
             duration: next.duration,
             loudness: next.loudness,
+            loudness_match: next_match,
         });
 
         if !prepared.overlap.is_empty()
@@ -1049,7 +1171,12 @@ fn feed(
                 lufs,
                 meter_b.peak(),
                 meter_b.measured_secs(),
-                next_fmt.mix(),
+                MeasurementMeta {
+                    mix: next_fmt.mix(),
+                    layout: next_layout,
+                    has_sound_check: next_sound_check,
+                    rate_matched: next_rate_matched,
+                },
             );
         }
         if !prepared.b_remainder.is_empty()
@@ -1065,6 +1192,8 @@ fn feed(
             return Ok(Fed::End);
         }
         decoder = next.decoder;
+        decoder.loudness = next.loudness;
+        decoder.set_loudness_match(next_match);
         track_frames_so_far = prepared.b_frames;
         current_track_id = next_id;
         decode_track_gen = next_gen;
@@ -1072,6 +1201,11 @@ fn feed(
         current_duration = next_duration;
         meter = meter_b;
         mix = next_fmt.mix();
+        layout = next_layout;
+        has_sound_check = next_sound_check;
+        rate_matched = next_rate_matched;
+        loudness = next.loudness;
+        loudness_match = next_match;
         next_meter_publish = meter.measured_frames() + meter_publish_step;
         any = true;
     }
@@ -1218,7 +1352,7 @@ struct RtState {
     sing_rx: Consumer<SingAlongSettings>,
     vocal_reducer: Option<VocalReducer>,
     sing_along_bypassed: Arc<AtomicBool>,
-    eq_rx: Consumer<Option<Equalizer>>,
+    eq_rx: Consumer<Option<PreparedEqualizer>>,
     eq: Option<EqFilter>,
     shared: Arc<RenderState>,
 }
@@ -1518,7 +1652,8 @@ fn render_stream(
     let stream = StreamBox::new(&core, "Lirel", props)?;
     let mut norm_seen = controls.loudness_version.load(Ordering::Acquire);
     let (norm_enabled, norm_gain_db) = controls.effective_loudness();
-    let normalizer = GainNormalizer::new(rate, norm_enabled, norm_gain_db);
+    let mut normalizer = GainNormalizer::new(rate, norm_enabled, norm_gain_db);
+    normalizer.set_linear(controls.loudness_linear());
     let (mut norm_tx, norm_rx) = RingBuffer::<LoudnessUpdate>::new(16);
 
     let mut sing_seen = controls.sing_along_version.load(Ordering::Acquire);
@@ -1529,8 +1664,8 @@ fn render_stream(
     let (mut sing_tx, sing_rx) = RingBuffer::<SingAlongSettings>::new(16);
 
     let mut eq_seen = controls.equalizer_version.load(Ordering::Acquire);
-    eq.set(controls.equalizer().as_ref());
-    let (mut eq_tx, eq_rx) = RingBuffer::<Option<Equalizer>>::new(16);
+    eq.set_prepared(controls.prepared_equalizer().as_ref());
+    let (mut eq_tx, eq_rx) = RingBuffer::<Option<PreparedEqualizer>>::new(16);
 
     let shared = Arc::new(RenderState::new(sync, controls));
 
@@ -1646,7 +1781,7 @@ fn render_stream(
             }
             let eq = rt.eq.as_mut().expect("equalizer lives until disconnect");
             if let Some(next_eq) = latest_eq {
-                eq.set(next_eq.as_ref());
+                eq.set_prepared(next_eq.as_ref());
             }
             if s.hold.load(Ordering::Acquire) || s.request.is_superseded() {
                 // Pausing: PipeWire drops the buffers still queued when the
@@ -1807,7 +1942,7 @@ fn render_stream(
             routes.borrow().devices.enable_cache_publishing();
         }
         let norm_ver = controls.loudness_version.load(Ordering::Acquire);
-        if norm_ver != norm_seen && norm_tx.push(controls.loudness_update()).is_ok() {
+        if norm_ver != norm_seen && norm_tx.push(controls.loudness_update_for_rt()).is_ok() {
             norm_seen = norm_ver;
         }
         let sing_ver = controls.sing_along_version.load(Ordering::Acquire);
@@ -1815,7 +1950,7 @@ fn render_stream(
             sing_seen = sing_ver;
         }
         let version = controls.equalizer_version.load(Ordering::Acquire);
-        if version != eq_seen && eq_tx.push(controls.equalizer()).is_ok() {
+        if version != eq_seen && eq_tx.push(controls.prepared_equalizer()).is_ok() {
             eq_seen = version;
         }
         let prefilled = shared.sync.prefill_ready.load(Ordering::Acquire)
@@ -2179,7 +2314,7 @@ fn format_pod(rate: u32, channels: u8, surround_rear_51: bool) -> Result<Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Mix;
+    use crate::{Equalizer, Mix, TransitionMode};
 
     #[test]
     fn bit_perfect_device_failures_are_output_errors() {
@@ -2293,6 +2428,8 @@ mod tests {
             preamp_db: -3.0,
             auto_preamp: false,
             bands_db: [6.0; 10],
+
+            parametric: Default::default(),
         };
         for active in [false, true] {
             let (mut writer, mut reader) = RingBuffer::new(5 * 2);
@@ -2346,6 +2483,8 @@ mod tests {
             preamp_db: -2.0,
             auto_preamp: false,
             bands_db: [4.0; 10],
+
+            parametric: Default::default(),
         };
         for active in [false, true] {
             let (mut writer, mut reader) = RingBuffer::new(4 * CH);
@@ -2403,6 +2542,8 @@ mod tests {
                 preamp_db: -6.0,
                 auto_preamp: false,
                 bands_db: [3.0; 10],
+
+                parametric: Default::default(),
             };
             let mut eq = EqFilter::with_settings(192_000, active.then_some(&settings));
             let cpu_ns = || {
@@ -2460,6 +2601,16 @@ mod tests {
 
     /// Everything the output gets when `a` is followed by `b` with AutoMix.
     fn play_blend(rate: u32, a: &[i32], b: Decoder) -> (Vec<i32>, Controls) {
+        play_blend_with_sound_check(rate, a, b, false, false)
+    }
+
+    fn play_blend_with_sound_check(
+        rate: u32,
+        a: &[i32],
+        b: Decoder,
+        a_sound_check: bool,
+        b_sound_check: bool,
+    ) -> (Vec<i32>, Controls) {
         let analysis = || {
             let beats: Vec<f64> = (0..BLEND_SECS * 2).map(|k| k as f64 * 0.5).collect();
             Arc::new(lyra_core::SongAnalysis {
@@ -2474,8 +2625,9 @@ mod tests {
         };
         let duration = Some(Duration::from_secs(BLEND_SECS as u64));
         let bytes = crate::mixer::tests::wav_32bit_stereo(rate, a);
-        let decoder =
-            Decoder::media(Box::new(std::io::Cursor::new(bytes)), Duration::ZERO, false).unwrap();
+        let decoder = Decoder::media(Box::new(std::io::Cursor::new(bytes)), Duration::ZERO, false)
+            .unwrap()
+            .with_sound_check(a_sound_check);
         let controls = Controls::new(
             &Output::default(),
             decoder.format(),
@@ -2484,7 +2636,7 @@ mod tests {
         );
         controls.queue_next(QueuedTrack {
             track_id: "b".into(),
-            decoder: b,
+            decoder: b.with_sound_check(b_sound_check),
             mode: lyra_core::TransitionMode::AutoMix,
             same_album: false,
             duration,
@@ -2545,7 +2697,7 @@ mod tests {
         let bytes = crate::mixer::tests::wav_32bit_stereo(RATE, &b);
         let next =
             Decoder::media(Box::new(std::io::Cursor::new(bytes)), Duration::ZERO, false).unwrap();
-        let (played, controls) = play_blend(RATE, &a, next);
+        let (played, controls) = play_blend_with_sound_check(RATE, &a, next, true, false);
 
         // Eight bars at one tempo, ending with the first song.
         let start = 24 * RATE as usize * 2;
@@ -2561,6 +2713,23 @@ mod tests {
             .store(32 * u64::from(RATE), Ordering::Release);
         assert_eq!(controls.active_track_id().as_deref(), Some("b"));
         assert_eq!(controls.played(), Duration::from_secs(8));
+
+        // Planned early exit does not certify Track A's peak, and each occurrence
+        // carries its own Sound Check metadata into its own completed measurement.
+        let completed = controls.take_completed_measurements();
+        assert_eq!(completed.len(), 2, "{completed:?}");
+        let a_measured = completed
+            .iter()
+            .find(|m| m.track_id == "a")
+            .expect("Track A measurement");
+        assert!(!a_measured.complete);
+        assert!(a_measured.has_sound_check);
+        let b_measured = completed
+            .iter()
+            .find(|m| m.track_id == "b")
+            .expect("Track B measurement");
+        assert!(b_measured.complete);
+        assert!(!b_measured.has_sound_check);
     }
 
     /// A song whose connection is gone.
@@ -2610,6 +2779,14 @@ mod tests {
         decoder: Decoder,
         controls: &Controls,
     ) -> (Fed, Consumer<i32>, Consumer<ScheduledGain>) {
+        feed_short_from(decoder, controls, Duration::ZERO)
+    }
+
+    fn feed_short_from(
+        decoder: Decoder,
+        controls: &Controls,
+        start: Duration,
+    ) -> (Fed, Consumer<i32>, Consumer<ScheduledGain>) {
         let rate = decoder.format().rate;
         let (writer, reader) = RingBuffer::new(BUFFER_SECONDS * rate as usize * 2);
         let (gains, gain_rx) = RingBuffer::new(32);
@@ -2623,7 +2800,7 @@ mod tests {
             0,
             Some("a".into()),
             0,
-            Duration::ZERO,
+            start,
             None,
             None,
             rate,
@@ -2644,6 +2821,7 @@ mod tests {
         let rate = controls.rate.load(Ordering::Acquire);
         let (enabled, gain) = controls.effective_loudness();
         let mut normalizer = GainNormalizer::new(rate, enabled, gain);
+        normalizer.set_linear(controls.loudness_linear());
         let (mut norm_tx, mut norm_rx) = RingBuffer::new(16);
         let mut pending = PendingGains::default();
         let mut vocal = VocalReducer::new(rate, SingAlongSettings::default());
@@ -2653,7 +2831,7 @@ mod tests {
             before(played.len());
             let version = controls.loudness_version.load(Ordering::Acquire);
             if version != seen {
-                norm_tx.push(controls.loudness_update()).unwrap();
+                norm_tx.push(controls.loudness_update_for_rt()).unwrap();
                 seen = version;
             }
             update_gains(&mut norm_rx, &mut gain_rx, &mut pending, &mut normalizer);
@@ -2698,6 +2876,7 @@ mod tests {
             start_offset,
             duration,
             meter,
+            ..
         } = feed_short(low, &controls).0
         else {
             panic!("expected another format");
@@ -2844,11 +3023,27 @@ mod tests {
                     };
                     assert!(meter.is_none());
                     controls.next_segment(rate, 2);
-                    controls.change_mix(decoder.loudness, Mix::Stereo);
+                    controls.change_mix(
+                        decoder.loudness,
+                        Mix::Stereo,
+                        crate::ChannelLayout::Stereo,
+                        None,
+                    );
                     if known.is_none() {
                         // Not measured yet.
                         gain(0.0);
-                        controls.update_measurement(0, -12.7, 0.23, 1.0, Mix::Stereo);
+                        controls.update_measurement(
+                            0,
+                            -12.7,
+                            0.23,
+                            1.0,
+                            MeasurementMeta {
+                                mix: Mix::Stereo,
+                                layout: crate::ChannelLayout::Stereo,
+                                has_sound_check: false,
+                                rate_matched: false,
+                            },
+                        );
                     }
                 }
                 gain(gain_db as f32);
@@ -2866,7 +3061,307 @@ mod tests {
         let measured = controls.take_completed_measurements();
         assert_eq!(measured.len(), 1);
         assert_eq!(measured[0].mix, Mix::Atmos);
+        assert!(!measured[0].complete);
         assert!(measured[0].measured_secs < 0.6, "{measured:?}");
+    }
+
+    #[test]
+    fn a_quality_handoff_updates_the_sound_check_flag_without_changing_mix_or_layout() {
+        for (first, second) in [(true, false), (false, true)] {
+            let mut playing = tone(48_000, 8).with_sound_check(first);
+            let next = tone(48_000, 8).with_sound_check(second);
+            playing.handoff().offer(next, Duration::from_millis(500));
+            let controls = Controls::new(
+                &Output::default(),
+                playing.format(),
+                Some("a".into()),
+                Some(Duration::from_secs(2)),
+            );
+            assert!(matches!(feed_short(playing, &controls).0, Fed::End));
+            let measured = controls.take_completed_measurements();
+            assert_eq!(measured.len(), 1);
+            assert_eq!(measured[0].track_id, "a");
+            assert_eq!(measured[0].mix, Mix::Stereo);
+            assert_eq!(measured[0].layout, crate::ChannelLayout::Stereo);
+            assert_eq!(measured[0].has_sound_check, second);
+            assert_eq!(lock(&controls.measured).unwrap().has_sound_check, second);
+        }
+    }
+
+    #[test]
+    fn a_same_mix_handoff_updates_loudness_at_the_audible_boundary() {
+        const RATE: u32 = 48_000;
+        let loudness = |integrated_lufs| {
+            Some(crate::Loudness {
+                integrated_lufs,
+                peak: None,
+            })
+        };
+        let old = loudness(-18.0);
+        let new = loudness(-10.0);
+        let mut playing = tone(RATE, 8).with_loudness(old);
+        let next = tone(RATE, 4).with_loudness(new);
+        playing.handoff().offer(next, Duration::from_millis(500));
+        let output = Output {
+            loudness_norm: crate::LoudnessSettings {
+                enabled: true,
+                target_lufs: -16.0,
+            },
+            loudness: old,
+            ..Output::default()
+        };
+        let controls = Controls::new(
+            &output,
+            playing.format(),
+            Some("a".into()),
+            Some(Duration::from_secs(2)),
+        );
+        let (fed, reader, gain_rx) = feed_short(playing, &controls);
+        assert!(matches!(fed, Fed::End));
+        let switch = controls.next_boundary_frame.load(Ordering::Acquire);
+        assert!(switch > 0, "same-mix handoff did not queue a boundary");
+        let before = controls.effective_loudness();
+        assert!(before.0);
+        assert!((before.1 - 2.0).abs() < 0.01, "{before:?}");
+        let mut saw_old = false;
+        let mut saw_new = false;
+        let played = hear(&controls, reader, gain_rx, |frames| {
+            let (enabled, gain) = controls.effective_loudness();
+            assert!(enabled);
+            if frames < switch as usize {
+                assert!((gain - 2.0).abs() < 0.01, "{frames} frames: {gain} dB");
+                saw_old = true;
+            } else {
+                assert!((gain + 6.0).abs() < 0.01, "{frames} frames: {gain} dB");
+                saw_new = true;
+            }
+        });
+        assert!(saw_old, "did not hear the old rendition");
+        assert!(saw_new, "did not hear the replacement rendition");
+        assert!(played.len() > switch as usize + QUANTUM);
+        // The same mix and layout keep their meter and completed measurement.
+        assert!(
+            controls.measurement().is_some(),
+            "same-mix handoff discarded the live measurement"
+        );
+        let measured = controls.take_completed_measurements();
+        assert_eq!(measured.len(), 1);
+        assert!(measured[0].complete);
+        assert!(measured[0].measured_secs > 1.0, "{measured:?}");
+        assert_eq!(measured[0].mix, Mix::Stereo);
+        assert_eq!(measured[0].layout, crate::ChannelLayout::Stereo);
+    }
+
+    #[test]
+    fn a_same_mix_handoff_updates_fixed_match_gain_at_the_audible_boundary() {
+        const RATE: u32 = 48_000;
+        const LEVEL: i32 = 200_000_000;
+        let flat = |gain_db: Option<f32>| {
+            let pcm = vec![LEVEL; 2 * RATE as usize * 3 / 2];
+            let bytes = crate::mixer::tests::wav_32bit_stereo(RATE, &pcm);
+            Decoder::media(Box::new(std::io::Cursor::new(bytes)), Duration::ZERO, false)
+                .unwrap()
+                .with_loudness_match(gain_db.map(|gain_db| crate::LoudnessMatch { gain_db }))
+        };
+        let level = |gain_db: Option<f32>| {
+            let linear = 10.0_f64.powf(f64::from(gain_db.unwrap_or(0.0)) / 20.0);
+            (f64::from(LEVEL) * linear).round() as i32
+        };
+        for (old_db, new_db) in [
+            (Some(3.0), Some(-3.0)),
+            (Some(3.0), None),
+            (None, Some(3.0)),
+        ] {
+            let old_match = old_db.map(|gain_db| crate::LoudnessMatch { gain_db });
+            let new_match = new_db.map(|gain_db| crate::LoudnessMatch { gain_db });
+            let mut playing = flat(old_db);
+            playing
+                .handoff()
+                .offer(flat(new_db), Duration::from_millis(500));
+            let output = Output {
+                loudness_match: old_match,
+                ..Output::default()
+            };
+            let controls = Controls::new(&output, playing.format(), Some("a".into()), None);
+            let (fed, reader, gain_rx) = feed_short(playing, &controls);
+            assert!(matches!(fed, Fed::End));
+            let switch = controls.next_boundary_frame.load(Ordering::Acquire);
+            assert!(switch > 0, "same-mix handoff did not queue a boundary");
+            let before = controls.effective_loudness();
+            assert_eq!(before.0, old_match.is_some() || new_match.is_some());
+            assert!((before.1 - old_db.unwrap_or(0.0)).abs() < 0.01);
+            let mut saw_old = false;
+            let mut saw_new = false;
+            let played = hear(&controls, reader, gain_rx, |frames| {
+                let (enabled, gain) = controls.effective_loudness();
+                if frames < switch as usize {
+                    assert_eq!(enabled, old_match.is_some() || new_match.is_some());
+                    assert!(
+                        (gain - old_db.unwrap_or(0.0)).abs() < 0.01,
+                        "{old_db:?}->{new_db:?} at {frames} frames: {gain} dB"
+                    );
+                    saw_old = true;
+                } else {
+                    assert_eq!(enabled, new_match.is_some());
+                    assert!(
+                        (gain - new_db.unwrap_or(0.0)).abs() < 0.01,
+                        "{old_db:?}->{new_db:?} at {frames} frames: {gain} dB"
+                    );
+                    saw_new = true;
+                }
+            });
+            assert!(saw_old && saw_new);
+            assert!(played.len() > switch as usize);
+            let index = switch as usize;
+            assert!(
+                (played[index - 1] - level(old_db)).abs() <= 2,
+                "{old_db:?}->{new_db:?}: last old frame {} != {}",
+                played[index - 1],
+                level(old_db)
+            );
+            assert!(
+                (played[index] - level(new_db)).abs() <= 2,
+                "{old_db:?}->{new_db:?}: first new frame {} != {}",
+                played[index],
+                level(new_db)
+            );
+        }
+    }
+
+    #[test]
+    fn a_same_mix_handoff_keeps_bit_perfect_pcm_and_ignores_gain_metadata() {
+        const RATE: u32 = 48_000;
+        const LEVEL: i32 = 200_000_000;
+        let flat = || {
+            let pcm = vec![LEVEL; 2 * RATE as usize * 3 / 2];
+            let bytes = crate::mixer::tests::wav_32bit_stereo(RATE, &pcm);
+            Decoder::media(Box::new(std::io::Cursor::new(bytes)), Duration::ZERO, false).unwrap()
+        };
+        let mut playing = flat()
+            .with_loudness(Some(crate::Loudness {
+                integrated_lufs: -18.0,
+                peak: None,
+            }))
+            .with_loudness_match(Some(crate::LoudnessMatch { gain_db: 3.0 }));
+        playing.preserve_pcm();
+        let next = flat()
+            .with_loudness(Some(crate::Loudness {
+                integrated_lufs: -10.0,
+                peak: None,
+            }))
+            .with_loudness_match(Some(crate::LoudnessMatch { gain_db: -3.0 }));
+        playing.handoff().offer(next, Duration::from_millis(500));
+        let output = Output {
+            bit_perfect: true,
+            loudness_norm: crate::LoudnessSettings {
+                enabled: true,
+                target_lufs: -10.0,
+            },
+            ..Output::default()
+        }
+        .without_processing();
+        let controls = Controls::new(&output, playing.format(), Some("a".into()), None);
+        assert_eq!(controls.effective_loudness(), (false, 0.0));
+        let (fed, reader, gain_rx) = feed_short(playing, &controls);
+        assert!(matches!(fed, Fed::End));
+        let switch = controls.next_boundary_frame.load(Ordering::Acquire);
+        assert!(switch > 0);
+        let played = hear(&controls, reader, gain_rx, |_| {
+            assert_eq!(controls.effective_loudness(), (false, 0.0));
+        });
+        assert!(played.len() > switch as usize + QUANTUM);
+        assert!(
+            played.iter().all(|&sample| sample == LEVEL),
+            "bit-perfect PCM was altered by replacement gain metadata"
+        );
+        assert_eq!(controls.effective_loudness(), (false, 0.0));
+        assert!(lock(&controls.loudness_match).is_none());
+    }
+
+    #[test]
+    fn a_rate_change_same_mix_handoff_updates_loudness_and_keeps_the_measurement() {
+        let loudness = |integrated_lufs| {
+            Some(crate::Loudness {
+                integrated_lufs,
+                peak: None,
+            })
+        };
+        let old = loudness(-18.0);
+        let new = loudness(-10.0);
+        let mut low = tone(44_100, 6).with_loudness(old);
+        let next = tone(96_000, 2).with_loudness(new);
+        low.handoff().offer(next, Duration::from_secs(1));
+        let output = Output {
+            loudness_norm: crate::LoudnessSettings {
+                enabled: true,
+                target_lufs: -16.0,
+            },
+            loudness: old,
+            ..Output::default()
+        };
+        let controls = Controls::new(&output, low.format(), None, None);
+        let Fed::Format {
+            decoder,
+            carry,
+            track_frames,
+            track_id,
+            track_gen,
+            start_offset,
+            duration,
+            meter,
+            metadata_changed,
+        } = feed_short(low, &controls).0
+        else {
+            panic!("expected another format");
+        };
+        assert!(metadata_changed);
+        assert!(meter.is_some(), "same mix/layout should keep the meter");
+        let gain = |want: f32| {
+            let (_, gain) = controls.effective_loudness();
+            assert!((gain - want).abs() < 0.2, "{gain} dB, not {want}");
+        };
+        gain(2.0);
+        controls.next_segment(96_000, 2);
+        if metadata_changed {
+            controls.change_mix(
+                decoder.loudness,
+                Mix::Stereo,
+                crate::ChannelLayout::Stereo,
+                decoder.loudness_match(),
+            );
+        }
+        gain(-6.0);
+        assert!(
+            controls.measurement().is_some(),
+            "rate-changing same-mix handoff discarded the live measurement"
+        );
+        let (writer, _reader) = RingBuffer::new(BUFFER_SECONDS * 96_000 * 2);
+        let (gains, _gains) = RingBuffer::new(32);
+        feed(
+            decoder,
+            writer,
+            gains,
+            &controls,
+            carry,
+            false,
+            rescale_frames(track_frames, 44_100, 96_000),
+            track_id,
+            track_gen,
+            start_offset,
+            duration,
+            meter,
+            96_000,
+            2,
+            &FeedSync::new(true),
+        )
+        .unwrap();
+        let measured = controls.take_completed_measurements();
+        assert_eq!(measured.len(), 1);
+        assert!(measured[0].complete);
+        assert!(
+            (1.4..1.6).contains(&measured[0].measured_secs),
+            "{measured:?}"
+        );
     }
 
     #[test]
@@ -3072,6 +3567,388 @@ mod tests {
     }
 
     #[test]
+    fn bit_perfect_and_exclusive_bypass_rate_matched_transitions() {
+        let pcm = |frames: usize| -> Vec<i32> {
+            (0..frames)
+                .flat_map(|i| {
+                    let s = ((i as i64 * 97) % 100_000) as i32 - 50_000;
+                    [s, -s]
+                })
+                .collect()
+        };
+        let decoder = |rate: u32, pcm: &[i32]| {
+            Decoder::media(
+                Box::new(std::io::Cursor::new(crate::mixer::tests::wav_32bit_stereo(
+                    rate, pcm,
+                ))),
+                Duration::ZERO,
+                false,
+            )
+            .unwrap()
+        };
+        for (rate_a, rate_b) in [(44_100u32, 48_000u32), (48_000, 44_100), (44_100, 96_000)] {
+            let a_pcm = pcm(rate_a as usize / 2);
+            let b_pcm = pcm(rate_b as usize);
+            let outputs = [
+                Output {
+                    bit_perfect: true,
+                    ..Output::default()
+                }
+                .without_processing(),
+                Output {
+                    exclusive: true,
+                    ..Output::default()
+                },
+            ];
+            for output in outputs {
+                let controls = Controls::new(
+                    &output,
+                    decoder(rate_a, &a_pcm).format(),
+                    Some("a".into()),
+                    None,
+                );
+                controls.queue_next(QueuedTrack {
+                    track_id: "b".into(),
+                    decoder: decoder(rate_b, &b_pcm),
+                    mode: TransitionMode::crossfade(0.25, false),
+                    same_album: false,
+                    duration: Some(Duration::from_secs(1)),
+                    loudness: None,
+                    analyses: None,
+                });
+                let (fed, reader, gain_rx) = feed_short(decoder(rate_a, &a_pcm), &controls);
+                let Fed::NextTrackFormat {
+                    mut next,
+                    carry,
+                    b_offset,
+                    ..
+                } = fed
+                else {
+                    panic!("expected a native-format boundary handoff");
+                };
+                assert!(carry.is_empty());
+                assert!(b_offset.is_zero());
+                assert_eq!(next.decoder.format().rate, rate_b);
+                assert_eq!(next.decoder.format().channels, 2);
+                // `hear` returns the left channel only; compare it to Track A's
+                // left channel, then verify Track B's untouched interleaved PCM.
+                let played = hear(&controls, reader, gain_rx, |_| {});
+                let a_left: Vec<i32> = a_pcm.iter().step_by(2).copied().collect();
+                assert!(
+                    a_pcm
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|frame| frame[0] == -frame[1])
+                );
+                assert_eq!(played.len(), a_left.len());
+                assert_eq!(played, a_left);
+                let mut remaining = Vec::new();
+                while let Some(block) = next.decoder.next_pcm().unwrap() {
+                    remaining.extend_from_slice(block.samples);
+                }
+                assert_eq!(remaining.len(), b_pcm.len());
+                assert_eq!(remaining, b_pcm);
+            }
+        }
+    }
+
+    #[test]
+    fn differing_rate_crossfades_stay_on_active_output_for_a_subsequent_track() {
+        const RATE_A: u32 = 44_100;
+        const RATE_B: u32 = 96_000;
+        const RATE_C: u32 = 48_000;
+        let song = |rate: u32, frames: usize, hz: f64| -> Vec<i32> {
+            (0..frames)
+                .flat_map(|i| {
+                    let t = i as f64 / f64::from(rate);
+                    let x = (std::f64::consts::TAU * hz * t).sin() * 0.3;
+                    let s = (x * 2_147_483_648.0) as i32;
+                    [s, s]
+                })
+                .collect()
+        };
+        let a_pcm = song(RATE_A, RATE_A as usize * 3, 300.0);
+        let b_pcm = song(RATE_B, RATE_B as usize * 6, 440.0);
+        let c_pcm = song(RATE_C, RATE_C as usize * 2, 550.0);
+        let decoder = |rate: u32, pcm: &[i32]| {
+            Decoder::media(
+                Box::new(std::io::Cursor::new(crate::mixer::tests::wav_32bit_stereo(
+                    rate, pcm,
+                ))),
+                Duration::ZERO,
+                false,
+            )
+            .unwrap()
+        };
+        let controls = Controls::new(
+            &Output::default(),
+            decoder(RATE_A, &a_pcm).format(),
+            Some("a".into()),
+            Some(Duration::from_secs(3)),
+        );
+        controls.queue_next(QueuedTrack {
+            track_id: "b".into(),
+            decoder: decoder(RATE_B, &b_pcm),
+            mode: TransitionMode::crossfade(1.0, false),
+            same_album: false,
+            duration: Some(Duration::from_secs(6)),
+            loudness: None,
+            analyses: None,
+        });
+        let (writer, mut reader) = RingBuffer::new(BUFFER_SECONDS * RATE_A as usize * 2);
+        let (gains, _gain_rx) = RingBuffer::new(32);
+        let sync = FeedSync::new(false);
+        let mut played: Vec<i32> = Vec::new();
+        let mut queued_c = false;
+        thread::scope(|scope| {
+            let feeder = scope.spawn(|| {
+                feed(
+                    decoder(RATE_A, &a_pcm),
+                    writer,
+                    gains,
+                    &controls,
+                    Vec::new(),
+                    true,
+                    0,
+                    Some("a".into()),
+                    0,
+                    Duration::ZERO,
+                    Some(Duration::from_secs(3)),
+                    None,
+                    RATE_A,
+                    2,
+                    &sync,
+                )
+            });
+            while !feeder.is_finished() || reader.slots() > 0 {
+                if !queued_c && !controls.has_next.load(Ordering::Acquire) {
+                    controls.queue_next(QueuedTrack {
+                        track_id: "c".into(),
+                        decoder: decoder(RATE_C, &c_pcm),
+                        mode: TransitionMode::crossfade(1.0, false),
+                        same_album: false,
+                        duration: Some(Duration::from_secs(2)),
+                        loudness: None,
+                        analyses: None,
+                    });
+                    queued_c = true;
+                }
+                if feeder.is_finished() || reader.slots() > 3 * RATE_A as usize * 2 {
+                    let chunk = reader.read_chunk(reader.slots()).unwrap();
+                    let keep = if feeder.is_finished() {
+                        chunk.len()
+                    } else {
+                        let half = chunk.len() / 2;
+                        half - half % 2
+                    };
+                    let (x, y) = chunk.as_slices();
+                    played.extend(x.iter().chain(y).take(keep));
+                    chunk.commit(keep);
+                    feeder.thread().unpark();
+                } else {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            assert!(queued_c, "the second queued track was never installed");
+            assert!(matches!(feeder.join().unwrap(), Ok(Fed::End)));
+        });
+        let expected = RATE_A as usize * 9;
+        assert!(
+            (played.len() / 2).abs_diff(expected) <= 4,
+            "got {} frames, expected about {expected}",
+            played.len() / 2
+        );
+        // Track A's opening is unmodified and the output never reopened at B or C.
+        let intro = RATE_A as usize * 2;
+        assert_eq!(&played[..intro], &a_pcm[..intro]);
+        assert_eq!(controls.rate.load(Ordering::Acquire), RATE_A);
+        let frames = (played.len() / 2) as u64;
+        controls
+            .in_flight
+            .submitted
+            .store(frames, Ordering::Release);
+        controls.advance_boundaries(frames);
+        assert_eq!(controls.active_track_id().as_deref(), Some("c"));
+        assert_eq!(controls.transition_seq(), 2);
+        assert_eq!(lock(&controls.clock).format.rate, RATE_A);
+        let completed = controls.take_completed_measurements();
+        assert_eq!(completed.len(), 1, "{completed:?}");
+        assert_eq!(completed[0].track_id, "a");
+        assert!(completed[0].complete);
+        let live = lock(&controls.measured).expect("the resampled active track is metered");
+        assert!(live.rate_matched());
+    }
+
+    fn tiny_wav_decoder(rate: u32) -> Decoder {
+        let pcm: Vec<i32> = (0..rate as usize / 4)
+            .flat_map(|i| {
+                let s = ((i as i64 * 97) % 100_000) as i32 - 50_000;
+                [s, -s]
+            })
+            .collect();
+        let bytes = crate::mixer::tests::wav_32bit_stereo(rate, &pcm);
+        Decoder::media(Box::new(std::io::Cursor::new(bytes)), Duration::ZERO, false).unwrap()
+    }
+
+    #[test]
+    fn bit_perfect_still_forces_gapless_and_ignores_mode_changes() {
+        let format = crate::Format {
+            codec: "alac",
+            rate: 44_100,
+            channels: 2,
+        };
+        let output = Output {
+            bit_perfect: true,
+            ..Output::default()
+        }
+        .without_processing();
+        let controls = Controls::new(&output, format, None, None);
+        controls.queue_next(QueuedTrack {
+            track_id: "b".into(),
+            decoder: tiny_wav_decoder(96_000),
+            mode: TransitionMode::crossfade(1.0, false),
+            same_album: false,
+            duration: None,
+            loudness: None,
+            analyses: None,
+        });
+        assert_eq!(
+            lock(&controls.next_track).as_ref().unwrap().track.mode,
+            TransitionMode::Gapless
+        );
+        controls.set_transition_mode(TransitionMode::AutoMix);
+        assert_eq!(
+            lock(&controls.next_track).as_ref().unwrap().track.mode,
+            TransitionMode::Gapless
+        );
+    }
+
+    #[test]
+    fn exclusive_same_rate_crossfade_and_mode_changes_still_work() {
+        let format = crate::Format {
+            codec: "alac",
+            rate: 48_000,
+            channels: 2,
+        };
+        let output = Output {
+            exclusive: true,
+            ..Output::default()
+        };
+        let controls = Controls::new(&output, format, Some("a".into()), None);
+        controls.queue_next(QueuedTrack {
+            track_id: "b".into(),
+            decoder: tiny_wav_decoder(48_000),
+            mode: TransitionMode::AutoMix,
+            same_album: false,
+            duration: None,
+            loudness: None,
+            analyses: None,
+        });
+        assert_eq!(
+            lock(&controls.next_track).as_ref().unwrap().track.mode,
+            TransitionMode::AutoMix
+        );
+        controls.set_transition_mode(TransitionMode::crossfade(1.0, false));
+        assert_eq!(
+            lock(&controls.next_track).as_ref().unwrap().track.mode,
+            TransitionMode::crossfade(1.0, false)
+        );
+
+        let song = |frames: usize, hz: f64| -> Vec<i32> {
+            (0..frames)
+                .flat_map(|i| {
+                    let t = i as f64 / 48_000.0;
+                    let sample =
+                        ((std::f64::consts::TAU * hz * t).sin() * 0.25 * 2_147_483_648.0) as i32;
+                    [sample, sample]
+                })
+                .collect()
+        };
+        let a_pcm = song(48_000 * 2, 300.0);
+        let bytes_a = crate::mixer::tests::wav_32bit_stereo(48_000, &a_pcm);
+        let a = Decoder::media(
+            Box::new(std::io::Cursor::new(bytes_a)),
+            Duration::ZERO,
+            false,
+        )
+        .unwrap();
+        let bytes_b = crate::mixer::tests::wav_32bit_stereo(48_000, &song(48_000 * 2, 440.0));
+        let b = Decoder::media(
+            Box::new(std::io::Cursor::new(bytes_b)),
+            Duration::ZERO,
+            false,
+        )
+        .unwrap();
+        let controls = Controls::new(&output, a.format(), Some("a".into()), None);
+        controls.queue_next(QueuedTrack {
+            track_id: "b".into(),
+            decoder: b,
+            mode: TransitionMode::crossfade(1.0, false),
+            same_album: false,
+            duration: Some(Duration::from_secs(2)),
+            loudness: None,
+            analyses: None,
+        });
+        let (fed, reader, gain_rx) = feed_short(a, &controls);
+        assert!(matches!(fed, Fed::End));
+        let played = hear(&controls, reader, gain_rx, |_| {});
+        let expected_frames = 48_000usize * 3;
+        assert!(
+            played.len().abs_diff(expected_frames) <= 2,
+            "exclusive same-rate crossfade did not overlap: {} frames, expected {expected_frames}",
+            played.len()
+        );
+        let prefix = 48_000;
+        let a_left: Vec<i32> = a_pcm.iter().step_by(2).copied().collect();
+        assert_eq!(&played[..prefix], &a_left[..prefix]);
+    }
+
+    #[test]
+    fn committed_join_uses_the_taken_tracks_mode_not_a_stale_peek() {
+        let format = crate::Format {
+            codec: "alac",
+            rate: 44_100,
+            channels: 2,
+        };
+        let controls = Controls::new(&Output::default(), format, None, None);
+        controls.queue_next(QueuedTrack {
+            track_id: "b".into(),
+            decoder: tiny_wav_decoder(96_000),
+            mode: TransitionMode::crossfade(1.0, false),
+            same_album: false,
+            duration: None,
+            loudness: None,
+            analyses: None,
+        });
+        let peeked = controls.peek_join(44_100, 2, 0.0).unwrap();
+        assert_ne!(peeked, Join::Gapless);
+        controls.set_transition_mode(TransitionMode::Gapless);
+        let (track, committed) = controls.take_next_joined(44_100, 2, 0.0).unwrap();
+        assert_eq!(track.mode, TransitionMode::Gapless);
+        assert_eq!(committed, Join::Gapless);
+        assert_eq!(track.decoder.format().rate, 96_000);
+
+        let controls = Controls::new(&Output::default(), format, Some("a".into()), None);
+        controls.queue_next(QueuedTrack {
+            track_id: "b".into(),
+            decoder: tiny_wav_decoder(96_000),
+            mode: TransitionMode::crossfade(1.0, false),
+            same_album: false,
+            duration: None,
+            loudness: None,
+            analyses: None,
+        });
+        controls.set_transition_mode(TransitionMode::Gapless);
+        let a = tiny_wav_decoder(44_100);
+        let (fed, _reader, _gain_rx) = feed_short(a, &controls);
+        let Fed::NextTrackFormat { next, .. } = fed else {
+            panic!("gapless committed join must not resample the incoming track");
+        };
+        assert_eq!(next.decoder.format().rate, 96_000);
+    }
+
+    #[test]
     fn outputting_silence_during_starvation_keeps_the_device_alive() {
         let fmt = crate::Format {
             codec: "alac",
@@ -3156,6 +4033,7 @@ mod tests {
             },
             duration: None,
             loudness,
+            loudness_match: None,
         });
     }
 
@@ -3169,6 +4047,42 @@ mod tests {
         controls.finish(&Ok(()));
         assert_eq!(controls.transition_seq(), 1);
         assert_eq!(controls.active_track_id().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn sound_check_leaves_an_unknown_mix_to_the_meter_even_with_a_fixed_match() {
+        let controls = one_second_on_bluetooth();
+        controls.set_loudness_norm(true, -16.0);
+        controls.push_mix_change(
+            u64::MAX - 1,
+            None,
+            Mix::Atmos,
+            crate::ChannelLayout::Stereo,
+            Some(crate::LoudnessMatch { gain_db: 3.0 }),
+        );
+        assert_eq!(controls.loudness_update_for_rt(), (true, 0.0, None, false));
+        controls.set_loudness_norm(false, -16.0);
+        assert_eq!(
+            controls.loudness_update_for_rt(),
+            (true, 0.0, Some(3.0), true)
+        );
+    }
+
+    #[test]
+    fn only_a_full_uninterrupted_decode_certifies_the_peak() {
+        for start in [Duration::ZERO, Duration::from_millis(250)] {
+            let song = tone(48_000, 4);
+            let output = Output {
+                start_offset: start,
+                ..Output::default()
+            };
+            let controls = Controls::new(&output, song.format(), Some("a".into()), None);
+            let (fed, _, _) = feed_short_from(song, &controls, start);
+            assert!(matches!(fed, Fed::End));
+            let measured = controls.take_completed_measurements();
+            assert_eq!(measured.len(), 1);
+            assert_eq!(measured[0].complete, start.is_zero());
+        }
     }
 
     #[test]
@@ -3187,11 +4101,11 @@ mod tests {
         controls.set_loudness_norm(true, -16.0);
         assert_eq!(controls.active_track_id(), None);
         assert_eq!(
-            controls.loudness_update(),
-            (true, controls.gain_of(loudness(-20.0)), None)
+            controls.loudness_update_for_rt(),
+            (true, controls.gain_for(loudness(-20.0), None), None, false)
         );
         assert_ne!(
-            controls.gain_of(loudness(-20.0)),
+            controls.gain_for(loudness(-20.0), None),
             controls.effective_loudness().1
         );
     }
@@ -3335,6 +4249,7 @@ mod tests {
                 integrated_lufs: -11.5,
                 peak: None,
             }),
+            loudness_match: None,
         });
 
         let render = RenderState::new(FeedSync::new(false), &controls);
@@ -3382,7 +4297,18 @@ mod tests {
             Some(Duration::from_secs(60)),
         );
         // Track A (gen 0) is measured at -10 LUFS (peak 0.9) -> adaptive gain -6 dB.
-        controls.update_measurement(0, -10.0, 0.9, 10.0, Mix::Stereo);
+        controls.update_measurement(
+            0,
+            -10.0,
+            0.9,
+            10.0,
+            MeasurementMeta {
+                mix: Mix::Stereo,
+                layout: crate::ChannelLayout::Stereo,
+                has_sound_check: false,
+                rate_matched: false,
+            },
+        );
         let (_, gain_a) = controls.effective_loudness();
         assert!((gain_a - (-6.0)).abs() < 0.05, "gain_a={gain_a}");
 
@@ -3394,12 +4320,24 @@ mod tests {
             format: fmt,
             duration: Some(Duration::from_secs(60)),
             loudness: None,
+            loudness_match: None,
         });
         let ver_before = controls.loudness_version.load(Ordering::Acquire);
 
         // Track B (gen 1) decodes ahead and measures -20 LUFS (very quiet, wants +4 dB):
         // this MUST stay staged and MUST NOT affect Track A's audible gain or active measurement!
-        controls.update_measurement(1, -20.0, 0.2, 5.0, Mix::Stereo);
+        controls.update_measurement(
+            1,
+            -20.0,
+            0.2,
+            5.0,
+            MeasurementMeta {
+                mix: Mix::Stereo,
+                layout: crate::ChannelLayout::Stereo,
+                has_sound_check: false,
+                rate_matched: false,
+            },
+        );
         assert_eq!(
             controls.loudness_version.load(Ordering::Acquire),
             ver_before
@@ -3560,6 +4498,8 @@ mod tests {
             preamp_db: 0.0,
             auto_preamp: false,
             bands_db: [7.0; 10],
+
+            parametric: Default::default(),
         };
         for channels in [2usize, 6, 8] {
             let source: Vec<i32> = (0..48_000 * channels as i64)
@@ -3630,6 +4570,8 @@ mod tests {
             preamp_db: 0.0,
             auto_preamp: true,
             bands_db: lyra_core::EqualizerPreset::Dance.bands(),
+
+            parametric: Default::default(),
         };
         // A 60 Hz stereo tone wider than mono so Sing-Along stays on.
         // At +12 dB Sound Check boost, a track has headroom (compute_gain_db caps boost to
@@ -3723,6 +4665,293 @@ mod tests {
     }
 
     #[test]
+    fn mixed_rate_planned_blend_keeps_beat_timing_and_remainder() {
+        const RATE_A: u32 = 44_100;
+        const RATE_B: u32 = 48_000;
+        let a = beat_song(RATE_A, 330.0);
+        let b_native = beat_song(RATE_B, 440.0);
+        let analysis = || {
+            let beats: Vec<f64> = (0..BLEND_SECS * 2).map(|k| k as f64 * 0.5).collect();
+            Arc::new(lyra_core::SongAnalysis {
+                mixable: true,
+                duration: BLEND_SECS as f64,
+                bars: beats.iter().copied().step_by(4).collect(),
+                phrases: beats.iter().copied().step_by(16).collect(),
+                beats,
+                loudness: vec![-10.0; BLEND_SECS * 2],
+                ..Default::default()
+            })
+        };
+        let wav_decoder = |rate: u32, pcm: &[i32]| {
+            let bytes = crate::mixer::tests::wav_32bit_stereo(rate, pcm);
+            Decoder::media(Box::new(std::io::Cursor::new(bytes)), Duration::ZERO, false).unwrap()
+        };
+        let mut expected_b = wav_decoder(RATE_B, &b_native);
+        expected_b.matched_rate(RATE_A).unwrap();
+        let mut resampled_b = Vec::new();
+        while let Some(block) = expected_b.next_pcm().unwrap() {
+            resampled_b.extend_from_slice(block.samples);
+        }
+
+        let duration = Some(Duration::from_secs(BLEND_SECS as u64));
+        let decoder = wav_decoder(RATE_A, &a).with_sound_check(true);
+        let controls = Controls::new(
+            &Output::default(),
+            decoder.format(),
+            Some("a".into()),
+            duration,
+        );
+        controls.queue_next(QueuedTrack {
+            track_id: "b".into(),
+            decoder: wav_decoder(RATE_B, &b_native).with_sound_check(false),
+            mode: TransitionMode::AutoMix,
+            same_album: false,
+            duration,
+            loudness: None,
+            analyses: Some((analysis(), analysis())),
+        });
+        let (writer, mut reader) = RingBuffer::new(BUFFER_SECONDS * RATE_A as usize * 2);
+        let (gains, _gains) = RingBuffer::new(32);
+        let sync = FeedSync::new(false);
+        let mut played: Vec<i32> = Vec::new();
+        thread::scope(|scope| {
+            let feeder = scope.spawn(|| {
+                feed(
+                    decoder,
+                    writer,
+                    gains,
+                    &controls,
+                    Vec::new(),
+                    true,
+                    0,
+                    Some("a".into()),
+                    0,
+                    Duration::ZERO,
+                    duration,
+                    None,
+                    RATE_A,
+                    2,
+                    &sync,
+                )
+            });
+            while !feeder.is_finished() || reader.slots() > 0 {
+                if feeder.is_finished() || reader.slots() > 3 * RATE_A as usize * 2 {
+                    let chunk = reader.read_chunk(reader.slots()).unwrap();
+                    let keep = if feeder.is_finished() {
+                        chunk.len()
+                    } else {
+                        let half = chunk.len() / 2;
+                        half - half % 2
+                    };
+                    let (x, y) = chunk.as_slices();
+                    played.extend(x.iter().chain(y).take(keep));
+                    chunk.commit(keep);
+                    feeder.thread().unpark();
+                } else {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            assert!(matches!(feeder.join().unwrap(), Ok(Fed::End)));
+        });
+
+        let rate = RATE_A as usize;
+        let start = 24 * rate * 2;
+        let end = 40 * rate * 2;
+        assert_eq!(controls.rate.load(Ordering::Acquire), RATE_A);
+        assert!(played[..start] == a[..start], "before the blend");
+        let b_from = 16 * rate * 2;
+        assert_eq!(played.len(), end + resampled_b.len() - b_from);
+        assert_eq!(
+            played[end..],
+            resampled_b[b_from..],
+            "remainder of resampled B"
+        );
+        assert!(played[start..end] != a[start..end]);
+        controls
+            .in_flight
+            .submitted
+            .store(32 * u64::from(RATE_A), Ordering::Release);
+        assert_eq!(controls.active_track_id().as_deref(), Some("b"));
+        assert_eq!(controls.clock.lock().unwrap().format.rate, RATE_A);
+        assert_eq!(controls.played(), Duration::from_secs(8));
+        // The planned early exit leaves Track A incomplete and keeps its own
+        // per-occurrence Sound Check metadata; resampled Track B stays out of
+        // the native completed-measurement cache and keeps its own metadata.
+        let completed = controls.take_completed_measurements();
+        assert_eq!(completed.len(), 1, "{completed:?}");
+        assert_eq!(completed[0].track_id, "a");
+        assert!(!completed[0].complete);
+        assert!(completed[0].has_sound_check);
+        assert_eq!(completed[0].mix, Mix::Stereo);
+        assert_eq!(completed[0].layout, crate::ChannelLayout::Stereo);
+        let live = lock(&controls.measured).expect("resampled Track B is metered");
+        assert!(live.rate_matched());
+        assert!(!live.has_sound_check);
+        assert_eq!(live.mix, Mix::Stereo);
+        assert_eq!(live.layout, crate::ChannelLayout::Stereo);
+    }
+
+    #[test]
+    fn planned_exclusive_mixed_rate_automix_is_full_length_without_skip_or_fade() {
+        const RATE_A: u32 = 44_100;
+        const RATE_B: u32 = 96_000;
+        const FRAMES_A: usize = RATE_A as usize * 6;
+        const FRAMES_B: usize = RATE_B as usize * 6;
+        let pcm = |frames: usize, seed: i64| -> Vec<i32> {
+            (0..frames)
+                .flat_map(|i| {
+                    let s = ((i as i64 * 97 + seed) % 200_001 - 100_000) as i32;
+                    [s, -s]
+                })
+                .collect()
+        };
+        let decoder = |rate: u32, pcm: &[i32]| {
+            Decoder::media(
+                Box::new(std::io::Cursor::new(crate::mixer::tests::wav_32bit_stereo(
+                    rate, pcm,
+                ))),
+                Duration::ZERO,
+                false,
+            )
+            .unwrap()
+        };
+        let a_pcm = pcm(FRAMES_A, 11);
+        let b_pcm = pcm(FRAMES_B, 53);
+        let analysis = || {
+            Arc::new(lyra_core::SongAnalysis {
+                mixable: true,
+                duration: 6.0,
+                beats: (0..12).map(|k| k as f64 * 0.5).collect(),
+                bars: (0..12).map(|k| k as f64 * 0.5).step_by(4).collect(),
+                phrases: vec![0.0],
+                loudness: vec![
+                    -10.0, -10.0, -10.0, -10.0, -10.0, -10.0, -10.0, -10.0, -45.0, -80.0, -80.0,
+                    -80.0,
+                ],
+                ..Default::default()
+            })
+        };
+        let outputs = [
+            Output {
+                exclusive: true,
+                ..Output::default()
+            },
+            Output {
+                bit_perfect: true,
+                ..Output::default()
+            }
+            .without_processing(),
+        ];
+        for output in outputs {
+            let duration = Some(Duration::from_secs(6));
+            let controls = Controls::new(
+                &output,
+                decoder(RATE_A, &a_pcm).format(),
+                Some("a".into()),
+                duration,
+            );
+            controls.queue_next(QueuedTrack {
+                track_id: "b".into(),
+                decoder: decoder(RATE_B, &b_pcm),
+                mode: TransitionMode::AutoMix,
+                same_album: false,
+                duration,
+                loudness: None,
+                analyses: Some((analysis(), analysis())),
+            });
+            let (writer, reader) = RingBuffer::new(8 * RATE_A as usize * 2);
+            let (gains, gain_rx) = RingBuffer::new(32);
+            let fed = feed(
+                decoder(RATE_A, &a_pcm),
+                writer,
+                gains,
+                &controls,
+                Vec::new(),
+                true,
+                0,
+                Some("a".into()),
+                0,
+                Duration::ZERO,
+                duration,
+                None,
+                RATE_A,
+                2,
+                &FeedSync::new(false),
+            )
+            .unwrap();
+            let Fed::NextTrackFormat {
+                mut next,
+                carry,
+                b_offset,
+                ..
+            } = fed
+            else {
+                panic!("expected a native-format boundary handoff");
+            };
+            assert!(carry.is_empty(), "Track B intro must not be skipped");
+            assert!(b_offset.is_zero());
+            assert_eq!(next.decoder.format().rate, RATE_B);
+            let played = hear(&controls, reader, gain_rx, |_| {});
+            let a_left: Vec<i32> = a_pcm.iter().step_by(2).copied().collect();
+            assert_eq!(played, a_left, "Track A was cut, faded, or resampled");
+            let mut remaining = Vec::new();
+            while let Some(block) = next.decoder.next_pcm().unwrap() {
+                remaining.extend_from_slice(block.samples);
+            }
+            assert_eq!(remaining, b_pcm, "Track B was trimmed or resampled");
+        }
+    }
+
+    #[test]
+    fn mixed_rate_automix_fallback_uses_target_rate_tempo_analysis() {
+        fn clicks(rate: u32, bpm: f64, secs: usize) -> Vec<i32> {
+            let frames = rate as usize * secs;
+            let period = 60.0 / bpm * f64::from(rate);
+            (0..frames)
+                .flat_map(|i| {
+                    let dt = (i as f64).rem_euclid(period) / f64::from(rate);
+                    let env = (-dt / 0.02).exp();
+                    let x = env * (2.0 * std::f64::consts::PI * 180.0 * dt).sin() * 0.4;
+                    let s = (x * 2_143_000_000.0) as i32;
+                    [s, s]
+                })
+                .collect()
+        }
+        const RATE_A: u32 = 44_100;
+        const RATE_B: u32 = 96_000;
+        let a = clicks(RATE_A, 120.0, 12);
+        let b_native = clicks(RATE_B, 120.0, 12);
+        let wav = |rate: u32, pcm: &[i32]| {
+            let bytes = crate::mixer::tests::wav_32bit_stereo(rate, pcm);
+            Decoder::media(Box::new(std::io::Cursor::new(bytes)), Duration::ZERO, false).unwrap()
+        };
+        let mut b = wav(RATE_B, &b_native);
+        b.matched_rate(RATE_A).unwrap();
+        let mut head = Vec::new();
+        while head.len() / 2 < RATE_A as usize * 12 {
+            let Some(block) = b.next_pcm().unwrap() else {
+                break;
+            };
+            head.extend_from_slice(block.samples);
+        }
+        let plan = crate::automix::plan_transition(
+            &a,
+            12 * RATE_A as usize,
+            &head,
+            RATE_A,
+            Some(12 * RATE_A as usize),
+            2,
+            false,
+        );
+        assert!(plan.beat_matched, "mixed-rate AutoMix was not beat matched");
+        let ta = plan.tempo_a.expect("tempo A");
+        let tb = plan.tempo_b.expect("tempo B");
+        assert!((ta.bpm - 120.0).abs() < 3.0, "tempo A {}", ta.bpm);
+        assert!((tb.bpm - 120.0).abs() < 3.0, "tempo B {}", tb.bpm);
+        assert!(plan.overlap_frames_a >= 3 * RATE_A as usize);
+    }
+
+    #[test]
     fn scheduled_gain_and_partial_final_hop_with_both_processors() {
         let settings = SingAlongSettings {
             enabled: true,
@@ -3761,5 +4990,155 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fixed_match_gain_runs_only_when_sound_check_is_off() {
+        let fmt = crate::Format {
+            codec: "atmos",
+            rate: 48_000,
+            channels: 2,
+        };
+        let output = Output {
+            loudness: Some(crate::Loudness {
+                integrated_lufs: -18.0,
+                peak: None,
+            }),
+            loudness_match: Some(crate::LoudnessMatch { gain_db: 4.0 }),
+            ..Output::default()
+        };
+        let controls = Controls::new(&output, fmt, None, None);
+        assert_eq!(controls.effective_loudness(), (true, 4.0));
+        assert_eq!(controls.loudness_update_for_rt(), (true, 4.0, None, true));
+        // Sound Check takes priority over the fixed match.
+        controls.set_loudness_norm(true, -16.0);
+        let (enabled, gain) = controls.effective_loudness();
+        assert!(enabled);
+        assert!((gain - 2.0).abs() < 0.01, "Sound Check gain {gain}");
+        controls.set_loudness_norm(false, -16.0);
+        assert_eq!(controls.effective_loudness(), (true, 4.0));
+
+        // Without a match, Sound Check off stays a true bypass.
+        let plain = Controls::new(&Output::default(), fmt, None, None);
+        assert_eq!(plain.effective_loudness(), (false, 0.0));
+        assert!(!plain.loudness_linear());
+        assert_eq!(plain.loudness_update_for_rt(), (false, 0.0, None, false));
+
+        // Bit-perfect clears and ignores the fixed match.
+        let bit_perfect = Output {
+            bit_perfect: true,
+            loudness_match: Some(crate::LoudnessMatch { gain_db: 4.0 }),
+            ..Output::default()
+        }
+        .without_processing();
+        let controls = Controls::new(&bit_perfect, fmt, None, None);
+        assert_eq!(controls.effective_loudness(), (false, 0.0));
+        assert_eq!(controls.loudness_update_for_rt(), (false, 0.0, None, false));
+    }
+
+    #[test]
+    fn initial_fixed_match_gain_renders_from_the_first_frame() {
+        const RATE: u32 = 48_000;
+        const LEVEL: i32 = 100_000_000;
+        let pcm = vec![LEVEL; 2 * RATE as usize / 2];
+        let bytes = crate::mixer::tests::wav_32bit_stereo(RATE, &pcm);
+        let decoder =
+            Decoder::media(Box::new(std::io::Cursor::new(bytes)), Duration::ZERO, false).unwrap();
+        let output = Output {
+            loudness_match: Some(crate::LoudnessMatch { gain_db: 4.0 }),
+            ..Output::default()
+        };
+        let controls = Controls::new(&output, decoder.format(), Some("a".into()), None);
+        assert_eq!(controls.effective_loudness(), (true, 4.0));
+        let (_, reader, gain_rx) = feed_short(decoder, &controls);
+        let played = hear(&controls, reader, gain_rx, |_| {});
+        let want = (f64::from(LEVEL) * 10.0_f64.powf(4.0 / 20.0)).round() as i32;
+        assert!(
+            (played[0] - want).abs() <= 2,
+            "first frame {} != {want}",
+            played[0]
+        );
+        let tail = *played.last().unwrap();
+        assert!((tail - want).abs() <= 2, "tail {tail} != {want}");
+    }
+
+    #[test]
+    fn queued_fixed_match_gain_takes_over_when_sound_check_is_off() {
+        const RATE: u32 = 48_000;
+        const LEVEL: i32 = 200_000_000;
+        let flat = || {
+            let pcm = vec![LEVEL; 2 * RATE as usize * 3 / 2];
+            let bytes = crate::mixer::tests::wav_32bit_stereo(RATE, &pcm);
+            Decoder::media(Box::new(std::io::Cursor::new(bytes)), Duration::ZERO, false).unwrap()
+        };
+        let a = flat();
+        let controls = Controls::new(&Output::default(), a.format(), Some("a".into()), None);
+        let b = flat().with_loudness_match(Some(crate::LoudnessMatch { gain_db: 3.0 }));
+        controls.queue_next(QueuedTrack {
+            track_id: "b".into(),
+            decoder: b,
+            mode: lyra_core::TransitionMode::Gapless,
+            same_album: false,
+            duration: None,
+            loudness: None,
+            analyses: None,
+        });
+        let (_, reader, gain_rx) = feed_short(a, &controls);
+        // The queued match turns on processing before its boundary is heard.
+        assert_eq!(controls.effective_loudness(), (true, 0.0));
+        let played = hear(&controls, reader, gain_rx, |_| {});
+        assert_eq!(played[0], LEVEL, "first track stays at unity");
+        let boost = 10.0_f64.powf(3.0 / 20.0);
+        let want = (f64::from(LEVEL) * boost).round() as i32;
+        let boundary = RATE as usize * 3 / 2;
+        assert_eq!(played[boundary - 1], LEVEL);
+        assert!((played[boundary] - want).abs() <= 2);
+        let tail = *played.last().unwrap();
+        assert!(
+            (tail - want).abs() <= 2,
+            "queued match tail {tail}, expected {want}"
+        );
+        assert_eq!(controls.active_track_id().as_deref(), Some("b"));
+        assert_eq!(controls.effective_loudness(), (true, 3.0));
+
+        controls.set_loudness_norm(true, -16.0);
+        assert!(controls.effective_loudness().0);
+        controls.set_loudness_norm(false, -16.0);
+        assert_eq!(controls.effective_loudness(), (true, 3.0));
+    }
+
+    #[test]
+    fn a_handoff_between_atmos_and_stereo_updates_fixed_match_gain() {
+        let mut song = atmos().with_loudness_match(Some(crate::LoudnessMatch { gain_db: 3.0 }));
+        let stereo = tone(48_000, 8).with_loudness_match(None);
+        song.handoff().offer(stereo, Duration::from_millis(320));
+        let output = Output {
+            loudness_match: Some(crate::LoudnessMatch { gain_db: 3.0 }),
+            ..Output::default()
+        };
+        let controls = Controls::new(&output, song.format(), None, None);
+        assert_eq!(controls.effective_loudness(), (true, 3.0));
+        let (fed, reader, gain_rx) = feed_short(song, &controls);
+        assert!(matches!(fed, Fed::End));
+        let switch = 320 * 48;
+        let mut checked_after = false;
+        let played = hear(&controls, reader, gain_rx, |frames| {
+            if frames < switch {
+                assert_eq!(controls.effective_loudness(), (true, 3.0));
+            } else if frames >= switch + 4 * QUANTUM {
+                assert_eq!(controls.effective_loudness(), (false, 0.0));
+                checked_after = true;
+            }
+        });
+        assert!(played.len() > switch + 4 * QUANTUM);
+        assert!(checked_after, "did not reach the stereo rendition");
+        // The stereo rendition is back at unity, not left at the Atmos match gain.
+        let peak = played[played.len() - 480..]
+            .iter()
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap();
+        let peak = f64::from(peak) / 2_147_483_648.0;
+        assert!(peak < 0.30, "stereo tail peak {peak}");
     }
 }

@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::HashMap,
     sync::{
         Arc, Mutex,
@@ -78,6 +79,51 @@ impl CollectionOfflineStatus {
     }
 }
 
+#[derive(Clone, Debug)]
+struct CachedCollectionStatus {
+    tracks_len: usize,
+    first_id: String,
+    mid_id: String,
+    last_id: String,
+    status: CollectionOfflineStatus,
+}
+
+struct CollectionStatusCache {
+    entries: [HashMap<String, CachedCollectionStatus>; 3],
+}
+
+impl Default for CollectionStatusCache {
+    fn default() -> Self {
+        Self {
+            entries: std::array::from_fn(|_| HashMap::new()),
+        }
+    }
+}
+
+fn kind_slot(kind: &Kind) -> usize {
+    match kind {
+        Kind::Song => 0,
+        Kind::Album => 1,
+        Kind::Playlist => 2,
+    }
+}
+
+impl CollectionStatusCache {
+    fn entry(&self, pin: &Pin) -> Option<&CachedCollectionStatus> {
+        self.entries[kind_slot(&pin.kind)].get(pin.id.as_str())
+    }
+
+    fn insert(&mut self, pin: &Pin, entry: CachedCollectionStatus) {
+        self.entries[kind_slot(&pin.kind)].insert(pin.id.clone(), entry);
+    }
+
+    fn clear(&mut self) {
+        for entries in &mut self.entries {
+            entries.clear();
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct State {
     pub collections: Load<Vec<Collection>>,
@@ -90,6 +136,14 @@ pub struct State {
     pub cache_size: Load<u64>,
     cache_busy: bool,
     next_cache_check: f64,
+    collection_status_cache: RefCell<CollectionStatusCache>,
+    pub(crate) status_generation: u64,
+    #[cfg(test)]
+    pub(crate) collection_status_hits: std::cell::Cell<u64>,
+    #[cfg(test)]
+    pub(crate) collection_status_misses: std::cell::Cell<u64>,
+    #[cfg(test)]
+    pub(crate) collection_status_track_checks: std::cell::Cell<u64>,
 }
 
 impl State {
@@ -97,10 +151,16 @@ impl State {
         self.active.is_some() || self.removing
     }
 
+    pub fn invalidate_collection_status_cache(&mut self) {
+        self.status_generation = self.status_generation.wrapping_add(1);
+        self.collection_status_cache.get_mut().clear();
+    }
+
     pub(super) fn clear_busy(&mut self, msg: &str) {
         self.active = None;
         self.removing = false;
         self.cache_busy = false;
+        self.collection_status_cache.get_mut().clear();
         if matches!(self.collections, Load::Loading) {
             self.collections = Load::Failed(msg.to_string());
         }
@@ -169,8 +229,6 @@ impl Lyra {
         if !offline {
             self.art.clear_missing();
             self.show_info_toast(tr!("toast.offline_off"));
-            #[cfg(all(target_os = "linux", feature = "real"))]
-            self.ensure_cover_codecs();
             if !self.be.mock
                 && !self.settings.creds.signed_in()
                 && self.settings.creds.developer_token.is_empty()
@@ -241,6 +299,7 @@ impl Lyra {
         statuses: HashMap<String, TrackOfflineStatus>,
     ) {
         self.downloads.statuses = statuses;
+        self.downloads.invalidate_collection_status_cache();
         let collections = result.as_ref().ok().cloned();
         self.downloads.collections = Load::from(result);
         if let Some(items) = collections
@@ -295,21 +354,84 @@ impl Lyra {
 
     pub fn collection_offline_status(&self, collection: &Collection) -> CollectionOfflineStatus {
         let total = collection.tracks.len();
-        if total == 0 {
-            return CollectionOfflineStatus::NeedsKey;
-        }
-        let ready = collection
+        let first_id = collection
             .tracks
-            .iter()
-            .filter(|track| self.track_offline_status(track).available_offline())
-            .count();
-        if ready == total {
-            CollectionOfflineStatus::AllReady
-        } else if ready > 0 {
-            CollectionOfflineStatus::Partial { ready, total }
-        } else {
-            CollectionOfflineStatus::NeedsKey
+            .first()
+            .map_or("", |track| track.id.as_str());
+        let mid_id = collection
+            .tracks
+            .get(total / 2)
+            .map_or("", |track| track.id.as_str());
+        let last_id = collection
+            .tracks
+            .last()
+            .map_or("", |track| track.id.as_str());
+        let cached = self
+            .downloads
+            .collection_status_cache
+            .borrow()
+            .entry(&collection.pin)
+            .filter(|entry| {
+                entry.tracks_len == total
+                    && entry.first_id.as_str() == first_id
+                    && entry.mid_id.as_str() == mid_id
+                    && entry.last_id.as_str() == last_id
+            })
+            .map(|entry| entry.status);
+        if let Some(status) = cached {
+            #[cfg(test)]
+            {
+                self.downloads.collection_status_hits.set(
+                    self.downloads
+                        .collection_status_hits
+                        .get()
+                        .saturating_add(1),
+                );
+            }
+            return status;
         }
+        let status = if total == 0 {
+            CollectionOfflineStatus::NeedsKey
+        } else {
+            let ready = collection
+                .tracks
+                .iter()
+                .filter(|track| self.track_offline_status(track).available_offline())
+                .count();
+            if ready == total {
+                CollectionOfflineStatus::AllReady
+            } else if ready > 0 {
+                CollectionOfflineStatus::Partial { ready, total }
+            } else {
+                CollectionOfflineStatus::NeedsKey
+            }
+        };
+        self.downloads.collection_status_cache.borrow_mut().insert(
+            &collection.pin,
+            CachedCollectionStatus {
+                tracks_len: total,
+                first_id: first_id.to_owned(),
+                mid_id: mid_id.to_owned(),
+                last_id: last_id.to_owned(),
+                status,
+            },
+        );
+        #[cfg(test)]
+        {
+            self.downloads.collection_status_misses.set(
+                self.downloads
+                    .collection_status_misses
+                    .get()
+                    .saturating_add(1),
+            );
+            self.downloads.collection_status_track_checks.set(
+                self.downloads
+                    .collection_status_track_checks
+                    .get()
+                    .saturating_add(total as u64),
+            );
+        }
+        status
     }
 
     pub fn pin_target(&mut self, target: &MenuTarget) {
@@ -523,9 +645,11 @@ impl Lyra {
     }
 
     pub fn tick_downloads(&mut self, tx: &mut Tx) -> bool {
-        // Only re-scan the media cache periodically on Settings while audio or a download
-        // is actually writing to disk; idle Settings stays completely asleep.
-        if !self.be.mock
+        let rendering = self.render_active() && tx.window_visible();
+        // Only re-scan the media cache periodically on visible Settings while audio or a
+        // download is actually writing to disk; idle or hidden Settings stays completely asleep.
+        if rendering
+            && !self.be.mock
             && self.page == Page::Settings
             && (self.is_playing() || self.downloads.active.is_some())
         {
@@ -538,10 +662,16 @@ impl Lyra {
         let Some(job) = &mut self.downloads.active else {
             return false;
         };
-        tx.wake_after(Duration::from_millis(250));
+        // The download worker updates `pending` off-thread regardless of window visibility.
+        // Keep the snapshot current silently while hidden; only visible progress schedules a
+        // redraw wake or reports a view change.
         let latest = *job.pending.lock().unwrap_or_else(|e| e.into_inner());
         let changed = job.progress != latest;
         job.progress = latest;
+        if !rendering {
+            return false;
+        }
+        tx.wake_after(Duration::from_millis(250));
         changed
     }
 }
@@ -668,6 +798,105 @@ mod tests {
         assert!(!downloadable_song(&video));
         assert!(!downloadable_song(&unplayable));
         assert!(!downloadable_song(&Track::default()));
+    }
+
+    #[test]
+    fn hidden_window_gates_download_redraw_wake_and_settings_cache_scans() {
+        use rune::{Env, Runtime};
+        use std::sync::Arc;
+
+        struct NoSave(Runtime<Lyra>);
+        impl Drop for NoSave {
+            fn drop(&mut self) {
+                self.0.state.sync = true;
+                self.0.state.prefs_save_at = None;
+            }
+        }
+
+        let pin = Pin {
+            kind: Kind::Album,
+            id: "alb-hidden".into(),
+        };
+        let job = Job::preview(
+            pin,
+            "Hidden Mix",
+            Progress {
+                done: 1,
+                songs: 10,
+                bytes: 0,
+                total: 100,
+            },
+        );
+        let pending = Arc::clone(&job.pending);
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = false;
+        app.be.mock = false;
+        app.page = Page::Settings;
+        app.clock = 1.0;
+        app.downloads.active = Some(job);
+        app.downloads.next_cache_check = 0.0;
+        app.set_window_visible(false, &mut Tx::default());
+
+        *pending.lock().unwrap() = Progress {
+            done: 2,
+            songs: 10,
+            bytes: 10,
+            total: 100,
+        };
+        let mut rt = NoSave(Runtime::new(
+            app,
+            |_, _| rune::el(),
+            (400.0, 300.0),
+            Env::default(),
+        ));
+        rt.0.poll = Some(|s, _, tx| s.tick_downloads(tx));
+        rt.0.frame(0.0);
+        assert_eq!(
+            rt.0.state
+                .downloads
+                .active
+                .as_ref()
+                .map(|j| j.progress.done),
+            Some(2),
+            "background download progress is still observed while hidden"
+        );
+        assert!(
+            !rt.0.state.downloads.cache_busy && rt.0.state.downloads.next_cache_check == 0.0,
+            "hidden Settings must not run periodic media-cache scans"
+        );
+        assert_eq!(
+            rt.0.next_wake(),
+            None,
+            "hidden download progress arms no 250 ms redraw wake"
+        );
+
+        rt.0.state.set_window_visible(true, &mut Tx::default());
+        *pending.lock().unwrap() = Progress {
+            done: 3,
+            songs: 10,
+            bytes: 20,
+            total: 100,
+        };
+        rt.0.frame(0.0);
+        assert_eq!(
+            rt.0.state
+                .downloads
+                .active
+                .as_ref()
+                .map(|j| j.progress.done),
+            Some(3)
+        );
+        assert!(
+            rt.0.state.downloads.cache_busy && rt.0.state.downloads.next_cache_check > 1.0,
+            "visible Settings resumes the media-cache scan"
+        );
+        let wait =
+            rt.0.next_wake()
+                .expect("visible download redraw wake armed");
+        assert!(
+            wait <= Duration::from_millis(300),
+            "visible download progress redraw resumes at 250 ms: {wait:?}"
+        );
     }
 
     #[test]
@@ -984,6 +1213,187 @@ mod tests {
         assert!(
             cat.calls.load(Ordering::SeqCst) > 0,
             "turning Offline Mode off must refresh Home / catalog"
+        );
+    }
+
+    #[test]
+    fn collection_status_cache_hits_skip_rescans_and_invalidate_on_mutations() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        let pin = Pin {
+            kind: Kind::Playlist,
+            id: "p.cache".into(),
+        };
+        let collection = Collection {
+            pin: pin.clone(),
+            title: "Cached Mix".into(),
+            artwork: None,
+            expected: 2,
+            tracks: vec![
+                Track {
+                    id: "i.Local".into(),
+                    title: "Local".into(),
+                    ..Track::default()
+                },
+                Track {
+                    id: "1001".into(),
+                    title: "Catalog".into(),
+                    ..Track::default()
+                },
+            ],
+        };
+        app.downloads
+            .statuses
+            .insert("i.Local".into(), TrackOfflineStatus::Ready);
+        app.downloads.statuses.insert(
+            "1001".into(),
+            TrackOfflineStatus::LeaseCached {
+                expires_in_secs: 3 * 3600,
+            },
+        );
+        app.downloads.collections = Load::Ready(vec![collection.clone()]);
+        app.downloads.invalidate_collection_status_cache();
+
+        assert_eq!(
+            app.collection_offline_status(&collection),
+            CollectionOfflineStatus::AllReady
+        );
+        assert_eq!(app.downloads.collection_status_hits.get(), 0);
+        assert_eq!(app.downloads.collection_status_misses.get(), 1);
+        assert_eq!(app.downloads.collection_status_track_checks.get(), 2);
+
+        for _ in 0..25 {
+            assert_eq!(
+                app.collection_offline_status(&collection),
+                CollectionOfflineStatus::AllReady
+            );
+        }
+        assert_eq!(app.downloads.collection_status_hits.get(), 25);
+        assert_eq!(app.downloads.collection_status_misses.get(), 1);
+        assert_eq!(
+            app.downloads.collection_status_track_checks.get(),
+            2,
+            "cache hits must not rescan every track/status"
+        );
+        let legacy_repeated_checks = 25 * collection.tracks.len() as u64;
+        let new_repeated_checks = app.downloads.collection_status_track_checks.get() - 2;
+        assert!(new_repeated_checks < legacy_repeated_checks);
+
+        // Same-length status replacement through the real receive path clears the cached count.
+        let mut statuses = app.downloads.statuses.clone();
+        statuses.insert("1001".into(), TrackOfflineStatus::NeedsOnlineKey);
+        app.receive_downloads(Ok(vec![collection.clone()]), statuses);
+        assert_eq!(
+            app.collection_offline_status(&collection),
+            CollectionOfflineStatus::Partial { ready: 1, total: 2 }
+        );
+        assert_eq!(app.downloads.collection_status_misses.get(), 2);
+        assert_eq!(app.downloads.collection_status_track_checks.get(), 4);
+
+        // Explicit invalidation (used by account switch/refresh hooks) handles direct status edits.
+        let mut statuses = app.downloads.statuses.clone();
+        statuses.insert(
+            "1001".into(),
+            TrackOfflineStatus::LeaseCached { expires_in_secs: 1 },
+        );
+        app.downloads.statuses = statuses;
+        app.downloads.invalidate_collection_status_cache();
+        assert_eq!(
+            app.collection_offline_status(&collection),
+            CollectionOfflineStatus::AllReady
+        );
+        assert_eq!(app.downloads.collection_status_misses.get(), 3);
+
+        // Same-length track replacement clears through explicit invalidation as well.
+        let mut changed = collection.clone();
+        changed.tracks[1] = Track {
+            id: "1002".into(),
+            title: "Replacement".into(),
+            ..Track::default()
+        };
+        app.downloads
+            .statuses
+            .insert("1002".into(), TrackOfflineStatus::NeedsOnlineKey);
+        app.downloads.collections = Load::Ready(vec![changed.clone()]);
+        app.downloads.invalidate_collection_status_cache();
+        assert_eq!(
+            app.collection_offline_status(&changed),
+            CollectionOfflineStatus::Partial { ready: 1, total: 2 }
+        );
+    }
+
+    #[test]
+    #[ignore = "headless downloads ready-count legacy scan vs cached benchmark"]
+    fn bench_downloads_collection_status_legacy_vs_cached() {
+        use std::time::Instant;
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        let collections: Vec<Collection> = (0..200)
+            .map(|ci| {
+                let tracks: Vec<Track> = (0..20)
+                    .map(|ti| Track {
+                        id: format!("track-{ci}-{ti}"),
+                        title: format!("Song {ti}"),
+                        ..Track::default()
+                    })
+                    .collect();
+                for track in &tracks {
+                    let status = if track.id.ends_with('0') {
+                        TrackOfflineStatus::Ready
+                    } else {
+                        TrackOfflineStatus::LeaseCached {
+                            expires_in_secs: 7_200,
+                        }
+                    };
+                    app.downloads.statuses.insert(track.id.clone(), status);
+                }
+                Collection {
+                    pin: Pin {
+                        kind: Kind::Album,
+                        id: format!("alb-{ci}"),
+                    },
+                    title: format!("Album {ci}"),
+                    artwork: None,
+                    expected: tracks.len(),
+                    tracks,
+                }
+            })
+            .collect();
+        app.downloads.collections = Load::Ready(collections.clone());
+        app.downloads.invalidate_collection_status_cache();
+
+        let started = Instant::now();
+        let mut legacy_sum = 0usize;
+        for _ in 0..20 {
+            for collection in &collections {
+                let ready = collection
+                    .tracks
+                    .iter()
+                    .filter(|track| app.track_offline_status(track).available_offline())
+                    .count();
+                legacy_sum = legacy_sum.wrapping_add(ready);
+            }
+        }
+        let legacy_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        let started = Instant::now();
+        let mut cached_sum = 0usize;
+        for _ in 0..20 {
+            for collection in &collections {
+                cached_sum =
+                    cached_sum.wrapping_add(match app.collection_offline_status(collection) {
+                        CollectionOfflineStatus::AllReady => collection.tracks.len(),
+                        CollectionOfflineStatus::Partial { ready, .. } => ready,
+                        CollectionOfflineStatus::NeedsKey => 0,
+                    });
+            }
+        }
+        let cached_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(legacy_sum, cached_sum);
+        assert_eq!(app.downloads.collection_status_hits.get(), 20 * 200 - 200);
+        assert_eq!(app.downloads.collection_status_misses.get(), 200);
+        println!(
+            "downloads ready counts x20: legacy={legacy_ms:.2}ms cached={cached_ms:.2}ms checks={}",
+            app.downloads.collection_status_track_checks.get()
         );
     }
 }

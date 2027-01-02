@@ -65,6 +65,7 @@ struct SavedAudioPrefs {
     dolby_atmos: bool,
     atmos_spatial_only: bool,
     spatial_audio: SpatialMode,
+    apple_binaural: bool,
 }
 
 impl Default for SavedAudioPrefs {
@@ -75,6 +76,7 @@ impl Default for SavedAudioPrefs {
             dolby_atmos: false,
             atmos_spatial_only: false,
             spatial_audio: SpatialMode::Auto,
+            apple_binaural: false,
         }
     }
 }
@@ -173,6 +175,7 @@ fn load_audio_defaults_from(dir: &Path) -> AudioDefaults {
         volume_pct,
         pref: PlaybackPref {
             spatial_only: saved.atmos_spatial_only,
+            apple_binaural: saved.apple_binaural,
             ..PlaybackPref::with_spatial(saved.quality, saved.dolby_atmos, saved.spatial_audio)
         },
     }

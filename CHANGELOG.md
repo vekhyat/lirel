@@ -7,8 +7,39 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.2] - 2027-01-02
+
+### Added
+- Playlist and song pins now sync with your Apple Music account, separate from offline downloads and local playlist order. Use Pin Song in a song menu, and drag pinned playlists to reorder them.
+- Editable playlists can be reordered and have individual songs removed, including one copy of a repeated song. Deleting an owned playlist asks for confirmation, while read-only playlists and Favorite Songs stay protected.
+- Song menus can remove a song from Favourites or choose Suggest Less. Artist pages, including artists from your library, can favourite or unfavourite the artist from their menu.
+- Apple Music playlist folders now appear in the sidebar and on the Playlists page, including nested folders. Expand and collapse them to browse their playlists; pinned playlists stay in Pins and the flat list remains if folders can't load.
+- Settings → Apple Music account shows your profile photo, display name and handle when Apple provides them, along with subscription status and storefront. Profile details and the avatar stay tied to the signed-in account and clear on sign-out.
+- Animated artist portraits and editorial playlist covers now play on their pages when Apple provides a loop.
+- On Linux, animated covers now decode with a built-in H.264 decoder. Enabling them needs no codec download, system codec package or restart, and the animated-cover setup prompts in Settings are gone. Linux releases no longer include a separate cover-codecs archive.
+- Settings → Audio quality has an opt-in Apple binaural spatial mix. On two-channel outputs with Headphone Spatial Audio, eligible songs play Apple's pre-rendered binaural AAC mix instead of local rendering, falling back to Dolby Atmos or Dolby Audio when unavailable. Bit-perfect audio bypasses it.
+- Parametric EQ carries over your 10-band curve and lets you add, remove or bypass up to 24 filters. Drag points on the response graph to adjust frequency and gain, or scroll over a point to change Q. Automatic preamp follows the output sample rate.
+- Save named EQ presets, import Equalizer APO, AutoEQ, Squiglink or Peace profiles, and export filters and preamp in Equalizer APO format.
+- Apple Music links open in Lirel, whether Lirel starts from the link or is already running. Album, song, artist and playlist links open the matching page, and song links reveal the song in its album. Lirel registers `music`, `musics`, `itms` and `itmss` on Linux and Windows without claiming ordinary web links.
+- Long song titles in the player bar, full-screen Now Playing and both MiniPlayer layouts scroll when they don't fit while music plays. Paused, unfocused, hidden or reduced-motion windows keep them still.
+- Settings → Appearance has interface zoom from 80% to 200%, also available with Ctrl/⌘ with `+`, `−` or `0`. Lirel remembers the zoom and keeps window controls reachable in compact windows and smaller displays.
+- Search reads Apple's current music video results and shows music videos as separate cards with a Watch on Apple Music action that opens the video in your browser. Videos stay out of songs and don't offer song actions.
+- Lirel keeps a small, private, rotating crash log with panic time, version, OS, architecture and source location only. Panic messages, thread names, environment paths, account details and listening data never go in it.
+
 ### Changed
+- Home builds cards near the visible part of each shelf as you scroll. See All still opens the full grid.
 - Sung words in lyrics rise and stay raised until the line ends, and long held words glow softly letter by letter, as in the Apple Music app.
+- Search matching, lyric highlighting, crossfades and AutoMix blends do less work. Long song lists in Search only draw the rows on screen.
+- Animated covers pause when off screen or the window is not focused, stay playing while still visible during navigation, and stop when replaced.
+- Crossfade and AutoMix now blend songs with different sample rates on shared output by converting the incoming song to the active output rate for the overlap and remainder, so the output stays on one rate. Exclusive output still only blends matching rates, and Bit-perfect audio bypasses mixing.
+- AutoMix trusts beats and phrases more carefully, including half- and double-time matches, avoids stacking vocals during a blend, and falls back to a smooth crossfade or leaves the song's ending intact when analysis or audio isn't usable. Same-album songs stay gapless.
+- Artist and album credits in the MiniPlayer now open their pages, like the credits in the player bar and full-screen Now Playing.
+- Dragging a song in a long playlist scrolls at the top and bottom edges and saves the move once when you let go; dragging pinned playlists previews the new order and saves it once on release. Escape or a cancelled touch drag leaves the order unchanged.
+- When the window is hidden, minimized or fully covered, Lirel pauses visual work such as lyrics preparation, transitions, toasts, setup progress and animated-cover decoding. Playback, AutoPlay retries, listening history, downloads, updates and DRM restore keep going.
+- Linux releases now publish only `Lirel` packages. The installer selects the `Lirel` tarball from `SHA256SUMS` and still installs older releases named `Lyra`.
+- The Arch and CachyOS package in this repository is now `lirel-bin` and conflicts with the unrelated AUR package named `lyra-bin`. The packaging guide explains how to switch.
+- With Sound Check off, Lirel can reduce volume jumps on repeat plays of Dolby Atmos songs. It applies a fixed adjustment once it has measured the same song in full, both in stereo and in Atmos on your current output layout. Loud peaks can limit the boost.
+- Lirel measures Dolby Atmos separately for stereo, binaural, 5.1 and 7.1. It discards older Atmos measurements that lack an output layout and keeps other saved levels. Sound Check metadata follows the correct recording through quality changes and repeats.
 
 ### Fixed
 - Fixed an intermittent startup crash on X11 by updating the window toolkit.
@@ -16,9 +47,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Both Play buttons on an artist page follow the accent colour you picked.
 - Artist pages show Top Songs and the latest release as soon as they arrive. The rest of the page and the albums follow without moving the songs already on screen.
 - If the rest of an artist page fails to load, a Try Again button reloads it without hiding the songs.
-- Search results no longer wait for slow suggestions from earlier in your typing. Picking a suggestion lets a search that has not shown results yet finish.
-- Reduce rendering work when opening or closing Now Playing and while synced lyrics move.
-- Center the dissolve between artwork and lyrics in the Immersive layout.
+- Search results no longer wait for slow suggestions from earlier in your typing. Picking a suggestion lets a search that has not shown results yet finish. A new set of song results for the same query replaces the old rows.
+- Lirel checks the playlist order and signed-in account before saving a reorder or removal. Avoid simultaneous edits on other devices because Apple Music offers no documented way to make the check and save atomic.
+- Large playlist additions are sent in batches of up to 100 songs. Lirel checks which songs arrived before adding the rest and refreshes the library after a lost or timed-out create response.
+- Opening Library Artists no longer requests favorite status for every artist. Lirel checks the selected artist when you open their page.
+- Rapid EQ edits keep the last setting. Strong boosts retain their preamp attenuation when you turn off Auto or import an exported preset.
+- Song and artist favourites stay tied to the signed-in account and clear on sign-out. A failed or incomplete lookup no longer shows a song as not favourite, and a delayed answer can't overwrite a newer change.
+- Sound Check measures Apple's binaural mix separately from stereo and locally rendered Atmos, and a quality upgrade keeps an active binaural mix playing.
+- Lirel redraws less of the screen when you open or close Now Playing and as synced lyrics move.
+- In Immersive, the artwork fades softly just before the lyrics and keeps its framing.
+- Song thumbnails keep their size when the playing track changes.
 
 ## [0.8.1] - 2026-12-31
 

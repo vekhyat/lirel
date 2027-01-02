@@ -4,7 +4,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use lyra_core::{Album, Artist, Item, LibraryAdd, Lyrics, Playlist, RadioHome, Shelf, Track};
+use lyra_core::{
+    Album, AlbumCore, AlbumDetails, Artist, Item, LibraryAdd, Lyrics, Playlist, RadioHome, Shelf,
+    Track,
+};
 
 use super::{LibTab, Load, Lyra, Page, PendingPlay, apply_track_order, startup};
 use crate::sort::{AlbumSort, ArtistSort, SongSort};
@@ -64,9 +67,9 @@ fn merge_audio_traits(
     }
 }
 
-/// How long Apple's list may lack a song that was made a favourite here. After that it counts as
-/// taken back on another device.
-const FAVORITE_SYNC_SECS: f64 = 300.0;
+/// How long Apple's list may lack a song whose favourite state changed here. After that it
+/// counts as changed on another device.
+pub(super) const FAVORITE_SYNC_SECS: f64 = 300.0;
 
 fn apply_popular_sets(
     album: &mut Album,
@@ -215,6 +218,78 @@ impl Lyra {
         (&mut s.albums, &mut s.lrus.albums, &s.page, &s.back, None)
     }
 
+    /// Touches an album page and invalidates request tokens for any album the LRU evicted.
+    fn touch_album_page(&mut self, id: &str) {
+        {
+            let (map, order, page, back, extra) = Self::album_slot(self);
+            touch_page(map, order, id, page, back, extra);
+        }
+        let albums = &self.albums;
+        self.album_loads.retain(|key, _| albums.contains_key(key));
+        self.album_loading_more
+            .retain(|key| albums.contains_key(key));
+        self.startup
+            .pending_album_details
+            .retain(|key, _| albums.contains_key(key));
+    }
+
+    fn invalidate_album_load(&mut self, id: &str) {
+        self.album_loads.remove(id);
+        self.album_loading_more.remove(id);
+        self.startup.pending_album_details.remove(id);
+    }
+
+    /// Whether every track of a split-loaded album has arrived. Details for shelves or
+    /// popularity alone do not hold back playback of an already complete track list.
+    pub(super) fn album_tracks_complete(&self, id: &str) -> bool {
+        !self.album_loading_more.contains(id)
+            && !self
+                .startup
+                .pending_album_details
+                .get(id)
+                .is_some_and(|core| core.extra_tracks_next.is_some())
+    }
+
+    /// Requests the secondary details of a cached album whose earlier details request was
+    /// interrupted, failed, or never started. Returns whether a fresh request started.
+    fn reissue_album_details(&mut self, id: &str) -> bool {
+        if self.offline_mode || !self.can_spawn() || self.album_loads.contains_key(id) {
+            return false;
+        }
+        let Some(details_core) = self.startup.pending_album_details.get(id).cloned() else {
+            return false;
+        };
+        self.album_load_seq = self.album_load_seq.wrapping_add(1);
+        let token = self.album_load_seq;
+        self.album_loads.insert(id.to_string(), token);
+        if details_core.extra_tracks_next.is_some() {
+            self.album_loading_more.insert(id.to_string());
+        } else {
+            self.album_loading_more.remove(id);
+        }
+        let key = id.to_string();
+        let epoch = self.catalog_gen;
+        self.spawn(
+            "album details",
+            move |be| {
+                let res = be.catalog.album_details(&key, &details_core);
+                (key, res)
+            },
+            move |s, (id, res)| s.finish_album_details(epoch, id, token, res),
+        );
+        true
+    }
+
+    fn playlist_slot(s: &mut Self) -> PageSlot<'_, Playlist> {
+        (
+            &mut s.playlists,
+            &mut s.lrus.playlists,
+            &s.page,
+            &s.back,
+            None,
+        )
+    }
+
     fn on_library_tab(&self, tab: LibTab) -> bool {
         self.sync || self.page == Page::Library(tab)
     }
@@ -261,7 +336,9 @@ impl Lyra {
                 self.albums.insert(id.clone(), Load::Idle);
             }
             Page::Playlist(id) => {
-                self.playlists.insert(id.clone(), Load::Idle);
+                if !self.defer_playlist_reload_if_writing(id) {
+                    self.playlists.insert(id.clone(), Load::Idle);
+                }
             }
             Page::SmartPlaylist(_) => self.lib_songs = Load::Idle,
             Page::Artist(id) => {
@@ -280,56 +357,6 @@ impl Lyra {
             }
         }
         self.ensure_page(&page);
-    }
-
-    pub fn can_favorite(&self, track: &Track) -> bool {
-        let id = track.id.trim();
-        !id.is_empty() && !lyra_core::is_library_song_id(id)
-    }
-
-    /// Whether this session has marked the track's catalog id as a favourite.
-    ///
-    /// Cloud state cannot be read: Apple documents no favorites GET. A song favorited
-    /// only in Apple Music, and not toggled here, reports false.
-    pub fn is_favorite(&self, track: &Track) -> bool {
-        let id = track.id.trim();
-        self.can_favorite(track) && self.favorites.contains(id)
-    }
-
-    /// Marks the song as a favourite at once, then tells Apple (`POST /v1/me/favorites`). Apple
-    /// offers no way to take that back.
-    pub fn favorite(&mut self, track: &Track) {
-        if !self.can_favorite(track) {
-            return;
-        }
-        if self.is_favorite(track) {
-            self.show_info_toast(tr!("toast.favourite_undo"));
-            return;
-        }
-        if self.offline_mode {
-            self.show_info_toast(tr!("toast.favourite_offline"));
-            return;
-        }
-        let id = track.id.trim().to_owned();
-        self.favorites.insert(id.clone());
-        self.favorited_here.insert(id.clone(), self.clock);
-        self.favorited_unsure.remove(&id);
-        self.recommender.note_favorite(track, true);
-        self.persist_recommender();
-        self.spawn_change(
-            "favorite",
-            tr!("toast.favourite_failed"),
-            {
-                let id = id.clone();
-                move |be| be.add_favorite_song(&id)
-            },
-            |_, ()| {},
-            move |s| {
-                s.favorites.remove(&id);
-                s.favorited_here.remove(&id);
-                s.favorited_unsure.remove(&id);
-            },
-        );
     }
 
     pub fn track_in_library(&self, track: &Track) -> bool {
@@ -428,6 +455,9 @@ impl Lyra {
             self.show_info_toast(tr!("toast.library_offline"));
             return;
         }
+        if !self.can_mutate_library_playlists() {
+            return;
+        }
         let mut fresh = Vec::new();
         if self.library_added.insert(library_mark(kind, id)) {
             fresh.push((kind, id.to_string()));
@@ -453,12 +483,12 @@ impl Lyra {
             return;
         }
         let primary = id.to_string();
-        self.spawn_change(
+        self.spawn_account_change(
             "library-add",
             tr!("toast.library_failed"),
             {
                 let primary = primary.clone();
-                move |be| be.add_to_library(kind, &primary)
+                move |be, epoch| epoch.request(|| be.add_to_library(kind, &primary))
             },
             move |s, ()| {
                 let now = crate::recommend::now_unix_secs();
@@ -471,7 +501,7 @@ impl Lyra {
                 }
                 s.refresh_library_lists(kind);
             },
-            move |s| {
+            move |s, _| {
                 if s.library_added.contains(&library_mark(kind, &primary)) {
                     s.revert_library(&fresh);
                 }
@@ -530,6 +560,7 @@ impl Lyra {
                 sh.id.starts_with("songs-") || sh.title.to_ascii_lowercase().contains("top song");
             for item in &sh.items {
                 if let Item::Track(tr) = item
+                    && !tr.is_music_video
                     && (is_top_songs || tr.popular)
                 {
                     added |= self.record_popular_tracks(std::iter::once(tr));
@@ -545,7 +576,9 @@ impl Lyra {
         let mut added = false;
         for item in &res.top {
             match item {
-                Item::Track(tr) => added |= self.record_popular_tracks(std::iter::once(tr)),
+                Item::Track(tr) if !tr.is_music_video => {
+                    added |= self.record_popular_tracks(std::iter::once(tr));
+                }
                 Item::Artist(a) => added |= self.record_popular_tracks(&a.top_songs),
                 _ => {}
             }
@@ -594,6 +627,38 @@ impl Lyra {
     /// arrive. Those that were still loading start over.
     pub(super) fn library_changed(&mut self) {
         self.outdate_library_lists();
+        // An older fetch that already ran cannot save its stale list over the startup snapshot.
+        // Prune or remove what it did save too, so a deleted playlist cannot return next launch.
+        let keep: Option<HashSet<String>> = self
+            .lib_playlists
+            .ready()
+            .map(|list| list.iter().map(|playlist| playlist.id.clone()).collect());
+        match keep {
+            Some(ids) => {
+                self.startup
+                    .update::<Vec<Playlist>>("playlists", |snapshot| {
+                        snapshot.retain(|playlist| ids.contains(&playlist.id));
+                    });
+                let mut keep_recent = ids;
+                for playlist in &self.session_playlists {
+                    keep_recent.insert(playlist.id.clone());
+                }
+                if let Load::Ready(recent) = &mut self.recent {
+                    recent.retain(
+                        |item| !matches!(item, Item::Playlist(p) if !keep_recent.contains(&p.id)),
+                    );
+                }
+                self.startup.update::<Vec<Item>>("recent", |snapshot| {
+                    snapshot.retain(
+                        |item| !matches!(item, Item::Playlist(p) if !keep_recent.contains(&p.id)),
+                    );
+                });
+            }
+            None => {
+                self.startup.invalidate("playlists");
+                let _ = self.startup.ticket("recent");
+            }
+        }
         self.ensure_library_page();
     }
 
@@ -638,8 +703,17 @@ impl Lyra {
             return;
         }
         match self.page.clone() {
-            Page::Album(id) => drop(self.albums.remove(&id)),
-            Page::Playlist(id) => drop(self.playlists.remove(&id)),
+            Page::Album(id) => {
+                self.albums.remove(&id);
+                self.invalidate_album_load(&id);
+            }
+            Page::Playlist(id) => {
+                if !super::playlist_edit::is_pending_playlist(&id)
+                    && !self.defer_playlist_reload_if_writing(&id)
+                {
+                    drop(self.playlists.remove(&id));
+                }
+            }
             Page::Artist(id) => {
                 self.artists.remove(&id);
                 self.artist_load = None;
@@ -651,12 +725,23 @@ impl Lyra {
             _ => {}
         }
         // Favourites taken back on another device are found by loading their playlist again.
-        let list = self.lib_playlists.ready();
-        if let Some(favorites) = list.and_then(|list| Playlist::find_favorite_songs(list)) {
-            self.playlists.remove(&favorites.id);
+        let favorites = self
+            .lib_playlists
+            .ready()
+            .and_then(|list| Playlist::find_favorite_songs(list))
+            .map(|favorites| favorites.id.clone());
+        if let Some(id) = favorites
+            && !self.defer_playlist_reload_if_writing(&id)
+        {
+            self.playlists.remove(&id);
         }
         // The new list can mark another one of those that are open.
         self.favorites_stale.clear();
+        self.favorites_catalog_complete = false;
+        self.favorite_states.clear();
+        self.favorite_hydrate_seq = self.favorite_hydrate_seq.wrapping_add(1);
+        self.favorite_hydrate_ids.clear();
+        self.favorite_hydrate_epoch = self.favorite_hydrate_epoch.wrapping_add(1);
         if self.marked_favorites().is_none() {
             let open = self.playlists.values().filter_map(Load::ready);
             let open = open.filter(|p| p.is_library).map(|p| p.id.clone());
@@ -665,6 +750,12 @@ impl Lyra {
         self.be.forget_catalog_cache();
         let play = self.pending_play.take();
         self.refresh_startup_catalog();
+        // Mock pins/folders must be hydrated under the new catalog generation, or their
+        // completions would be discarded. Signed-in catalogs hydrate in load_library_playlists.
+        if !self.settings.creds.signed_in() {
+            self.hydrate_library_pins();
+            self.hydrate_playlist_folders();
+        }
         // The load that a Play button waited for starts over with it.
         match play {
             Some(PendingPlay::Album { id, start }) => self.play_album(&id, start),
@@ -921,20 +1012,256 @@ impl Lyra {
     }
 
     pub fn load_album(&mut self, id: &str) {
-        self.spawn_cached_load(
+        if !self.be.catalog.splits_album_summary() {
+            self.spawn_cached_load(
+                "album",
+                id,
+                Self::album_slot,
+                |be, k| be.catalog.album(k),
+                Self::on_album_ready,
+                Self::resume_pending_play,
+            );
+            return;
+        }
+        self.touch_album_page(id);
+        if self.albums.get(id).is_some_and(load_kept) {
+            if matches!(self.albums.get(id), Some(Load::Ready(_))) {
+                self.reissue_album_details(id);
+            }
+            return;
+        }
+        self.invalidate_album_load(id);
+        if self.offline_mode {
+            self.albums.insert(
+                id.into(),
+                Load::Failed(crate::i18n::text(OFFLINE_BROWSE_MSG).into()),
+            );
+            return;
+        }
+        self.albums.insert(id.into(), Load::Loading);
+        self.album_load_seq = self.album_load_seq.wrapping_add(1);
+        let token = self.album_load_seq;
+        self.album_loads.insert(id.into(), token);
+        let key = id.to_string();
+        let epoch = self.catalog_gen;
+        self.spawn(
             "album",
-            id,
-            Self::album_slot,
-            |be, k| be.catalog.album(k),
-            Self::on_album_ready,
-            Self::resume_pending_play,
+            move |be| {
+                let res = be.catalog.album_summary(&key);
+                (key, res)
+            },
+            move |s, (id, res)| s.finish_album_core(epoch, id, token, res),
         );
     }
 
-    fn on_album_ready(&mut self, _: &str, a: &mut Album) {
+    fn finish_album_core(
+        &mut self,
+        epoch: u64,
+        id: String,
+        token: u64,
+        res: lyra_core::Result<AlbumCore>,
+    ) -> bool {
+        if epoch != self.catalog_gen
+            || self.album_loads.get(&id) != Some(&token)
+            || !matches!(self.albums.get(&id), Some(Load::Loading))
+        {
+            return false;
+        }
+        match res {
+            Ok(mut core) => {
+                let needs_details = core.needs_details;
+                let has_more_tracks = core.extra_tracks_next.is_some();
+                let details_core = needs_details.then(|| AlbumCore {
+                    album: Album {
+                        id: core.album.id.clone(),
+                        title: core.album.title.clone(),
+                        artist: core.album.artist.clone(),
+                        artist_id: core.album.artist_id.clone(),
+                        release_year: core.album.release_year,
+                        release_date: core.album.release_date.clone(),
+                        date_added: core.album.date_added.clone(),
+                        genre: core.album.genre.clone(),
+                        in_library: core.album.in_library,
+                        ..Album::default()
+                    },
+                    extra_tracks_next: core.extra_tracks_next.clone(),
+                    catalog_id: core.catalog_id.clone(),
+                    needs_details: true,
+                });
+                if let Some(core) = &details_core {
+                    self.startup
+                        .pending_album_details
+                        .insert(id.clone(), core.clone());
+                } else {
+                    self.startup.pending_album_details.remove(&id);
+                }
+                self.on_album_ready_inner(&id, &mut core.album, needs_details);
+                self.albums.insert(id.clone(), Load::Ready(core.album));
+                self.touch_album_page(&id);
+                let spawn_details =
+                    details_core.is_some() && !self.offline_mode && self.can_spawn();
+                if has_more_tracks && spawn_details {
+                    self.album_loading_more.insert(id.clone());
+                } else {
+                    self.album_loading_more.remove(&id);
+                }
+                self.resume_pending_play();
+                if let Some(details_core) = details_core
+                    && spawn_details
+                {
+                    let key = id.clone();
+                    self.spawn(
+                        "album details",
+                        move |be| {
+                            let res = be.catalog.album_details(&key, &details_core);
+                            (key, res)
+                        },
+                        move |s, (id, res)| s.finish_album_details(epoch, id, token, res),
+                    );
+                } else {
+                    self.album_loads.remove(&id);
+                }
+                true
+            }
+            Err(err) => {
+                self.invalidate_album_load(&id);
+                let load = self.catalog_load(Err(err));
+                self.albums.insert(id.clone(), load);
+                self.touch_album_page(&id);
+                self.resume_pending_play();
+                true
+            }
+        }
+    }
+
+    fn finish_album_details(
+        &mut self,
+        epoch: u64,
+        id: String,
+        token: u64,
+        res: lyra_core::Result<AlbumDetails>,
+    ) -> bool {
+        if epoch != self.catalog_gen
+            || self.album_loads.get(&id) != Some(&token)
+            || !matches!(self.albums.get(&id), Some(Load::Ready(_)))
+        {
+            return false;
+        }
+        let tracks_incomplete = self.album_loading_more.contains(&id)
+            || self
+                .startup
+                .pending_album_details
+                .get(&id)
+                .is_some_and(|core| core.extra_tracks_next.is_some());
+        self.album_loads.remove(&id);
+        self.album_loading_more.remove(&id);
+        let details = match res {
+            Ok(details) => details,
+            Err(err) => {
+                self.note_session_error(&err);
+                log::debug!("album details unavailable for {id}: {err}");
+                if tracks_incomplete {
+                    self.fail_incomplete_album_waiters(&id, &err);
+                }
+                self.resume_pending_play();
+                return false;
+            }
+        };
+        if details.incomplete {
+            log::debug!("album enrichment incomplete for {id}; keeping details pending");
+        } else {
+            self.startup.pending_album_details.remove(&id);
+        }
+        if !details.top_songs.is_empty() {
+            self.record_popular_tracks(&details.top_songs);
+        }
+        if let Some(cat) = &details.catalog_album {
+            self.record_popular_tracks(cat.tracks.iter().filter(|t| t.popular));
+        }
+        let mut new_tracks: Vec<Track> = Vec::new();
+        let mut extra_art = Vec::new();
+        let mut changed = false;
+        if let Some(Load::Ready(album)) = self.albums.get_mut(&id) {
+            if let Some(mut cat) = details.catalog_album {
+                cat.in_library = true;
+                if cat.date_added.is_none() {
+                    cat.date_added = album.date_added.clone();
+                }
+                cat.traits = merge_audio_traits(album.traits, cat.traits);
+                apply_popular_sets(&mut cat, &self.popular_track_ids, &self.popular_track_keys);
+                let existing_ids: HashSet<String> =
+                    album.tracks.iter().map(|t| t.id.clone()).collect();
+                new_tracks = cat
+                    .tracks
+                    .iter()
+                    .filter(|t| !existing_ids.contains(&t.id))
+                    .cloned()
+                    .collect();
+                if cat.tracks.is_empty() && !album.tracks.is_empty() {
+                    cat.tracks = std::mem::take(&mut album.tracks);
+                }
+                extra_art = cat
+                    .more_by
+                    .iter()
+                    .chain(&cat.related)
+                    .chain(&cat.other_versions)
+                    .filter_map(|extra| extra.artwork.clone())
+                    .collect();
+                *album = cat;
+                changed = true;
+            } else {
+                if !details.extra_tracks.is_empty() {
+                    new_tracks = details.extra_tracks.clone();
+                    album.tracks.extend(details.extra_tracks);
+                    changed = true;
+                }
+                if !details.more_by.is_empty() {
+                    album.more_by = details.more_by;
+                    changed = true;
+                }
+                if !details.related.is_empty() {
+                    album.related = details.related;
+                    changed = true;
+                }
+                if !details.other_versions.is_empty() {
+                    album.other_versions = details.other_versions;
+                    changed = true;
+                }
+                changed |=
+                    apply_popular_sets(album, &self.popular_track_ids, &self.popular_track_keys);
+                extra_art = album
+                    .more_by
+                    .iter()
+                    .chain(&album.related)
+                    .chain(&album.other_versions)
+                    .filter_map(|extra| extra.artwork.clone())
+                    .collect();
+            }
+        }
+        changed |= self.propagate_popular_to_loaded_albums();
+        if !extra_art.is_empty() {
+            self.want_arts(extra_art.iter().map(Some), crate::art::SMALL, 16);
+        }
+        if !new_tracks.is_empty() {
+            self.hydrate_song_favorites(new_tracks.iter());
+        }
+        self.resume_pending_play();
+        changed
+    }
+
+    fn on_album_ready(&mut self, id: &str, a: &mut Album) {
+        self.on_album_ready_inner(id, a, false);
+    }
+
+    fn on_album_ready_inner(&mut self, _: &str, a: &mut Album, defer_popular_fetch: bool) {
+        // Session favorites can enter smart playlists from this page even before library sync.
+        if !self.favorites.is_empty() {
+            self.invalidate_smart_playlist_cache();
+        }
         self.record_popular_tracks(a.tracks.iter().filter(|t| t.popular));
         apply_popular_sets(a, &self.popular_track_ids, &self.popular_track_keys);
-        if !a.tracks.is_empty()
+        if !defer_popular_fetch
+            && !a.tracks.is_empty()
             && !a.tracks.iter().any(|t| t.popular)
             && let Some(artist_id) = a
                 .artist_id
@@ -981,6 +1308,7 @@ impl Lyra {
             crate::art::SMALL,
             16,
         );
+        self.hydrate_song_favorites(a.tracks.iter());
     }
 
     #[cfg(test)]
@@ -993,46 +1321,149 @@ impl Lyra {
     }
 
     pub fn load_playlist(&mut self, id: &str) {
-        self.spawn_cached_load(
+        if self.defer_playlist_reload_if_writing(id) {
+            return;
+        }
+        let offline = self.offline_mode;
+        {
+            let (map, order, page, back, extra) = Self::playlist_slot(self);
+            touch_page(map, order, id, page, back, extra);
+            if map.get(id).is_some_and(load_kept) {
+                return;
+            }
+            if offline {
+                map.insert(
+                    id.into(),
+                    Load::Failed(crate::i18n::text(OFFLINE_BROWSE_MSG).into()),
+                );
+                return;
+            }
+            map.insert(id.into(), Load::Loading);
+        }
+        let key = id.to_string();
+        let epoch = self.catalog_gen;
+        self.playlist_load_seq = self.playlist_load_seq.wrapping_add(1);
+        let load_token = self.playlist_load_seq;
+        self.playlist_loads.insert(
+            key.clone(),
+            super::PlaylistLoad {
+                token: load_token,
+                invalidated_by_write: false,
+            },
+        );
+        self.spawn(
             "playlist",
-            id,
-            page_slot!(playlists, playlists),
-            |be, k| be.catalog.playlist(k),
-            Self::on_playlist_ready,
-            Self::resume_pending_play,
+            move |be| {
+                let res = be.catalog.playlist(&key);
+                (key, res)
+            },
+            move |s, (id, r)| s.finish_playlist_load(epoch, id, load_token, r),
         );
     }
 
+    fn finish_playlist_load(
+        &mut self,
+        epoch: u64,
+        id: String,
+        load_token: u64,
+        r: lyra_core::Result<Playlist>,
+    ) -> bool {
+        if epoch != self.catalog_gen {
+            return false;
+        }
+        let Some(load) = self.playlist_loads.get(&id) else {
+            return false;
+        };
+        if load.token != load_token {
+            return false;
+        }
+        let invalidated = load.invalidated_by_write;
+        self.playlist_loads.remove(&id);
+        if self.defer_playlist_reload_if_writing(&id) {
+            return false;
+        }
+        if invalidated {
+            if self.playlists.contains_key(&id) {
+                self.reload_playlist_from_server(&id);
+            }
+            return false;
+        }
+        let ok = self.finish_cached(epoch, id, r, Self::playlist_slot, Self::on_playlist_ready);
+        if ok {
+            self.resume_pending_play();
+        }
+        ok
+    }
+
     fn on_playlist_ready(&mut self, id: &str, p: &mut Playlist) {
+        // Session favorites can enter smart playlists from this page even before library sync.
+        if !self.favorites.is_empty() {
+            self.invalidate_smart_playlist_cache();
+        }
         self.favorites_stale.remove(id);
         p.is_favorites |= self.marked_favorites() == Some(id);
         self.apply_saved_playlist_order(id, p);
         if self.lists_favorites(p) {
             log::info!("Favorite Songs has {} songs", p.tracks.len());
-            // The whole list, so what it lacks is no favourite any more.
+            // The whole list, so what it lacks is no favourite any more, unless this session
+            // has a newer pending or recently accepted local change.
             self.favorites.clear();
             self.favorites_from.clear();
+            self.favorite_states.clear();
             self.seed_favorites_from_playlist(p);
             let recent = self.clock - FAVORITE_SYNC_SECS;
-            let (favorites, unsure) = (&self.favorites, &mut self.favorited_unsure);
             if self
                 .lib_playlists
                 .ready()
                 .is_none_or(|list| !list.iter().any(|p| p.is_favorites))
             {
                 for (song, at) in &self.favorited_here {
-                    unsure.entry(song.clone()).or_insert((*at, HashSet::new()));
+                    self.favorited_unsure
+                        .entry(song.clone())
+                        .or_insert((*at, HashSet::new()));
                 }
-                for (song, (_, had_by)) in unsure {
-                    if favorites.contains(song) {
+                for (song, (_, had_by)) in &mut self.favorited_unsure {
+                    if self.favorites.contains(song) {
                         had_by.insert(id.to_owned());
                     }
                 }
             }
             self.favorited_here
-                .retain(|song, at| *at > recent && !favorites.contains(song));
-            self.favorites.extend(self.favorited_here.keys().cloned());
+                .retain(|song, at| *at > recent && !self.favorites.contains(song));
+            let recent_favorites: Vec<String> = self.favorited_here.keys().cloned().collect();
+            for song in recent_favorites {
+                self.favorites.insert(song.clone());
+                self.favorite_states
+                    .insert(song, lyra_core::FavoriteState::Favorite);
+            }
+            for (song, at) in &self.unfavorited_here {
+                if *at > recent {
+                    self.favorites.remove(song);
+                    self.favorite_states
+                        .insert(song.clone(), lyra_core::FavoriteState::NotFavorite);
+                }
+            }
+            let pending: Vec<(String, lyra_core::FavoriteState)> = self
+                .favorite_pending
+                .iter()
+                .map(|(song, (_, state))| (song.clone(), *state))
+                .collect();
+            for (song, state) in pending {
+                match state {
+                    lyra_core::FavoriteState::Favorite => {
+                        self.favorites.insert(song.clone());
+                        self.favorite_states.insert(song, state);
+                    }
+                    lyra_core::FavoriteState::NotFavorite => {
+                        self.favorites.remove(&song);
+                        self.favorite_states.insert(song, state);
+                    }
+                    lyra_core::FavoriteState::Unknown => {}
+                }
+            }
+            self.favorites_catalog_complete = true;
         }
+        self.hydrate_song_favorites(p.tracks.iter());
         if self.sync || matches!(&self.page, Page::Playlist(cur) if cur == id) {
             self.want_art(p.artwork.as_ref(), crate::art::LARGE);
             self.want_arts(
@@ -1077,27 +1508,69 @@ impl Lyra {
             }
         }
         if self.favorites_from.iter().any(|from| *from != id) {
+            // A title-matched fallback is no longer complete; only the marked list may claim that.
             self.favorites.clear();
             self.favorites_from.clear();
+            self.favorite_states.clear();
+            self.favorites_catalog_complete = false;
             if let Some(Load::Ready(opened)) = self.playlists.get(&id).cloned() {
                 self.seed_favorites_from_playlist(&opened);
+                self.favorites_catalog_complete = true;
             }
         }
-        self.favorites.extend(self.favorited_here.keys().cloned());
+        let recent_favorites: Vec<String> = self
+            .favorited_here
+            .iter()
+            .filter(|(_, at)| **at > recent)
+            .map(|(song, _)| song.clone())
+            .collect();
+        for song in recent_favorites {
+            self.favorites.insert(song.clone());
+            self.favorite_states
+                .insert(song, lyra_core::FavoriteState::Favorite);
+        }
+        for (song, at) in &self.unfavorited_here {
+            if *at > recent {
+                self.favorites.remove(song);
+                self.favorite_states
+                    .insert(song.clone(), lyra_core::FavoriteState::NotFavorite);
+            }
+        }
+        let pending: Vec<(String, lyra_core::FavoriteState)> = self
+            .favorite_pending
+            .iter()
+            .map(|(song, (_, state))| (song.clone(), *state))
+            .collect();
+        for (song, state) in pending {
+            match state {
+                lyra_core::FavoriteState::Favorite => {
+                    self.favorites.insert(song.clone());
+                    self.favorite_states.insert(song, state);
+                }
+                lyra_core::FavoriteState::NotFavorite => {
+                    self.favorites.remove(&song);
+                    self.favorite_states.insert(song, state);
+                }
+                lyra_core::FavoriteState::Unknown => {}
+            }
+        }
         if self.track_order.remove(&id).is_some() {
             self.save_soon();
         }
         // One that is loading now is new enough.
         let stale = std::mem::take(&mut self.favorites_stale).contains(&id);
-        if stale && self.playlists.get(&id).is_some_and(|p| p.ready().is_some()) {
+        let stale_ready = stale && self.playlists.get(&id).is_some_and(|p| p.ready().is_some());
+        if stale_ready && !self.defer_playlist_reload_if_writing(&id) {
             self.playlists.remove(&id);
         }
     }
 
     /// Apple owns the order of Favorite Songs. Discard any previous locally saved order
     /// only with its mark or ID; a title match alone could be a user-named playlist.
-    fn apply_saved_playlist_order(&mut self, id: &str, playlist: &mut Playlist) {
-        if playlist.is_library && (playlist.is_favorites || playlist.id == "p.favorites") {
+    pub(super) fn apply_saved_playlist_order(&mut self, id: &str, playlist: &mut Playlist) {
+        if playlist.is_library
+            && (playlist.is_favorites || playlist.id == "p.favorites" || playlist.can_edit)
+        {
             if self.track_order.remove(id).is_some() {
                 self.save_soon();
             }
@@ -1118,11 +1591,15 @@ impl Lyra {
             let id = tr.id.trim();
             if !id.is_empty() {
                 added |= self.favorites.insert(id.to_string());
+                self.favorite_states
+                    .insert(id.to_string(), lyra_core::FavoriteState::Favorite);
             }
             if let Some(cid) = tr.cloud_id.as_deref().map(str::trim)
                 && !cid.is_empty()
             {
                 added |= self.favorites.insert(cid.to_string());
+                self.favorite_states
+                    .insert(cid.to_string(), lyra_core::FavoriteState::Favorite);
             }
         }
         added
@@ -1223,6 +1700,7 @@ impl Lyra {
             .chain(a.music_videos.iter().map(|v| v.artwork.as_ref()))
             .chain(a.similar_artists.iter().map(|x| x.artwork.as_ref()));
         self.want_arts(arts, crate::art::SMALL, ART_PREFETCH_CAP);
+        self.hydrate_song_favorites(a.top_songs.iter());
     }
 
     pub(super) fn leave_artist(&mut self, id: &str) {
@@ -1344,6 +1822,7 @@ impl Lyra {
             && (!artist.top_songs.is_empty() || artist.latest_release.is_some())
         {
             artist.partial = true;
+            self.reconcile_artist_favorite(&mut artist);
             self.prepare_artist_page(&id, &artist, true);
             self.artists.insert(id, Load::Ready(artist));
             true
@@ -1380,7 +1859,11 @@ impl Lyra {
                     full.top_songs = merge_artist_songs(existing.top_songs, full.top_songs);
                     full.banner = existing.banner;
                     full.artwork = existing.artwork;
+                    if !full.favorite.is_known() {
+                        full.favorite = existing.favorite;
+                    }
                 }
+                self.reconcile_artist_favorite(&mut full);
                 self.prepare_artist_page(&id, &full, !had_summary);
                 self.artists.insert(id, Load::Ready(full));
             }
@@ -1546,15 +2029,20 @@ impl Lyra {
         }
         let ticket = self.startup.ticket(snapshot);
         let (catalog_epoch, library_epoch) = (self.catalog_gen, self.library_epoch);
+        self.startup_load_seq = self.startup_load_seq.wrapping_add(1);
+        let request = self.startup_load_seq;
+        self.startup_loads.insert(name, request);
         self.spawn(
             name,
             move |be| startup::remember(ticket, fetch(be)),
             move |s, r| {
                 if catalog_epoch != s.catalog_gen
                     || (check_lib_epoch && library_epoch != s.library_epoch)
+                    || s.startup_loads.get(name) != Some(&request)
                 {
                     return false;
                 }
+                s.startup_loads.remove(name);
                 if let Ok(v) = &r {
                     on_ready(s, v);
                 }
@@ -1593,6 +2081,7 @@ impl Lyra {
             |s| &mut s.lib_songs,
             |be| be.catalog.library_songs(0),
             |s, songs| {
+                s.hydrate_song_favorites(songs.iter());
                 if s.on_library_tab(LibTab::Songs) {
                     s.want_arts(
                         songs.iter().map(|t| t.artwork.as_ref()),
@@ -1808,6 +2297,8 @@ impl Lyra {
                 s.maybe_load_favorite_songs_playlist();
             },
         );
+        self.hydrate_library_pins();
+        self.hydrate_playlist_folders();
     }
 
     pub fn load_recent(&mut self) {
@@ -1890,6 +2381,7 @@ impl Lyra {
             },
             |be, k| be.catalog.library_artist(k),
             |s, _, artist| {
+                s.hydrate_song_favorites(artist.top_songs.iter());
                 if s.sync || s.page == Page::Library(LibTab::Artists) {
                     s.want_art(artist.artwork.as_ref(), crate::art::LARGE);
                     s.want_arts(
@@ -1899,7 +2391,11 @@ impl Lyra {
                     );
                 }
             },
-            |_| {},
+            |s| {
+                if let Some(id) = s.library_artist_id.clone() {
+                    s.hydrate_library_artist_detail_favorite(&id);
+                }
+            },
         );
     }
 
@@ -1916,17 +2412,48 @@ impl Lyra {
         let ticket = self.startup.ticket("made-for-you");
         let heavy_ticket = self.startup.ticket("heavy-rotation");
         let epoch = self.catalog_gen;
+        self.startup_load_seq = self.startup_load_seq.wrapping_add(1);
+        let request = self.startup_load_seq;
+        // Reuse a settled library list for this account, but not one a refresh or library
+        // reload is replacing while the previous Ready value is still visible.
+        let loaded_library =
+            if self.startup.force_refresh || self.startup_loads.contains_key("library playlists") {
+                None
+            } else {
+                self.lib_playlists.ready().map(|list| {
+                    list.iter()
+                        .filter(|p| !super::playlist_edit::is_pending_playlist(&p.id))
+                        .filter(|p| self.be.catalog.is_personal_mix(p))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+            };
+        self.startup_loads.insert("made for you", request);
         self.spawn(
             "made for you",
             move |be| {
-                let mixes = startup::remember(ticket, be.catalog.made_for_you());
-                let heavy = startup::remember(heavy_ticket, be.catalog.heavy_rotation()).ok();
-                (mixes, heavy)
+                std::thread::scope(|scope| {
+                    let mixes = scope.spawn(move || {
+                        startup::remember(
+                            ticket,
+                            match loaded_library {
+                                Some(library) => be.catalog.made_for_you_with_library(&library),
+                                None => be.catalog.made_for_you(),
+                            },
+                        )
+                    });
+                    let heavy = startup::remember(heavy_ticket, be.catalog.heavy_rotation()).ok();
+                    let mixes = mixes
+                        .join()
+                        .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+                    (mixes, heavy)
+                })
             },
             move |s, (r, heavy)| {
-                if epoch != s.catalog_gen {
+                if epoch != s.catalog_gen || s.startup_loads.get("made for you") != Some(&request) {
                     return false;
                 }
+                s.startup_loads.remove("made for you");
                 let on_page = s.sync || s.page == Page::Library(LibTab::MadeForYou);
                 if let Ok(mixes) = &r
                     && on_page
@@ -2149,9 +2676,35 @@ impl Lyra {
         }
     }
 
+    /// Accepts an asynchronous artwork completion. Account avatars are only accepted while
+    /// their account generation is still current, so a late worker cannot restore logged-out
+    /// profile state.
+    pub(super) fn push_art_completion(
+        &mut self,
+        template: String,
+        side: u32,
+        decoded: Option<crate::art::Decoded>,
+    ) -> bool {
+        if crate::art::is_account_avatar_key(&template)
+            && !self.account_avatar_keys.contains(&template)
+        {
+            return false;
+        }
+        self.art_queue.push(template, side, decoded)
+    }
+
     /// Takes in the covers that finished loading. True when any of them changes the view.
     pub fn drain_art(&mut self) -> bool {
-        self.art.finish_batch(self.art_queue.drain()) > 0
+        let items: Vec<_> = self
+            .art_queue
+            .drain()
+            .into_iter()
+            .filter(|(template, _, _)| {
+                !crate::art::is_account_avatar_key(template)
+                    || self.account_avatar_keys.contains(template)
+            })
+            .collect();
+        self.art.finish_batch(items) > 0
     }
 
     pub fn want_art(&mut self, art: Option<&lyra_core::Artwork>, px: u32) {
@@ -2166,7 +2719,7 @@ impl Lyra {
         self.request_image(&crate::art::artist_key(art), px, || art.url_for_size(w, h));
     }
 
-    fn request_image(&mut self, key: &str, px: u32, url: impl FnOnce() -> String) {
+    pub(super) fn request_image(&mut self, key: &str, px: u32, url: impl FnOnce() -> String) {
         if (!self.sync && self.handle.is_none()) || !self.art.claim(key, px) {
             return;
         }
@@ -2199,7 +2752,7 @@ impl Lyra {
                 .enqueue(req, Some(self.be.clone()), move |tpl, side, decoded| {
                     // Covers that arrive together are shown together, in one redraw.
                     handle.update_if(move |s, tx| {
-                        let first = s.art_queue.push(tpl, side, decoded);
+                        let first = s.push_art_completion(tpl, side, decoded);
                         if side >= crate::art::LARGE {
                             tx.wake_after(Duration::ZERO);
                         } else if first {
@@ -2219,10 +2772,10 @@ impl Lyra {
 
 #[cfg(test)]
 mod tests {
-    use lyra_core::{Album, Catalog, Lyrics, Shelf, Track};
+    use lyra_core::{Album, Catalog, Credentials, FavoriteState, Lyrics, Shelf, Track};
 
     use super::*;
-    use crate::app::Saved;
+    use crate::app::{AccountUi, Saved};
     use crate::backend::Backend;
 
     fn player() -> Lyra {
@@ -2300,55 +2853,59 @@ mod tests {
     #[test]
     fn a_favorite_apple_refuses_is_taken_back_and_reported() {
         let mut lyra = player();
+        let refused = Track {
+            id: lyra_core::mock::FAIL_FAVORITE_SONG.into(),
+            title: "Song".into(),
+            ..Track::default()
+        };
+        lyra.hydrate_song_favorites(std::iter::once(&refused));
+        assert_eq!(lyra.favorite_state(&refused), FavoriteState::NotFavorite);
+        lyra.toggle_favorite(&refused);
+        assert_eq!(lyra.favorite_state(&refused), FavoriteState::NotFavorite);
+        assert!(!lyra.is_favorite(&refused));
+        let toast = lyra.toast.take().expect("a failed update says so");
+        assert!(toast.text.contains("favourite"), "{}", toast.text);
+
         let track = Track {
             id: "907242702".into(),
             title: "Song".into(),
             ..Track::default()
         };
-        assert!(!lyra.is_favorite(&track));
-        lyra.favorite(&track);
-        assert!(
-            !lyra.is_favorite(&track),
-            "a failed favorites call must put the mark back"
-        );
-        assert!(lyra.toast.take().is_some());
-        lyra.favorites.insert(track.id.clone());
-        lyra.favorite(&track);
-        assert!(lyra.is_favorite(&track) && lyra.toast.is_some());
-        lyra.favorites.clear();
-        lyra.favorite(&Track::default());
+        lyra.toggle_favorite(&track);
+        assert_eq!(lyra.favorite_state(&track), FavoriteState::Favorite);
+        assert!(lyra.toast.is_some());
+        lyra.toggle_favorite(&track);
+        assert_eq!(lyra.favorite_state(&track), FavoriteState::NotFavorite);
+        assert!(lyra.toast.is_some());
+
+        let before = lyra.favorite_state(&Track::default());
+        lyra.toggle_favorite(&Track::default());
+        assert_eq!(lyra.favorite_state(&Track::default()), before);
         assert!(lyra.favorites.is_empty());
     }
 
     #[test]
-    fn upload_does_not_change_favorites_or_offer_the_action() {
-        use crate::ui::menu::{Line, MenuTarget, lines};
-
-        let mut app = Lyra::new(Backend::mock(), Saved::default());
+    fn library_song_ids_can_be_favorited_and_unfavorited() {
+        let mut app = player();
         let track = Track {
             id: "i.Uploaded".into(),
+            title: "Upload".into(),
             ..Track::default()
         };
-        app.favorites.insert(track.id.clone());
-        assert!(!app.is_favorite(&track));
-        app.favorite(&track);
-        assert!(app.favorites.contains(&track.id));
-
-        let target = MenuTarget::Track {
-            track: Box::new(track.clone()),
-            playlist: None,
-        };
-        app.now = Some(track);
-        for target in [target, MenuTarget::Player] {
-            assert!(lines(&app, &target).iter().any(|line| matches!(
-                line,
-                Line::Item {
-                    id: "fav",
-                    enabled: false,
-                    ..
-                }
-            )));
-        }
+        assert!(app.can_favorite(&track));
+        app.hydrate_song_favorites(std::iter::once(&track));
+        assert_eq!(app.favorite_state(&track), FavoriteState::NotFavorite);
+        app.toggle_favorite(&track);
+        assert!(app.is_favorite(&track));
+        assert_eq!(
+            app.be
+                .catalog
+                .song_favorites(&["i.Uploaded".into()])
+                .unwrap(),
+            [("i.Uploaded".to_string(), FavoriteState::Favorite)]
+        );
+        app.toggle_favorite(&track);
+        assert_eq!(app.favorite_state(&track), FavoriteState::NotFavorite);
     }
 
     #[test]
@@ -2372,6 +2929,59 @@ mod tests {
         };
         lyra.add_track_to_library(&video);
         assert!(!lyra.track_in_library(&video));
+    }
+
+    #[test]
+    fn add_to_library_requires_a_settled_signed_in_session_except_in_mock() {
+        let mut lyra = player();
+        lyra.defer_spawns = true;
+        lyra.be.mock = false;
+        lyra.settings.account = AccountUi::SignedOut;
+        lyra.settings.creds = Credentials::default();
+        let track = Track {
+            id: "9001".into(),
+            title: "Clip".into(),
+            ..Track::default()
+        };
+        lyra.add_track_to_library(&track);
+        lyra.add_album_to_library("album-3");
+        lyra.add_playlist_to_library("pl-new");
+        assert!(!lyra.track_in_library(&track));
+        assert!(!lyra.album_id_in_library("album-3"));
+        assert!(!lyra.playlist_id_in_library("pl-new"));
+        assert!(lyra.library_added.is_empty());
+        assert!(
+            lyra.deferred_spawns.is_empty(),
+            "a signed-out session must not send a library write"
+        );
+
+        // Old credentials while relinking are not a settled session either.
+        lyra.settings.creds = Credentials {
+            developer_token: "dev".into(),
+            media_user_token: "old".into(),
+            storefront: "us".into(),
+        };
+        lyra.settings.account = AccountUi::Linking;
+        lyra.add_track_to_library(&track);
+        lyra.add_album_to_library("album-3");
+        lyra.add_playlist_to_library("pl-new");
+        assert!(!lyra.track_in_library(&track));
+        assert!(!lyra.album_id_in_library("album-3"));
+        assert!(!lyra.playlist_id_in_library("pl-new"));
+        assert!(lyra.library_added.is_empty());
+        assert!(
+            lyra.deferred_spawns.is_empty(),
+            "a relink must not send a library write"
+        );
+
+        // Mock catalogs keep working without credentials for demos and tests.
+        lyra.be.mock = true;
+        lyra.settings.account = AccountUi::SignedOut;
+        lyra.settings.creds = Credentials::default();
+        lyra.defer_spawns = false;
+        lyra.add_track_to_library(&track);
+        assert!(lyra.track_in_library(&track));
+        assert!(lyra.recent.ready().is_some());
     }
 
     #[test]
@@ -2649,6 +3259,9 @@ mod tests {
     #[test]
     fn a_list_with_the_mark_leaves_a_playlist_that_is_loading_alone() {
         let mut app = opened_before_the_mark();
+        app.settings.account = AccountUi::SignedIn {
+            storefront: "us".into(),
+        };
         let songs = ["b", "a"].map(|id| song(id, 1000));
         app.playlists.clear();
         app.track_order
@@ -2658,10 +3271,18 @@ mod tests {
         app.startup.force_refresh = true;
         app.load_library_playlists();
         app.startup.force_refresh = false;
-        assert_eq!(app.deferred_spawns.len(), 2, "the playlist and the list");
+        assert_eq!(
+            app.deferred_spawns.len(),
+            4,
+            "playlist, list, pin and folder hydration"
+        );
         app.deferred_spawns.remove(1)(&mut app);
         assert_eq!(app.marked_favorites(), Some("pl-fav"));
-        assert_eq!(app.deferred_spawns.len(), 1, "not asked for twice");
+        assert_eq!(
+            app.deferred_spawns.len(),
+            3,
+            "playlist, pins and folders remain, not asked twice"
+        );
         assert!(matches!(app.playlists["pl-fav"], Load::Loading));
         // Then it comes, in the order that Apple has.
         let mut apples = app.be.catalog.playlist("pl-fav").unwrap();
@@ -2739,9 +3360,9 @@ mod tests {
     #[test]
     fn a_favourite_that_apple_refused_does_not_come_back_with_the_mark() {
         let mut app = opened_before_the_mark();
-        let refused = song("907242702", 1000);
+        let refused = song(lyra_core::mock::FAIL_FAVORITE_SONG, 1000);
         app.defer_spawns = true;
-        app.favorite(&refused);
+        app.toggle_favorite(&refused);
         let answer = app.deferred_spawns.remove(0);
         let mut mine = app.playlists["p.mine"].ready().unwrap().clone();
         mine.tracks.push(refused.clone());
@@ -2788,12 +3409,16 @@ mod tests {
         let chosen = song("just-chosen", 1000);
         mine.tracks.push(chosen.clone());
         app.defer_spawns = true;
-        app.favorite(&chosen);
+        app.toggle_favorite(&chosen);
+        let answer = app.deferred_spawns.remove(0);
+        answer(&mut app);
         deliver(&mut app, mine.clone());
         deliver(&mut app, without);
         assert!(!app.is_favorite(&chosen));
         app.clock += FAVORITE_SYNC_SECS + 1.0;
-        app.favorite(&chosen);
+        app.toggle_favorite(&chosen);
+        let answer = app.deferred_spawns.remove(0);
+        answer(&mut app);
         deliver(&mut app, mine);
         app.defer_spawns = false;
         list_with_the_mark_arrives(&mut app);
@@ -3234,6 +3859,55 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_library_list_refresh_keeps_the_newest_answer() {
+        let mut app = player();
+        app.be
+            .catalog
+            .create_library_playlist("Older list", None, &[])
+            .unwrap();
+        app.defer_spawns = true;
+        app.startup.force_refresh = true;
+        app.load_library_playlists();
+        app.startup.force_refresh = false;
+        let older = app.deferred_spawns.remove(0);
+        app.deferred_spawns.clear();
+
+        app.be
+            .catalog
+            .create_library_playlist("Newer list", None, &[])
+            .unwrap();
+        app.startup.force_refresh = true;
+        app.load_library_playlists();
+        app.startup.force_refresh = false;
+        let newer = app.deferred_spawns.remove(0);
+        app.deferred_spawns.clear();
+
+        newer(&mut app);
+        older(&mut app);
+        let list = app.lib_playlists.ready().expect("playlist list ready");
+        assert!(
+            list.iter().any(|playlist| playlist.title == "Newer list"),
+            "a slower older refresh must not overwrite the newest library list"
+        );
+    }
+
+    #[test]
+    fn library_add_completion_after_account_change_does_not_refresh_lists() {
+        let mut app = player();
+        app.defer_spawns = true;
+        app.add_album_to_library("album-3");
+        let completion = app.deferred_spawns.remove(0);
+        app.deferred_spawns.clear();
+        app.sign_out();
+        app.deferred_spawns.clear();
+        completion(&mut app);
+        assert!(
+            app.deferred_spawns.is_empty(),
+            "an old account's library add must not refresh the new session's lists"
+        );
+    }
+
+    #[test]
     fn try_again_loads_the_part_that_failed() {
         let failed = || "offline".to_string();
         let mut app = Lyra::new(Backend::mock(), Saved::default());
@@ -3311,5 +3985,254 @@ mod tests {
         assert!(matches!(app.browse, Load::Failed(_)));
         assert!(matches!(app.radio, Load::Failed(_)));
         assert!(matches!(app.albums.get("album-0"), Some(Load::Failed(_))));
+    }
+
+    #[test]
+    fn a_user_playlist_named_favorite_songs_does_not_leave_complete_favorites_unverified() {
+        let mut app = player();
+        let mut list = app.be.catalog.library_playlists().unwrap();
+        for playlist in &mut list {
+            playlist.is_favorites = false;
+        }
+        app.lib_playlists = Load::Ready(list);
+        app.playlists.clear();
+        let mut mine = Playlist {
+            id: "p.mine".into(),
+            title: "Favorite Songs".into(),
+            is_library: true,
+            tracks: vec![song("mine-only", 1000)],
+            ..Default::default()
+        };
+        app.on_playlist_ready("p.mine", &mut mine);
+        assert!(app.favorites.contains("mine-only"));
+
+        let marked = app.be.catalog.library_playlists().unwrap();
+        assert!(marked.iter().any(|playlist| playlist.is_favorites));
+        app.lib_playlists = Load::Ready(marked);
+        app.settle_favorites();
+
+        assert_eq!(
+            app.favorite_state(&song("unrelated", 1000)),
+            FavoriteState::Unknown,
+            "the marked favourites playlist is not loaded, so Apple's state is still unknown"
+        );
+        assert!(!app.favorites.contains("mine-only"));
+    }
+
+    fn app_with_editable_playlist(title: &str, tracks: Vec<Track>) -> (Lyra, String) {
+        let mut app = player();
+        app.boot();
+        let made = app
+            .be
+            .catalog
+            .create_library_playlist(title, None, &tracks)
+            .unwrap();
+        let id = made.id;
+        app.load_library_playlists();
+        app.load_playlist(&id);
+        app.go(Page::Playlist(id.clone()));
+        (app, id)
+    }
+
+    fn app_with_unloaded_playlist(title: &str, tracks: Vec<Track>) -> (Lyra, String) {
+        let mut app = player();
+        app.boot();
+        let made = app
+            .be
+            .catalog
+            .create_library_playlist(title, None, &tracks)
+            .unwrap();
+        let id = made.id;
+        app.startup.force_refresh = true;
+        app.load_library_playlists();
+        app.startup.force_refresh = false;
+        app.page = Page::Playlist(id.clone());
+        (app, id)
+    }
+
+    fn shown_playlist_ids(app: &Lyra, id: &str) -> Vec<String> {
+        app.playlists[id]
+            .ready()
+            .unwrap()
+            .tracks
+            .iter()
+            .map(|track| track.id.clone())
+            .collect()
+    }
+
+    fn catalog_playlist_ids(app: &Lyra, id: &str) -> Vec<String> {
+        app.be
+            .catalog
+            .playlist(id)
+            .unwrap()
+            .tracks
+            .iter()
+            .map(|track| track.id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn refresh_during_rewrite_preserves_token_and_reloads_authoritative_order_after_completion() {
+        let (mut app, id) =
+            app_with_editable_playlist("Rewrite Refresh", vec![song("a", 0), song("b", 0)]);
+        app.defer_spawns = true;
+        app.move_playlist_track(&id, 0, 1);
+        assert!(app.is_playlist_write_pending(&id));
+        assert_eq!(shown_playlist_ids(&app, &id), ["b", "a"]);
+        let completion = app.deferred_spawns.remove(0);
+
+        // The rewrite already reached the server; another device changes it while pending.
+        app.be
+            .catalog
+            .add_playlist_tracks(&id, &[song("c", 0)])
+            .unwrap();
+        assert_eq!(catalog_playlist_ids(&app, &id), ["b", "a", "c"]);
+
+        app.defer_spawns = false;
+        app.refresh();
+        assert!(
+            app.is_playlist_write_pending(&id),
+            "refresh must not clear an in-flight write token"
+        );
+        assert_eq!(
+            shown_playlist_ids(&app, &id),
+            ["b", "a"],
+            "refresh defers the authoritative reload until the write finishes"
+        );
+
+        completion(&mut app);
+        assert!(!app.is_playlist_write_pending(&id));
+        assert_eq!(shown_playlist_ids(&app, &id), ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn refresh_during_failed_rewrite_preserves_recovery_and_reloads_after_completion() {
+        let (mut app, id) = app_with_editable_playlist(
+            lyra_core::mock::FAIL_PLAYLIST_CONFLICT,
+            vec![song("a", 0), song("b", 0), song("c", 0)],
+        );
+        app.track_order.insert(id.clone(), vec!["c".into()]);
+        app.defer_spawns = true;
+        app.move_playlist_track(&id, 0, 2);
+        assert!(app.is_playlist_write_pending(&id));
+        assert_eq!(shown_playlist_ids(&app, &id), ["b", "c", "a"]);
+        let completion = app.deferred_spawns.remove(0);
+
+        app.defer_spawns = false;
+        app.refresh();
+        assert!(app.is_playlist_write_pending(&id));
+        assert_eq!(shown_playlist_ids(&app, &id), ["b", "c", "a"]);
+
+        completion(&mut app);
+        assert!(!app.is_playlist_write_pending(&id));
+        assert_eq!(shown_playlist_ids(&app, &id), ["c", "b", "a"]);
+        assert_eq!(catalog_playlist_ids(&app, &id), ["c", "b", "a"]);
+        assert!(!app.has_custom_order(&id));
+        assert!(app.playlists[&id].ready().is_some());
+    }
+
+    #[test]
+    fn pre_write_playlist_fetch_after_write_completion_does_not_overwrite_added_tracks() {
+        let (mut app, id) =
+            app_with_unloaded_playlist("Stale Fetch Order", vec![song("a", 0), song("b", 0)]);
+        app.defer_spawns = true;
+        app.load_playlist(&id);
+        assert!(matches!(app.playlists.get(&id), Some(Load::Loading)));
+        let pre_write_fetch = app.deferred_spawns.remove(0);
+
+        app.add_tracks_to_playlist(&id, vec![song("c", 0)]);
+        assert!(app.is_playlist_write_pending(&id));
+        let write_completion = app.deferred_spawns.remove(0);
+
+        app.defer_spawns = false;
+        write_completion(&mut app);
+        assert!(!app.is_playlist_write_pending(&id));
+        assert_eq!(catalog_playlist_ids(&app, &id), ["a", "b", "c"]);
+
+        // The fetch started before the write finishes after its token is already gone.
+        pre_write_fetch(&mut app);
+        assert_eq!(
+            shown_playlist_ids(&app, &id),
+            ["a", "b", "c"],
+            "a pre-write fetch must not restore the old track order"
+        );
+    }
+
+    #[test]
+    fn pre_write_playlist_fetch_after_delete_does_not_resurrect_the_playlist() {
+        let (mut app, id) = app_with_unloaded_playlist("Stale Fetch Delete", vec![song("a", 0)]);
+        app.defer_spawns = true;
+        app.load_playlist(&id);
+        let pre_write_fetch = app.deferred_spawns.remove(0);
+        assert!(matches!(app.playlists.get(&id), Some(Load::Loading)));
+
+        app.open_delete_playlist(&id);
+        assert!(app.delete_playlist_prompt.is_some());
+        app.confirm_delete_playlist();
+        assert!(app.is_playlist_write_pending(&id));
+        let delete_completion = app.deferred_spawns.remove(0);
+
+        app.defer_spawns = false;
+        delete_completion(&mut app);
+        assert!(!app.is_playlist_write_pending(&id));
+        assert!(!app.playlists.contains_key(&id));
+        assert!(matches!(
+            app.be.catalog.playlist(&id),
+            Err(lyra_core::Error::NotFound)
+        ));
+
+        let toast_before = app.toast.clone();
+        pre_write_fetch(&mut app);
+        assert!(
+            !app.playlists.contains_key(&id),
+            "a pre-write fetch must not resurrect a deleted playlist"
+        );
+        assert!(matches!(
+            app.be.catalog.playlist(&id),
+            Err(lyra_core::Error::NotFound)
+        ));
+        assert_eq!(app.toast, toast_before);
+        assert!(!app.playlist_loads.contains_key(&id));
+    }
+
+    #[test]
+    fn superseded_playlist_fetch_cannot_retire_the_newer_load() {
+        let (mut app, id) = app_with_unloaded_playlist("Two Fetches", vec![song("a", 0)]);
+        app.defer_spawns = true;
+        app.load_playlist(&id);
+        let old = app.deferred_spawns.remove(0);
+        app.reload_playlist_from_server(&id);
+        let latest = app.deferred_spawns.remove(0);
+        old(&mut app);
+        assert!(app.playlist_loads.contains_key(&id));
+        assert!(matches!(app.playlists.get(&id), Some(Load::Loading)));
+        latest(&mut app);
+        assert!(!app.playlist_loads.contains_key(&id));
+        assert_eq!(shown_playlist_ids(&app, &id), ["a"]);
+    }
+
+    #[test]
+    fn stale_catalog_epoch_playlist_fetch_does_not_defer_pending_write_reload() {
+        let (mut app, id) =
+            app_with_unloaded_playlist("Stale Epoch Fetch", vec![song("a", 0), song("b", 0)]);
+        app.defer_spawns = true;
+        app.load_playlist(&id);
+        let stale_fetch = app.deferred_spawns.remove(0);
+
+        app.add_tracks_to_playlist(&id, vec![song("c", 0)]);
+        let write_completion = app.deferred_spawns.remove(0);
+        assert!(app.is_playlist_write_pending(&id));
+        app.catalog_gen = app.catalog_gen.wrapping_add(1);
+
+        stale_fetch(&mut app);
+        assert!(app.is_playlist_write_pending(&id));
+        assert!(
+            !app.playlist_write_pending[&id].reload_after,
+            "a stale catalog epoch must not mutate deferred reload state"
+        );
+
+        app.defer_spawns = false;
+        write_completion(&mut app);
+        assert!(!app.is_playlist_write_pending(&id));
     }
 }

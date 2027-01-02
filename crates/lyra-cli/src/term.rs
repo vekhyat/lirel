@@ -4,6 +4,7 @@ use std::io::{self, Write};
 
 /// Decoded terminal key press.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub enum Key {
     Char(char),
     Enter,
@@ -22,6 +23,7 @@ pub enum Key {
 }
 
 /// Decodes one key press from `buf`, returning `(key, bytes_consumed)`.
+#[cfg(any(unix, test))]
 pub fn parse_key_bytes(buf: &[u8]) -> Option<(Key, usize)> {
     let &first = buf.first()?;
     match first {
@@ -47,6 +49,7 @@ pub fn parse_key_bytes(buf: &[u8]) -> Option<(Key, usize)> {
     }
 }
 
+#[cfg(any(unix, test))]
 fn parse_escape_sequence(buf: &[u8]) -> Option<(Key, usize)> {
     if buf.len() == 1 {
         return Some((Key::Esc, 1));
@@ -69,6 +72,7 @@ fn parse_escape_sequence(buf: &[u8]) -> Option<(Key, usize)> {
     }
 }
 
+#[cfg(any(unix, test))]
 fn parse_csi(buf: &[u8]) -> Option<(Key, usize)> {
     if buf.len() < 3 {
         return Some((Key::Esc, 1));

@@ -117,11 +117,19 @@ To set the right sample rate for your DAC, follow the lossless audio guide for
   5.1 and 7.1 surround on a multichannel receiver. It also plays the 5.1 mix of songs
   that Apple Music has in Dolby Audio instead. For stereo headphones, turn on
   Headphone Spatial Audio (Beta), which renders 7.1.4 Atmos on two channels.
+  With Sound Check off, Lirel can reduce volume jumps on repeat plays of Atmos
+  songs. It needs complete measurements of the same song in stereo and in
+  Atmos on your current output layout. The adjustment is fixed to preserve dynamics, and the
+  measured peaks limit how much Lirel can raise the volume. Bit-perfect playback
+  bypasses this adjustment.
 - **Gapless, crossfade and AutoMix.** Live albums and DJ sets play with no silence
   between tracks. You can also set a crossfade, or try AutoMix (Beta), which matches
   the beats of two songs as one fades into the other.
-- **Sound Check and 10-band equalizer.** Sound Check plays every song at about the
-  same loudness. The equalizer has presets, and you can adjust each band.
+- **Sound Check.** Turn it on to match loudness across songs.
+- **Graphic and parametric EQ.** Adjust 10 bands or create up to 24 filters.
+  Drag a point on the graph to change frequency and gain. Scroll over it to
+  adjust Q. Save named presets or paste an AutoEQ or Squiglink profile in
+  Equalizer APO format. Automatic preamp adjusts for the output sample rate.
 - **Audio output picker.** Choose your speakers, headphones or USB DAC in Lirel.
 - **Slow connections.** If the network can't keep up, Lirel switches to a lower
   bitrate. It goes back to lossless when the connection recovers.
@@ -159,15 +167,12 @@ To set the right sample rate for your DAC, follow the lossless audio guide for
 #### Animated covers
 
 Animated covers are off by default. Choose a resolution in **Settings → Appearance**
-to enable them on supported albums. Offline Mode plays cached loops only. Reduce
-motion or disabling the media cache keeps covers still. Use **Clear cache** to
-remove loops along with cached audio.
+to enable them on supported albums, artist portraits and playlist covers.
+Offline Mode plays cached loops only. Reduce motion or disabling the media cache
+keeps covers still. Use **Clear cache** to remove loops along with cached audio.
 
-Windows uses Media Foundation. Linux release builds use a system H.264 decoder
-if available. When you enable animated covers and Lirel needs a decoder, it
-downloads the codec pack and prompts you to restart. Source builds can use the
-GStreamer base and good plugins and an H.264 decoder such as
-`gstreamer1.0-libav` on Ubuntu or `gst-libav` on Arch.
+Linux builds decode loops with a built-in H.264 decoder and need no extra codec
+packages, downloads or restarts. Windows uses Media Foundation.
 
 ### Library, playlists and discovery
 
@@ -183,7 +188,9 @@ GStreamer base and good plugins and an H.264 decoder such as
 - **Plan the queue.** Choose **Play Next** or **Play Last**, then drag tracks into
   order. When the queue ends, AutoPlay can continue with Apple Music's picks.
 - **Organize playlists.** Filter and sort tracks, switch between grid and list views,
-  or use Duplicate Finder (Beta) to spot repeated songs.
+  or use Duplicate Finder (Beta) to spot repeated songs. When reordering or removing
+  songs, edit the playlist on one device at a time. Lirel checks the latest order
+  before saving, but a simultaneous edit on another device can still be overwritten.
 - **Smart Playlists (Beta).** Pick rules such as genre, play count or date added.
   Lirel adds songs as they match. For example, collect lossless tracks added this month.
 - **Last.fm (Beta).** Turn on scrobbling in Settings. Lirel queues listens while
@@ -282,6 +289,12 @@ format with your audio output format. For a USB DAC, you can also check
 song's own sample rate, also while another app plays on the same device. PipeWire agrees
 if the rate is in `default.clock.allowed-rates`, and resamples otherwise. The standalone
 `lyra-audio` tool supports `--exclusive`, while the Linux desktop app uses PipeWire.
+
+During a shared-output crossfade or AutoMix between tracks with different sample rates,
+Lirel converts the incoming track to the active output rate for the overlap and remainder so
+the output does not switch mid-song. The quality badge still shows the source stream's native
+quality, not the converted output rate. Exclusive output only overlaps matching sample rates;
+bit-perfect output bypasses mixing.
 
 On Windows, shared mode uses the output format selected in Windows sound settings.
 

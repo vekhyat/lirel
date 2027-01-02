@@ -71,6 +71,9 @@ jobs:
           shared-key: windows-dev
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --no-fail-fast
+      - name: Rust Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Draw the app on mock data
         if: ${{ !cancelled() }}
         run: |
