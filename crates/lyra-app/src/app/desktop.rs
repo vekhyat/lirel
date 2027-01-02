@@ -5,6 +5,9 @@ use std::time::Duration;
 use lyra_core::Track;
 use rune::{AppHandle, Tx, WindowHandle};
 
+use super::zoom::{
+    placement_logical_content_size, primary_display_work_area, size_within_work_area,
+};
 use super::{Lyra, Panel, PendingPlay, WindowFrame};
 use crate::notify::{format_window_title, notice_for, should_notify, window_title_matches};
 use crate::tray::TrayController;
@@ -248,8 +251,40 @@ impl Lyra {
     // ── MiniPlayer, notifications, window title & system tray ───────────────
 
     pub fn set_window_handle(&mut self, wh: WindowHandle) {
+        let placement = wh.placement();
+        if let Some(area) = placement
+            .and_then(|placement| placement.logical_work_area())
+            .filter(|(_, (width, height))| {
+                width.is_finite() && height.is_finite() && *width > 0.0 && *height > 0.0
+            })
+            .map(|(_, size)| size)
+            .or_else(primary_display_work_area)
+        {
+            self.window_work_area = Some(area);
+        }
         if self.mini.active && self.mini.on_top {
             wh.set_always_on_top(true);
+        }
+        if let Some(area) = self.window_work_area {
+            let min = self.window_min_size();
+            self.window_min_applied = Some(min);
+            wh.set_size_limits(Some(min), None);
+            let current = placement
+                .filter(|p| !p.maximized && !p.minimized && !p.full_screen)
+                .and_then(|p| placement_logical_content_size(&p));
+            if self.mini.active {
+                let target = self.mini_window_size();
+                if current.is_none_or(|current| {
+                    (target.0 - current.0).abs() > 0.5 || (target.1 - current.1).abs() > 0.5
+                }) {
+                    wh.resize_instant(target);
+                }
+            } else if let Some(current) = current {
+                let target = size_within_work_area(current, min, Some(area));
+                if (target.0 - current.0).abs() > 0.5 || (target.1 - current.1).abs() > 0.5 {
+                    wh.resize_instant(target);
+                }
+            }
         }
         self.window_handle = Some(wh);
     }
@@ -270,6 +305,7 @@ impl Lyra {
             self.sidebar_overlay = false;
             self.panel = Panel::None;
             self.duplicates = None;
+            self.delete_playlist_prompt = None;
             self.smart_playlist_editor = None;
             self.new_playlist = None;
             self.add_playlist = None;
@@ -295,7 +331,9 @@ impl Lyra {
             if let Some(wh) = &self.window_handle {
                 wh.set_always_on_top(false);
             }
-            tx.set_window_size_limits(Some((560.0, 520.0)), None);
+            let min = self.window_min_size();
+            self.window_min_applied = Some(min);
+            tx.set_window_size_limits(Some(min), None);
             let cur_scale = tx.scale().max(1.0);
             if let Some((x, y, w, h, maximized)) = self.window {
                 let live_offset = || {
@@ -328,8 +366,8 @@ impl Lyra {
                 };
                 // The smallest size is in points of the display that the window goes back to.
                 let there = self.window_scale.unwrap_or(scale).max(1.0) / scale;
-                let lw = (w as f32 / scale).max(560.0 * there);
-                let lh = (h as f32 / scale).max(520.0 * there);
+                let lw = (w as f32 / scale).max(min.0 * there);
+                let lh = (h as f32 / scale).max(min.1 * there);
                 tx.set_window_frame([(x + dx) as f32 / scale, (y + dy) as f32 / scale, lw, lh]);
                 if maximized {
                     // Rune clears `WS_MAXIMIZE` when a frame request runs in the same turn, so
@@ -344,9 +382,11 @@ impl Lyra {
         self.save_soon();
     }
 
-    fn fit_mini(&self, tx: &mut Tx) {
-        tx.set_window_size_limits(Some(self.mini.style.min_size()), None);
-        tx.resize_window(self.mini.target_size());
+    fn fit_mini(&mut self, tx: &mut Tx) {
+        let min = self.window_min_size();
+        self.window_min_applied = Some(min);
+        tx.set_window_size_limits(Some(min), None);
+        tx.resize_window(self.mini_window_size());
     }
 
     pub fn set_mini_style(&mut self, style: MiniStyle, tx: &mut Tx) {
@@ -380,7 +420,7 @@ impl Lyra {
         if self.mini.panel != next {
             self.mini.panel = next;
             if self.mini.active {
-                tx.resize_window(self.mini.target_size());
+                tx.resize_window(self.mini_window_size());
             }
         }
     }
@@ -400,6 +440,72 @@ impl Lyra {
         }
     }
 
+    /// Whether render-only work may run (lyrics layout preparation, transition timers,
+    /// toast expiry, progress-bar steps and scroll reveals). Rune refuses to draw and
+    /// stops its own motion while a window is hidden, minimized or fully covered; this
+    /// gate keeps Lyra's own visual timers asleep during the same period.
+    pub fn render_active(&self) -> bool {
+        self.window_visible
+    }
+
+    /// Whether continuous visual motion may run: the window must be visible and focused,
+    /// and both the app preference and the effective OS Reduce Motion setting must allow it.
+    /// Animated-cover decoders and future marquee/hero loops gate on this; audio playback and
+    /// background work do not.
+    pub fn motion_allowed(&self) -> bool {
+        self.window_visible && self.window_focused && !self.motion_reduced()
+    }
+
+    /// Whether motion should land immediately: the app's Reduce Motion preference or Rune's
+    /// effective OS preference (latched from `ui::view`).
+    pub(crate) fn motion_reduced(&self) -> bool {
+        self.reduce_motion || self.system_reduced_motion.get()
+    }
+
+    /// Applies the host's real visibility (hidden, minimized or fully occluded) from
+    /// Rune's `on_visibility` hook. Hidden windows cancel in-progress gestures and pause
+    /// cover decoders; showing resumes them only while still focused and not reducing
+    /// motion, and arms a poll to restore any deferred visual timers or transitions.
+    pub fn set_window_visible(&mut self, visible: bool, tx: &mut Tx) {
+        let changed = self.window_visible != visible;
+        self.window_visible = visible;
+        if !visible {
+            self.cancel_gestures(tx);
+        } else if changed {
+            self.dirty = true;
+            tx.wake_after(Duration::ZERO);
+        }
+        let motion = self.motion_allowed();
+        self.films.set_active(motion);
+        self.sync_lyrics_display_awake(tx);
+    }
+
+    /// Synchronizes Lyra's visibility gate with Rune's current window visibility. Rune only
+    /// delivers `on_visibility` after the first commit, so a window that starts hidden needs
+    /// its initial poll to sync before playback/film work runs.
+    pub fn sync_window_visibility(&mut self, tx: &mut Tx) {
+        let visible = tx.window_visible();
+        if self.window_visible != visible {
+            self.set_window_visible(visible, tx);
+        }
+    }
+
+    /// Applies a native focus transition. Losing focus cancels gestures and pauses cover
+    /// decoders; regaining focus resumes them only when the window is also visible.
+    pub fn set_window_focused(&mut self, focused: bool, tx: &mut Tx) {
+        if self.window_focused != focused {
+            self.window_focused = focused;
+            // Focus drives continuous-motion gates such as marquee titles.
+            self.dirty = true;
+        }
+        if !focused {
+            self.cancel_gestures(tx);
+        }
+        let motion = self.motion_allowed();
+        self.films.set_active(motion);
+        self.sync_lyrics_display_awake(tx);
+    }
+
     pub fn sync_desktop(&mut self, tx: &mut Tx) {
         if !window_title_matches(&self.last_window_title, self.now.as_ref()) {
             let title = format_window_title(self.now.as_ref());
@@ -414,6 +520,7 @@ impl Lyra {
 
     pub fn sync_lyrics_display_awake(&mut self, tx: &mut Tx) {
         let want = !self.sync
+            && self.window_visible
             && tx.window_visible()
             && self.fullscreen
             && !self.mini.active

@@ -99,10 +99,12 @@ impl Renditions {
     }
 
     fn is_high_bitrate(&self) -> bool {
-        self.want != Want::Aac
+        !matches!(self.want, Want::Aac | Want::Binaural)
     }
 
-    /// Whether this play can move between lossless/Atmos and AAC.
+    /// Whether this play can move between lossless/Atmos and AAC. Pre-rendered
+    /// binaural AAC is already 256 kbps AAC, so it does not switch to plain AAC
+    /// for throughput.
     pub fn adaptive(&self) -> bool {
         !self.request.bit_perfect
             && self.is_high_bitrate()
@@ -591,6 +593,7 @@ fn codec_name(want: Want) -> &'static str {
         Want::DolbyAudio => "Dolby Audio",
         Want::Alac { .. } => "lossless",
         Want::Aac => "AAC",
+        Want::Binaural => "binaural AAC",
     }
 }
 
@@ -658,6 +661,7 @@ mod tests {
             aac: Some(lyra_stream::hls::AacVariant {
                 url: "https://example.invalid/aac.m3u8".into(),
                 bitrate_kbps: 256,
+                binaural: false,
             }),
         };
         let normal = Renditions::new(
@@ -672,6 +676,39 @@ mod tests {
             lossless,
         );
         assert!(!exact.adaptive());
+    }
+
+    #[test]
+    fn binaural_aac_does_not_adapt_to_plain_aac_at_the_same_bitrate() {
+        let binaural = StreamTrack {
+            song: lyra_stream::catalog::Song {
+                id: "1".into(),
+                name: "Song".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                duration_ms: 120_000,
+                audio_traits: vec!["atmos".into(), "spatial".into()],
+                enhanced_hls: None,
+            },
+            variant: lyra_stream::stream::Selected::Aac(lyra_stream::hls::AacVariant {
+                url: "https://example.invalid/binaural.m3u8".into(),
+                bitrate_kbps: 256,
+                binaural: true,
+            }),
+            media: None,
+            aac: Some(lyra_stream::hls::AacVariant {
+                url: "https://example.invalid/aac.m3u8".into(),
+                bitrate_kbps: 256,
+                binaural: false,
+            }),
+        };
+        let mut renditions = Renditions::new(PlaybackPref::default(), Want::Binaural, binaural);
+        assert!(!renditions.is_high_bitrate());
+        assert!(!renditions.adaptive());
+        // Even on a very slow estimate it starts on the binaural AAC, not plain AAC.
+        let (want, picked) = renditions.pick_start(&lyra_stream::agent(), estimate(1.0, 1));
+        assert_eq!(want, Want::Binaural);
+        assert!(picked.is_binaural());
     }
 
     #[test]

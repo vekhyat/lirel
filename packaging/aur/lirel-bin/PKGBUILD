@@ -21,9 +21,6 @@ depends=(
     'hicolor-icon-theme'
 )
 optdepends=(
-    'gst-plugins-base: animated covers'
-    'gst-plugins-good: MP4 playback for animated covers'
-    'gst-libav: H.264 decoding for animated covers'
     'libsecret: system keyring storage for Apple Music & Last.fm credentials'
     'xdg-desktop-portal: Wayland file pickers and link opening'
 )

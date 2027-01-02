@@ -5,7 +5,8 @@ use rune::{Anim, Color, El, Shadow, Transition, col, el, row, secret_input, text
 
 use super::pages::page_header;
 use crate::app::{
-    AccountUi, Appearance, DrmUi, FullscreenLayout, Load, Lyra, PlaybarStyle, SidebarLogo, UpdateUi,
+    AccountUi, Appearance, DrmUi, FullscreenLayout, Load, Lyra, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT,
+    PlaybarStyle, SidebarLogo, UpdateUi,
 };
 use crate::icons;
 use crate::theme::{self, Theme};
@@ -423,6 +424,65 @@ fn compact_secondary_btn(key: &str, title: &str, t: Theme) -> El {
         .press_scale(0.97)
         .motion(theme::SNAP)
         .child(kit::label(title, theme::SMALL_STRONG, t.text))
+}
+
+fn zoom_button(key: &str, glyph: &str, label: &str, enabled: bool, t: Theme) -> El {
+    kit::button_box(key, 30.0, 32.0, 8.0, label)
+        .fill(t.control)
+        .border(1.0, t.sep)
+        .hover(if enabled { t.hover } else { Color::TRANSPARENT })
+        .press(if enabled { t.press } else { Color::TRANSPARENT })
+        .press_scale(0.97)
+        .motion(theme::SNAP)
+        .disabled(!enabled)
+        .opacity(if enabled { 1.0 } else { 0.45 })
+        .child(kit::label(glyph, theme::BODY_STRONG, t.text))
+}
+
+fn zoom_row(s: &Lyra, t: Theme) -> El {
+    let control = row()
+        .key("zoom-control")
+        .gap(6.0)
+        .center_y()
+        .child(
+            zoom_button(
+                "zoom-out",
+                "−",
+                tr!("settings.zoom_out"),
+                s.zoom_percent > MIN_ZOOM_PERCENT,
+                t,
+            )
+            .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.zoom_out(tx)),
+        )
+        .child(el().key("zoom-value").w(52.0).center().child(kit::label(
+            tr!("settings.zoom_value", percent = s.zoom_percent),
+            theme::NUM,
+            t.text,
+        )))
+        .child(
+            zoom_button(
+                "zoom-in",
+                "+",
+                tr!("settings.zoom_in"),
+                s.zoom_percent < MAX_ZOOM_PERCENT,
+                t,
+            )
+            .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.zoom_in(tx)),
+        )
+        .child(
+            compact_secondary_btn("zoom-reset", tr!("action.reset"), t)
+                .on_press(|s: &mut Lyra, tx: &mut rune::Tx| s.reset_zoom(tx)),
+        );
+    col()
+        .key("zoom-row")
+        .w_full()
+        .gap(4.0)
+        .child(setting_row(tr!("settings.zoom"), control, t))
+        .child(kit::label_wrap(
+            tr!("settings.zoom_note"),
+            theme::SMALL,
+            t.text3,
+        ))
 }
 
 fn palette_preview_dot(bg: Color, surface: Color, accent: Color, t: Theme) -> El {
@@ -1129,76 +1189,25 @@ fn appearance_card(s: &Lyra, t: Theme) -> El {
         |s, px, _| {
             s.animated_artwork_px = px;
             s.films.reset();
-            #[cfg(all(target_os = "linux", feature = "real"))]
-            s.ensure_cover_codecs();
         },
     );
     let hint = if s.films.decoder_missing() {
-        if cfg!(target_os = "linux") {
-            tr!("settings.covers_gstreamer")
-        } else {
-            tr!("settings.covers_h264")
-        }
+        tr!("settings.covers_h264")
     } else if s.media_cache_gib == 0 {
         tr!("settings.covers_cache")
     } else if t.reduced_motion {
         tr!("settings.covers_still")
     } else {
-        tr!("settings.covers_note")
+        tr!("settings.covers_note_pages")
     };
     let cover_help = kit::label_wrap(hint, theme::SMALL, t.text3);
-    #[cfg(all(target_os = "linux", feature = "real"))]
-    let cover_help = if s.animated_artwork_px != 0 {
-        use crate::motion::CodecSetup;
-
-        match &s.cover_codec_setup {
-            CodecSetup::Idle => cover_help,
-            CodecSetup::Preparing => {
-                kit::label_wrap(tr!("settings.covers_preparing"), theme::SMALL, t.text3)
-            }
-            CodecSetup::Restart => col()
-                .gap(6.0)
-                .child(kit::label_wrap(
-                    tr!("settings.covers_restart_note"),
-                    theme::SMALL,
-                    t.text3,
-                ))
-                .child(
-                    compact_secondary_btn("covers-restart", tr!("update.restart"), t)
-                        .on_press(Lyra::restart_for_cover_codecs),
-                ),
-            CodecSetup::UseSystem => col()
-                .gap(6.0)
-                .child(kit::label_wrap(
-                    tr!("settings.covers_bundle_failed"),
-                    theme::SMALL,
-                    t.text3,
-                ))
-                .child(
-                    compact_secondary_btn(
-                        "covers-use-system",
-                        tr!("settings.covers_use_system"),
-                        t,
-                    )
-                    .on_press(Lyra::restart_for_cover_codecs),
-                ),
-            CodecSetup::Failed(msg) => col()
-                .gap(6.0)
-                .child(kit::label_wrap(msg, theme::SMALL, t.text3))
-                .child(
-                    compact_secondary_btn("covers-retry", tr!("settings.covers_retry"), t)
-                        .on_press(Lyra::ensure_cover_codecs),
-                ),
-        }
-    } else {
-        cover_help
-    };
     let mut sections = vec![theme_palette_section(s, t)];
     if let Some(mode_row) = theme_row {
         sections.push(mode_row);
     }
     sections.extend([
         accent_color_section(s, t),
+        zoom_row(s, t),
         playbar_row,
         fullscreen_row,
         setting_row(tr!("settings.logo"), logos, t),
@@ -1522,6 +1531,18 @@ fn quality_card(s: &Lyra, t: Theme) -> El {
                                 )),
                         )
                         .child(spatial),
+                )
+                .child(kit::divider_subtle(t).key("apple-binaural-sep"))
+                .child(
+                    toggle_row(
+                        "apple-binaural-switch",
+                        tr!("settings.apple_binaural"),
+                        tr!("settings.apple_binaural_note"),
+                        s.apple_binaural,
+                        t,
+                        Lyra::toggle_apple_binaural,
+                    )
+                    .key("apple-binaural-row"),
                 ),
         ));
     }
@@ -1592,6 +1613,9 @@ fn account_card(s: &Lyra, w: f32, t: Theme) -> El {
                 .child(status_row(t.amber, msg, Some(sign_out()), t))
                 .child(sign_in_form(s, tr!("account.sign_in"), w, t));
         };
+        if let Some(profile) = account_profile_block(s, t) {
+            c = c.child(profile);
+        }
         return c.child(status_row(dot, msg, Some(sign_out()), t));
     }
     match &s.settings.account {
@@ -1631,6 +1655,148 @@ fn account_card(s: &Lyra, w: f32, t: Theme) -> El {
         c = c.child(status_row(t.amber, notice.as_str(), None, t));
     }
     c.child(sign_in_form(s, tr!("account.sign_in"), w, t))
+}
+
+fn account_profile_block(s: &Lyra, t: Theme) -> Option<El> {
+    let signed_in =
+        s.settings.creds.signed_in() || matches!(s.settings.account, AccountUi::SignedIn { .. });
+    if !signed_in {
+        return None;
+    }
+    match &s.account_profile {
+        Load::Ready(profile) => Some(account_profile_details(s, profile, t)),
+        Load::Failed(_) => Some(
+            row()
+                .key("account-profile-fallback")
+                .w_full()
+                .flex_wrap()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    kit::label(tr!("account.profile_unavailable"), theme::BODY, t.text2)
+                        .grow(1.0)
+                        .shrink()
+                        .wrap(),
+                )
+                .child(
+                    secondary_btn(
+                        "account-profile-retry",
+                        None,
+                        tr!("action.try_again_button"),
+                        t,
+                    )
+                    .on_press(|s: &mut Lyra| s.load_account_profile()),
+                ),
+        ),
+        Load::Loading => Some(
+            row()
+                .key("account-profile-loading")
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(el().size(20.0, 20.0).radius(10.0).fill(t.control))
+                .child(kit::label(
+                    tr!("account.profile_loading"),
+                    theme::BODY,
+                    t.text3,
+                )),
+        ),
+        Load::Idle => None,
+    }
+}
+
+fn account_initial(profile: &lyra_core::AccountProfile) -> String {
+    profile
+        .display_name
+        .as_deref()
+        .and_then(|name| name.trim().chars().next())
+        .map(|ch| ch.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "♪".to_string())
+}
+
+fn account_avatar_el(s: &Lyra, profile: &lyra_core::AccountProfile, t: Theme) -> El {
+    let side = 48.0;
+    let initial = account_initial(profile);
+    let base = el()
+        .key("account-avatar")
+        .size(side, side)
+        .radius(side / 2.0)
+        .clip_rounded(side / 2.0)
+        .role("img")
+        .label(tr!("account.profile_photo"));
+    if let Some(art) = profile.avatar.as_ref() {
+        if let Some(picture) = s.account_avatar_picture(art) {
+            return base.child(
+                el().size(side, side)
+                    .clip_rounded(side / 2.0)
+                    .pixels_fit(&picture.px, rune::SurfaceFit::Fill),
+            );
+        }
+        let art = art.clone();
+        return base
+            .fill(t.control)
+            .center()
+            .on_visible(move |s: &mut Lyra, visible, _| {
+                if visible {
+                    s.request_account_avatar(&art, crate::art::SMALL);
+                }
+            })
+            .child(text(initial).font(theme::H3).color(t.text2));
+    }
+    base.fill(t.control)
+        .center()
+        .child(text(initial).font(theme::H3).color(t.text2))
+}
+
+fn account_profile_details(s: &Lyra, profile: &lyra_core::AccountProfile, t: Theme) -> El {
+    let mut details = col().grow(1.0).shrink().min_w(0.0).gap(3.0);
+    if let Some(name) = profile.display_name.as_deref() {
+        details =
+            details.child(kit::label_trunc(name, theme::H3, t.text).key("account-display-name"));
+    } else {
+        details = details.child(
+            kit::label_trunc(tr!("account.display_name_missing"), theme::BODY, t.text3)
+                .key("account-display-name"),
+        );
+    }
+    if let Some(handle) = profile.handle.as_deref() {
+        details = details.child(
+            text(format!("@{handle}"))
+                .key("account-handle")
+                .font(theme::SMALL)
+                .color(t.text2)
+                .truncate(),
+        );
+    }
+    let (subscription, color) = match profile.subscription {
+        lyra_core::AccountSubscription::Active => (tr!("account.subscription_active"), t.green),
+        lyra_core::AccountSubscription::Inactive => (tr!("account.subscription_inactive"), t.amber),
+        lyra_core::AccountSubscription::Unknown => (tr!("account.subscription_unknown"), t.text3),
+    };
+    details = details.child(
+        text(subscription)
+            .key("account-subscription")
+            .font(theme::SMALL)
+            .color(color),
+    );
+    if let Some(storefront) = profile.storefront.as_deref() {
+        details = details.child(
+            text(tr!(
+                "account.subscription_storefront",
+                storefront = storefront.to_uppercase()
+            ))
+            .key("account-subscription-storefront")
+            .font(theme::TINY)
+            .color(t.text3),
+        );
+    }
+    row()
+        .key("account-profile")
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(account_avatar_el(s, profile, t))
+        .child(details)
 }
 
 fn setup_block(s: &Lyra, t: Theme) -> El {
@@ -1877,7 +2043,7 @@ mod tests {
         app.sync = true;
         app.boot();
         app.go(Page::Settings);
-        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 3200.0), Env::default());
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 4200.0), Env::default());
         rt.frame(0.0);
         rt.frame(0.5);
         assert!(!rt.state.discord_presence);
@@ -2355,5 +2521,112 @@ mod tests {
             (rm_pill[1] - hires_row[1]).abs() < 1.0,
             "Reduce Motion must skip quality pill flight: rm={rm_pill:?}, dest={hires_row:?}"
         );
+    }
+
+    #[test]
+    fn account_profile_shows_real_details_missing_unknown_and_retry_fallback() {
+        use std::sync::Arc;
+
+        use lyra_core::mock::MockCatalog;
+        use lyra_core::{AccountProfile, AccountSubscription, Artwork};
+
+        let mock = Arc::new(MockCatalog::default());
+        mock.set_account_profile(AccountProfile {
+            display_name: Some("Ada Lovelace".into()),
+            handle: Some("ada".into()),
+            subscription: AccountSubscription::Active,
+            storefront: Some("it".into()),
+            avatar: Some(Artwork {
+                url_template: "https://cdn.example/avatar/{w}x{h}cc.jpg".into(),
+                width: 640,
+                height: 640,
+                ..Artwork::default()
+            }),
+        });
+        let mut be = Backend::mock();
+        be.catalog = mock.clone();
+        let mut app = Lyra::new(be, Saved::default());
+        app.sync = true;
+        app.boot();
+        app.settings.account = AccountUi::SignedIn {
+            storefront: "it".into(),
+        };
+        app.load_account_profile();
+        app.go(Page::Settings);
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 1800.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+        assert!(rt.find("account-profile").is_some());
+        assert!(rt.find("account-avatar").is_some());
+        let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts.iter().any(|text| text == "Ada Lovelace"));
+        assert!(texts.iter().any(|text| text == "@ada"));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("subscription active"))
+        );
+        assert!(texts.iter().any(|text| text.contains("Storefront IT")));
+
+        // Missing display name is honest; explicit inactive differs from missing subscription.
+        rt.update(|s, _| {
+            s.account_profile = Load::Ready(AccountProfile {
+                subscription: AccountSubscription::Inactive,
+                ..AccountProfile::default()
+            });
+        });
+        rt.frame(0.02);
+        let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Display name unavailable"))
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("No active Apple Music subscription"))
+        );
+
+        // Failed profile shows an honest fallback with Retry, then recovers.
+        mock.set_account_profile_failure(true);
+        rt.update(|s, _| {
+            s.account_profile = Load::Idle;
+            s.load_account_profile();
+        });
+        rt.frame(0.02);
+        assert!(rt.find("account-profile-fallback").is_some());
+        assert!(rt.find("account-profile-retry").is_some());
+        mock.set_account_profile_failure(false);
+        rt.click("account-profile-retry");
+        rt.frame(0.02);
+        assert!(rt.find("account-profile").is_some());
+        assert!(rt.find("account-profile-fallback").is_none());
+    }
+
+    #[test]
+    fn zoom_controls_change_and_reset_zoom_from_settings() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.go(Page::Settings);
+        let mut rt = Runtime::new(app, crate::ui::view, (1200.0, 2800.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.2);
+        assert_eq!(rt.state.zoom_percent, 100);
+        rt.click("zoom-in");
+        rt.frame(0.1);
+        assert_eq!(rt.state.zoom_percent, 110);
+        assert_eq!(rt.zoom(), 1.1);
+        rt.click("zoom-out");
+        rt.frame(0.1);
+        assert_eq!(rt.state.zoom_percent, 100);
+        rt.click("zoom-out");
+        rt.frame(0.1);
+        assert_eq!(rt.state.zoom_percent, 90);
+        rt.click("zoom-reset");
+        rt.frame(0.1);
+        assert_eq!(rt.state.zoom_percent, 100);
+        assert_eq!(rt.zoom(), 1.0);
     }
 }

@@ -45,6 +45,11 @@ stroke!(
     "copy",
     "M10 8H19Q21 8 21 10V19Q21 21 19 21H10Q8 21 8 19V10Q8 8 10 8ZM4 15Q3 15 3 13V5Q3 3 5 3H13Q15 3 15 5"
 );
+stroke!(
+    EXTERNAL,
+    "external",
+    "M14 4H20V10M20 4L11 13M18 14V19Q18 20 17 20H5Q4 20 4 19V7Q4 6 5 6H10"
+);
 
 /// The app's own icon, in its own colours.
 pub static LYRA: Icon = Icon {
@@ -180,6 +185,11 @@ fill!(
     "M12 4.8L14.2 9.3L19.1 9.9L15.4 13.3L16.4 18.2L12 15.7L7.6 18.2L8.6 13.3L4.9 9.9L9.8 9.3Z"
 );
 stroke!(
+    STAR_OUTLINE,
+    "star-outline",
+    "M12 4.4L14.3 9L19.4 9.7L15.7 13.3L16.6 18.4L12 16L7.4 18.4L8.3 13.3L4.6 9.7L9.7 9Z"
+);
+stroke!(
     RADIO,
     "radio",
     "M4.5 9.5C6.6 7.2 9.2 6 12 6C14.8 6 17.4 7.2 19.5 9.5M7.2 12.2C8.5 10.8 10.2 10 12 10C13.8 10 15.5 10.8 16.8 12.2M12 14.2V20.2M9.2 20.2H14.8"
@@ -241,6 +251,11 @@ stroke!(FORWARD, "forward", "M9 5L16 12L9 19");
 stroke!(DOWNLOAD, "download", "M12 3v12M7 10l5 5 5-5M4 16v4h16v-4");
 stroke!(CHEVRON_DOWN, "chevron-down", "M5 9L12 16L19 9");
 stroke!(CHEVRON_RIGHT, "chevron-right", "M9.5 6L15.5 12L9.5 18");
+stroke!(
+    FOLDER,
+    "folder",
+    "M3 7Q3 5 5 5H9L11 7H19Q21 7 21 9V17Q21 19 19 19H5Q3 19 3 17Z"
+);
 /// The Apple-style bar uses quotes for Lyrics and a list without an add action.
 pub static BAR_LYRICS: Icon = Icon {
     name: "bar-lyrics",

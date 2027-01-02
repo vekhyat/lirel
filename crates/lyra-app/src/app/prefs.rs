@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::sort::LibrarySort;
 use crate::ui::mini::MiniStyle;
 
-use super::{Lyra, Page};
+use super::{DEFAULT_ZOOM_PERCENT, Lyra, Page, clamp_zoom_percent};
 
 const PREFS_ID: &str = "lyra";
 const PREFS_DEBOUNCE_SECS: f64 = 0.6;
@@ -149,6 +149,10 @@ pub struct Saved {
     pub atmos_spatial_only: bool,
     /// Binaural 7.1.4 HRTF rendering for Dolby Atmos on 2-channel outputs.
     pub spatial_audio: SpatialMode,
+    /// Prefer Apple's pre-rendered binaural AAC-LC headphone spatial mix when Spatial
+    /// Audio is on, the output is 2-channel, and bit-perfect audio is off.
+    #[serde(default, alias = "prefer_binaural", alias = "binaural_atmos")]
+    pub apple_binaural: bool,
     pub sidebar_open: bool,
     pub media_cache_gib: u32,
     /// Maximum side length in pixels. Zero keeps still covers.
@@ -159,6 +163,9 @@ pub struct Saved {
     pub limit_ambient_fps: bool,
     /// Opaque chrome instead of Liquid Glass (also follows the system setting).
     pub reduce_transparency: bool,
+    /// Interface zoom percentage, clamped to 80–200.
+    #[serde(default = "default_zoom_percent")]
+    pub zoom_percent: u16,
     pub appearance: Appearance,
     /// Active custom theme ID (`None` = standard System / Light / Dark appearance).
     #[serde(default)]
@@ -236,6 +243,10 @@ pub struct Saved {
     pub window_frame: WindowFrame,
 }
 
+fn default_zoom_percent() -> u16 {
+    DEFAULT_ZOOM_PERCENT
+}
+
 impl Default for Saved {
     fn default() -> Self {
         Saved {
@@ -249,6 +260,7 @@ impl Default for Saved {
             dolby_atmos: false,
             atmos_spatial_only: false,
             spatial_audio: SpatialMode::Auto,
+            apple_binaural: false,
             sidebar_open: true,
             media_cache_gib: 2,
             animated_artwork_px: 0,
@@ -256,6 +268,7 @@ impl Default for Saved {
             reduce_motion: false,
             limit_ambient_fps: false,
             reduce_transparency: false,
+            zoom_percent: DEFAULT_ZOOM_PERCENT,
             appearance: Appearance::Dark,
             custom_theme: None,
             accent: Default::default(),
@@ -329,6 +342,7 @@ impl Lyra {
             dolby_atmos: self.dolby_atmos,
             atmos_spatial_only: self.atmos_spatial_only,
             spatial_audio: self.spatial_audio,
+            apple_binaural: self.apple_binaural,
             sidebar_open: self.sidebar_open,
             media_cache_gib: self.media_cache_gib,
             animated_artwork_px: self.animated_artwork_px,
@@ -336,6 +350,7 @@ impl Lyra {
             reduce_motion: self.reduce_motion,
             limit_ambient_fps: self.limit_ambient_fps,
             reduce_transparency: self.reduce_transparency,
+            zoom_percent: self.zoom_percent,
             appearance: self.appearance,
             custom_theme: self.custom_theme.clone(),
             accent: self.accent,
@@ -463,6 +478,15 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         dolby_atmos: field!(dolby_atmos),
         atmos_spatial_only: field!(atmos_spatial_only),
         spatial_audio: field!(spatial_audio),
+        apple_binaural: json_field(
+            value,
+            "apple_binaural",
+            json_field(
+                value,
+                "prefer_binaural",
+                json_field(value, "binaural_atmos", fb.apple_binaural),
+            ),
+        ),
         sidebar_open: field!(sidebar_open),
         media_cache_gib: field!(media_cache_gib).min(10),
         animated_artwork_px: match field!(animated_artwork_px) {
@@ -473,6 +497,7 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         reduce_motion: field!(reduce_motion),
         limit_ambient_fps: field!(limit_ambient_fps),
         reduce_transparency: field!(reduce_transparency),
+        zoom_percent: clamp_zoom_percent(field!(zoom_percent)),
         appearance: field!(appearance),
         custom_theme: field!(custom_theme).filter(|id| !id.trim().is_empty()),
         accent: field!(accent),
@@ -582,6 +607,38 @@ mod tests {
             restored.ambient_fps(),
             if cfg!(target_os = "linux") { 60.0 } else { 0.0 }
         );
+    }
+
+    #[test]
+    fn zoom_percent_defaults_clamps_and_survives_a_save() {
+        assert_eq!(saved_from_value(&serde_json::json!({})).zoom_percent, 100);
+        assert_eq!(
+            saved_from_value(&serde_json::json!({"zoom_percent": 50})).zoom_percent,
+            80
+        );
+        assert_eq!(
+            saved_from_value(&serde_json::json!({"zoom_percent": 250})).zoom_percent,
+            200
+        );
+        assert_eq!(
+            saved_from_value(&serde_json::json!({"zoom_percent": 150})).zoom_percent,
+            150
+        );
+        assert_eq!(
+            saved_from_value(&serde_json::json!({"zoom_percent": "150"})).zoom_percent,
+            100
+        );
+
+        let saved = Saved {
+            zoom_percent: 175,
+            ..Saved::default()
+        };
+        let app = Lyra::new(crate::backend::Backend::mock(), saved);
+        let json = serde_json::to_value(app.snapshot_saved()).unwrap();
+        let restored = saved_from_value(&json);
+        assert_eq!(restored.zoom_percent, 175);
+        assert_eq!(app.zoom_percent, 175);
+        assert_eq!(app.zoom_scale(), 1.75);
     }
 
     #[test]
@@ -769,6 +826,39 @@ mod tests {
         let back = saved_from_value(&serde_json::to_value(saved).unwrap());
         assert!(back.dolby_atmos && back.atmos_spatial_only);
         assert_eq!(back.spatial_audio, SpatialMode::On);
+    }
+
+    #[test]
+    fn apple_binaural_defaults_off_and_round_trips() {
+        assert!(!saved_from_value(&serde_json::json!({})).apple_binaural);
+        assert!(!saved_from_value(&serde_json::json!({"apple_binaural": "yes"})).apple_binaural);
+        for (key, value) in [
+            (
+                "apple_binaural",
+                serde_json::json!({"apple_binaural": true}),
+            ),
+            (
+                "prefer_binaural",
+                serde_json::json!({"prefer_binaural": true}),
+            ),
+            (
+                "binaural_atmos",
+                serde_json::json!({"binaural_atmos": true}),
+            ),
+        ] {
+            assert!(saved_from_value(&value).apple_binaural, "{key}");
+        }
+        let saved = Saved {
+            apple_binaural: true,
+            dolby_atmos: true,
+            spatial_audio: SpatialMode::On,
+            ..Saved::default()
+        };
+        let back = saved_from_value(&serde_json::to_value(&saved).unwrap());
+        assert!(back.apple_binaural && back.dolby_atmos);
+        assert_eq!(back.spatial_audio, SpatialMode::On);
+        let bare: Saved = serde_json::from_str(r#"{"volume":0.5}"#).unwrap();
+        assert!(!bare.apple_binaural);
     }
 
     #[test]

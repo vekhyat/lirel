@@ -10,6 +10,15 @@ use lyra_core::{LOUDNESS_STEP, SongAnalysis};
 const MAX_TEMPO_GAP: f64 = 0.16;
 /// How far one beat may be from the usual length in the stretch that is blended.
 const MAX_BEAT_WOBBLE: f64 = 0.15;
+/// Share of beats that must stay near the median gap before trusting a pulse.
+const MIN_STEADY_SHARE: f64 = 0.85;
+/// Plausible beat lengths in seconds (40–240 BPM) for tapping analysis data.
+const MIN_BEAT_GAP: f64 = 0.25;
+const MAX_BEAT_GAP: f64 = 1.5;
+/// At most half of a blend may be filled by extrapolating past Apple's beat list.
+const MAX_EXTRAPOLATED_SHARE: f64 = 0.5;
+/// How many nearby phrase/bar starts to score for vocal avoidance.
+const MAX_START_CANDIDATES: usize = 12;
 /// Blend lengths in bars, longest first.
 const BARS: [usize; 3] = [8, 4, 2];
 const MIN_SECS: f64 = 4.0;
@@ -87,7 +96,23 @@ pub fn decide(a: &SongAnalysis, b: &SongAnalysis, earliest: f64, apart: bool) ->
     mix.map_or(Decision::Unknown, Decision::Mix)
 }
 
+fn ordered(times: &[f64]) -> bool {
+    times.iter().all(|t| t.is_finite()) && times.windows(2).all(|w| w[0] <= w[1])
+}
+
+fn add_start(starts: &mut Vec<f64>, t: f64, floor: f64, latest: f64, half: f64) {
+    if t >= floor - 1e-6
+        && t <= latest + half + 1e-6
+        && !starts.iter().any(|&seen| (seen - t).abs() < 0.03)
+    {
+        starts.push(t);
+    }
+}
+
 fn blend(a: &SongAnalysis, b: &SongAnalysis, earliest: f64) -> Option<MixPlan> {
+    if !ordered(&a.beats) || !ordered(&b.beats) {
+        return None;
+    }
     let end = faded_at(a)?;
     // A long quiet ending is part of the song.
     if silent_at(a).is_some_and(|silent| silent - end > MAX_CUT_SECS) {
@@ -104,31 +129,72 @@ fn blend(a: &SongAnalysis, b: &SongAnalysis, earliest: f64) -> Option<MixPlan> {
         if !keys_fit && bars > 4 {
             continue;
         }
-        let Some(grid) = aligned(a, b, b.bars[opening], bars, earliest, end) else {
-            continue;
-        };
-        let start = grid[0].from;
-        let length = grid[grid.len() - 1].at;
-        if !(MIN_SECS..=MAX_SECS).contains(&length) {
-            continue;
-        }
-        // The next song's opening, or a bar soon after it that keeps the voices apart.
-        let mut pick = (clash(a, b, &grid), grid);
-        for &entry in &b.bars[opening + 1..] {
-            if pick.0 < 0.05 || entry > b.bars[opening] + PHRASE_REACH_SECS {
-                break;
-            }
-            if let Some(grid) = aligned(a, b, entry, bars, start - 0.01, end)
-                && grid[0].from == start
+        let opening_bar = b.bars[opening];
+        let reach_end = opening_bar + PHRASE_REACH_SECS;
+        let first_heard = starts_at(b) - 0.05;
+        // Consider the next song's phrases within reach, with bars as fallback.
+        let mut entries: Vec<(f64, bool)> = b
+            .phrases
+            .iter()
+            .copied()
+            .filter(|&t| t >= first_heard && t <= reach_end + 1e-6)
+            .map(|t| (t, true))
+            .collect();
+        entries.extend(
+            b.bars[opening..]
+                .iter()
+                .copied()
+                .take_while(|&entry| entry <= reach_end + 1e-6)
+                .map(|t| (t, false)),
+        );
+        entries.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut deduped: Vec<(f64, bool)> = Vec::with_capacity(entries.len());
+        for (time, is_phrase) in entries {
+            if let Some(last) = deduped.last_mut()
+                && (last.0 - time).abs() < 0.03
             {
+                last.1 |= is_phrase;
+            } else {
+                deduped.push((time, is_phrase));
+            }
+        }
+        let mut pick: Option<(f64, bool, Vec<Moment>)> = None;
+        for (entry, is_phrase) in deduped {
+            for grid in aligned_candidates(a, b, entry, bars, earliest, end) {
+                let length = grid[grid.len() - 1].at;
+                if !(MIN_SECS..=MAX_SECS).contains(&length) {
+                    continue;
+                }
                 let voices = clash(a, b, &grid);
-                if voices < pick.0 - 0.1 {
-                    pick = (voices, grid);
+                let better = match &pick {
+                    None => true,
+                    Some((best_voices, best_is_phrase, best_grid)) => {
+                        let best_len = best_grid[best_grid.len() - 1].at;
+                        voices < *best_voices - 0.1
+                            || (*best_voices > MAX_CLASH
+                                && voices <= *best_voices + 0.02
+                                && length < best_len - 1e-6)
+                            || (!*best_is_phrase && is_phrase && voices <= *best_voices + 1e-9)
+                    }
+                };
+                if better {
+                    pick = Some((voices, is_phrase, grid));
                 }
             }
         }
-        let (voices, grid) = pick;
-        let better = best.as_ref().is_none_or(|(v, _)| voices < v - 0.1);
+        let Some((voices, _, grid)) = pick else {
+            continue;
+        };
+        let length = grid[grid.len() - 1].at;
+        let better = match &best {
+            None => true,
+            Some((best_voices, best_plan)) => {
+                voices < *best_voices - 0.1
+                    || (*best_voices > MAX_CLASH
+                        && voices <= *best_voices + 0.02
+                        && length < best_plan.last().at - 1e-6)
+            }
+        };
         if better {
             best = Some((
                 voices,
@@ -146,61 +212,64 @@ fn blend(a: &SongAnalysis, b: &SongAnalysis, earliest: f64) -> Option<MixPlan> {
     best.map(|(_, plan)| plan)
 }
 
-/// `bars` bars of `a` ending by `end`, laid beat on beat over `b` from `entry`.
-fn aligned(
-    a: &SongAnalysis,
-    b: &SongAnalysis,
-    entry: f64,
-    bars: usize,
-    earliest: f64,
-    end: f64,
-) -> Option<Vec<Moment>> {
-    let b_from = b.beats.iter().position(|&t| (t - entry).abs() < 0.03)?;
-    let b_beat = usual_gap(&b.beats[b_from..], 32)?;
-    let a_until = a.beats.partition_point(|&t| t <= end);
-    let a_beat = usual_gap(&a.beats[a_until.saturating_sub(32)..a_until], 32)?;
+fn tempo_steps(a_beat: f64, b_beat: f64) -> Option<(usize, usize)> {
+    if !(MIN_BEAT_GAP..=MAX_BEAT_GAP).contains(&a_beat)
+        || !(MIN_BEAT_GAP..=MAX_BEAT_GAP).contains(&b_beat)
+    {
+        return None;
+    }
     // One song may count twice as fast as the other for the same pulse.
-    let (a_step, b_step) = [(1, 1), (2, 1), (1, 2)]
+    [(1, 1), (2, 1), (1, 2)]
         .into_iter()
         .map(|(x, y)| ((x as f64 * a_beat / (y as f64 * b_beat)).ln().abs(), (x, y)))
         .min_by(|x, y| x.0.total_cmp(&y.0))
-        .filter(|(gap, _)| *gap <= MAX_TEMPO_GAP)?
-        .1;
-    let beats = bars * 4;
-    let to: Vec<f64> = (0..=beats)
-        .map(|k| b.beats.get(b_from + k * b_step).copied())
-        .collect::<Option<_>>()?;
+        .filter(|(gap, _)| *gap <= MAX_TEMPO_GAP)
+        .map(|(_, steps)| steps)
+}
 
-    let span = beats as f64 * a_step as f64 * a_beat;
-    let latest = end - span;
-    let floor = earliest.max(latest - MAX_CUT_SECS);
-    let last_in = |marks: &[f64], from: f64| {
-        let until = marks.partition_point(|&t| t <= latest + a_beat / 2.0);
-        marks[..until].last().copied().filter(|&t| t >= from)
-    };
-    let start = last_in(&a.phrases, floor.max(latest - PHRASE_REACH_SECS))
-        .or_else(|| last_in(&a.bars, floor))?;
-    let a_from = a.beats.iter().position(|&t| (t - start).abs() < 0.03)?;
-    let from: Vec<f64> = (0..=beats)
-        .map(|k| {
-            let i = a_from + k * a_step;
-            // Apple stops counting where a fade gets too quiet. The pulse goes on.
-            let past = (i + 1).saturating_sub(a.beats.len()) as f64;
-            let known = a.beats[i.min(a.beats.len() - 1)];
-            let t = known + past * a_beat;
-            (t <= a.duration).then_some(t)
-        })
-        .collect::<Option<_>>()?;
-    if !steady(&from) || !steady(&to) {
+/// Follows `count` beats of `a` from `from_idx`, extending Apple's pulse past the end
+/// of its beat list only for a bounded part of the blend.
+fn beat_path(
+    beats: &[f64],
+    from_idx: usize,
+    step: usize,
+    count: usize,
+    usual: f64,
+    duration: f64,
+) -> Option<Vec<f64>> {
+    let last_index = beats.len().checked_sub(1)?;
+    let mut out = Vec::with_capacity(count + 1);
+    let mut extrapolated = 0usize;
+    for k in 0..=count {
+        let index = from_idx.checked_add(k.checked_mul(step)?)?;
+        let known = beats[index.min(last_index)];
+        let past = (index + 1).saturating_sub(beats.len());
+        if past > 0 {
+            extrapolated += 1;
+        }
+        let t = known + past as f64 * usual;
+        if t > duration {
+            return None;
+        }
+        out.push(t);
+    }
+    if extrapolated as f64 > out.len() as f64 * MAX_EXTRAPOLATED_SHARE {
         return None;
     }
+    Some(out)
+}
 
-    // Each beat lasts a little less like the first song's and a little more like the second's.
-    let mut grid = vec![Moment {
+fn grid_from_paths(from: &[f64], to: &[f64]) -> Option<Vec<Moment>> {
+    if from.len() != to.len() || from.len() < 2 {
+        return None;
+    }
+    let beats = from.len() - 1;
+    let mut grid = Vec::with_capacity(beats + 1);
+    grid.push(Moment {
         at: 0.0,
         from: from[0],
         to: to[0],
-    }];
+    });
     let mut at = 0.0;
     for k in 0..beats {
         let share = (k as f64 + 0.5) / beats as f64;
@@ -212,6 +281,95 @@ fn aligned(
         });
     }
     Some(grid)
+}
+
+/// Candidate `bars`-bar grids ending near `end`, laid beat on beat over `b` from `entry`.
+/// Phrase/bar starts in the first song are scored as well so a nearby instrumental phrase
+/// can keep two vocal parts apart.
+fn aligned_candidates(
+    a: &SongAnalysis,
+    b: &SongAnalysis,
+    entry: f64,
+    bars: usize,
+    earliest: f64,
+    end: f64,
+) -> Vec<Vec<Moment>> {
+    let Some(b_from) = b.beats.iter().position(|&t| (t - entry).abs() < 0.03) else {
+        return Vec::new();
+    };
+    let Some(b_beat) = usual_gap(&b.beats[b_from..], 32) else {
+        return Vec::new();
+    };
+    let a_until = a.beats.partition_point(|&t| t <= end);
+    if a_until == 0 || a.beats.is_empty() {
+        return Vec::new();
+    }
+    let Some(a_beat) = usual_gap(&a.beats[a_until.saturating_sub(32)..a_until], 32) else {
+        return Vec::new();
+    };
+    let Some((a_step, b_step)) = tempo_steps(a_beat, b_beat) else {
+        return Vec::new();
+    };
+    let beats = bars * 4;
+    let mut to = Vec::with_capacity(beats + 1);
+    for k in 0..=beats {
+        let Some(&t) = b.beats.get(b_from + k * b_step) else {
+            return Vec::new();
+        };
+        to.push(t);
+    }
+    if !steady(&to) {
+        return Vec::new();
+    }
+
+    let span = beats as f64 * a_step as f64 * a_beat;
+    let latest = end - span;
+    let floor = earliest.max(latest - MAX_CUT_SECS);
+    let reach_floor = floor.max(latest - PHRASE_REACH_SECS);
+    let half = a_beat / 2.0;
+    let mut starts = Vec::new();
+    let mut phrases: Vec<f64> = a
+        .phrases
+        .iter()
+        .copied()
+        .filter(|&t| t >= reach_floor - 1e-6 && t <= latest + half + 1e-6)
+        .collect();
+    phrases.sort_by(f64::total_cmp);
+    phrases.reverse();
+    for t in phrases.into_iter().take(MAX_START_CANDIDATES) {
+        add_start(&mut starts, t, floor, latest, half);
+    }
+    let mut bars_marks: Vec<f64> = a
+        .bars
+        .iter()
+        .copied()
+        .filter(|&t| t >= floor - 1e-6 && t <= latest + half + 1e-6)
+        .collect();
+    bars_marks.sort_by(f64::total_cmp);
+    bars_marks.reverse();
+    for t in bars_marks.into_iter().take(MAX_START_CANDIDATES) {
+        add_start(&mut starts, t, floor, latest, half);
+    }
+    if starts.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for start in starts {
+        let Some(a_from) = a.beats.iter().position(|&t| (t - start).abs() < 0.03) else {
+            continue;
+        };
+        let Some(from) = beat_path(&a.beats, a_from, a_step, beats, a_beat, a.duration) else {
+            continue;
+        };
+        if !steady(&from) {
+            continue;
+        }
+        if let Some(grid) = grid_from_paths(&from, &to) {
+            out.push(grid);
+        }
+    }
+    out
 }
 
 /// The next song under the first one's dying seconds, or a smooth equal-power blend across the
@@ -266,19 +424,23 @@ fn ending(a: &SongAnalysis, b: &SongAnalysis, earliest: f64) -> Option<MixPlan> 
     if length < MIN_ENDING_SECS || (b.duration > 0.0 && to + length > b.duration) {
         return None;
     }
+    let grid = vec![
+        Moment {
+            at: 0.0,
+            from: start,
+            to,
+        },
+        Moment {
+            at: length,
+            from: silent,
+            to: to + length,
+        },
+    ];
+    // Over a natural dying ending the incoming song normally enters dry. If both
+    // parts still sing through it, use the smoother equal-power entry instead.
+    let fade_in = fade_in || clash(a, b, &grid) > MAX_CLASH;
     Some(MixPlan {
-        grid: vec![
-            Moment {
-                at: 0.0,
-                from: start,
-                to,
-            },
-            Moment {
-                at: length,
-                from: silent,
-                to: to + length,
-            },
-        ],
+        grid,
         beats: false,
         fade_in,
     })
@@ -316,35 +478,73 @@ fn starts_at(song: &SongAnalysis) -> f64 {
     first.unwrap_or(0) as f64 * LOUDNESS_STEP
 }
 
-/// The median gap over at most `count` beats.
+/// The median gap over at most `count` beats, rejecting implausible pulse lengths.
 fn usual_gap(beats: &[f64], count: usize) -> Option<f64> {
     let mut gaps: Vec<f64> = beats.windows(2).take(count).map(|w| w[1] - w[0]).collect();
     if gaps.len() < 7 {
         return None;
     }
     gaps.sort_by(f64::total_cmp);
-    Some(gaps[gaps.len() / 2]).filter(|gap| *gap > 0.2)
+    Some(gaps[gaps.len() / 2]).filter(|gap| (MIN_BEAT_GAP..=MAX_BEAT_GAP).contains(gap))
 }
 
+/// A pulse is steady when most consecutive gaps stay within [`MAX_BEAT_WOBBLE`]
+/// of the median; isolated irregular or missing beats must not steer a blend.
 fn steady(beats: &[f64]) -> bool {
+    if beats.len() < 8 {
+        return false;
+    }
     let Some(usual) = usual_gap(beats, beats.len()) else {
         return false;
     };
-    beats
-        .windows(2)
-        .all(|w| ((w[1] - w[0]) / usual - 1.0).abs() <= MAX_BEAT_WOBBLE)
+    let mut near = 0usize;
+    for w in beats.windows(2) {
+        let gap = w[1] - w[0];
+        if gap <= 0.0 {
+            return false;
+        }
+        if ((gap / usual) - 1.0).abs() <= MAX_BEAT_WOBBLE {
+            near += 1;
+        }
+    }
+    near as f64 >= (beats.len() - 1) as f64 * MIN_STEADY_SHARE
+}
+
+/// Share of `[from, to]` covered by the union of a song's vocal intervals.
+fn sung_share(song: &SongAnalysis, from: f64, to: f64) -> f64 {
+    if to <= from {
+        return 0.0;
+    }
+    let mut strengths: Vec<(f64, f64)> = song
+        .vocals
+        .iter()
+        .copied()
+        .filter(|&(start, end)| start.is_finite() && end.is_finite() && end > start)
+        .map(|(start, end)| (start.max(from), end.min(to)))
+        .filter(|&(start, end)| end > start)
+        .collect();
+    if strengths.is_empty() {
+        return 0.0;
+    }
+    strengths.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut covered = 0.0;
+    let (mut current_start, mut current_end) = strengths[0];
+    for &(start, end) in &strengths[1..] {
+        if start <= current_end {
+            current_end = current_end.max(end);
+        } else {
+            covered += current_end - current_start;
+            current_start = start;
+            current_end = end;
+        }
+    }
+    covered += current_end - current_start;
+    (covered / (to - from)).clamp(0.0, 1.0)
 }
 
 /// The share of the blend in which both songs sing.
 fn clash(a: &SongAnalysis, b: &SongAnalysis, grid: &[Moment]) -> f64 {
-    let sings = |song: &SongAnalysis, from: f64, to: f64| {
-        let sung: f64 = song
-            .vocals
-            .iter()
-            .map(|&(start, end)| (end.min(to) - start.max(from)).max(0.0))
-            .sum();
-        sung > (to - from) * 0.3
-    };
+    let sings = |song: &SongAnalysis, from: f64, to: f64| sung_share(song, from, to) > 0.3;
     let both = grid
         .windows(2)
         .filter(|w| sings(a, w[0].from, w[1].from) && sings(b, w[0].to, w[1].to))
@@ -491,11 +691,12 @@ mod tests {
     fn the_voices_are_kept_apart_when_a_bar_nearby_allows_it() {
         let (mut a, mut b) = (song(120.0, 200.0, 0.0), song(120.0, 200.0, 0.0));
         a.vocals = vec![(0.0, 200.0)];
-        // Sings for its first two bars, then plays on alone.
+        // Sings for its first two bars, then plays on alone. The 8 s phrase and
+        // 4 s bar are both vocal-free, so the phrase entry is preferred.
         b.vocals = vec![(0.0, 4.0), (60.0, 90.0)];
         let plan = mix(&a, &b, 100.0);
         assert_eq!(clash(&a, &b, &plan.grid), 0.0);
-        assert_eq!(plan.first().to, 4.0);
+        assert_eq!(plan.first().to, 8.0);
     }
 
     #[test]
@@ -516,5 +717,86 @@ mod tests {
         let (a, b) = (song(120.0, 200.0, 0.0), song(120.0, 200.0, 0.0));
         let plan = mix(&a, &b, 189.0);
         assert!(plan.beats && plan.first().from >= 189.0);
+    }
+
+    #[test]
+    fn double_time_incoming_song_matches_on_the_same_pulse() {
+        let (a, b) = (song(86.0, 200.0, 0.0), song(172.0, 200.0, 0.0));
+        let plan = mix(&a, &b, 100.0);
+        assert!(plan.beats);
+        let first = plan.first();
+        assert!(on(&a.phrases, first.from) || on(&a.bars, first.from));
+        let step = plan.grid[1];
+        assert!((step.from - first.from - 60.0 / 86.0).abs() < 1e-6);
+        assert!((step.to - first.to - 2.0 * 60.0 / 172.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn missing_beats_and_short_songs_do_not_get_untrusted_beat_plans() {
+        let (mut a, b) = (song(120.0, 200.0, 10.0), song(120.0, 200.0, 10.0));
+        // Drop a quarter of the beats so the median still looks like 120 BPM,
+        // but too many gaps are irregular to trust the grid.
+        let mut dropped = 0usize;
+        a.beats = a
+            .beats
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(index, t)| {
+                if index % 4 == 2 {
+                    dropped += 1;
+                    None
+                } else {
+                    Some(t)
+                }
+            })
+            .collect();
+        assert!(dropped > 0);
+        a.bars = a.beats.iter().copied().step_by(4).collect();
+        a.phrases = a.bars.iter().copied().step_by(4).collect();
+        let plan = mix(&a, &b, 100.0);
+        assert!(!plan.beats);
+        assert!(!plan.fade_in);
+
+        let short_a = song(120.0, 3.0, 0.0);
+        let short_b = song(120.0, 3.0, 0.0);
+        let short_plan = mix(&short_a, &short_b, 0.0);
+        assert!(!short_plan.beats);
+        assert!(short_plan.first().from >= 0.0);
+        assert!(short_plan.last().from <= 3.0 + 1e-9);
+        assert!(short_plan.last().to <= 3.0 + 1e-9);
+    }
+
+    #[test]
+    fn b_entry_phrases_within_reach_are_preferred_over_equal_clash_bars() {
+        let (mut a, mut b) = (song(120.0, 200.0, 0.0), song(120.0, 200.0, 0.0));
+        a.vocals = vec![(0.0, 200.0)];
+        b.vocals = vec![(0.0, 2.0)];
+        // The 2 s bar is vocal-free and earlier, but the 3 s phrase has the same
+        // clash and is preferred.
+        b.phrases.push(3.0);
+        let plan = mix(&a, &b, 100.0);
+        assert_eq!(plan.first().to, 3.0);
+        assert_eq!(clash(&a, &b, &plan.grid), 0.0);
+    }
+
+    #[test]
+    fn overlapping_vocals_count_once_and_long_clashes_prefer_shorter_blends() {
+        let song_with_lines = |lines: Vec<(f64, f64)>| {
+            let mut s = song(120.0, 200.0, 0.0);
+            s.vocals = lines;
+            s
+        };
+        let overlapped = song_with_lines(vec![(10.0, 11.0), (10.5, 11.5)]);
+        assert!((sung_share(&overlapped, 10.0, 12.0) - 0.75).abs() < 1e-6);
+        // Overlapping lines count once, so their union saturates at full coverage.
+        assert!((sung_share(&overlapped, 10.0, 11.5) - 1.0).abs() < 1e-6);
+
+        let a = song_with_lines(vec![(0.0, 200.0)]);
+        let b = song_with_lines(vec![(0.0, 200.0)]);
+        let plan = mix(&a, &b, 100.0);
+        assert!(plan.beats);
+        assert!(clash(&a, &b, &plan.grid) > MAX_CLASH);
+        assert_eq!(plan.grid.len(), 9, "two bars instead of sixteen seconds");
     }
 }

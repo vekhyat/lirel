@@ -23,10 +23,10 @@ use lyra_audio::{
     PlayerState as AudioState, QueueHandle,
 };
 use lyra_core::{
-    AudioOutputDevice, Blend, Credentials, DrmAccount, DrmAuthStep, EqualizerSettings, Error,
-    Failure, LosslessStatus, LoudnessSettings, OutputKind, Playback, PlaybackPref, PlayerState,
-    PlayerStatus, QualityPref, Result, SingAlongSettings, SpatialMode, StreamQuality, Track,
-    TransitionMode,
+    AudioOutputDevice, Blend, Credentials, DrmAccount, DrmAuthStep, EqualizerMode,
+    EqualizerSettings, Error, Failure, LosslessStatus, LoudnessSettings, OutputKind, Playback,
+    PlaybackPref, PlayerState, PlayerStatus, QualityPref, Result, SingAlongSettings, SpatialMode,
+    StreamQuality, Track, TransitionMode,
 };
 use lyra_fairplay::{Account, Decryptor, FairPlay, Paths};
 use lyra_stream::{
@@ -2051,13 +2051,14 @@ fn track_quality(track: &StreamTrack) -> StreamQuality {
     let Some(f) = track.format() else {
         return StreamQuality::default();
     };
+    let binaural = track.is_binaural();
     StreamQuality {
         codec: f.codec.as_str().into(),
         sample_rate: f.sample_rate,
         bit_depth: f.bits.map(u32::from),
         bitrate_kbps: f.bitrate_kbps,
-        channels: None,
-        spatial: false,
+        channels: (f.codec == Codec::Aac && binaural).then_some(2),
+        spatial: binaural,
     }
 }
 
@@ -2088,7 +2089,7 @@ fn stream_quality(
             Codec::DolbyAudio => layout.channels().min(stream.init().channels),
             Codec::Alac | Codec::Aac => 2,
         }),
-        spatial: codec == Codec::Atmos && layout.is_binaural(),
+        spatial: track.is_binaural() || (codec == Codec::Atmos && layout.is_binaural()),
     }
 }
 
@@ -2103,8 +2104,11 @@ fn want_for(quality: QualityPref) -> Want {
 /// Ordered rendition preference list for `pref`, from most preferred to AAC fallback.
 pub(crate) fn wants_for(pref: PlaybackPref) -> Vec<Want> {
     let stereo = want_for(pref.quality);
-    let mut wants = Vec::with_capacity(3);
+    let mut wants = Vec::with_capacity(4);
     if pref.dolby_atmos {
+        if pref.wants_apple_binaural() {
+            wants.push(Want::Binaural);
+        }
         wants.push(Want::Atmos);
         if !pref.skip_dolby_audio {
             wants.push(Want::DolbyAudio);
@@ -2125,6 +2129,7 @@ pub(crate) fn track_want(track: &StreamTrack, pref: PlaybackPref) -> Want {
         Some(Codec::Alac) => Want::Alac {
             hi_res: matches!(pref.quality, QualityPref::HiResLossless),
         },
+        Some(Codec::Aac) if track.is_binaural() => Want::Binaural,
         Some(Codec::Aac) => Want::Aac,
         None => want_for(pref.quality),
     }
@@ -2193,10 +2198,18 @@ fn volume_of(volume: u8) -> f32 {
 }
 
 fn equalizer_of(eq: &EqualizerSettings) -> Option<Equalizer> {
-    eq.enabled.then_some(Equalizer {
+    if !eq.enabled {
+        return None;
+    }
+    let (bands_db, parametric) = match eq.mode {
+        EqualizerMode::Graphic => (eq.bands, Default::default()),
+        EqualizerMode::Parametric => ([0.0; 10], eq.parametric),
+    };
+    Some(Equalizer {
         preamp_db: eq.preamp,
         auto_preamp: eq.auto_preamp,
-        bands_db: eq.bands,
+        bands_db,
+        parametric,
     })
 }
 
@@ -3578,6 +3591,94 @@ mod tests {
     }
 
     #[test]
+    fn apple_binaural_is_gated_by_output_spatial_mode_and_bit_perfect() {
+        let base = PlaybackPref::with_spatial(QualityPref::Lossless, true, SpatialMode::On)
+            .with_apple_binaural(true);
+        assert!(base.wants_apple_binaural() && base.needs_output());
+        assert_eq!(
+            wants_for(base),
+            vec![
+                Want::Binaural,
+                Want::Atmos,
+                Want::DolbyAudio,
+                LOSSLESS,
+                Want::Aac
+            ]
+        );
+        let headphone = PlaybackPref {
+            spatial_only: true,
+            ..base
+        }
+        .for_output(true, false);
+        assert!(headphone.apple_binaural && headphone.dolby_atmos);
+        assert_eq!(
+            wants_for(headphone),
+            vec![Want::Binaural, Want::Atmos, LOSSLESS, Want::Aac]
+        );
+
+        // A 5.1/7.1 sink keeps native Dolby Atmos surround, never the 2-channel binaural mix.
+        let surround = base.for_output(true, true);
+        assert!(!surround.apple_binaural && surround.dolby_atmos);
+        assert_eq!(
+            wants_for(surround),
+            vec![Want::Atmos, Want::DolbyAudio, LOSSLESS, Want::Aac]
+        );
+        // 2-channel speakers with Auto spatial are stereo, not binaural.
+        let speakers = base.for_output(false, false);
+        assert!(!speakers.apple_binaural && speakers.dolby_atmos);
+        assert!(!wants_for(speakers).contains(&Want::Binaural));
+
+        // Spatial Audio Off never picks the pre-rendered binaural rendition.
+        let off = PlaybackPref::with_spatial(QualityPref::Lossless, true, SpatialMode::Off)
+            .with_apple_binaural(true);
+        assert!(!off.wants_apple_binaural() && !off.needs_output());
+        assert!(!off.for_output(true, false).apple_binaural);
+        assert!(!wants_for(off).contains(&Want::Binaural));
+
+        // Bit-perfect bypasses the feature at runtime while keeping saved settings intact.
+        let exact = base.with_bit_perfect(true);
+        assert!(!exact.apple_binaural && !exact.dolby_atmos);
+        assert_eq!(wants_for(exact), vec![LOSSLESS, Want::Aac]);
+        assert!(
+            base.apple_binaural,
+            "the original preference is not mutated"
+        );
+        // Atmospheric fallback for a song without a binaural variant keeps the old order.
+        let fallback = PlaybackPref::with_spatial(QualityPref::High, true, SpatialMode::On)
+            .with_apple_binaural(true);
+        let tries = Arc::new(Mutex::new(Vec::new()));
+        let seen = tries.clone();
+        let track = lookup_with_fallback("1", fallback, &AtomicBool::new(false), |want| {
+            lock(&seen).push(want);
+            match want {
+                Want::Binaural => Err(Error::Engine("no binaural".into())),
+                Want::Atmos => Ok(resolved_track()),
+                _ => Err(Error::Engine("not reached".into())),
+            }
+        })
+        .unwrap();
+        assert!(!track.is_binaural());
+        assert_eq!(*lock(&tries), vec![Want::Binaural, Want::Atmos]);
+
+        // And the pre-rendered track itself reports honest AAC quality with spatial output.
+        let mut binaural = resolved_track();
+        binaural.variant = Selected::Aac(AacVariant {
+            url: "https://cdn.test/binaural.m3u8".into(),
+            bitrate_kbps: 256,
+            binaural: true,
+        });
+        assert_eq!(track_want(&binaural, fallback), Want::Binaural);
+        let quality = track_quality(&binaural);
+        assert_eq!(quality.codec, "aac");
+        assert_eq!(quality.bitrate_kbps, Some(256));
+        assert_eq!(quality.channels, Some(2));
+        assert!(quality.spatial && quality.is_binaural());
+        assert_eq!(quality.channels_label(), Some("Binaural"));
+        assert_eq!(quality.label(), "256 kbps AAC");
+        assert!(!quality.is_atmos() && !quality.is_dolby_audio() && !quality.is_dolby());
+    }
+
+    #[test]
     fn volume_and_equalizer_conversion() {
         assert_eq!([0, 50, 100, 200].map(volume_of), [0.0, 0.5, 1.0, 1.0]);
         let mut eq = EqualizerSettings {
@@ -3593,6 +3694,8 @@ mod tests {
             preamp_db: 3.0,
             auto_preamp: false,
             bands_db: [2.0; 10],
+
+            parametric: Default::default(),
         };
         assert_eq!(equalizer_of(&eq), Some(want_eq));
         eq.auto_preamp = true;
@@ -3602,6 +3705,28 @@ mod tests {
                 preamp_db: 3.0,
                 auto_preamp: true,
                 bands_db: [2.0; 10],
+
+                parametric: Default::default(),
+            })
+        );
+
+        // In parametric mode only the parametric filters reach the player; the 10-band
+        // curve stays saved without affecting the output.
+        eq.mode = EqualizerMode::Parametric;
+        assert!(eq.parametric.push(lyra_core::ParamFilter {
+            kind: lyra_core::ParamFilterKind::Peak,
+            frequency: 1_500.0,
+            gain: 4.0,
+            q: 2.0,
+            ..lyra_core::ParamFilter::default()
+        }));
+        assert_eq!(
+            equalizer_of(&eq),
+            Some(Equalizer {
+                preamp_db: 3.0,
+                auto_preamp: true,
+                bands_db: [0.0; 10],
+                parametric: eq.parametric,
             })
         );
     }
@@ -3682,6 +3807,7 @@ mod tests {
         track.aac = Some(AacVariant {
             url: "https://cdn.test/alternate?exp=1500".into(),
             bitrate_kbps: 256,
+            binaural: false,
         });
         recent.insert(key.clone(), &track, now);
         assert!(recent.get(&key, at(379)).is_some() && recent.get(&key, at(380)).is_none());
@@ -3798,6 +3924,7 @@ mod tests {
         aac.variant = Selected::Aac(AacVariant {
             url: String::new(),
             bitrate_kbps: 256,
+            binaural: false,
         });
         let mut renditions = Renditions::new(
             LOSSLESS_PREF,
@@ -4435,6 +4562,7 @@ mod tests {
         aac_track.variant = Selected::Aac(AacVariant {
             url: String::new(),
             bitrate_kbps: 256,
+            binaural: false,
         });
         let aac_copy = aac_track.clone();
         pb.play_resolving(&song(), LOSSLESS_PREF, END, move |_, _, w, _| {
@@ -4810,6 +4938,86 @@ mod tests {
         assert!(record_completed_if_eligible(&cache, &in_stereo, true));
         near(Mix::DolbyAudioInStereo, 4.0);
         near(Mix::DolbyAudio, -8.0);
+        // Pre-rendered binaural AAC is its own mix: its measurement does not replace
+        // stereo AAC, and the stereo AAC cache never supplies its level.
+        let binaural = lyra_audio::CompletedMeasurement {
+            integrated_lufs: -24.0,
+            mix: Mix::Binaural,
+            ..in_stereo
+        };
+        assert!(record_completed_if_eligible(&cache, &binaural, true));
+        // A 0.5 (-6.02 dBFS) peak limits the wanted +8 dB boost to the -1 dBFS ceiling:
+        // -1 - 20*log10(0.5) = 5.0206 dB.
+        near(Mix::Binaural, 5.0206);
+        near(Mix::Stereo, -8.0);
+        near(Mix::Atmos, 2.0);
+        assert_eq!(lock(&cache).get("1:atmos"), Some((-18.0, 0.5)));
+        assert_eq!(lock(&cache).get("1:dolby-audio-stereo"), Some((-20.0, 0.5)));
+        assert_eq!(lock(&cache).get("1:dolby-audio"), None);
+        assert_eq!(lock(&cache).get("1:binaural"), Some((-24.0, 0.5)));
+        assert_eq!(lock(&cache).get("1"), None);
+
+        // With a realistic low peak the same +8 dB binaural mixed gain is uncapped, and
+        // another mix keeps its own uncapped gain and cache key.
+        let low_binaural = lyra_audio::CompletedMeasurement {
+            track_id: "3".into(),
+            integrated_lufs: -24.0,
+            peak: 0.1,
+            mix: Mix::Binaural,
+            ..binaural
+        };
+        assert!(record_completed_if_eligible(&cache, &low_binaural, true));
+        let uncapped = resolve_known_loudness(&cache, "3", Mix::Binaural, None).unwrap();
+        assert!((uncapped.gain_db(-16.0) - 8.0).abs() < 0.01);
+        let low_stereo = lyra_audio::CompletedMeasurement {
+            integrated_lufs: -20.0,
+            peak: 0.1,
+            mix: Mix::Stereo,
+            ..low_binaural
+        };
+        assert!(record_completed_if_eligible(&cache, &low_stereo, true));
+        let stereo_uncapped = resolve_known_loudness(&cache, "3", Mix::Stereo, None).unwrap();
+        assert!((stereo_uncapped.gain_db(-16.0) - 4.0).abs() < 0.01);
+        assert_eq!(lock(&cache).get("3:binaural"), Some((-24.0, 0.1)));
+        assert_eq!(lock(&cache).get("3"), Some((-20.0, 0.1)));
+        assert_eq!(lock(&cache).get("3:atmos"), None);
+
+        // A stereo measurement does not populate the binaural key, and binaural has no
+        // stale stereo cache hit before its own measurement or iTunNORM.
+        let isolated = Mutex::new(LoudnessCache::in_memory());
+        assert!(record_measurement_if_eligible(
+            &isolated,
+            "2",
+            Mix::Stereo,
+            -12.0,
+            0.9,
+            Duration::ZERO,
+            180.0,
+            Duration::from_secs(180),
+            true,
+            false,
+        ));
+        assert_eq!(
+            resolve_known_loudness(&isolated, "2", Mix::Binaural, None),
+            None
+        );
+        let from_sc = resolve_known_loudness(&isolated, "2", Mix::Binaural, apple)
+            .expect("binaural falls back to its own iTunNORM");
+        assert!((from_sc.integrated_lufs - (-8.0)).abs() < 0.01);
+        assert!(record_measurement_if_eligible(
+            &isolated,
+            "2",
+            Mix::Binaural,
+            -19.0,
+            0.7,
+            Duration::ZERO,
+            180.0,
+            Duration::from_secs(180),
+            true,
+            true,
+        ));
+        assert_eq!(lock(&isolated).get("2"), Some((-12.0, 0.9)));
+        assert_eq!(lock(&isolated).get("2:binaural"), Some((-19.0, 0.7)));
     }
 
     #[test]

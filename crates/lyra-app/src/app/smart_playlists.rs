@@ -723,30 +723,39 @@ impl Lyra {
         let title = name.clone();
         let count = tracks.len();
         self.export_busy = true;
+        let uncertain_title = title.clone();
         self.spawn_playlist_create(
             "export smart playlist",
             tr!("smart.export_failed"),
             move |be, epoch| playlist_save::create(be, epoch, &name, desc.as_deref(), &tracks),
-            move |s, (created, missing)| {
+            move |s, outcome| {
                 s.export_busy = false;
-                s.playlists
-                    .insert(created.id.clone(), Load::Ready(created.clone()));
-                s.session_playlists.retain(|p| p.id != created.id);
-                s.session_playlists.insert(0, created.clone());
-                if let Load::Ready(list) = &mut s.lib_playlists {
-                    list.retain(|p| p.id != created.id);
-                    list.insert(0, created);
-                    s.playlist_order_cache.get_mut().clear();
+                match outcome {
+                    playlist_save::SaveOutcome::Created(created, missing) => {
+                        let created = *created;
+                        s.playlists
+                            .insert(created.id.clone(), Load::Ready(created.clone()));
+                        s.session_playlists.retain(|p| p.id != created.id);
+                        s.session_playlists.insert(0, created.clone());
+                        if let Load::Ready(list) = &mut s.lib_playlists {
+                            list.retain(|p| p.id != created.id);
+                            list.insert(0, created);
+                            s.playlist_order_cache.get_mut().clear();
+                        }
+                        s.library_changed();
+                        s.startup.force_refresh = true;
+                        s.load_library_playlists();
+                        s.startup.force_refresh = false;
+                        if let Some((list, err)) = missing {
+                            s.offer_rest(list, &err);
+                            return;
+                        }
+                        s.show_toast(tr_count!("smart.exported", count, title = title));
+                    }
+                    playlist_save::SaveOutcome::ResponseUncertain(err) => {
+                        s.handle_playlist_create_uncertain(&uncertain_title, &err);
+                    }
                 }
-                s.library_changed();
-                s.startup.force_refresh = true;
-                s.load_library_playlists();
-                s.startup.force_refresh = false;
-                if let Some((list, err)) = missing {
-                    s.offer_rest(list, &err);
-                    return;
-                }
-                s.show_toast(tr_count!("smart.exported", count, title = title));
             },
             |s| s.export_busy = false,
         );

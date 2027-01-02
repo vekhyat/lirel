@@ -159,15 +159,12 @@ To set the right sample rate for your DAC, follow the lossless audio guide for
 #### Animated covers
 
 Animated covers are off by default. Choose a resolution in **Settings → Appearance**
-to enable them on supported albums. Offline Mode plays cached loops only. Reduce
-motion or disabling the media cache keeps covers still. Use **Clear cache** to
-remove loops along with cached audio.
+to enable them on supported albums, artist portraits and playlist covers.
+Offline Mode plays cached loops only. Reduce motion or disabling the media cache
+keeps covers still. Use **Clear cache** to remove loops along with cached audio.
 
-Windows uses Media Foundation. Linux release builds use a system H.264 decoder
-if available. When you enable animated covers and Lirel needs a decoder, it
-downloads the codec pack and prompts you to restart. Source builds can use the
-GStreamer base and good plugins and an H.264 decoder such as
-`gstreamer1.0-libav` on Ubuntu or `gst-libav` on Arch.
+Linux builds decode loops with a built-in H.264 decoder and need no extra codec
+packages, downloads or restarts. Windows uses Media Foundation.
 
 ### Library, playlists and discovery
 
@@ -282,6 +279,12 @@ format with your audio output format. For a USB DAC, you can also check
 song's own sample rate, also while another app plays on the same device. PipeWire agrees
 if the rate is in `default.clock.allowed-rates`, and resamples otherwise. The standalone
 `lyra-audio` tool supports `--exclusive`, while the Linux desktop app uses PipeWire.
+
+During a shared-output crossfade or AutoMix between tracks with different sample rates,
+Lirel converts the incoming track to the active output rate for the overlap and remainder so
+the output does not switch mid-song. The quality badge still shows the source stream's native
+quality, not the converted output rate. Exclusive output only overlaps matching sample rates;
+bit-perfect output bypasses mixing.
 
 On Windows, shared mode uses the output format selected in Windows sound settings.
 

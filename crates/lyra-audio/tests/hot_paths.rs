@@ -107,6 +107,7 @@ fn measure(name: &str, iterations: usize, mut run: impl FnMut()) {
 
 const SAMPLE_COUNT: usize = 128;
 const SAMPLE_BYTES: usize = 16 << 10;
+const SAMPLE_DURATION: u32 = 4096;
 const PAYLOAD_BYTES: usize = SAMPLE_COUNT * SAMPLE_BYTES;
 
 struct InPlace;
@@ -134,7 +135,7 @@ fn fragment() -> Fragment {
         samples: (0..SAMPLE_COUNT)
             .map(|i| Sample {
                 range: i * SAMPLE_BYTES..(i + 1) * SAMPLE_BYTES,
-                duration: 4096,
+                duration: SAMPLE_DURATION,
                 iv: Vec::new(),
                 subsamples: Vec::new(),
             })
@@ -152,8 +153,11 @@ fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
 
 fn fragment_bytes() -> Vec<u8> {
     let moof = |offset: u32| {
-        let mut words = vec![0x201, SAMPLE_COUNT as u32, offset];
-        words.extend(std::iter::repeat_n(SAMPLE_BYTES as u32, SAMPLE_COUNT));
+        let mut words = vec![0x301, SAMPLE_COUNT as u32, offset];
+        for _ in 0..SAMPLE_COUNT {
+            words.push(SAMPLE_DURATION);
+            words.push(SAMPLE_BYTES as u32);
+        }
         let trun: Vec<_> = words.into_iter().flat_map(u32::to_be_bytes).collect();
         let tfhd = mp4_box(b"tfhd", &[0, 2, 0, 0, 0, 0, 0, 1]);
         mp4_box(
@@ -166,6 +170,42 @@ fn fragment_bytes() -> Vec<u8> {
         mp4_box(b"mdat", &vec![0; PAYLOAD_BYTES]),
     ]
     .concat()
+}
+
+fn clear_sample_tables(bytes: &mut [u8]) {
+    let mut pos = 0;
+    while pos + 8 <= bytes.len() {
+        let size = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        if size < 8 || pos + size > bytes.len() {
+            break;
+        }
+        let typ = [
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ];
+        let body = &mut bytes[pos + 8..pos + size];
+        match &typ {
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => clear_sample_tables(body),
+            b"stsz" if body.len() >= 12 => body[8..12].fill(0),
+            b"stts" | b"stsc" | b"stco" | b"co64" if body.len() >= 8 => body[4..8].fill(0),
+            _ => {}
+        }
+        pos += size;
+    }
+}
+
+fn loopback_fixture() -> (Vec<u8>, usize) {
+    let fixture = include_bytes!("fixtures/192000-24.m4a").as_slice();
+    let (reader, _) = Reader::new(fixture).unwrap();
+    let init_len = reader.position() as usize;
+    let mut init = fixture[..init_len].to_vec();
+    // The m4a fixture is unfragmented: its moov sample tables still point at
+    // the fixture's own mdat (and its first frame is 10031 bytes). Clear them
+    // so the parsed init has no index and the synthetic fragment is read.
+    clear_sample_tables(&mut init);
+    ([init, fragment_bytes()].concat(), init_len)
 }
 
 struct ShortReads<'a>(&'a [u8]);
@@ -291,13 +331,25 @@ fn decode_throughput() {
 }
 
 #[test]
+fn loopback_fixture_is_fragmented() {
+    let (bytes, init_len) = loopback_fixture();
+    let (mut reader, init) = Reader::new(bytes.as_slice()).unwrap();
+    assert_eq!(reader.position() as usize, init_len);
+    assert!(init.index.is_none());
+    let fragment = reader.next_fragment().unwrap().unwrap();
+    assert_eq!(fragment.samples.len(), SAMPLE_COUNT);
+    assert_eq!(fragment.data.len(), PAYLOAD_BYTES);
+    for sample in &fragment.samples {
+        assert_eq!(sample.range.end - sample.range.start, SAMPLE_BYTES);
+        assert_eq!(sample.duration, SAMPLE_DURATION);
+    }
+}
+
+#[test]
 #[ignore = "release microbenchmark"]
 fn loopback_stream() {
     const ITERATIONS: usize = 60;
-    let fixture = include_bytes!("fixtures/192000-24.m4a").as_slice();
-    let (reader, _) = Reader::new(fixture).unwrap();
-    let init_len = reader.position() as usize;
-    let bytes = [&fixture[..init_len], &fragment_bytes()].concat();
+    let (bytes, init_len) = loopback_fixture();
     let body_len = bytes.len();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());

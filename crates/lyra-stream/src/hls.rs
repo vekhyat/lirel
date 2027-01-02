@@ -53,6 +53,21 @@ pub struct AlacVariant {
 pub struct AacVariant {
     pub url: String,
     pub bitrate_kbps: u32,
+    /// Apple's pre-rendered binaural headphone spatial mix (`audio-stereo-<kbps>-binaural`).
+    /// Older saved receipts lack this field and load as plain stereo AAC.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub binaural: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl AacVariant {
+    /// Whether this rendition is Apple's pre-rendered binaural headphone mix.
+    pub const fn is_binaural(&self) -> bool {
+        self.binaural
+    }
 }
 
 /// The chosen Dolby Atmos (E-AC-3) variant. `bitrate_kbps` is 0 when the master does not label it.
@@ -167,7 +182,40 @@ impl Master {
         best.map(|((bitrate_kbps, _), v)| AacVariant {
             url: v.url.clone(),
             bitrate_kbps,
+            binaural: false,
         })
+    }
+
+    /// Best Apple pre-rendered binaural headphone spatial variant: stereo AAC-LC
+    /// (`CODECS="mp4a.40.2"`) whose AUDIO group is explicitly
+    /// `audio-stereo-<kbps>-binaural`, highest kbps first, then highest bandwidth.
+    /// Plain stereo, downmix (`-downmix`), HE-AAC (`mp4a.40.5`), Atmos, AC-3 and muxed
+    /// video variants never match. A master without an explicit binaural group has none;
+    /// Apple offers one on Atmos and Dolby Audio songs alike.
+    pub fn select_binaural(&self) -> Option<AacVariant> {
+        let mut best: Option<((u32, u64), &Variant)> = None;
+        for v in &self.variants {
+            if !v.codecs.trim().eq_ignore_ascii_case("mp4a.40.2") {
+                continue;
+            }
+            let Some(kbps) = binaural_aac_kbps(&v.audio_group) else {
+                continue;
+            };
+            let key = (kbps, v.bandwidth);
+            if best.is_none_or(|b| key > b.0) {
+                best = Some((key, v));
+            }
+        }
+        best.map(|((bitrate_kbps, _), v)| AacVariant {
+            url: v.url.clone(),
+            bitrate_kbps,
+            binaural: true,
+        })
+    }
+
+    /// Alias for [`Self::select_binaural`].
+    pub fn select_binaural_aac(&self) -> Option<AacVariant> {
+        self.select_binaural()
     }
 
     /// Best Dolby Atmos (E-AC-3) variant: CODECS exactly `ec-3`, highest
@@ -262,6 +310,18 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
 /// `audio-stereo-<kbps>` → kbps; None for any other group (binaural, downmix, HE, Atmos, …).
 fn aac_kbps(group: &str) -> Option<u32> {
     let kbps = strip_prefix_ignore_ascii_case(group, "audio-stereo-")?;
+    if kbps.is_empty() || !kbps.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    kbps.parse().ok().filter(|k| (16..=1024).contains(k))
+}
+
+/// `audio-stereo-<kbps>-binaural` → kbps; None for plain stereo, downmix, HE, Atmos, ….
+fn binaural_aac_kbps(group: &str) -> Option<u32> {
+    let group = group.to_ascii_lowercase();
+    let kbps = group
+        .strip_prefix("audio-stereo-")?
+        .strip_suffix("-binaural")?;
     if kbps.is_empty() || !kbps.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -683,6 +743,27 @@ mod tests {
     }
 
     #[test]
+    fn binaural_aac_kbps_labels() {
+        assert_eq!(binaural_aac_kbps("audio-stereo-256-binaural"), Some(256));
+        assert_eq!(binaural_aac_kbps("AUDIO-STEREO-128-BINAURAL"), Some(128));
+        for bad in [
+            "audio-stereo-256",
+            "audio-stereo-256-downmix",
+            "audio-HE-stereo-64-binaural",
+            "audio-mono-256-binaural",
+            "audio-stereo-binaural",
+            "audio-stereo-256-binaural-extra",
+            "audio-stereo-8-binaural",
+            "audio-stereo-99999999999-binaural",
+            "audio-atmos-2768",
+            "audio-ac3-384",
+            "",
+        ] {
+            assert_eq!(binaural_aac_kbps(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn atmos_kbps_labels() {
         assert_eq!(atmos_kbps("audio-atmos-2768"), Some(768));
         assert_eq!(atmos_kbps("AUDIO-ATMOS-2448"), Some(448));
@@ -753,5 +834,32 @@ mod tests {
                 "https://cdn.example.com/x.m3u8?q=1"
             ]
         );
+    }
+
+    #[test]
+    fn aac_variant_plain_receipts_stay_compatible_and_binaural_is_opt_in() {
+        let plain = AacVariant {
+            url: "https://cdn/aac.m3u8".into(),
+            bitrate_kbps: 256,
+            binaural: false,
+        };
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("binaural"), "{json}");
+        // The exact shape older receipts stored has no binaural field.
+        let old: AacVariant =
+            serde_json::from_str(r#"{"url":"https://cdn/aac.m3u8","bitrate_kbps":256}"#).unwrap();
+        assert_eq!(old, plain);
+        assert!(!old.is_binaural());
+
+        let binaural = AacVariant {
+            url: "https://cdn/aac-binaural.m3u8".into(),
+            bitrate_kbps: 256,
+            binaural: true,
+        };
+        let json = serde_json::to_string(&binaural).unwrap();
+        assert!(json.contains(r#""binaural":true"#), "{json}");
+        let back: AacVariant = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, binaural);
+        assert!(back.is_binaural());
     }
 }

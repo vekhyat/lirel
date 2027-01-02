@@ -104,6 +104,8 @@ fn preamp_scales_and_clamps_within_full_scale() {
         preamp_db: -6.020_6,
         auto_preamp: false,
         bands_db: [0.0; 10],
+
+        parametric: Default::default(),
     };
     let mut filter = EqFilter::with_settings(44100, Some(&eq));
     let mut samples = vec![1 << 30, -(1 << 30)];
@@ -114,6 +116,8 @@ fn preamp_scales_and_clamps_within_full_scale() {
         preamp_db: 12.0,
         auto_preamp: false,
         bands_db: [0.0; 10],
+
+        parametric: Default::default(),
     };
     filter.set(Some(&boost));
     let dry = sine(44100, 1000.0, 0.1, 44100);
@@ -241,6 +245,8 @@ fn every_preset_is_clean(rate: u32) {
                     preamp_db: 0.0,
                     auto_preamp: true,
                     bands_db: preset.bands(),
+
+                    parametric: Default::default(),
                 };
                 let play = |samples: &[i32]| {
                     let mut samples = samples.to_vec();
@@ -292,6 +298,8 @@ fn audio_with_headroom_gets_the_exact_curve() {
                 preamp_db,
                 auto_preamp: false,
                 bands_db: preset.bands(),
+
+                parametric: Default::default(),
             }));
             let tones = [(60.0, 0.5), (1000.0, 0.3), (8000.0, 0.2)];
             let mut samples = mix(48_000, &tones.map(|(f, a)| (f, a * amplitude)), 0.5);
@@ -331,6 +339,8 @@ fn live_changes_keep_the_filter_stable() {
             preamp_db: 0.0,
             auto_preamp: false,
             bands_db: [(i % 25) as f32 - 12.0; 10],
+
+            parametric: Default::default(),
         };
         filter.set(Some(&eq));
         filter.process(chunk);

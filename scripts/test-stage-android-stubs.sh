@@ -52,6 +52,18 @@ assert_desktop() {
     grep -Fxq "Exec=$launcher %U" "$entry" || fail "wrong launcher in $entry"
     grep -Fxq 'StartupWMClass=lyra' "$entry" || fail "wrong window class in $entry"
     grep -Fxq 'Icon=lyra' "$entry" || fail "wrong icon in $entry"
+    local mime
+    mime="$(grep -E '^MimeType=' "$entry" || true)"
+    [ -n "$mime" ] || fail "desktop entry does not register Apple Music link schemes"
+    for scheme in music musics itms itmss; do
+        case ";$mime;" in
+            *"x-scheme-handler/$scheme;"*) ;;
+            *) fail "desktop entry missing x-scheme-handler/$scheme" ;;
+        esac
+    done
+    case "$mime" in
+        *x-scheme-handler/https*) fail "desktop entry must not claim generic https" ;;
+    esac
     [ -s "$icons/scalable/apps/lyra.svg" ] || fail "missing SVG in $icons"
     for sz in 64 128 256 512; do
         [ -s "$icons/${sz}x${sz}/apps/lyra.png" ] || fail "missing $sz px icon in $icons"

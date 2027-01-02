@@ -37,10 +37,10 @@ const LIGHT: [(f32, f32); 5] = [(0.0, 0.0), (0.25, 0.5), (0.5, 1.0), (0.75, 0.5)
 const LIGHT_SECS: f64 = 1.8;
 
 /// The playing song's cover, with the incoming one passing over it during an overlap.
-pub fn cover(s: &Lyra, w: f32, h: f32, radius: f32, bordered: bool, t: Theme) -> El {
+pub fn cover(s: &Lyra, w: f32, h: f32, radius: f32, bordered: bool, surface: &str, t: Theme) -> El {
     let now = s.now.as_ref().and_then(|tr| tr.artwork.as_ref());
     let Some(mix) = s.mix.as_ref().filter(|m| m.from.artwork != m.to.artwork) else {
-        return kit::crossfade_artwork_surface(s, now, w, h, radius, bordered, t);
+        return kit::crossfade_artwork_surface(s, now, w, h, radius, bordered, surface, t);
     };
     let incoming = kit::artwork_surface(s, mix.to.artwork.as_ref(), w, h, 0.0, false, t);
     let layer = if t.reduced_motion {

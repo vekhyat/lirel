@@ -7,7 +7,8 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use lyra_core::{
-    Album, Artist, Artwork, AudioTraits, Item, Playlist, Station, StreamQuality, Track,
+    Album, Artist, Artwork, AudioTraits, Item, MotionTarget, Playlist, Station, StreamQuality,
+    Track,
 };
 use rune::tok::TextStyle;
 use rune::{
@@ -17,7 +18,7 @@ use rune::{
 };
 
 use crate::app::gestures::Surface;
-use crate::app::{Lyra, Page};
+use crate::app::{Lyra, Page, is_openable_album_id};
 use crate::i18n;
 use crate::icons;
 use crate::queue::Start;
@@ -723,6 +724,7 @@ pub fn channels_label(q: &StreamQuality) -> Option<&'static str> {
         "Stereo" => tr!("sound.stereo"),
         "Atmos → Stereo" => tr!("sound.atmos_stereo"),
         "7.1.4 → Binaural" => tr!("sound.atmos_binaural"),
+        "Binaural" => tr!("sound.binaural"),
         "Dolby Audio → Stereo" => tr!("sound.dolby_audio_stereo"),
         layout => layout,
     })
@@ -886,12 +888,56 @@ pub fn title_with_explicit(
     light_badge: bool,
     t: Theme,
 ) -> El {
+    title_row(None, title, font, color, gap, explicit, light_badge, t)
+}
+
+/// [`Self::title_with_explicit`] for now-playing titles that can marquee only when they
+/// overflow their measured viewport while playback and the visibility/motion gates allow it.
+#[allow(clippy::too_many_arguments)]
+pub fn title_with_explicit_marquee(
+    s: &Lyra,
+    slot: crate::ui::marquee::Slot,
+    title: &str,
+    font: TextStyle,
+    color: Color,
+    gap: f32,
+    explicit: bool,
+    light_badge: bool,
+    t: Theme,
+) -> El {
+    title_row(
+        Some((s, slot)),
+        title,
+        font,
+        color,
+        gap,
+        explicit,
+        light_badge,
+        t,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn title_row(
+    marquee: Option<(&Lyra, crate::ui::marquee::Slot)>,
+    title: &str,
+    font: TextStyle,
+    color: Color,
+    gap: f32,
+    explicit: bool,
+    light_badge: bool,
+    t: Theme,
+) -> El {
+    let title_el = match marquee {
+        Some((s, slot)) => crate::ui::marquee::title(s, title, font, color, slot, t.reduced_motion),
+        None => label(title, font, color).shrink().min_w(0.0).truncate(),
+    };
     row()
         .w_full()
         .min_w(0.0)
         .gap(gap)
         .center_y()
-        .child(label(title, font, color).shrink().min_w(0.0).truncate())
+        .child(title_el)
         .child_opt(explicit.then(|| {
             if light_badge {
                 explicit_mark_light()
@@ -1008,6 +1054,7 @@ pub fn crossfade_artwork_surface(
     h: f32,
     radius: f32,
     bordered: bool,
+    surface: &str,
     t: Theme,
 ) -> El {
     let cover = art.zip(s.art.get(art)).map(|(art, a)| {
@@ -1024,45 +1071,71 @@ pub fn crossfade_artwork_surface(
     });
     artwork_surface(s, art, w, h, radius, false, t)
         .child_opt(cover)
-        .child_opt(
-            s.now
-                .as_ref()
-                .filter(|_| w.min(h) >= 128.0)
-                .and_then(|tr| motion_cover(s, art, &tr.id, radius, t)),
-        )
+        .child_opt(s.now.as_ref().filter(|_| w.min(h) >= 128.0).and_then(|tr| {
+            motion_cover(
+                s,
+                art,
+                &MotionTarget::Song(tr.id.clone()),
+                surface,
+                radius,
+                t,
+            )
+        }))
         .child_opt(bordered.then(|| artwork_border(radius, t).key("rim")))
 }
 
-/// Overlay a catalog album's loop on its still artwork.
+/// Overlay a resource's loop on its still artwork.
 pub fn motion_cover(
     s: &Lyra,
     art: Option<&Artwork>,
-    song: &str,
+    target: &MotionTarget,
+    surface: &str,
     radius: f32,
     t: Theme,
 ) -> Option<El> {
     let key = &art?.url_template;
-    if t.reduced_motion || key.is_empty() || !s.can_animate(song) {
+    if t.reduced_motion || key.is_empty() || !s.can_animate(target) {
         return None;
     }
     let layer = |name| pin_fill(el().key(format!("{name}-{key}"))).a11y_hidden();
+    let token = crate::motion::SurfaceToken::new(surface);
+    let key_text = key.to_owned();
+    let with_surfaces = |layer: El| {
+        let (show_key, hide_key, remove_key) =
+            (key_text.clone(), key_text.clone(), key_text.clone());
+        let (show_token, hide_token, remove_token) = (token.clone(), token.clone(), token.clone());
+        let show_target = target.clone();
+        layer
+            .on_visible(move |s: &mut Lyra, visible, tx| {
+                if visible {
+                    s.show_film_surface(&show_key, &show_token, show_target.clone());
+                } else {
+                    s.hide_film_surface(&hide_key, &hide_token, tx);
+                }
+            })
+            .on_unmount(move |s: &mut Lyra, tx| {
+                s.remove_film_surface(&remove_key, &remove_token, tx);
+            })
+    };
     match s.films.get(key) {
-        Some(player) => Some(
+        #[cfg(not(all(target_os = "linux", feature = "real")))]
+        Some(Some(crate::motion::FilmRef::Player(player))) => Some(with_surfaces(
             layer("film")
                 .radius(radius)
                 .clip_rounded(radius)
-                .video(player?, SurfaceFit::Fill)
+                .video(player, SurfaceFit::Fill)
                 .transition(Transition::opacity()),
-        ),
-        None => {
-            let request = layer("want-film");
-            let (key, song) = (key.clone(), song.to_owned());
-            Some(request.on_visible(move |s: &mut Lyra, seen, _| {
-                if seen {
-                    s.want_film(key.clone(), song.clone());
-                }
-            }))
-        }
+        )),
+        #[cfg(any(all(target_os = "linux", feature = "real"), test))]
+        Some(Some(crate::motion::FilmRef::Pixels(pixels))) => Some(with_surfaces(
+            layer("film")
+                .radius(radius)
+                .clip_rounded(radius)
+                .pixels_fit(pixels, SurfaceFit::Fill)
+                .transition(Transition::opacity()),
+        )),
+        Some(None) if !s.films.is_loading(key) => None,
+        Some(None) | None => Some(with_surfaces(layer("want-film"))),
     }
 }
 
@@ -1215,13 +1288,16 @@ impl<'a> ItemRef<'a> {
     }
 
     pub fn disabled(self) -> bool {
-        matches!(self, Self::Track(track) if !track.playable())
+        matches!(self, Self::Track(track) if !track.playable() && !track.is_music_video)
     }
 
     /// The title as assistive technology hears it, with an album's explicit rating.
     pub fn accessible_label(self) -> Cow<'a, str> {
         match self {
             Self::Album(album) => Cow::Owned(album_card_label(album)),
+            Self::Track(track) if track.is_music_video => {
+                Cow::Owned(tr!("action.watch_video", title = track.title))
+            }
             _ => Cow::Borrowed(self.title()),
         }
     }
@@ -1243,7 +1319,7 @@ impl<'a> ItemRef<'a> {
 enum CardAction {
     Album(String),
     Playlist(String),
-    Artist(String, Option<Box<Artwork>>),
+    Artist(Box<Artist>),
     Station(Box<Station>),
     Track(Box<Track>),
 }
@@ -1253,7 +1329,7 @@ impl CardAction {
         match item {
             ItemRef::Album(a) => Self::Album(a.id.clone()),
             ItemRef::Playlist(p) => Self::Playlist(p.id.clone()),
-            ItemRef::Artist(a) => Self::Artist(a.id.clone(), a.artwork.clone().map(Box::new)),
+            ItemRef::Artist(a) => Self::Artist(Box::new((*a).clone())),
             ItemRef::Station(st) => Self::Station(Box::new(st.clone())),
             ItemRef::Track(t) => Self::Track(Box::new(t.clone())),
         }
@@ -1261,10 +1337,21 @@ impl CardAction {
 
     fn run(&self, s: &mut Lyra, matched: String) {
         match self {
-            Self::Album(id) => s.go_from(Page::Album(id.clone()), matched),
-            Self::Playlist(id) => s.go_from(Page::Playlist(id.clone()), matched),
-            Self::Artist(id, art) => s.open_artist_card(id.clone(), matched, art.as_deref()),
+            Self::Album(id) => {
+                let id = id.trim();
+                if is_openable_album_id(id) {
+                    s.go_from(Page::Album(id.to_string()), matched);
+                }
+            }
+            Self::Playlist(id) => {
+                let id = id.trim();
+                if !id.is_empty() {
+                    s.go_from(Page::Playlist(id.to_string()), matched);
+                }
+            }
+            Self::Artist(artist) => s.open_item(&Item::Artist((**artist).clone()), matched),
             Self::Station(st) => s.open_station((**st).clone()),
+            Self::Track(t) if t.is_music_video => s.open_video(t),
             Self::Track(t) => s.play_tracks(vec![(**t).clone()], Start::Track(0)),
         }
     }
@@ -1274,7 +1361,7 @@ impl CardAction {
         Some(match self {
             Self::Album(id) => MenuTarget::Album(id.clone()),
             Self::Playlist(id) => MenuTarget::Playlist(id.clone()),
-            Self::Artist(id, _) => MenuTarget::Artist(id.clone()),
+            Self::Artist(artist) => MenuTarget::Artist(artist.id.clone()),
             Self::Track(track) => MenuTarget::Track {
                 track: track.clone(),
                 playlist: None,
@@ -1287,8 +1374,9 @@ impl CardAction {
         match self {
             Self::Album(id) => s.play_album(id, Start::Play),
             Self::Playlist(id) => s.play_playlist(id, Start::Play),
-            Self::Artist(id, _) => s.go(Page::Artist(id.clone())),
+            Self::Artist(artist) => s.open_item(&Item::Artist((**artist).clone()), String::new()),
             Self::Station(st) => s.open_station((**st).clone()),
+            Self::Track(t) if t.is_music_video => s.open_video(t),
             Self::Track(t) => s.play_tracks(vec![(**t).clone()], Start::Track(0)),
         }
     }
@@ -1471,7 +1559,8 @@ pub fn item_card_ref_guarded(
         }
     };
     let action = Rc::new(CardAction::from_ref(item));
-    let play = (!round && !item.disabled()).then(|| {
+    let is_video = matches!(item, ItemRef::Track(track) if track.is_music_video);
+    let play = (!round && !item.disabled() && !is_video).then(|| {
         let play_action = Rc::clone(&action);
         card_hover_play(!t.glass.solid)
             .role("button")

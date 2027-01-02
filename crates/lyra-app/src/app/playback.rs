@@ -178,11 +178,6 @@ impl Lyra {
     // ── Playback ────────────────────────────────────────────────────────────
 
     pub fn play_tracks(&mut self, tracks: Vec<Track>, start: Start) {
-        if let Start::Track(i) = start
-            && let Some(video) = tracks.get(i).filter(|track| track.is_music_video)
-        {
-            return self.open_video(video);
-        }
         self.pending_play = None;
         let prev = (self.status.state != PlayerState::Ended)
             .then(|| {
@@ -206,10 +201,15 @@ impl Lyra {
         self.start_chosen(EndReason::SkipForward);
     }
 
-    /// Opens a music video in the browser: Lyra has no player for them. What plays goes on.
+    /// Opens an explicit, validated Apple Music video link in the browser: Lyra has no
+    /// player for videos. What plays goes on.
     pub fn open_video(&mut self, video: &Track) {
         let storefront = self.settings.creds.storefront.as_str();
-        self.open_link = crate::ui::menu::song_share_url(storefront, video);
+        self.open_link = video
+            .is_music_video
+            .then(|| crate::share::music_video_link(storefront, &video.id, &video.title))
+            .flatten()
+            .filter(|url| crate::links::validate_music_video_url(url).is_ok());
         self.show_info_toast(if self.open_link.is_some() {
             tr!("toast.video_opening")
         } else {
@@ -217,9 +217,25 @@ impl Lyra {
         });
     }
 
+    /// Consumes the queued browser action after re-validating it on the final open path.
+    /// A tampered or non-Apple URL never reaches the OS opener.
+    pub(crate) fn drain_open_link(&mut self) -> Option<String> {
+        let link = self.open_link.take()?;
+        if crate::share::validate_music_video_external_url(&link).is_ok() {
+            Some(link)
+        } else {
+            self.show_error_toast(tr!("toast.video_unsupported"));
+            None
+        }
+    }
+
     /// Plays an album, loading it first when its tracks are not here yet (a card's play
     /// button or context menu on a shelf the user has not opened).
     pub fn play_album(&mut self, id: &str, start: Start) {
+        let id = id.trim();
+        if !super::is_openable_album_id(id) {
+            return;
+        }
         self.queue_seq += 1;
         if let Some(a) = self.albums.get(id).and_then(Load::ready) {
             let tracks = a.tracks.clone();
@@ -483,6 +499,7 @@ impl Lyra {
             },
             move |s, r| s.finish_play(seq, start_ms, r),
         );
+        self.hydrate_now_playing_favorites();
         // Only fetch hero-size artwork ahead of play() when it is immediately on screen;
         // lyrics, track-id enrichment, notifications, autoplay, and prefetch run once audio
         // opens so they never contend with the time-to-first-audio critical path.
@@ -589,6 +606,7 @@ impl Lyra {
                 // and leave the surviving selection ready for an explicit Play.
                 self.play_seq += 1;
                 self.now = next;
+                self.hydrate_now_playing_favorites();
                 self.quality = None;
                 self.status = PlayerStatus::default();
                 self.progress = Default::default();
@@ -1070,14 +1088,74 @@ impl Lyra {
         }
     }
 
+    /// Reveals and focuses the track named by an album `?i=` or song link once its album has
+    /// loaded and the album track list has been laid out. The row may be far beyond the album
+    /// page's mounted virtual window; the virtual list scroll request materializes it, focus
+    /// makes it the keyboard/assistive target, and a polite announcement says which song and
+    /// album are being shown.
+    pub(crate) fn follow_linked_album_song(&mut self, tx: &mut Tx) -> bool {
+        if !self.linked_album_reveal {
+            return false;
+        }
+        if !self.render_active() || !tx.window_visible() {
+            return false;
+        }
+        let Some(song) = self.linked_album_song.clone() else {
+            self.linked_album_reveal = false;
+            return false;
+        };
+        let Page::Album(id) = &self.page else {
+            self.linked_album_reveal = false;
+            return false;
+        };
+        let target = match self.albums.get(id) {
+            Some(Load::Ready(album)) => album
+                .tracks
+                .iter()
+                .enumerate()
+                .find(|(_, track)| track.id == song)
+                .map(|(index, track)| {
+                    (
+                        format!("{}-{}", track.id, index),
+                        track.title.clone(),
+                        album.title.clone(),
+                    )
+                }),
+            Some(Load::Failed(_)) => None,
+            _ => return false,
+        };
+        let Some((row_key, song_title, album_title)) = target else {
+            self.linked_album_reveal = false;
+            return false;
+        };
+        if self.motion_reduced() {
+            tx.scroll_center_in_instant("scroll", row_key.clone());
+        } else {
+            tx.scroll_center_in("scroll", row_key.clone());
+        }
+        // The virtual list owns the row element's key (the inner row key is replaced by the
+        // virtual row key), so focus that same revealed key rather than a `row-...` key.
+        tx.focus_when_shown_in("scroll", row_key, true);
+        tx.announce(
+            tr!(
+                "toast.link_song_revealed",
+                song = song_title,
+                album = album_title
+            ),
+            rune::LiveRegion::Polite,
+        );
+        self.linked_album_reveal = false;
+        true
+    }
+
     /// Scrolls the playing row to the centre once it is in the tree.
     fn follow_current_row(&mut self, tx: &mut Tx) -> bool {
-        if !self.reveal_current {
+        if !self.reveal_current || !self.render_active() {
             return false;
         }
         if let Some(key) = self.current_row_key() {
             self.reveal_current = false;
-            if self.reduce_motion {
+            if self.motion_reduced() {
                 tx.scroll_center_in_instant("scroll", key);
             } else {
                 tx.scroll_center_in("scroll", key);
@@ -1241,6 +1319,10 @@ impl Lyra {
     pub fn tick(&mut self, t: f64, tx: &mut Tx) -> bool {
         self.clock = t;
         self.clock_at = std::time::Instant::now();
+        // Rune stops drawing hidden/minimized/occluded windows, but `poll` and due timers
+        // still run. Gate app-owned visual timers and render prep here while keeping audio
+        // status polling, history/scrobbling, downloads, updates and DRM restore running.
+        let rendering = self.render_active() && tx.window_visible();
         if self.fullscreen != self.fullscreen_was_open {
             if !self.fullscreen {
                 let session = self.fullscreen_session;
@@ -1261,15 +1343,19 @@ impl Lyra {
             }
             self.fullscreen_was_open = self.fullscreen;
         }
-        if self.lyrics_prep.get() {
+        if rendering && self.lyrics_prep.get() {
             if crate::ui::lyrics::prepare_big(self, std::time::Duration::from_millis(2)) {
                 self.lyrics_prep.set(false);
             } else {
                 tx.wake_after(Duration::from_millis(16));
             }
         }
-        let mut changed = self.follow_current_row(tx);
-        if self.fullscreen_fallback_at > 0.0 {
+        let mut changed = false;
+        if rendering {
+            changed |= self.follow_linked_album_song(tx);
+            changed |= self.follow_current_row(tx);
+        }
+        if rendering && self.fullscreen_fallback_at > 0.0 {
             if t >= self.fullscreen_fallback_at {
                 self.fullscreen_fallback_at = 0.0;
                 let mut finished = false;
@@ -1291,8 +1377,15 @@ impl Lyra {
                 tx.wake_after(Duration::from_secs_f64(self.fullscreen_fallback_at - t));
             }
         }
-        changed |= self.retry_recommendations(tx);
-        if let Some(at) = self.fullscreen_detail_at {
+        // AutoPlay queue refill/retry is background playback work and must keep running while
+        // hidden, including a queue that ran out at the end of a song. Its queue changes are
+        // only a visual repaint request when the window is actually rendering; showing the
+        // window marks it dirty and rebuilds from the updated state.
+        let retried = self.retry_recommendations(tx);
+        if rendering {
+            changed |= retried;
+        }
+        if rendering && let Some(at) = self.fullscreen_detail_at {
             if !self.fullscreen || t >= at {
                 self.fullscreen_detail_at = None;
                 changed |= self.fullscreen;
@@ -1301,7 +1394,7 @@ impl Lyra {
             }
         }
         // Redraw the setup progress bar while the libraries download.
-        if self.settings.installing {
+        if rendering && self.settings.installing {
             tx.wake_after(Duration::from_millis(150));
             changed = true;
         }
@@ -1310,7 +1403,7 @@ impl Lyra {
         {
             tx.wake_after(wake);
         }
-        if let Some(toast) = &self.toast {
+        if rendering && let Some(toast) = &self.toast {
             if toast.until <= t {
                 self.toast = None;
                 changed = true;
@@ -1328,14 +1421,21 @@ impl Lyra {
             if poll_due && !self.sync && !self.status_in_flight {
                 self.poll_status(t);
             }
-            self.progress.tick(t);
-            if !self.lyrics_on_screen() {
+            if rendering {
+                self.progress.tick(t);
+            }
+            if !(rendering && self.lyrics_on_screen()) {
                 // Hidden line changes need no view commits. Recompute from the
                 // current playhead when the lyrics panel opens again.
                 self.lyric_line = None;
                 self.lyric_glide = None;
                 self.lyric_fill_ms = None;
-                if let Some(delay) = self.playing_wake(t, interval) {
+                let delay = if rendering {
+                    self.playing_wake(t, interval)
+                } else {
+                    self.status_wake(t, interval)
+                };
+                if let Some(delay) = delay {
                     tx.wake_after(delay);
                 }
                 return changed;
@@ -1380,15 +1480,20 @@ impl Lyra {
         changed
     }
 
+    /// Wakeup for the hidden-window background status poll only (no visual progress steps).
+    fn status_wake(&self, t: f64, interval: f64) -> Option<Duration> {
+        if !matches!(
+            self.status.state,
+            PlayerState::Playing | PlayerState::Loading
+        ) {
+            return None;
+        }
+        (!self.sync).then(|| Duration::from_secs_f64((interval - (t - self.last_status)).max(0.05)))
+    }
+
     fn playing_wake(&self, t: f64, interval: f64) -> Option<Duration> {
-        let playing = match self.status.state {
-            PlayerState::Playing => true,
-            PlayerState::Loading => false,
-            _ => return None,
-        };
-        let status = (!self.sync)
-            .then(|| Duration::from_secs_f64((interval - (t - self.last_status)).max(0.05)));
-        if !playing {
+        let status = self.status_wake(t, interval);
+        if self.status.state != PlayerState::Playing {
             return status;
         }
         self.progress
@@ -1662,6 +1767,7 @@ impl Lyra {
         if st.state != PlayerState::Error {
             self.prefetch();
         }
+        self.hydrate_now_playing_favorites();
     }
 
     /// No poll is out. Sends the next one if something asked for it meanwhile.
@@ -2679,6 +2785,246 @@ mod tests {
         app.load_artist("artist-0");
         app.play_artist_top_songs("artist-0", false, Start::Play);
         assert!(app.now.is_some());
+    }
+
+    #[test]
+    fn hidden_window_defers_render_timers_while_keeping_status_polling() {
+        use rune::{Env, Runtime};
+        struct NoSave(Runtime<Lyra>);
+        impl Drop for NoSave {
+            fn drop(&mut self) {
+                self.0.state.sync = true;
+                self.0.state.prefs_save_at = None;
+            }
+        }
+
+        let mut app = player();
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
+        let seq = app.play_seq;
+        app.on_status(
+            seq,
+            Ok(PlayerStatus {
+                state: PlayerState::Playing,
+                duration: Duration::from_secs(180),
+                track_id: Some("a".into()),
+                ..Default::default()
+            }),
+        );
+        app.status_in_flight = true;
+        app.sync = false;
+        app.be.mock = false; // 1 s status polls instead of mock's 0.25 s
+        app.last_status = 0.0;
+        app.settings.installing = true;
+        app.lyrics_prep.set(true);
+        app.set_window_visible(false, &mut Tx::default());
+
+        let mut rt = NoSave(Runtime::new(
+            app,
+            |_, _| rune::el(),
+            (500.0, 400.0),
+            Env::default(),
+        ));
+        rt.0.poll = Some(|s, t, tx| s.tick(t, tx));
+        rt.0.frame(0.0);
+        assert!(
+            rt.0.state.lyrics_prep.get(),
+            "hidden window defers lyric layout work"
+        );
+        let wait = rt.0.next_wake().expect("status poll wake remains armed");
+        assert!(
+            wait >= Duration::from_millis(900) && wait <= Duration::from_millis(1100),
+            "hidden wake must be the 1 s status poll, not the 16/150/500 ms render timers: {wait:?}"
+        );
+
+        rt.0.state.set_window_visible(true, &mut Tx::default());
+        rt.0.frame(0.0);
+        assert!(
+            !rt.0.state.lyrics_prep.get(),
+            "visible window resumes lyric layout work"
+        );
+        let wait =
+            rt.0.next_wake()
+                .expect("visible setup progress redraw wake armed");
+        assert!(
+            wait <= Duration::from_millis(200),
+            "visible setup redraw resumes at 150 ms: {wait:?}"
+        );
+    }
+
+    #[test]
+    fn hidden_window_still_dispatches_status_polls() {
+        let mut app = player();
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
+        let seq = app.play_seq;
+        app.on_status(
+            seq,
+            Ok(PlayerStatus {
+                state: PlayerState::Playing,
+                duration: Duration::from_secs(180),
+                track_id: Some("a".into()),
+                ..Default::default()
+            }),
+        );
+        app.sync = false;
+        app.status_in_flight = false;
+        app.status_wake = true;
+        app.dirty = false;
+        let mut tx = Tx::default();
+        app.set_window_visible(false, &mut tx);
+        assert!(!app.tick(10.0, &mut tx));
+        assert!(
+            app.status_in_flight && !app.status_wake,
+            "hidden window must still dispatch the one-shot status poll"
+        );
+        assert!(
+            app.recommendations.loading,
+            "hidden tick must still start the overdue autoplay retry in the background"
+        );
+        assert!(
+            !app.dirty,
+            "background autoplay retry must not request a visual repaint while hidden"
+        );
+        // A following hidden tick keeps polling without asking for any visual change.
+        let mut tx = Tx::default();
+        assert!(!app.tick(10.0, &mut tx));
+        assert!(
+            app.status_in_flight && !app.dirty,
+            "background polling stays active with no hidden repaint request"
+        );
+        app.sync = true;
+    }
+
+    fn player_with_pending_autoplay_retry() -> Lyra {
+        let mut app = player();
+        app.play_tracks(vec![song("a", 180_000)], Start::Track(0));
+        let seq = app.play_seq;
+        app.on_status(
+            seq,
+            Ok(PlayerStatus {
+                state: PlayerState::Playing,
+                duration: Duration::from_secs(180),
+                track_id: Some("a".into()),
+                ..Default::default()
+            }),
+        );
+        app.sync = false;
+        app
+    }
+
+    #[test]
+    fn hidden_window_keeps_autoplay_retry_alive_with_status_polling() {
+        let mut app = player_with_pending_autoplay_retry();
+        app.status_in_flight = false;
+        app.status_wake = true;
+        let mut tx = Tx::default();
+        app.set_window_visible(false, &mut tx);
+        app.tick(10.0, &mut tx);
+        assert!(
+            app.status_in_flight && !app.status_wake,
+            "hidden window still dispatches status polling"
+        );
+        assert!(
+            app.recommendations.loading,
+            "hiding the window must not stop background AutoPlay retry"
+        );
+        app.sync = true;
+    }
+
+    #[test]
+    fn hidden_window_keeps_background_retry_timer_without_visual_timers() {
+        use rune::{Env, Runtime};
+        struct NoSave(Runtime<Lyra>);
+        impl Drop for NoSave {
+            fn drop(&mut self) {
+                self.0.state.sync = true;
+                self.0.state.prefs_save_at = None;
+            }
+        }
+        let mut app = player_with_pending_autoplay_retry();
+        app.be.mock = false; // status poll every 1 s
+        app.status_in_flight = true;
+        app.last_status = 4.8;
+        app.settings.installing = true;
+        app.lyrics_prep.set(true);
+        app.show_info_toast("hidden");
+        app.set_window_visible(false, &mut Tx::default());
+
+        let mut rt = NoSave(Runtime::new(
+            app,
+            |_, _| rune::el(),
+            (500.0, 400.0),
+            Env::default(),
+        ));
+        rt.0.poll = Some(|s, t, tx| s.tick(t, tx));
+        rt.0.frame(4.8);
+        let wait = rt.0.next_wake().expect("background wake remains armed");
+        assert!(
+            wait >= Duration::from_millis(190) && wait <= Duration::from_millis(210),
+            "hidden window must keep the 0.2 s autoplay retry wake and omit the 16/150 ms visual timers: {wait:?}"
+        );
+    }
+
+    #[test]
+    fn hidden_window_pauses_toast_and_fullscreen_timers_until_shown() {
+        use rune::{Env, Runtime};
+
+        let mut app = player();
+        app.fullscreen = true;
+        app.fullscreen_was_open = true;
+        app.fullscreen_covered = false;
+        app.fullscreen_landed = false;
+        app.fullscreen_fallback_at = 0.5;
+        app.fullscreen_detail_at = Some(0.4);
+        app.show_info_toast("hello");
+        app.set_window_visible(false, &mut Tx::default());
+
+        let mut rt = Runtime::new(app, |_, _| rune::el(), (500.0, 400.0), Env::default());
+        rt.poll = Some(|s, t, tx| s.tick(t, tx));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.next_wake(),
+            None,
+            "hidden visual timers schedule nothing"
+        );
+        assert!(rt.state.toast.is_some(), "toast expiry paused while hidden");
+        assert_eq!(
+            rt.state.fullscreen_fallback_at, 0.5,
+            "fullscreen fallback paused while hidden"
+        );
+        assert_eq!(rt.state.fullscreen_detail_at, Some(0.4));
+
+        // Showing past the deadlines settles them on the first visible poll and re-arms toast.
+        rt.state.set_window_visible(true, &mut Tx::default());
+        rt.frame(0.6);
+        assert_eq!(rt.state.fullscreen_fallback_at, 0.0);
+        assert!(rt.state.fullscreen_covered);
+        assert!(rt.state.fullscreen_landed);
+        assert_eq!(rt.state.fullscreen_detail_at, None);
+        assert!(rt.state.toast.is_some());
+        let wait = rt.next_wake().expect("toast deadline re-armed when shown");
+        assert!(
+            wait > Duration::from_secs(1),
+            "visible wake is the remaining toast time: {wait:?}"
+        );
+
+        rt.frame(2.1);
+        assert!(
+            rt.state.toast.is_none(),
+            "overdue toast clears once visible"
+        );
+    }
+
+    #[test]
+    fn hidden_window_keeps_scroll_reveal_pending_until_shown() {
+        let mut app = player();
+        app.reveal_current = true;
+        let mut tx = Tx::default();
+        app.set_window_visible(false, &mut tx);
+        assert!(!app.follow_current_row(&mut tx));
+        assert!(
+            app.reveal_current,
+            "hidden window must keep the pending row reveal"
+        );
     }
 
     #[test]
@@ -4023,12 +4369,134 @@ mod tests {
         let video = Track {
             id: "77".into(),
             title: "A video".into(),
+            album_id: Some("album-should-not-be-used".into()),
+            album: "Ignored Album".into(),
             is_music_video: true,
             ..Default::default()
         };
         app.open_item(&lyra_core::Item::Track(video), String::new());
         assert_eq!(app.queue.current().unwrap().id, playing);
-        assert!(app.open_link.as_deref().unwrap().contains("77"));
+        let link = app.open_link.as_deref().expect("music video link");
+        assert_eq!(link, "https://music.apple.com/us/music-video/a-video/77");
+        assert_eq!(
+            crate::share::validate_music_video_url(link),
+            Ok(link),
+            "open_video must only queue a validated Apple Music video URL"
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.text.as_str()),
+            Some(tr!("toast.video_opening"))
+        );
+    }
+
+    #[test]
+    fn a_library_only_music_video_does_not_queue_a_browser_link() {
+        let mut app = player();
+        let video = Track {
+            id: "i.77".into(),
+            title: "Private video".into(),
+            is_music_video: true,
+            ..Default::default()
+        };
+        app.open_video(&video);
+        assert_eq!(app.open_link, None);
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.text.as_str()),
+            Some(tr!("toast.video_unsupported"))
+        );
+    }
+
+    #[test]
+    fn generic_playback_and_external_input_never_open_a_video_browser_link() {
+        let mut app = player();
+        app.play_album("album-0", Start::Play);
+        let playing = app.queue.current().unwrap().id.clone();
+        let video = Track {
+            id: "77".into(),
+            title: "A video".into(),
+            is_music_video: true,
+            ..Default::default()
+        };
+        app.play_tracks(vec![video.clone()], Start::Track(0));
+        assert_eq!(app.open_link, None);
+        assert_eq!(app.queue.current().unwrap().id, playing);
+        assert_eq!(
+            app.now.as_ref().map(|track| track.id.as_str()),
+            Some(playing.as_str())
+        );
+
+        let song = Track {
+            id: "audio".into(),
+            title: "Audio".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        };
+        app.play_tracks(vec![video, song], Start::Play);
+        assert_eq!(
+            app.open_link, None,
+            "autoplay must skip videos without a browser"
+        );
+        assert_eq!(app.queue.current().unwrap().id, "audio");
+
+        let page = app.page.clone();
+        let mut tx = rune::Tx::default();
+        app.receive_external_url(
+            "https://music.apple.com/us/music-video/shake-it-off/9",
+            &mut tx,
+        );
+        assert_eq!(app.open_link, None);
+        assert_eq!(app.page, page);
+    }
+
+    #[test]
+    fn hostile_video_ids_and_queued_links_never_reach_the_browser_path() {
+        let mut app = player();
+        for bad in [
+            "i.77",
+            "../77",
+            "77?i=1",
+            "77&x",
+            "https://evil.test/77",
+            "",
+            "  ",
+        ] {
+            let video = Track {
+                id: bad.into(),
+                title: "Hostile".into(),
+                is_music_video: true,
+                ..Default::default()
+            };
+            app.open_video(&video);
+            assert_eq!(app.open_link, None, "{bad}");
+            assert_eq!(
+                app.toast.as_ref().map(|toast| toast.text.as_str()),
+                Some(tr!("toast.video_unsupported")),
+                "{bad}"
+            );
+        }
+        for hostile in [
+            "https://example.test/us/music-video/x/77",
+            "http://music.apple.com/us/music-video/x/77",
+            "https://music.apple.com/us/music-video/x/i.77",
+            "https://music.apple.com/us/album/x/77",
+            "https://music.apple.com/us/music-video/x/77?i=1",
+            "javascript:alert(1)",
+        ] {
+            app.open_link = Some(hostile.into());
+            assert!(app.drain_open_link().is_none(), "{hostile}");
+            assert_eq!(app.open_link, None, "{hostile}");
+        }
+        let good = "https://music.apple.com/us/music-video/x/77";
+        app.open_link = Some(good.into());
+        assert_eq!(app.drain_open_link().as_deref(), Some(good));
+        assert_eq!(app.open_link, None);
+
+        app.open_video(&Track {
+            id: "77".into(),
+            title: "Audio only".into(),
+            ..Default::default()
+        });
+        assert_eq!(app.open_link, None, "audio tracks are not video cards");
     }
 
     #[test]

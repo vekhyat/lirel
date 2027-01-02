@@ -37,6 +37,35 @@ lyra --scene home --script crates/lyra-app/scripts/open-album.json \
 `snaps/` is git-ignored. Render every scene with `scripts/snap-all.sh` and the mid-transition
 frames with `scripts/mid.sh` (run from the workspace root; `LYRA_BIN` overrides the binary).
 
+## Hidden-window lifecycle checks
+
+Rune stops drawing hidden, minimized or fully occluded windows; Lyra also pauses its own
+render-only timers (lyrics preparation, transition/toast timers, setup progress redraws, retry
+timers) and animated-cover decoders while covered. Audio playback, status polling,
+history/scrobbling, downloads, updates and DRM restore keep running. Showing the window
+recomputes lyrics/progress and resumes decoders only if it is focused and reduce motion is off.
+
+Headless tests (`cargo test -p lyra-app hidden_window` and `decoders_pause_for_hidden`) cover
+the deterministic transitions. For an independent measurement on a real desktop, play a track
+with synced lyrics and animated covers visible, sample a 30 s baseline, minimize or fully cover
+the window, sample another 30 s, then restore and focus it:
+
+```sh
+pid=$(pgrep -n lyra)
+pidstat -p "$pid" 1 30                    # process CPU
+pidstat -p "$pid" -w 1 30                 # context switches / wake churn
+ps -L -p "$pid" -o tid,pcpu,comm         # animated-cover decoder threads should go idle
+```
+
+If available, sample GPU engines with `intel_gpu_top` or `nvidia-smi dmon` alongside, confirm
+the playhead/scrobble/history still advance while hidden, and verify lyrics/progress refresh and
+the cover loop resumes after restoring focus.
+
+Platform scope: Windows, macOS, and supported compositors report full occlusion where the OS
+exposes it; on X11 a window merely covered by another window is not guaranteed to emit an
+occlusion notification (minimizing or hiding it still does). Treat the X11 covered-window CPU
+numbers accordingly, and measure actual minimize/hide there.
+
 ## Translations
 
 Lirel's own words are in `i18n/app/<id>.json`, one flat file per language, and

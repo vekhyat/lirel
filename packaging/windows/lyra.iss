@@ -40,6 +40,19 @@ Name: "{autodesktop}\Lirel"; Filename: "{app}\lyra.exe"; Tasks: desktopicon; App
 [Registry]
 ; Lirel's name and icon for notifications, which it writes itself when it starts.
 Root: HKCU; Subkey: "Software\Classes\AppUserModelId\dev.lyra.apple-music"; Flags: dontcreatekey uninsdeletekey
+; Apple Music link capabilities. Registering a ProgID and its capabilities lets the user
+; choose Lirel in Windows Settings; no default handler or generic https scheme is forced.
+Root: HKCU; Subkey: "Software\Classes\Lirel.AppleMusic"; ValueType: string; ValueName: ""; ValueData: "Lirel Apple Music Link"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Lirel.AppleMusic"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Lirel.AppleMusic\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\lyra.exe,0"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Lirel.AppleMusic\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\lyra.exe"" --open ""%1"""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Lirel\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Lirel"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Lirel\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Native Apple Music client"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Lirel\Capabilities\URLAssociations"; ValueType: string; ValueName: "music"; ValueData: "Lirel.AppleMusic"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Lirel\Capabilities\URLAssociations"; ValueType: string; ValueName: "musics"; ValueData: "Lirel.AppleMusic"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Lirel\Capabilities\URLAssociations"; ValueType: string; ValueName: "itms"; ValueData: "Lirel.AppleMusic"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Lirel\Capabilities\URLAssociations"; ValueType: string; ValueName: "itmss"; ValueData: "Lirel.AppleMusic"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Lirel"; ValueData: "Software\Lirel\Capabilities"; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\lyra.exe"; Description: "{cm:LaunchProgram,Lirel}"; Flags: nowait postinstall skipifsilent

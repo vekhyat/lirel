@@ -160,19 +160,6 @@ impl Backend {
         self.catalog.add_to_library(kind, id)
     }
 
-    /// Adds a catalog song to the signed-in user's favorites. Blocking. Mock builds have no
-    /// Apple client.
-    pub fn add_favorite_song(&self, catalog_id: &str) -> lyra_core::Result<()> {
-        #[cfg(feature = "real")]
-        if let Some(apple) = &self.apple {
-            return apple.add_favorite_song(catalog_id);
-        }
-        let _ = catalog_id;
-        Err(lyra_core::Error::Other(
-            "apple music favorites unavailable".into(),
-        ))
-    }
-
     /// The web token the library uses now.
     pub fn token_in_use(&self) -> Option<String> {
         #[cfg(feature = "real")]

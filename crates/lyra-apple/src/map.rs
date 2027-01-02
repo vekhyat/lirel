@@ -8,7 +8,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use lyra_core::{
-    Album, Artist, Artwork, AudioTraits, Availability, Item, Playlist, SearchResults, Shelf, Track,
+    Album, Artist, Artwork, AudioTraits, Availability, Item, MotionCover, Playlist, SearchResults,
+    Shelf, Track,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -18,8 +19,8 @@ use crate::text::{
     strip_html,
 };
 use crate::wire::{
-    RawArtwork, RawAttrs, RawChartsEnvelope, RawNotes, RawRef, RawRelationships, RawResource,
-    RawSearchEnvelope, RawSearchSections,
+    RawArtwork, RawAttrs, RawChartsEnvelope, RawEditorialVideo, RawNotes, RawRef, RawRelationships,
+    RawResource, RawSearchEnvelope, RawSearchSections,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -42,6 +43,7 @@ pub(crate) fn into_search(env: RawSearchEnvelope) -> SearchResults {
     let sections = env.results.unwrap_or(RawSearchSections {
         top_results: env.top_results,
         songs: env.songs,
+        music_videos: env.music_videos,
         albums: env.albums,
         artists: env.artists,
         playlists: env.playlists,
@@ -59,6 +61,13 @@ pub(crate) fn into_search(env: RawSearchEnvelope) -> SearchResults {
             .data
             .into_iter()
             .filter_map(into_track)
+            .filter(|track| !track.is_music_video)
+            .collect(),
+        music_videos: sections
+            .music_videos
+            .data
+            .into_iter()
+            .filter_map(into_video)
             .collect(),
         albums: sections
             .albums
@@ -337,6 +346,7 @@ pub(crate) fn into_playlist(res: RawResource, extra_tracks: Vec<Track>) -> Optio
         can_edit: attrs.can_edit,
         date_added: attrs.date_added.take(),
         is_favorites: is_library && attrs.tags.iter().any(|tag| tag == "favorited"),
+        has_catalog: attrs.has_catalog,
         tracks,
     })
 }
@@ -430,6 +440,15 @@ pub(crate) fn into_track(res: RawResource) -> Option<Track> {
     into_track_in(res, Inherited::default())
 }
 
+fn into_video(res: RawResource) -> Option<Track> {
+    let mut track = into_track(res)?;
+    if track.id.is_empty() || track.title.is_empty() {
+        return None;
+    }
+    track.is_music_video = true;
+    Some(track)
+}
+
 fn into_track_in(res: RawResource, inherited: Inherited<'_>) -> Option<Track> {
     let id = resolve_track_id(&res)?;
     let in_library = library_membership(&res.kind, res.relationships.as_deref());
@@ -439,8 +458,12 @@ fn into_track_in(res: RawResource, inherited: Inherited<'_>) -> Option<Track> {
     let cloud_id = play_params
         .as_ref()
         .and_then(|p| p.id.as_deref())
-        .or(res.id.as_deref())
-        .filter(|s| s.starts_with("i."))
+        .filter(|s| s.starts_with("i.") && s.len() > 2)
+        .or_else(|| {
+            res.id
+                .as_deref()
+                .filter(|s| s.starts_with("i.") && s.len() > 2)
+        })
         .map(str::to_string);
     let is_music_video = matches!(
         res.kind.as_str(),
@@ -916,6 +939,23 @@ pub(crate) fn banner_artwork(entries: &[(String, RawArtwork)]) -> Option<Artwork
         }
     }
     None
+}
+
+/// The square editorial loop from `editorialVideo`, in Apple's preferred order.
+pub(crate) fn editorial_video_motion(video: Option<&RawEditorialVideo>) -> Option<MotionCover> {
+    let video = video?;
+    let master = [
+        video.motion_detail_square.as_ref(),
+        video.motion_square_video1x1.as_ref(),
+        video.motion_artist_square1x1.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|entry| entry.video.as_deref().map(str::trim))
+    .filter(|url| !url.is_empty())?;
+    Some(MotionCover {
+        master: master.to_string(),
+    })
 }
 
 fn artwork_from_attrs(attrs: &mut RawAttrs) -> Option<Artwork> {
@@ -1841,6 +1881,18 @@ mod tests {
         );
         assert_eq!(results.songs[0].artist, "Daft Punk");
         assert!(results.songs[0].playable());
+        assert_eq!(results.music_videos.len(), 1);
+        assert!(results.music_videos[0].is_music_video);
+        assert_eq!(results.music_videos[0].id, "697195999");
+        assert_eq!(results.music_videos[0].title, "One More Time");
+        assert_eq!(results.music_videos[0].artist, "Daft Punk");
+        assert_eq!(
+            results.music_videos[0]
+                .artwork
+                .as_ref()
+                .map(|art| art.url_template.as_str()),
+            Some("https://example.test/video/{w}x{h}mv.jpg")
+        );
         assert_eq!(results.albums[0].title, "Discovery");
         assert_eq!(results.artists[0].genre.as_deref(), Some("Dance"));
         assert_eq!(results.playlists[0].curator, "Apple Music");
@@ -1877,6 +1929,119 @@ mod tests {
         assert_eq!(art.text_color2, None);
         assert_eq!(art.width, 1400);
         assert_eq!(art.height, 1400);
+    }
+
+    #[test]
+    fn search_reads_singular_snake_music_video_section_from_server_bubbles() {
+        let raw = r#"{
+            "results": {
+                "songs": { "data": [{
+                    "id": "42",
+                    "type": "songs",
+                    "attributes": {
+                        "name": "Not audio",
+                        "artistName": "Video Artist",
+                        "playParams": { "id": "42", "kind": "musicVideo" }
+                    }
+                }, {
+                    "id": "43",
+                    "type": "songs",
+                    "attributes": {
+                        "name": "Real Song",
+                        "artistName": "Song Artist",
+                        "playParams": { "id": "43", "kind": "song" }
+                    }
+                }] },
+                "music_video": { "data": [{
+                    "id": "1445892385",
+                    "type": "music-videos",
+                    "attributes": {
+                        "playParams": { "id": "1445892385", "kind": "musicVideo" },
+                        "name": "Server Bubble Clip",
+                        "artistName": "Video Artist"
+                    }
+                }] }
+            }
+        }"#;
+        let results = map_search(&serde_json::from_str(raw).unwrap());
+        assert_eq!(results.songs.len(), 1);
+        assert_eq!(results.songs[0].title, "Real Song");
+        assert_eq!(results.music_videos.len(), 1);
+        assert_eq!(results.music_videos[0].id, "1445892385");
+        assert_eq!(results.music_videos[0].title, "Server Bubble Clip");
+        assert!(results.music_videos[0].is_music_video);
+        assert!(!results.music_videos[0].is_playable_song());
+    }
+
+    #[test]
+    fn search_keeps_music_videos_out_of_songs_and_maps_kebab_sections() {
+        let raw = r#"{
+            "results": {
+                "songs": { "data": [{
+                    "id": "42",
+                    "type": "songs",
+                    "attributes": {
+                        "name": "Not audio",
+                        "artistName": "Video Artist",
+                        "playParams": { "id": "42", "kind": "musicVideo" }
+                    }
+                }] },
+                "music-videos": { "data": [{
+                    "id": "1445892385",
+                    "type": "music-videos",
+                    "attributes": {
+                        "playParams": { "id": "1445892385", "kind": "musicVideo" },
+                        "name": "Clip",
+                        "artistName": "Video Artist",
+                        "artwork": { "url": "https://example.test/clip/{w}x{h}.jpg", "width": 1920, "height": 1080 }
+                    }
+                }, {
+                    "id": "blank",
+                    "type": "music-videos",
+                    "attributes": { "name": "" }
+                }] }
+            }
+        }"#;
+        let results = map_search(&serde_json::from_str(raw).unwrap());
+        assert!(
+            results.songs.is_empty(),
+            "music videos must not become songs"
+        );
+        assert_eq!(results.music_videos.len(), 1);
+        let video = &results.music_videos[0];
+        assert_eq!(video.id, "1445892385");
+        assert_eq!(video.title, "Clip");
+        assert_eq!(video.artist, "Video Artist");
+        assert!(video.is_music_video);
+        assert!(video.artwork.is_some());
+        assert!(!video.is_playable_song());
+    }
+
+    #[test]
+    fn search_top_and_flat_music_video_sections_map_as_videos() {
+        let top: Value = serde_json::from_str(
+            r#"{"results":{"topResults":{"data":[{
+                "id":"1445892385","type":"music-videos",
+                "attributes":{"name":"Clip","artistName":"Video Artist","playParams":{"id":"1445892385","kind":"musicVideo"}}
+            }]}}}"#,
+        )
+        .unwrap();
+        let results = map_search(&top);
+        assert!(
+            matches!(results.top.first(), Some(Item::Track(track)) if track.is_music_video && track.title == "Clip")
+        );
+        let flat: Value = serde_json::from_str(
+            r#"{"musicVideos":{"data":[{
+                "id":"1445892386","type":"music-videos",
+                "attributes":{"name":"Flat Clip","artistName":"Video Artist"}
+            }]}}"#,
+        )
+        .unwrap();
+        let results = map_search(&flat);
+        assert_eq!(results.music_videos.len(), 1);
+        assert_eq!(results.music_videos[0].title, "Flat Clip");
+        assert!(results.music_videos[0].is_music_video);
+        assert!(results.songs.is_empty());
     }
 
     #[test]
@@ -2661,5 +2826,59 @@ mod tests {
         assert!(album2.traits.lossless);
         assert!(album2.traits.hi_res_lossless);
         assert!(album2.traits.atmos);
+    }
+    #[test]
+    fn editorial_video_metadata_prefers_square_loops_and_ignores_malformed_values() {
+        let resource: RawResource = from_value(&serde_json::json!({
+            "id": "pl.1",
+            "type": "playlists",
+            "attributes": {
+                "name": "Mix",
+                "editorialVideo": {
+                    "motionDetailSquare": {"video": "  https://mvod.itunes.apple.com/detail.m3u8  "},
+                    "motionSquareVideo1x1": {"video": "https://mvod.itunes.apple.com/square.m3u8"},
+                    "motionArtistSquare1x1": {"video": "https://mvod.itunes.apple.com/artist.m3u8"}
+                }
+            }
+        }))
+        .unwrap();
+        let attrs = resource.attributes.as_deref().unwrap();
+        let cover = editorial_video_motion(attrs.editorial_video.as_ref()).unwrap();
+        assert_eq!(cover.master, "https://mvod.itunes.apple.com/detail.m3u8");
+
+        let artist: RawResource = from_value(&serde_json::json!({
+            "id": "5",
+            "type": "artists",
+            "attributes": {
+                "name": "Artist",
+                "editorialVideo": {
+                    "motionArtistSquare1x1": {"video": "https://mvod.itunes.apple.com/artist.m3u8"}
+                }
+            }
+        }))
+        .unwrap();
+        let attrs = artist.attributes.as_deref().unwrap();
+        assert_eq!(
+            editorial_video_motion(attrs.editorial_video.as_ref())
+                .unwrap()
+                .master,
+            "https://mvod.itunes.apple.com/artist.m3u8"
+        );
+
+        for editorial_video in [
+            serde_json::json!({"motionDetailSquare": {"video": "   "}}),
+            serde_json::json!({"motionDetailSquare": "not an object", "motionArtistSquare1x1": {"video": 9}}),
+            serde_json::json!("wrong type"),
+            serde_json::Value::Null,
+        ] {
+            let resource: RawResource = from_value(&serde_json::json!({
+                "id": "1",
+                "type": "playlists",
+                "attributes": {"name": "Mix", "editorialVideo": editorial_video}
+            }))
+            .unwrap();
+            let attrs = resource.attributes.as_deref().unwrap();
+            assert!(editorial_video_motion(attrs.editorial_video.as_ref()).is_none());
+        }
     }
 }

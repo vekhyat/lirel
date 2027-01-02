@@ -82,8 +82,9 @@ pub struct MixedOverlap {
 }
 
 /// Mixes `tail_a_overlap` with Track B (`head_b`, starting at `b_start_frame`) over
-/// `overlap_frames` output frames. Both are at `rate`: songs at different rates do not overlap,
-/// as the output would have to reopen in the middle of the second one.
+/// `overlap_frames` output frames. Both are already at `rate`: processed transitions match an
+/// incoming track at another sample rate to the active output before pre-decoding, and keep that
+/// matched decoder through the remainder so the output does not reopen mid-song.
 ///
 /// When `bass_swap` is `true`, high frequencies crossfade smoothly over `[0, 1]` while low
 /// frequencies (<150 Hz) swap cleanly over the central `[0.25, 0.75]` window.
@@ -217,21 +218,19 @@ pub(crate) fn mix_overlap_with_gains(
 
 /// Computes the lookahead tail window in seconds required by
 /// `(mode, same_album, rate_a, rate_b, channels_a, channels_b)`.
-/// Returns `0.0` when the transition is purely gapless or when sample rate / channel count
-/// differs (skipping overlap so the PipeWire stream rebuild happens cleanly between songs).
+/// Returns `0.0` when the transition is purely gapless or when channel count differs
+/// (no channel remapping; the PipeWire stream switches cleanly at the boundary).
+/// Different sample rates are allowed: processed transitions match the incoming track
+/// to the active output rate.
 pub(crate) fn lookahead_secs(
     mode: TransitionMode,
     same_album: bool,
-    rate_a: u32,
-    rate_b: u32,
+    _rate_a: u32,
+    _rate_b: u32,
     channels_a: u8,
     channels_b: u8,
 ) -> f64 {
-    if rate_a != rate_b
-        || channels_a != channels_b
-        || channels_a == 0
-        || usize::from(channels_a) > MAX_CHANNELS
-    {
+    if channels_a != channels_b || channels_a == 0 || usize::from(channels_a) > MAX_CHANNELS {
         return 0.0;
     }
     match mode.normalized() {
@@ -407,8 +406,9 @@ pub(crate) fn prepare_transition(
     let ch = usize::from(channels_a).max(1);
     let mode = mode.normalized();
 
-    // Sample-rate mismatch, channel mismatch, or pure gapless: flush Track A unmodified and
-    // start Track B at frame 0 so any PipeWire format switch happens cleanly between songs.
+    // Channel mismatch or pure gapless: flush Track A unmodified and start Track B at frame 0
+    // so any PipeWire format switch happens cleanly between songs. Sample-rate differences in
+    // processed transitions are matched to the active output before this call.
     if lookahead_secs(
         mode,
         same_album,
@@ -565,9 +565,11 @@ pub(crate) fn prepare_transition(
 /// Output of [`stitch_decoders`] for headless unit testing of the transition pipeline.
 #[cfg(test)]
 pub(crate) struct StitchedOutput {
-    /// Segment 1 PCM at Track A's format (includes Track B too if rates & channels matched).
+    /// Segment 1 PCM at Track A's format (includes Track B too for matched-rate or
+    /// same-rate processed transitions).
     pub segment_a: Vec<i32>,
-    /// Segment 2 PCM at Track B's format, only populated when Track B had a different rate/channels.
+    /// Segment 2 PCM at Track B's native format, populated only when the handoff
+    /// stays gapless or channels differ and the output must reopen.
     pub segment_b: Vec<i32>,
     /// Frame index in `segment_a` where Track B becomes active (or `segment_a.len() / ch`
     /// when Track B starts in `segment_b`).
@@ -587,7 +589,7 @@ pub(crate) fn stitch_decoders(
     b_duration: Option<Duration>,
 ) -> Result<StitchedOutput> {
     let format_a = decoder_a.format();
-    let format_b = decoder_b.format();
+    let mut format_b = decoder_b.format();
     let ch_a = usize::from(format_a.channels).max(1);
     let lookahead = lookahead_secs(
         mode,
@@ -597,6 +599,12 @@ pub(crate) fn stitch_decoders(
         format_a.channels,
         format_b.channels,
     );
+    // Mirror `output::feed`: processed transitions match an incoming track
+    // at another sample rate to Track A's output rate before overlapping.
+    if lookahead > 0.0 && format_b.channels == format_a.channels && format_b.rate != format_a.rate {
+        decoder_b.matched_rate(format_a.rate)?;
+        format_b = decoder_b.format();
+    }
     let max_tail_samples = (lookahead * f64::from(format_a.rate)).round() as usize * ch_a;
 
     let mut segment_a = Vec::new();
@@ -774,6 +782,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn same_album_mixed_rates_stay_bit_exact_gapless() {
+        let a_pcm = sine_stereo(44_100, 300.0, 0.3, 44_100);
+        let b_pcm = sine_stereo(96_000, 500.0, 0.3, 96_000);
+        for mode in [
+            TransitionMode::crossfade(2.0, true),
+            TransitionMode::AutoMix,
+        ] {
+            let stitched = stitch_decoders(
+                wav_decoder(44_100, &a_pcm),
+                wav_decoder(96_000, &b_pcm),
+                mode,
+                true,
+                Some(Duration::from_secs(1)),
+            )
+            .unwrap();
+            assert_eq!(stitched.format_a.rate, 44_100);
+            assert_eq!(stitched.format_b.rate, 96_000);
+            assert_eq!(stitched.segment_a, a_pcm);
+            assert_eq!(stitched.segment_b, b_pcm);
+        }
+    }
+
+    #[test]
     fn equal_power_crossfade_preserves_rms_energy_across_uncorrelated_signals() {
         // Orthogonal frequencies (440 Hz and 731 Hz) at equal RMS amplitude 0.4:
         // equal-power cos/sin curves must keep total RMS constant across every window of the fade.
@@ -812,44 +843,198 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn crossfade_and_automix_with_mismatched_sample_rates_skip_overlap_and_switch_at_boundary() {
-        // Track A: 6 seconds at 44.1 kHz; Track B: 6 seconds at 96 kHz.
-        // Because sample rates differ, Crossfade and AutoMix must skip the overlap and hand off
-        // cleanly at the track boundary so PipeWire rebuilds the stream *between* songs rather
-        // than introducing a mid-intro gap inside Track B!
-        let rate_a = 44_100;
-        let rate_b = 96_000;
-        let a_pcm = sine_stereo(rate_a, 300.0, 0.35, rate_a as usize * 6);
-        let b_pcm = sine_stereo(rate_b, 600.0, 0.35, rate_b as usize * 6);
+    fn mismatched_rate_crossfade_and_automix_overlap_at_the_active_rate() {
+        // Both directions convert the incoming track to the active output
+        // rate, leave Track A untouched before the transition, create a real
+        // overlap and keep the output in one format through Track B.
+        for (rate_a, rate_b) in [(44_100u32, 96_000u32), (96_000, 44_100)] {
+            let a_frames = rate_a as usize * 6;
+            let b_frames = rate_b as usize * 6;
+            let a_pcm = sine_stereo(rate_a, 300.0, 0.35, a_frames);
+            let b_pcm = sine_stereo(rate_b, 600.0, 0.35, b_frames);
+            let converted_b_frames = ((b_frames as u128 * u128::from(rate_a)
+                + u128::from(rate_b) / 2)
+                / u128::from(rate_b)) as usize;
+            let expected_total = a_frames + converted_b_frames - 2 * rate_a as usize;
 
-        for mode in [
-            TransitionMode::crossfade(2.0, false),
-            TransitionMode::AutoMix,
-        ] {
-            assert_eq!(lookahead_secs(mode, false, rate_a, rate_b, 2, 2), 0.0);
-            let stitched = stitch_decoders(
+            let crossfade = stitch_decoders(
                 wav_decoder(rate_a, &a_pcm),
                 wav_decoder(rate_b, &b_pcm),
-                mode,
+                TransitionMode::crossfade(2.0, false),
                 false,
                 Some(Duration::from_secs(6)),
             )
             .unwrap();
+            assert_eq!(crossfade.format_a.rate, rate_a);
+            assert_eq!(crossfade.format_b.rate, rate_a);
+            assert!(crossfade.segment_b.is_empty());
+            assert_eq!(crossfade.segment_a.len() / 2, expected_total);
+            assert!(crossfade.flip_frame_in_a < a_frames);
+            let prefix = (6 - 2) * rate_a as usize * 2;
+            assert_eq!(&crossfade.segment_a[..prefix], &a_pcm[..prefix]);
 
-            assert_eq!(
-                stitched.segment_a, a_pcm,
-                "{mode:?}: Track A must play unmodified"
-            );
-            assert_eq!(
-                stitched.flip_frame_in_a,
-                a_pcm.len() / 2,
-                "{mode:?}: boundary must sit exactly at Track A EOF"
-            );
-            assert_eq!(
-                stitched.segment_b, b_pcm,
-                "{mode:?}: Track B must start cleanly at frame 0 at its native 96 kHz rate"
-            );
+            let automix = stitch_decoders(
+                wav_decoder(rate_a, &a_pcm),
+                wav_decoder(rate_b, &b_pcm),
+                TransitionMode::AutoMix,
+                false,
+                Some(Duration::from_secs(6)),
+            )
+            .unwrap();
+            assert_eq!(automix.format_a.rate, rate_a);
+            assert_eq!(automix.format_b.rate, rate_a);
+            assert!(automix.segment_b.is_empty());
+            assert!(automix.flip_frame_in_a < a_frames);
+            let total_frames = automix.segment_a.len() / 2;
+            assert!(total_frames > a_frames);
+            assert!(total_frames < a_frames + converted_b_frames);
+            let intro = rate_a as usize * 2;
+            assert_eq!(&automix.segment_a[..intro], &a_pcm[..intro]);
         }
+    }
+
+    #[test]
+    fn crossfade_rate_match_keeps_converter_history_into_the_remainder() {
+        const RATE_A: u32 = 44_100;
+        const RATE_B: u32 = 96_000;
+        const SECS: usize = 6;
+        // A non-periodic synthetic signal makes a reset converter history show
+        // up at the overlap/remainder boundary.
+        let a_pcm = sine_stereo(RATE_A, 300.0, 0.35, RATE_A as usize * SECS);
+        let frames_b = RATE_B as usize * SECS;
+        let b_pcm: Vec<i32> = (0..frames_b)
+            .flat_map(|i| {
+                let t = i as f64 / f64::from(RATE_B);
+                let x = (std::f64::consts::TAU * 431.0 * t).sin() * 0.2
+                    + (std::f64::consts::TAU * 1_777.0 * t).sin() * 0.15
+                    + (std::f64::consts::TAU * 7.3 * t).sin() * 0.1;
+                let sample = soft_clip_to_i32(x);
+                [sample, sample]
+            })
+            .collect();
+        let mut expected_decoder = wav_decoder(RATE_B, &b_pcm);
+        expected_decoder.matched_rate(RATE_A).unwrap();
+        let expected = drain_all(expected_decoder);
+
+        let stitched = stitch_decoders(
+            wav_decoder(RATE_A, &a_pcm),
+            wav_decoder(RATE_B, &b_pcm),
+            TransitionMode::crossfade(2.0, false),
+            false,
+            Some(Duration::from_secs(SECS as u64)),
+        )
+        .unwrap();
+        let a_end = RATE_A as usize * SECS;
+        let overlap = RATE_A as usize * 2;
+        assert_eq!(
+            stitched.segment_a.len() / 2,
+            a_end + (expected.len() / 2 - overlap)
+        );
+        assert_eq!(
+            &stitched.segment_a[a_end * 2..],
+            &expected[overlap * 2..],
+            "Track B remainder after the overlap must continue the same filter history"
+        );
+    }
+
+    #[test]
+    fn matched_decoder_rejects_alias_and_preserves_duration() {
+        let rate_b = 96_000;
+        let rate_a = 44_100;
+        let pcm = sine_stereo(rate_b, 30_000.0, 0.5, rate_b as usize);
+        let mut decoder = wav_decoder(rate_b, &pcm);
+        decoder.matched_rate(rate_a).unwrap();
+        assert_eq!(decoder.format().rate, rate_a);
+        let output = drain_all(decoder);
+        let expected =
+            (rate_b as u128 * u128::from(rate_a) + u128::from(rate_b) / 2) / u128::from(rate_b);
+        assert_eq!(output.len() / 2, expected as usize);
+        let start = 2_000;
+        let end = output.len() - 2_000;
+        let rms = (output[start..end]
+            .iter()
+            .map(|&s| (f64::from(s) / FULL_SCALE).powi(2))
+            .sum::<f64>()
+            / (end - start) as f64)
+            .sqrt();
+        assert!(rms < 0.003, "alias energy survived matched decoding: {rms}");
+    }
+
+    #[test]
+    fn matched_decoder_seek_preserves_time_and_waveform() {
+        const RATE_B: u32 = 96_000;
+        const RATE_A: u32 = 44_100;
+        let pcm: Vec<i32> = (0..RATE_B as usize * 3)
+            .flat_map(|i| {
+                let t = i as f64 / f64::from(RATE_B);
+                let x = (std::f64::consts::TAU * 440.0 * t).sin() * 0.25
+                    + (std::f64::consts::TAU * 1_100.0 * t).sin() * 0.15;
+                let sample = (x * FULL_SCALE) as i32;
+                [sample, sample]
+            })
+            .collect();
+        let bytes = wav_32bit_stereo(RATE_B, &pcm);
+        let mut full_decoder = wav_decoder(RATE_B, &pcm);
+        full_decoder.matched_rate(RATE_A).unwrap();
+        let full = drain_all(full_decoder);
+
+        let start = Duration::from_millis(1_000);
+        let mut seeked = Decoder::media(Box::new(Cursor::new(bytes)), start, false).unwrap();
+        seeked.matched_rate(RATE_A).unwrap();
+        let got = drain_all(seeked);
+        let start_frame_a = (start.as_secs_f64() * f64::from(RATE_A)).round() as usize;
+        let expected_frames = ((RATE_B as usize * 3 - RATE_B as usize) as u128
+            * u128::from(RATE_A)
+            + u128::from(RATE_B) / 2)
+            / u128::from(RATE_B);
+        assert!((got.len() / 2).abs_diff(expected_frames as usize) <= 2);
+        let settle = 4_096usize;
+        let full_tail = &full[(start_frame_a + settle) * 2..];
+        let compared = (got.len() / 2)
+            .saturating_sub(settle)
+            .min(full_tail.len() / 2);
+        assert!(
+            compared > 40_000,
+            "too little seeked audio to compare: {compared}"
+        );
+        assert_eq!(
+            &got[settle * 2..(settle + compared) * 2],
+            &full_tail[..compared * 2],
+            "seeked matched stream must align with the resampled full stream"
+        );
+    }
+
+    #[test]
+    fn channel_mismatch_and_gapless_report_no_processed_overlap() {
+        assert_eq!(
+            lookahead_secs(
+                TransitionMode::crossfade(2.0, false),
+                false,
+                44_100,
+                96_000,
+                2,
+                6
+            ),
+            0.0
+        );
+        assert_eq!(
+            lookahead_secs(TransitionMode::AutoMix, false, 44_100, 96_000, 2, 6),
+            0.0
+        );
+        assert!(
+            lookahead_secs(
+                TransitionMode::crossfade(2.0, false),
+                false,
+                44_100,
+                96_000,
+                2,
+                2
+            ) > 1.9
+        );
+        assert_eq!(
+            lookahead_secs(TransitionMode::Gapless, false, 44_100, 96_000, 2, 2),
+            0.0
+        );
     }
 
     #[test]
@@ -929,5 +1114,61 @@ pub(crate) mod tests {
         let mixed = mix_overlap(&a, &b, rate, 0, 2, frames, true);
         assert_eq!(mixed.samples.len(), frames * 2);
         assert!(mixed.samples.iter().any(|&s| s != 0));
+    }
+
+    #[test]
+    fn offline_automix_fallback_renders_bounded_beat_blend_without_analysis() {
+        const RATE: u32 = 44_100;
+        fn clicks(rate: u32, bpm: f64, secs: usize, hz: f64, phase: f64) -> Vec<i32> {
+            let frames = rate as usize * secs;
+            let period = 60.0 / bpm * f64::from(rate);
+            let phase_frames = phase * f64::from(rate);
+            (0..frames)
+                .flat_map(|i| {
+                    let t = i as f64 - phase_frames;
+                    let dt = t.rem_euclid(period) / f64::from(rate);
+                    let env = (-dt / 0.02).exp();
+                    let x = env * (2.0 * std::f64::consts::PI * hz * dt).sin() * 0.4;
+                    let s = (x * 2_143_000_000.0) as i32;
+                    [s, s]
+                })
+                .collect()
+        }
+        let a = clicks(RATE, 120.0, 6, 180.0, 0.0);
+        let b = clicks(RATE, 120.0, 6, 260.0, 0.13);
+        let (a_frames, b_frames) = (a.len() / 2, b.len() / 2);
+        let plan =
+            crate::automix::plan_transition(&a, a_frames, &b, RATE, Some(b_frames), 2, false);
+        assert!(
+            plan.beat_matched,
+            "offline fallback should beat-match: {plan:?}"
+        );
+        let stitched = stitch_decoders(
+            wav_decoder(RATE, &a),
+            wav_decoder(RATE, &b),
+            TransitionMode::AutoMix,
+            false,
+            Some(Duration::from_secs(6)),
+        )
+        .unwrap();
+        assert_eq!(stitched.format_a.rate, RATE);
+        assert!(stitched.segment_b.is_empty());
+        let prefix = plan.a_fade_start_in_tail;
+        let overlap = plan
+            .overlap_frames_a
+            .min(a_frames.saturating_sub(prefix))
+            .min(b_frames.saturating_sub(plan.b_intro_skip_frames));
+        assert!(overlap > 0);
+        let total = stitched.segment_a.len() / 2;
+        assert_eq!(total, prefix + b_frames - plan.b_intro_skip_frames);
+        assert!(stitched.flip_frame_in_a < a_frames);
+        assert_eq!(&stitched.segment_a[..prefix * 2], &a[..prefix * 2]);
+        let mixed_end = prefix + overlap;
+        assert_ne!(
+            &stitched.segment_a[prefix * 2..mixed_end * 2],
+            &a[prefix * 2..mixed_end * 2]
+        );
+        let b_from = plan.b_intro_skip_frames + overlap;
+        assert_eq!(stitched.segment_a[mixed_end * 2..], b[b_from * 2..]);
     }
 }

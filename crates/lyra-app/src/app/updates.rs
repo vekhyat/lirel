@@ -177,9 +177,15 @@ impl Lyra {
         }
     }
 
-    /// Redraws the download progress and runs the periodic check.
+    /// Redraws the install progress and runs the periodic check. The actual update install
+    /// and network check are independent background work; while the window is hidden its
+    /// progress redraw timer stays asleep and no visual change is requested.
     pub fn tick_updates(&mut self, tx: &mut Tx) -> bool {
+        let rendering = self.render_active() && tx.window_visible();
         if let UpdateUi::Installing(..) = self.update.ui {
+            if !rendering {
+                return false;
+            }
             tx.wake_after(Duration::from_millis(200));
             return true;
         }
@@ -190,7 +196,7 @@ impl Lyra {
             && self.clock >= self.update.next_check
         {
             self.check_updates(false);
-            return true;
+            return rendering;
         }
         false
     }
@@ -210,6 +216,64 @@ mod tests {
         assert_eq!(app.update.next_check, 0.0);
         app.offline_mode = false;
         app.start_update_checks();
+        assert!(app.update.next_check > app.clock);
+    }
+
+    #[test]
+    fn hidden_window_gates_install_redraw_wake_but_keeps_background_update_checks() {
+        use rune::{Env, Runtime};
+
+        struct NoSave(Runtime<Lyra>);
+        impl Drop for NoSave {
+            fn drop(&mut self) {
+                self.0.state.sync = true;
+                self.0.state.prefs_save_at = None;
+            }
+        }
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.update.ui =
+            UpdateUi::Installing(Release::preview("1.2.3"), crate::setup::Shared::default());
+        app.sync = false;
+        app.set_window_visible(false, &mut Tx::default());
+        let mut rt = NoSave(Runtime::new(
+            app,
+            |_, _| rune::el(),
+            (400.0, 300.0),
+            Env::default(),
+        ));
+        rt.0.poll = Some(|s, _, tx| s.tick_updates(tx));
+        rt.0.frame(0.0);
+        assert!(matches!(rt.0.state.update.ui, UpdateUi::Installing(..)));
+        assert_eq!(
+            rt.0.next_wake(),
+            None,
+            "hidden install progress arms no 200 ms redraw wake"
+        );
+        rt.0.state.set_window_visible(true, &mut Tx::default());
+        rt.0.frame(0.0);
+        let wait = rt.0.next_wake().expect("visible install redraw wake armed");
+        assert!(
+            wait <= Duration::from_millis(220),
+            "visible install progress redraw resumes at 200 ms: {wait:?}"
+        );
+        drop(rt);
+
+        // A due automatic check still runs in the background while hidden, without a repaint.
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = false;
+        app.be.mock = false;
+        app.offline_mode = false;
+        app.auto_update_check = true;
+        app.update.next_check = 1.0;
+        app.clock = 2.0;
+        app.set_window_visible(false, &mut Tx::default());
+        let mut tx = Tx::default();
+        assert!(!app.tick_updates(&mut tx));
+        assert!(
+            matches!(app.update.ui, UpdateUi::Checking),
+            "hidden poll still starts a due background update check"
+        );
         assert!(app.update.next_check > app.clock);
     }
 }

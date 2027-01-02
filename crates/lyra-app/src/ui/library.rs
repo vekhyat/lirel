@@ -2,9 +2,10 @@
 //! Sort and filter run on the loaded lists. Apple's library calls have no sort parameter.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
-use lyra_core::Track;
+use lyra_core::{PlaylistFolder, Track};
 use rune::{
     Align, Color, Cursor, El, GrowthSpec, Side, TextEdit, Transition, VirtualFill, col, el, row,
     text,
@@ -720,6 +721,36 @@ fn artist_detail(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
                     }),
                 );
         }
+        if s.artist_favorite_available(id) {
+            let favorite = s.artist_favorite_state(id) == lyra_core::FavoriteState::Favorite;
+            let pending = s.is_artist_favorite_pending(id);
+            let page_id = id.to_string();
+            r = r.child(
+                kit::icon_btn(
+                    "lib-artist-favorite",
+                    if favorite {
+                        &icons::STAR
+                    } else {
+                        &icons::STAR_OUTLINE
+                    },
+                    17.0,
+                    if favorite { t.accent } else { t.text2 },
+                    if favorite {
+                        tr!("action.unfavourite_artist")
+                    } else {
+                        tr!("action.favourite_artist")
+                    },
+                    t,
+                )
+                .size(34.0, 34.0)
+                .radius(17.0)
+                .hover(t.hover)
+                .press(t.press)
+                .checked(favorite)
+                .opacity(if pending { 0.6 } else { 1.0 })
+                .on_press(move |s: &mut Lyra| s.toggle_artist_favorite(&page_id)),
+            );
+        }
         if can_open_artist_page {
             let lib_id = id.to_string();
             let artist_name = artist.name.clone();
@@ -930,6 +961,16 @@ fn playlists(s: &Lyra, w: f32, t: Theme) -> El {
         },
         _ => pages::loading("lib-loading", t),
     };
+    let body = if s.playlists_filter.text.trim().is_empty() && s.has_playlist_folders() {
+        col()
+            .w_full()
+            .gap(18.0)
+            .child(playlist_folder_browser(s, t))
+            .child(kit::divider(t))
+            .child(body)
+    } else {
+        body
+    };
     shell(
         tr!("label.playlists"),
         subtitle.as_deref(),
@@ -940,6 +981,203 @@ fn playlists(s: &Lyra, w: f32, t: Theme) -> El {
         }),
         t,
     )
+}
+
+fn folder_display_name(folder: &PlaylistFolder) -> String {
+    let name = folder.name.trim();
+    if name.is_empty() {
+        tr!("folder.untitled").to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+fn playlist_folder_browser(s: &Lyra, t: Theme) -> El {
+    let mut list = col()
+        .key("playlist-folders-browser")
+        .w_full()
+        .gap(2.0)
+        .child(
+            kit::label(tr!("folder.title"), theme::SMALL_STRONG, t.text2)
+                .key("playlist-folders-title")
+                .pb(4.0),
+        );
+    if let Some(folders) = s.playlist_folders.ready() {
+        let playlists: HashMap<&str, &lyra_core::Playlist> = s
+            .lib_playlists
+            .ready()
+            .into_iter()
+            .flatten()
+            .map(|playlist| (playlist.id.as_str(), playlist))
+            .collect();
+        let mut rows = Vec::new();
+        let mut seen = HashSet::new();
+        library_folder_rows(s, folders, None, 0, &mut seen, &playlists, t, &mut rows);
+        for row in rows {
+            list = list.child(row);
+        }
+    }
+    list
+}
+
+fn library_folder_row(folder: &PlaylistFolder, depth: usize, open: bool, t: Theme) -> El {
+    let name = folder_display_name(folder);
+    let label = if open {
+        tr!("folder.collapse", folder = name.clone())
+    } else {
+        tr!("folder.expand", folder = name.clone())
+    };
+    let id = folder.id.clone();
+    row()
+        .key(format!("lib-folder-{}", folder.id))
+        .w_full()
+        .h(36.0)
+        .pl(8.0 + depth as f32 * 20.0)
+        .pr(8.0)
+        .gap(7.0)
+        .center_y()
+        .radius(7.0)
+        .role("button")
+        .label(&label)
+        .checked(open)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover(t.hover)
+        .press(t.press)
+        .on_press(move |s: &mut Lyra| s.toggle_playlist_folder(&id))
+        .child(ic(
+            if open {
+                &icons::CHEVRON_DOWN
+            } else {
+                &icons::CHEVRON_RIGHT
+            },
+            12.0,
+            t.text3,
+        ))
+        .child(ic(&icons::FOLDER, 15.0, t.accent_text))
+        .child(
+            text(name)
+                .key("label")
+                .font(theme::BODY_STRONG)
+                .color(t.text)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+}
+
+fn library_folder_playlist_row(
+    s: &Lyra,
+    folder_id: &str,
+    playlist: &lyra_core::Playlist,
+    depth: usize,
+    t: Theme,
+) -> El {
+    let id = playlist.id.clone();
+    let pinned = s.is_playlist_pinned(&playlist.id);
+    let mut row = row()
+        .key(format!("lib-folder-{folder_id}-pl-{}", playlist.id))
+        .w_full()
+        .min_h(42.0)
+        .pl(48.0 + depth as f32 * 20.0)
+        .pr(8.0)
+        .py(3.0)
+        .gap(9.0)
+        .center_y()
+        .radius(7.0)
+        .role("button")
+        .label(&playlist.title)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover(t.hover)
+        .press(t.press)
+        .on_press(move |s: &mut Lyra| {
+            s.playlist_menu = None;
+            s.go(Page::Playlist(id.clone()));
+        })
+        .child(kit::artwork(
+            s,
+            playlist.artwork.as_ref(),
+            28.0,
+            28.0,
+            5.0,
+            t,
+        ))
+        .child(
+            kit::label_trunc(playlist.title.as_str(), theme::BODY, t.text)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
+    if pinned {
+        row = row.child(
+            kit::label(tr!("action.pin"), theme::TINY, t.accent_text)
+                .role("status")
+                .label(tr!("folder.pinned_playlist")),
+        );
+    }
+    row
+}
+
+#[allow(clippy::too_many_arguments)]
+fn library_folder_rows(
+    s: &Lyra,
+    folders: &[PlaylistFolder],
+    parent: Option<&str>,
+    depth: usize,
+    seen: &mut HashSet<String>,
+    playlists: &HashMap<&str, &lyra_core::Playlist>,
+    t: Theme,
+    out: &mut Vec<El>,
+) {
+    if depth >= 64 {
+        return;
+    }
+    for folder in folders {
+        if folder.parent.as_deref() != parent || folder.id.trim().is_empty() {
+            continue;
+        }
+        if !seen.insert(folder.id.clone()) {
+            continue;
+        }
+        let open = s.is_playlist_folder_open(&folder.id);
+        out.push(library_folder_row(folder, depth, open, t));
+        if !open {
+            continue;
+        }
+        let before = out.len();
+        library_folder_rows(
+            s,
+            folders,
+            Some(&folder.id),
+            depth + 1,
+            seen,
+            playlists,
+            t,
+            out,
+        );
+        for id in &folder.playlists {
+            if let Some(playlist) = playlists.get(id.as_str()) {
+                out.push(library_folder_playlist_row(
+                    s,
+                    &folder.id,
+                    playlist,
+                    depth + 1,
+                    t,
+                ));
+            }
+        }
+        if out.len() == before {
+            out.push(
+                text(tr!("folder.empty"))
+                    .key(format!("lib-folder-empty-{}", folder.id))
+                    .pl(54.0 + depth as f32 * 20.0)
+                    .h(28.0)
+                    .font(theme::SMALL)
+                    .color(t.text3),
+            );
+        }
+    }
 }
 
 fn playlists_view_toggle(
@@ -2480,6 +2718,7 @@ mod tests {
                             | "lib-artist-actions"
                             | "lib-artist-play"
                             | "lib-artist-shuffle"
+                            | "lib-artist-favorite"
                             | "lib-artist-view-page"
                             | "lib-artist-songs"
                     )
@@ -2576,7 +2815,18 @@ mod tests {
             .into_iter()
             .find_map(|e| {
                 e.key.filter(|k| {
-                    k.starts_with("lib-artist-") && k != "lib-artist-back" && !e.exiting
+                    k.starts_with("lib-artist-")
+                        && !matches!(
+                            k.as_str(),
+                            "lib-artist-back"
+                                | "lib-artist-actions"
+                                | "lib-artist-play"
+                                | "lib-artist-shuffle"
+                                | "lib-artist-favorite"
+                                | "lib-artist-view-page"
+                                | "lib-artist-songs"
+                        )
+                        && !e.exiting
                 })
             })
             .expect("first narrow artist row");
@@ -3064,5 +3314,102 @@ mod tests {
         assert_eq!(live_pages.len(), 1, "departing playlist must unmount");
         let restored_y = rt.scroll_offset_f64("scroll").expect("restored").1;
         assert!((restored_y - saved_y).abs() < 2.0);
+    }
+}
+
+#[cfg(test)]
+mod folder_ui_tests {
+    use std::sync::Arc;
+
+    use lyra_core::PlaylistFolder;
+    use lyra_core::mock::MockCatalog;
+    use rune::{Env, Runtime};
+
+    use crate::app::{AccountUi, Lyra, Page, Saved};
+    use crate::backend::Backend;
+
+    fn folder(id: &str, name: &str, parent: Option<&str>, playlists: &[&str]) -> PlaylistFolder {
+        PlaylistFolder {
+            id: id.into(),
+            name: name.into(),
+            parent: parent.map(str::to_string),
+            playlists: playlists.iter().map(|id| (*id).to_string()).collect(),
+        }
+    }
+
+    fn folder_runtime() -> Runtime<Lyra> {
+        let mock = MockCatalog::default();
+        mock.set_playlist_folders(vec![
+            folder("p.rock", "Rock", None, &["pl-0"]),
+            folder("p.old", "Old", Some("p.rock"), &["pl-1"]),
+            folder("p.deep", "Deep", Some("p.old"), &["pl-2"]),
+            folder("p.empty", "Empty", None, &[]),
+            folder("p.pinned", "Only Pinned", None, &["pl-3"]),
+        ]);
+        let mut be = Backend::mock();
+        be.catalog = Arc::new(mock);
+        let mut app = Lyra::new(be, Saved::default());
+        app.sync = true;
+        app.boot();
+        app.settings.account = AccountUi::SignedIn {
+            storefront: "us".into(),
+        };
+        app.toggle_playlist_pin("pl-3");
+        app.hydrate_playlist_folders();
+        app.go(Page::Library(crate::app::LibTab::Playlists));
+        Runtime::new(app, crate::ui::view, (1280.0, 900.0), Env::default())
+    }
+
+    #[test]
+    fn folder_browser_expands_at_all_depths_empty_and_pinned_and_back_collapse_work() {
+        let mut rt = folder_runtime();
+        for _ in 0..20 {
+            rt.frame(0.02);
+        }
+        assert!(rt.find("playlist-folders-browser").is_some());
+        assert!(rt.find("lib-folder-p.rock").is_some());
+        assert!(rt.find("lib-folder-p.old").is_none(), "closed by default");
+        assert!(
+            rt.state.playlists_filter.text.is_empty(),
+            "folder browser precedes the preserved flat list"
+        );
+        assert!(rt.find("lib-playlists-list").is_some() || rt.find("lib-playlists").is_some());
+
+        rt.click("lib-folder-p.rock");
+        rt.frame(0.02);
+        assert!(rt.find("lib-folder-p.old").is_some());
+        rt.click("lib-folder-p.old");
+        rt.frame(0.02);
+        assert!(rt.find("lib-folder-p.deep").is_some());
+        rt.click("lib-folder-p.deep");
+        rt.frame(0.02);
+        // Correct library playlist IDs on the nested rows; the deep folder contains pl-2.
+        assert!(rt.find("lib-folder-p.deep-pl-pl-2").is_some());
+        rt.click("lib-folder-p.deep-pl-pl-2");
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+        assert_eq!(rt.state.page, Page::Playlist("pl-2".into()));
+        assert!(rt.state.is_playlist_folder_open("p.deep"));
+
+        // History Back returns to the folder tree with expansion retained; collapse works.
+        rt.click("back");
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+        assert_eq!(rt.state.page, Page::Library(crate::app::LibTab::Playlists));
+        assert!(rt.state.is_playlist_folder_open("p.deep"));
+        rt.click("lib-folder-p.rock");
+        rt.frame(0.02);
+        assert!(!rt.state.is_playlist_folder_open("p.rock"));
+        assert!(rt.find("lib-folder-p.old").is_none());
+
+        // Empty folders show their explicit empty label when opened.
+        rt.click("lib-folder-p.empty");
+        rt.frame(0.02);
+        assert!(rt.find("lib-folder-empty-p.empty").is_some());
+        // Sidebar pins remain at the top and a folder with only a pinned playlist says so.
+        assert!(rt.state.is_playlist_pinned("pl-3"));
+        assert!(rt.find("nav-folder-p.pinned").is_some());
     }
 }
