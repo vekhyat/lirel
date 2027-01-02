@@ -4005,7 +4005,7 @@ mod network_and_cache_tests {
                 (Arc::clone(&paths), Arc::clone(&bodies), Arc::clone(&stop));
             let join = thread::spawn(move || {
                 while !stop_bg.load(Ordering::Relaxed) {
-                    let Ok((stream, _)) = listener.accept() else {
+                    let Ok((mut stream, _)) = listener.accept() else {
                         break;
                     };
                     if stop_bg.load(Ordering::Relaxed) {
