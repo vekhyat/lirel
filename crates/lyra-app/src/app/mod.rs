@@ -321,6 +321,18 @@ impl PageLrus {
 /// Token base for the full-screen wash's exit completion; one session adds its id.
 pub(crate) const FS_DEPARTED_TOKEN: u64 = 0x4653_5741_5348_3031;
 
+/// One in-flight write to a library playlist and whether a reload was requested meanwhile.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PlaylistWrite {
+    pub(super) token: u64,
+    pub(super) reload_after: bool,
+}
+
+struct PlaylistLoad {
+    token: u64,
+    invalidated_by_write: bool,
+}
+
 pub struct Lyra {
     pub be: Backend,
     pub handle: Option<AppHandle<Lyra>>,
@@ -466,8 +478,11 @@ pub struct Lyra {
     pub playlist_menu: Option<PlaylistMenu>,
     pub playlist_drag: Option<PlaylistDrag>,
     /// Per-playlist mutation tokens; a second edit waits until the current one finishes.
-    pub(super) playlist_write_pending: HashMap<String, u64>,
+    pub(super) playlist_write_pending: HashMap<String, PlaylistWrite>,
     playlist_write_seq: u64,
+    /// Only the latest in-flight fetch per playlist can update the page.
+    playlist_loads: HashMap<String, PlaylistLoad>,
+    playlist_load_seq: u64,
     /// Explicit delete confirmation sheet, when it is open.
     pub delete_playlist_prompt: Option<DeletePlaylistPrompt>,
     /// The new-playlist sheet, when it is open.
@@ -1023,6 +1038,8 @@ impl Lyra {
             playlist_drag: None,
             playlist_write_pending: HashMap::new(),
             playlist_write_seq: 0,
+            playlist_loads: HashMap::new(),
+            playlist_load_seq: 0,
             delete_playlist_prompt: None,
             new_playlist: None,
             add_playlist: None,

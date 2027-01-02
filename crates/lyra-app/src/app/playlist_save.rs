@@ -242,9 +242,8 @@ impl Lyra {
         done: impl FnOnce(&mut Lyra, T) + Send + 'static,
         undo: impl FnOnce(&mut Lyra) + Send + 'static,
     ) {
-        // The old backend credentials can still exist while sign-out or linking
-        // runs off thread. Work begun during that transition must not use them.
-        if !self.be.mock && !self.settings.creds.signed_in() {
+        // Signed-out and relinking sessions must not use stale or missing credentials.
+        if !self.can_mutate_library_playlists() {
             undo(self);
             self.report_failure(failed, &Error::Unauthorized);
             return;
@@ -273,7 +272,8 @@ impl Lyra {
     /// Whether songs are missing in this playlist. Its menu offers to add them, also after the
     /// message is gone.
     pub fn can_add_rest(&self, id: &str) -> bool {
-        self.unfinished_playlists.iter().any(|list| list.id == id)
+        self.can_mutate_library_playlists()
+            && self.unfinished_playlists.iter().any(|list| list.id == id)
     }
 
     /// Says that a playlist is incomplete and why, with a button that adds the rest unless the
@@ -281,8 +281,9 @@ impl Lyra {
     pub(super) fn offer_rest(&mut self, list: Unfinished, err: &Error) {
         let epoch = self.settings.epoch();
         self.note_session_error(err);
-        // The rest can only be added in the session that made the playlist.
-        let can_add = epoch.current();
+        // The rest can only be added in the session that made the playlist and while the
+        // account session is settled.
+        let can_add = epoch.current() && self.can_mutate_library_playlists();
         let text = if list.confirmed.is_empty() {
             tr!(
                 "playlist.created_tracks_uncertain",
@@ -333,66 +334,88 @@ impl Lyra {
     }
 
     pub fn add_rest_of_playlist(&mut self, id: &str) {
+        if !self.can_mutate_library_playlists() {
+            return;
+        }
         let Some(at) = self.unfinished_playlists.iter().position(|l| l.id == id) else {
             return;
         };
-        let list = self.unfinished_playlists.remove(at);
+        if self.is_playlist_write_pending(id) {
+            self.show_playlist_busy();
+            return;
+        }
         if self.offline_mode {
+            let list = self.unfinished_playlists.remove(at);
             self.offer_rest(list, &Error::Other(tr!("playlist.offline_on").into()));
             return;
         }
+        let Some(token) = self.begin_playlist_write(id) else {
+            self.show_playlist_busy();
+            return;
+        };
+        let list = self.unfinished_playlists.remove(at);
         self.show_info_toast(tr!("playlist.adding_rest", title = list.title));
         let wait = SETTLE.saturating_sub(list.failed_at.elapsed());
         if let Some(toast) = &mut self.toast {
             toast.until += wait.as_secs_f64();
         }
         let epoch = self.settings.epoch();
+        let target = id.to_string();
         self.spawn(
             "wait for Apple Music",
             move |_| std::thread::sleep(wait),
             move |s, ()| {
-                if !epoch.current() {
+                if !epoch.current() || !s.playlist_write_is_current(&target, token) {
                     return false;
                 }
                 if s.offline_mode {
+                    if s.end_playlist_write(&target, token).is_none() {
+                        return false;
+                    }
                     s.offer_rest(list, &Error::Other(tr!("playlist.offline_on").into()));
                 } else {
-                    s.finish_playlist(list);
+                    s.finish_playlist(list, token);
                 }
                 true
             },
         );
     }
 
-    fn finish_playlist(&mut self, list: Unfinished) {
+    fn finish_playlist(&mut self, list: Unfinished, token: u64) {
         let before = list.confirmed.len();
         let (id, title) = (list.id.clone(), list.title.clone());
         let all: Vec<Track> = list.confirmed.iter().chain(&list.left).cloned().collect();
         let epoch = self.settings.epoch();
         let worker_epoch = epoch.clone();
+        let id_done = id.clone();
         self.spawn(
             "add the rest of a playlist",
             move |be| finish(be, &worker_epoch, list),
             move |s, missing| {
-                if !epoch.current() {
+                if !epoch.current() || !s.playlist_write_is_current(&id_done, token) {
                     return false;
                 }
                 let now = missing.as_ref().map_or(&all, |(list, _)| &list.confirmed);
                 let mut added = now[before..].to_vec();
                 // The user may have added some of them here in the meantime.
-                if let Some(playlist) = s.playlists.get(&id).and_then(Load::ready) {
+                if let Some(playlist) = s.playlists.get(&id_done).and_then(Load::ready) {
                     let mut listed = Copies::of(&playlist.tracks);
                     for track in &now[..before] {
                         listed.take(track);
                     }
                     added.retain(|track| !listed.take(track));
                 }
-                s.append_tracks(&id, &added);
+                s.append_tracks(&id_done, &added);
+                let Some(reload_after) = s.end_playlist_write(&id_done, token) else {
+                    return false;
+                };
+                let epoch_before = s.settings.epoch();
+                let mut reloaded = false;
                 match missing {
                     Some((list, err)) => {
                         if matches!(err, Error::Conflict) && !s.offline_mode {
-                            s.playlists.remove(&id);
-                            s.load_playlist(&id);
+                            s.reload_playlist_from_server(&id_done);
+                            reloaded = true;
                         }
                         s.offer_rest(list, &err);
                     }
@@ -400,11 +423,14 @@ impl Lyra {
                         s.show_toast(tr!("playlist.added_rest", title = title));
                         // The fresh server snapshot is authoritative; reload it so a different
                         // server-side order replaces the locally appended requested order.
-                        if !s.offline_mode && s.playlists.contains_key(&id) {
-                            s.playlists.remove(&id);
-                            s.load_playlist(&id);
+                        if !s.offline_mode && (reload_after || s.playlists.contains_key(&id_done)) {
+                            s.reload_playlist_from_server(&id_done);
+                            reloaded = true;
                         }
                     }
+                }
+                if reload_after && !reloaded && epoch_before.current() {
+                    s.reload_playlist_from_server(&id_done);
                 }
                 true
             },
@@ -792,7 +818,8 @@ mod tests {
         let list = cut_off(&app.be, tracks, 100);
         let id = list.id.clone();
         app.defer_spawns = true;
-        app.finish_playlist(list);
+        let token = app.begin_playlist_write(&id).expect("write token");
+        app.finish_playlist(list, token);
         let callback = app.deferred_spawns.remove(0);
         app.sign_out();
         let toast_before = app.toast.clone();
@@ -850,5 +877,188 @@ mod tests {
         unseen.id = "p.not-yet".into();
         let (list, _) = finish(&be, &AccountEpoch::default(), unseen).unwrap();
         assert_eq!(list.left.len(), 150);
+    }
+
+    #[test]
+    fn add_rest_serializes_wait_verification_and_append_under_write_token() {
+        let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+        app.sync = true;
+        app.boot();
+        let list = cut_off(&app.be, songs(0..250), 100);
+        let id = list.id.clone();
+        app.load_library_playlists();
+        app.load_playlist(&id);
+        app.go(super::super::Page::Playlist(id.clone()));
+        app.offer_rest(list, &Error::NotFound);
+        assert!(app.can_add_rest(&id));
+
+        app.defer_spawns = true;
+        app.add_rest_of_playlist(&id);
+        assert!(
+            app.is_playlist_write_pending(&id),
+            "Add Rest holds the playlist write token while waiting"
+        );
+        assert!(!app.can_add_rest(&id));
+        assert_eq!(app.deferred_spawns.len(), 1);
+        let wait = app.deferred_spawns.remove(0);
+
+        // Another mutation cannot overlap while Add Rest waits for Apple to settle.
+        app.add_tracks_to_playlist(&id, vec![named("blocked")]);
+        app.move_playlist_track(&id, 0, 1);
+        assert!(app.deferred_spawns.is_empty());
+        assert!(app.is_playlist_write_pending(&id));
+        assert_eq!(app.playlists[&id].ready().unwrap().tracks.len(), 100);
+        assert_eq!(app.be.catalog.playlist(&id).unwrap().tracks.len(), 100);
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("still being saved"))
+        );
+
+        // Verification and append remain under the same token after the wait finishes.
+        wait(&mut app);
+        assert!(app.is_playlist_write_pending(&id));
+        assert_eq!(app.deferred_spawns.len(), 1);
+        let finish = app.deferred_spawns.remove(0);
+        app.add_tracks_to_playlist(&id, vec![named("blocked")]);
+        assert!(app.deferred_spawns.is_empty());
+        assert!(app.is_playlist_write_pending(&id));
+
+        app.defer_spawns = false;
+        finish(&mut app);
+        assert!(!app.is_playlist_write_pending(&id));
+        let server = app.be.catalog.playlist(&id).unwrap();
+        assert_eq!(server.tracks.len(), 250);
+        let on_screen = track_ids(&app.playlists[&id].ready().unwrap().tracks);
+        assert_eq!(on_screen.len(), 250);
+        assert_eq!(on_screen, track_ids(&server.tracks));
+    }
+
+    #[test]
+    fn add_rest_contention_keeps_unfinished_recovery_for_retry() {
+        let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+        app.sync = true;
+        app.boot();
+        let list = cut_off(&app.be, songs(0..250), 100);
+        let id = list.id.clone();
+        app.load_library_playlists();
+        app.load_playlist(&id);
+        app.go(super::super::Page::Playlist(id.clone()));
+        app.offer_rest(list, &Error::NotFound);
+        assert!(app.can_add_rest(&id));
+
+        app.defer_spawns = true;
+        app.move_playlist_track(&id, 0, 1);
+        assert!(app.is_playlist_write_pending(&id));
+        let rewrite = app.deferred_spawns.remove(0);
+
+        app.add_rest_of_playlist(&id);
+        assert!(
+            app.deferred_spawns.is_empty(),
+            "Add Rest waits for the active playlist write"
+        );
+        assert!(app.can_add_rest(&id), "unfinished recovery stays available");
+        assert!(app.is_playlist_write_pending(&id));
+        assert_eq!(app.be.catalog.playlist(&id).unwrap().tracks.len(), 100);
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("still being saved"))
+        );
+
+        app.defer_spawns = false;
+        rewrite(&mut app);
+        assert!(!app.is_playlist_write_pending(&id));
+        assert!(app.can_add_rest(&id));
+        app.add_rest_of_playlist(&id);
+        assert!(!app.is_playlist_write_pending(&id));
+        assert!(!app.can_add_rest(&id));
+        assert_eq!(app.be.catalog.playlist(&id).unwrap().tracks.len(), 250);
+        assert_eq!(app.playlists[&id].ready().unwrap().tracks.len(), 250);
+    }
+
+    #[test]
+    fn refresh_during_add_rest_defers_reload_and_preserves_conflict_recovery() {
+        let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+        app.sync = true;
+        app.boot();
+        let wanted = vec![named("a"), named("b")];
+        let list = created_incomplete(&app.be, &wanted);
+        let id = list.id.clone();
+        let mut displayed = app.be.catalog.playlist(&id).unwrap();
+        displayed.tracks.clear();
+        app.playlists.insert(id.clone(), Load::Ready(displayed));
+        app.go(super::super::Page::Playlist(id.clone()));
+        app.offer_rest(list, &Error::NotConfirmed);
+
+        app.defer_spawns = true;
+        app.add_rest_of_playlist(&id);
+        assert!(app.is_playlist_write_pending(&id));
+        let wait = app.deferred_spawns.remove(0);
+        app.be
+            .catalog
+            .add_playlist_tracks(&id, &[named("other")])
+            .unwrap();
+
+        app.defer_spawns = false;
+        app.refresh();
+        assert!(app.is_playlist_write_pending(&id));
+        assert!(app.playlists[&id].ready().unwrap().tracks.is_empty());
+
+        wait(&mut app);
+        assert!(!app.is_playlist_write_pending(&id));
+        assert!(app.can_add_rest(&id), "conflicting rest stays recoverable");
+        assert_eq!(
+            track_ids(&app.playlists[&id].ready().unwrap().tracks),
+            ["other"]
+        );
+        assert_eq!(
+            track_ids(&app.be.catalog.playlist(&id).unwrap().tracks),
+            ["other"]
+        );
+    }
+
+    #[test]
+    fn signed_out_or_relinking_rejects_add_rest_and_create() {
+        let mut app = Lyra::new(Backend::mock(), super::super::Saved::default());
+        app.sync = true;
+        app.boot();
+        let list = cut_off(&app.be, songs(0..250), 100);
+        let id = list.id.clone();
+        app.offer_rest(list, &Error::NotFound);
+        assert!(app.can_add_rest(&id));
+
+        app.defer_spawns = true;
+        app.be.mock = false;
+        app.settings.account = super::super::AccountUi::SignedOut;
+        app.settings.creds = lyra_core::Credentials::default();
+        assert!(!app.can_add_rest(&id));
+        app.add_rest_of_playlist(&id);
+        assert!(app.deferred_spawns.is_empty());
+        assert!(!app.is_playlist_write_pending(&id));
+        assert_eq!(app.be.catalog.playlist(&id).unwrap().tracks.len(), 100);
+
+        app.settings.creds = lyra_core::Credentials {
+            developer_token: "dev".into(),
+            media_user_token: "old".into(),
+            storefront: "us".into(),
+        };
+        app.settings.account = super::super::AccountUi::Linking;
+        assert!(!app.can_add_rest(&id));
+        app.add_rest_of_playlist(&id);
+        assert!(app.deferred_spawns.is_empty());
+        assert!(!app.is_playlist_write_pending(&id));
+        assert_eq!(app.be.catalog.playlist(&id).unwrap().tracks.len(), 100);
+
+        app.spawn_playlist_create(
+            "create playlist test",
+            "create failed",
+            move |_, _| -> lyra_core::Result<()> {
+                panic!("must not run without a settled account")
+            },
+            |_, ()| panic!("stale success callback"),
+            |_| {},
+        );
+        assert!(app.deferred_spawns.is_empty());
     }
 }

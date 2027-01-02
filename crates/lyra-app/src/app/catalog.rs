@@ -215,6 +215,16 @@ impl Lyra {
         (&mut s.albums, &mut s.lrus.albums, &s.page, &s.back, None)
     }
 
+    fn playlist_slot(s: &mut Self) -> PageSlot<'_, Playlist> {
+        (
+            &mut s.playlists,
+            &mut s.lrus.playlists,
+            &s.page,
+            &s.back,
+            None,
+        )
+    }
+
     fn on_library_tab(&self, tab: LibTab) -> bool {
         self.sync || self.page == Page::Library(tab)
     }
@@ -261,7 +271,9 @@ impl Lyra {
                 self.albums.insert(id.clone(), Load::Idle);
             }
             Page::Playlist(id) => {
-                self.playlists.insert(id.clone(), Load::Idle);
+                if !self.defer_playlist_reload_if_writing(id) {
+                    self.playlists.insert(id.clone(), Load::Idle);
+                }
             }
             Page::SmartPlaylist(_) => self.lib_songs = Load::Idle,
             Page::Artist(id) => {
@@ -593,8 +605,9 @@ impl Lyra {
         match self.page.clone() {
             Page::Album(id) => drop(self.albums.remove(&id)),
             Page::Playlist(id) => {
-                self.playlist_write_pending.remove(&id);
-                drop(self.playlists.remove(&id));
+                if !self.defer_playlist_reload_if_writing(&id) {
+                    drop(self.playlists.remove(&id));
+                }
             }
             Page::Artist(id) => {
                 self.artists.remove(&id);
@@ -607,9 +620,15 @@ impl Lyra {
             _ => {}
         }
         // Favourites taken back on another device are found by loading their playlist again.
-        let list = self.lib_playlists.ready();
-        if let Some(favorites) = list.and_then(|list| Playlist::find_favorite_songs(list)) {
-            self.playlists.remove(&favorites.id);
+        let favorites = self
+            .lib_playlists
+            .ready()
+            .and_then(|list| Playlist::find_favorite_songs(list))
+            .map(|favorites| favorites.id.clone());
+        if let Some(id) = favorites
+            && !self.defer_playlist_reload_if_writing(&id)
+        {
+            self.playlists.remove(&id);
         }
         // The new list can mark another one of those that are open.
         self.favorites_stale.clear();
@@ -959,14 +978,78 @@ impl Lyra {
     }
 
     pub fn load_playlist(&mut self, id: &str) {
-        self.spawn_cached_load(
-            "playlist",
-            id,
-            page_slot!(playlists, playlists),
-            |be, k| be.catalog.playlist(k),
-            Self::on_playlist_ready,
-            Self::resume_pending_play,
+        if self.defer_playlist_reload_if_writing(id) {
+            return;
+        }
+        let offline = self.offline_mode;
+        {
+            let (map, order, page, back, extra) = Self::playlist_slot(self);
+            touch_page(map, order, id, page, back, extra);
+            if map.get(id).is_some_and(load_kept) {
+                return;
+            }
+            if offline {
+                map.insert(
+                    id.into(),
+                    Load::Failed(crate::i18n::text(OFFLINE_BROWSE_MSG).into()),
+                );
+                return;
+            }
+            map.insert(id.into(), Load::Loading);
+        }
+        let key = id.to_string();
+        let epoch = self.catalog_gen;
+        self.playlist_load_seq = self.playlist_load_seq.wrapping_add(1);
+        let load_token = self.playlist_load_seq;
+        self.playlist_loads.insert(
+            key.clone(),
+            super::PlaylistLoad {
+                token: load_token,
+                invalidated_by_write: false,
+            },
         );
+        self.spawn(
+            "playlist",
+            move |be| {
+                let res = be.catalog.playlist(&key);
+                (key, res)
+            },
+            move |s, (id, r)| s.finish_playlist_load(epoch, id, load_token, r),
+        );
+    }
+
+    fn finish_playlist_load(
+        &mut self,
+        epoch: u64,
+        id: String,
+        load_token: u64,
+        r: lyra_core::Result<Playlist>,
+    ) -> bool {
+        if epoch != self.catalog_gen {
+            return false;
+        }
+        let Some(load) = self.playlist_loads.get(&id) else {
+            return false;
+        };
+        if load.token != load_token {
+            return false;
+        }
+        let invalidated = load.invalidated_by_write;
+        self.playlist_loads.remove(&id);
+        if self.defer_playlist_reload_if_writing(&id) {
+            return false;
+        }
+        if invalidated {
+            if self.playlists.contains_key(&id) {
+                self.reload_playlist_from_server(&id);
+            }
+            return false;
+        }
+        let ok = self.finish_cached(epoch, id, r, Self::playlist_slot, Self::on_playlist_ready);
+        if ok {
+            self.resume_pending_play();
+        }
+        ok
     }
 
     fn on_playlist_ready(&mut self, id: &str, p: &mut Playlist) {
@@ -1129,7 +1212,8 @@ impl Lyra {
         }
         // One that is loading now is new enough.
         let stale = std::mem::take(&mut self.favorites_stale).contains(&id);
-        if stale && self.playlists.get(&id).is_some_and(|p| p.ready().is_some()) {
+        let stale_ready = stale && self.playlists.get(&id).is_some_and(|p| p.ready().is_some());
+        if stale_ready && !self.defer_playlist_reload_if_writing(&id) {
             self.playlists.remove(&id);
         }
     }
@@ -3449,5 +3533,220 @@ mod tests {
             "the marked favourites playlist is not loaded, so Apple's state is still unknown"
         );
         assert!(!app.favorites.contains("mine-only"));
+    }
+
+    fn app_with_editable_playlist(title: &str, tracks: Vec<Track>) -> (Lyra, String) {
+        let mut app = player();
+        app.boot();
+        let made = app
+            .be
+            .catalog
+            .create_library_playlist(title, None, &tracks)
+            .unwrap();
+        let id = made.id;
+        app.load_library_playlists();
+        app.load_playlist(&id);
+        app.go(Page::Playlist(id.clone()));
+        (app, id)
+    }
+
+    fn app_with_unloaded_playlist(title: &str, tracks: Vec<Track>) -> (Lyra, String) {
+        let mut app = player();
+        app.boot();
+        let made = app
+            .be
+            .catalog
+            .create_library_playlist(title, None, &tracks)
+            .unwrap();
+        let id = made.id;
+        app.load_library_playlists();
+        app.page = Page::Playlist(id.clone());
+        (app, id)
+    }
+
+    fn shown_playlist_ids(app: &Lyra, id: &str) -> Vec<String> {
+        app.playlists[id]
+            .ready()
+            .unwrap()
+            .tracks
+            .iter()
+            .map(|track| track.id.clone())
+            .collect()
+    }
+
+    fn catalog_playlist_ids(app: &Lyra, id: &str) -> Vec<String> {
+        app.be
+            .catalog
+            .playlist(id)
+            .unwrap()
+            .tracks
+            .iter()
+            .map(|track| track.id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn refresh_during_rewrite_preserves_token_and_reloads_authoritative_order_after_completion() {
+        let (mut app, id) =
+            app_with_editable_playlist("Rewrite Refresh", vec![song("a", 0), song("b", 0)]);
+        app.defer_spawns = true;
+        app.move_playlist_track(&id, 0, 1);
+        assert!(app.is_playlist_write_pending(&id));
+        assert_eq!(shown_playlist_ids(&app, &id), ["b", "a"]);
+        let completion = app.deferred_spawns.remove(0);
+
+        // The rewrite already reached the server; another device changes it while pending.
+        app.be
+            .catalog
+            .add_playlist_tracks(&id, &[song("c", 0)])
+            .unwrap();
+        assert_eq!(catalog_playlist_ids(&app, &id), ["b", "a", "c"]);
+
+        app.defer_spawns = false;
+        app.refresh();
+        assert!(
+            app.is_playlist_write_pending(&id),
+            "refresh must not clear an in-flight write token"
+        );
+        assert_eq!(
+            shown_playlist_ids(&app, &id),
+            ["b", "a"],
+            "refresh defers the authoritative reload until the write finishes"
+        );
+
+        completion(&mut app);
+        assert!(!app.is_playlist_write_pending(&id));
+        assert_eq!(shown_playlist_ids(&app, &id), ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn refresh_during_failed_rewrite_preserves_recovery_and_reloads_after_completion() {
+        let (mut app, id) = app_with_editable_playlist(
+            lyra_core::mock::FAIL_PLAYLIST_CONFLICT,
+            vec![song("a", 0), song("b", 0), song("c", 0)],
+        );
+        app.track_order.insert(id.clone(), vec!["c".into()]);
+        app.defer_spawns = true;
+        app.move_playlist_track(&id, 0, 2);
+        assert!(app.is_playlist_write_pending(&id));
+        assert_eq!(shown_playlist_ids(&app, &id), ["b", "c", "a"]);
+        let completion = app.deferred_spawns.remove(0);
+
+        app.defer_spawns = false;
+        app.refresh();
+        assert!(app.is_playlist_write_pending(&id));
+        assert_eq!(shown_playlist_ids(&app, &id), ["b", "c", "a"]);
+
+        completion(&mut app);
+        assert!(!app.is_playlist_write_pending(&id));
+        assert_eq!(shown_playlist_ids(&app, &id), ["c", "b", "a"]);
+        assert_eq!(catalog_playlist_ids(&app, &id), ["c", "b", "a"]);
+        assert!(!app.has_custom_order(&id));
+        assert!(app.playlists[&id].ready().is_some());
+    }
+
+    #[test]
+    fn pre_write_playlist_fetch_after_write_completion_does_not_overwrite_added_tracks() {
+        let (mut app, id) =
+            app_with_unloaded_playlist("Stale Fetch Order", vec![song("a", 0), song("b", 0)]);
+        app.defer_spawns = true;
+        app.load_playlist(&id);
+        assert!(matches!(app.playlists.get(&id), Some(Load::Loading)));
+        let pre_write_fetch = app.deferred_spawns.remove(0);
+
+        app.add_tracks_to_playlist(&id, vec![song("c", 0)]);
+        assert!(app.is_playlist_write_pending(&id));
+        let write_completion = app.deferred_spawns.remove(0);
+
+        app.defer_spawns = false;
+        write_completion(&mut app);
+        assert!(!app.is_playlist_write_pending(&id));
+        assert_eq!(catalog_playlist_ids(&app, &id), ["a", "b", "c"]);
+
+        // The fetch started before the write finishes after its token is already gone.
+        pre_write_fetch(&mut app);
+        assert_eq!(
+            shown_playlist_ids(&app, &id),
+            ["a", "b", "c"],
+            "a pre-write fetch must not restore the old track order"
+        );
+    }
+
+    #[test]
+    fn pre_write_playlist_fetch_after_delete_does_not_resurrect_the_playlist() {
+        let (mut app, id) = app_with_unloaded_playlist("Stale Fetch Delete", vec![song("a", 0)]);
+        app.defer_spawns = true;
+        app.load_playlist(&id);
+        let pre_write_fetch = app.deferred_spawns.remove(0);
+        assert!(matches!(app.playlists.get(&id), Some(Load::Loading)));
+
+        app.open_delete_playlist(&id);
+        assert!(app.delete_playlist_prompt.is_some());
+        app.confirm_delete_playlist();
+        assert!(app.is_playlist_write_pending(&id));
+        let delete_completion = app.deferred_spawns.remove(0);
+
+        app.defer_spawns = false;
+        delete_completion(&mut app);
+        assert!(!app.is_playlist_write_pending(&id));
+        assert!(!app.playlists.contains_key(&id));
+        assert!(matches!(
+            app.be.catalog.playlist(&id),
+            Err(lyra_core::Error::NotFound)
+        ));
+
+        let toast_before = app.toast.clone();
+        pre_write_fetch(&mut app);
+        assert!(
+            !app.playlists.contains_key(&id),
+            "a pre-write fetch must not resurrect a deleted playlist"
+        );
+        assert!(matches!(
+            app.be.catalog.playlist(&id),
+            Err(lyra_core::Error::NotFound)
+        ));
+        assert_eq!(app.toast, toast_before);
+        assert!(!app.playlist_loads.contains_key(&id));
+    }
+
+    #[test]
+    fn superseded_playlist_fetch_cannot_retire_the_newer_load() {
+        let (mut app, id) = app_with_unloaded_playlist("Two Fetches", vec![song("a", 0)]);
+        app.defer_spawns = true;
+        app.load_playlist(&id);
+        let old = app.deferred_spawns.remove(0);
+        app.reload_playlist_from_server(&id);
+        let latest = app.deferred_spawns.remove(0);
+        old(&mut app);
+        assert!(app.playlist_loads.contains_key(&id));
+        assert!(matches!(app.playlists.get(&id), Some(Load::Loading)));
+        latest(&mut app);
+        assert!(!app.playlist_loads.contains_key(&id));
+        assert_eq!(shown_playlist_ids(&app, &id), ["a"]);
+    }
+
+    #[test]
+    fn stale_catalog_epoch_playlist_fetch_does_not_defer_pending_write_reload() {
+        let (mut app, id) =
+            app_with_unloaded_playlist("Stale Epoch Fetch", vec![song("a", 0), song("b", 0)]);
+        app.defer_spawns = true;
+        app.load_playlist(&id);
+        let stale_fetch = app.deferred_spawns.remove(0);
+
+        app.add_tracks_to_playlist(&id, vec![song("c", 0)]);
+        let write_completion = app.deferred_spawns.remove(0);
+        assert!(app.is_playlist_write_pending(&id));
+        app.catalog_gen = app.catalog_gen.wrapping_add(1);
+
+        stale_fetch(&mut app);
+        assert!(app.is_playlist_write_pending(&id));
+        assert!(
+            !app.playlist_write_pending[&id].reload_after,
+            "a stale catalog epoch must not mutate deferred reload state"
+        );
+
+        app.defer_spawns = false;
+        write_completion(&mut app);
+        assert!(!app.is_playlist_write_pending(&id));
     }
 }

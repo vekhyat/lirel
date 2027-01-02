@@ -277,6 +277,7 @@ impl Lyra {
         self.unfinished_playlists.clear();
         self.export_busy = false;
         self.playlist_write_pending.clear();
+        self.playlist_loads.clear();
         self.playlist_write_seq = self.playlist_write_seq.wrapping_add(1);
         self.delete_playlist_prompt = None;
         self.reset_pin_state_for_account();
@@ -999,6 +1000,7 @@ impl Lyra {
             self.load_lyrics(&id);
         }
         self.playlist_write_pending.clear();
+        self.playlist_loads.clear();
         self.playlist_write_seq = self.playlist_write_seq.wrapping_add(1);
         self.delete_playlist_prompt = None;
         self.reset_pin_state_for_account();

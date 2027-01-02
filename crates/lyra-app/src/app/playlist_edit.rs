@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use lyra_core::{CreatePlaylistOutcome, Playlist, PlaylistTrackRef, Track};
 use rune::TextEdit;
 
-use super::{Load, Lyra, Page, playlists::is_favorite_songs};
+use super::{AccountUi, Load, Lyra, Page, PlaylistWrite, playlists::is_favorite_songs};
 use crate::ui::add_playlist::AddPlaylistMenu;
 use crate::ui::new_playlist::NewPlaylistEditor;
 
@@ -29,6 +29,14 @@ impl Lyra {
         self.playlist_write_pending.contains_key(id)
     }
 
+    /// Library playlist mutations require a settled signed-in session on real catalogs.
+    /// Mock catalogs keep working without credentials for demos and tests.
+    pub(super) fn can_mutate_library_playlists(&self) -> bool {
+        self.be.mock
+            || (self.settings.creds.signed_in()
+                && matches!(self.settings.account, AccountUi::SignedIn { .. }))
+    }
+
     fn playlist_metadata(&self, id: &str) -> Option<Playlist> {
         if let Some(Load::Ready(playlist)) = self.playlists.get(id) {
             return Some(playlist.clone());
@@ -42,7 +50,8 @@ impl Lyra {
     /// Whether this is an Apple library playlist that permits edits.
     pub fn can_edit_playlist(&self, id: &str) -> bool {
         let id = id.trim();
-        !id.is_empty()
+        self.can_mutate_library_playlists()
+            && !id.is_empty()
             && !id.starts_with(PENDING_PREFIX)
             && self.playlist_metadata(id).is_some_and(|playlist| {
                 playlist.is_library && playlist.can_edit && !is_favorite_songs(&playlist)
@@ -62,22 +71,57 @@ impl Lyra {
             && !self.is_playlist_view_transformed()
     }
 
-    fn begin_playlist_write(&mut self, id: &str) -> Option<u64> {
-        if id.is_empty() || self.is_playlist_write_pending(id) {
+    pub(super) fn begin_playlist_write(&mut self, id: &str) -> Option<u64> {
+        if id.is_empty()
+            || self.is_playlist_write_pending(id)
+            || !self.can_mutate_library_playlists()
+        {
             return None;
         }
         self.playlist_write_seq = self.playlist_write_seq.wrapping_add(1);
         let token = self.playlist_write_seq;
-        self.playlist_write_pending.insert(id.to_string(), token);
+        // A fetch can finish after this write's pending token has already been removed.
+        if let Some(load) = self.playlist_loads.get_mut(id) {
+            load.invalidated_by_write = true;
+        }
+        self.playlist_write_pending.insert(
+            id.to_string(),
+            PlaylistWrite {
+                token,
+                reload_after: false,
+            },
+        );
         Some(token)
     }
 
-    fn end_playlist_write(&mut self, id: &str, token: u64) -> bool {
-        if self.playlist_write_pending.get(id).copied() != Some(token) {
-            return false;
-        }
+    /// Ends only the matching in-flight write, so a stale callback cannot clear a newer one.
+    /// Returns whether an authoritative reload was deferred while this write ran.
+    pub(super) fn end_playlist_write(&mut self, id: &str, token: u64) -> Option<bool> {
+        let reload_after = {
+            let write = self.playlist_write_pending.get(id)?;
+            if write.token != token {
+                return None;
+            }
+            write.reload_after
+        };
         self.playlist_write_pending.remove(id);
-        true
+        Some(reload_after)
+    }
+
+    pub(super) fn playlist_write_is_current(&self, id: &str, token: u64) -> bool {
+        self.playlist_write_pending
+            .get(id)
+            .is_some_and(|write| write.token == token)
+    }
+
+    /// Keeps a requested playlist reload deferred until the in-flight write completes.
+    pub(super) fn defer_playlist_reload_if_writing(&mut self, id: &str) -> bool {
+        if let Some(write) = self.playlist_write_pending.get_mut(id) {
+            write.reload_after = true;
+            true
+        } else {
+            false
+        }
     }
 
     fn sync_visible_playlist_tracks(&mut self, id: &str, tracks: Vec<Track>) {
@@ -106,15 +150,31 @@ impl Lyra {
         self.lib_view_cache.get_mut().clear();
     }
 
-    fn show_playlist_busy(&mut self) {
+    pub(super) fn show_playlist_busy(&mut self) {
         self.show_info_toast(tr!("playlist.busy"));
     }
 
-    fn recover_playlist_rewrite(&mut self, id: &str, before: Vec<Track>, err: &lyra_core::Error) {
+    /// Reloads an open playlist from the server now that no write holds its token.
+    pub(super) fn reload_playlist_from_server(&mut self, id: &str) {
+        if self.offline_mode || self.is_playlist_write_pending(id) {
+            return;
+        }
+        self.playlists.remove(id);
+        self.load_playlist(id);
+    }
+
+    /// Rolls back or reloads the displayed playlist after a failed rewrite. Returns whether
+    /// recovery already reloaded or removed the playlist, so a deferred refresh need not repeat.
+    fn recover_playlist_rewrite(
+        &mut self,
+        id: &str,
+        before: Vec<Track>,
+        err: &lyra_core::Error,
+    ) -> bool {
         self.clear_local_playlist_order(id);
         if matches!(err, lyra_core::Error::NotFound) {
             self.prune_deleted_playlist(id);
-            return;
+            return true;
         }
         let needs_reload = matches!(
             err,
@@ -128,8 +188,10 @@ impl Lyra {
                 self.lib_playlists = Load::Idle;
                 self.load_library_playlists();
             }
+            true
         } else {
             self.sync_visible_playlist_tracks(id, before);
+            false
         }
     }
 
@@ -141,6 +203,9 @@ impl Lyra {
         success: String,
         failed: &'static str,
     ) {
+        if !self.can_mutate_library_playlists() {
+            return;
+        }
         let Some(expected) = PlaylistTrackRef::from_tracks(&before) else {
             self.report_failure(tr!("playlist.edit_failed"), &lyra_core::Error::Incomplete);
             return;
@@ -170,17 +235,26 @@ impl Lyra {
                 })
             },
             move |s, ()| {
-                if !s.end_playlist_write(&id_done, token) {
+                let Some(reload_after) = s.end_playlist_write(&id_done, token) else {
                     return;
-                }
+                };
                 s.sync_visible_playlist_tracks(&id_done, after.clone());
                 s.show_toast(success_done);
+                if reload_after {
+                    s.reload_playlist_from_server(&id_done);
+                }
             },
             move |s, err| {
-                if !s.end_playlist_write(&id_undo, token) {
+                let Some(reload_after) = s.end_playlist_write(&id_undo, token) else {
                     return;
+                };
+                let epoch = s.settings.epoch();
+                s.note_session_error(err);
+                let keep_reload = reload_after && epoch.current();
+                let reloaded = s.recover_playlist_rewrite(&id_undo, before, err);
+                if keep_reload && !reloaded {
+                    s.reload_playlist_from_server(&id_undo);
                 }
-                s.recover_playlist_rewrite(&id_undo, before, err);
             },
         );
     }
@@ -283,6 +357,9 @@ impl Lyra {
             self.show_error_toast(tr!("playlist.offline_edit"));
             return;
         }
+        if !self.can_mutate_library_playlists() {
+            return;
+        }
         if self.is_playlist_write_pending(&prompt.id) {
             self.show_playlist_busy();
             return;
@@ -303,23 +380,31 @@ impl Lyra {
             tr!("playlist.delete_failed"),
             move |be, epoch| epoch.request(|| be.catalog.delete_library_playlist(&id)),
             move |s, ()| {
-                if !s.end_playlist_write(&id_done, token) {
+                if s.end_playlist_write(&id_done, token).is_none() {
                     return;
                 }
                 s.prune_deleted_playlist(&id_done);
                 s.show_toast(tr!("playlist.deleted", title = title.clone()));
             },
             move |s, err| {
-                if !s.end_playlist_write(&id_undo, token) {
+                let Some(reload_after) = s.end_playlist_write(&id_undo, token) else {
                     return;
-                }
+                };
+                let epoch = s.settings.epoch();
+                s.note_session_error(err);
+                let keep_reload = reload_after && epoch.current();
                 if matches!(err, lyra_core::Error::NotFound) {
                     s.prune_deleted_playlist(&id_undo);
-                } else if matches!(err, lyra_core::Error::Conflict | lyra_core::Error::ReadOnly)
+                    return;
+                }
+                if matches!(err, lyra_core::Error::Conflict | lyra_core::Error::ReadOnly)
                     && !s.offline_mode
                 {
                     s.lib_playlists = Load::Idle;
                     s.load_library_playlists();
+                }
+                if keep_reload {
+                    s.reload_playlist_from_server(&id_undo);
                 }
             },
         );
@@ -392,6 +477,14 @@ impl Lyra {
             self.new_playlist = Some(editor);
             return;
         }
+        if !self.can_mutate_library_playlists() {
+            self.new_playlist = Some(editor);
+            self.report_failure(
+                tr!("playlist.create_failed"),
+                &lyra_core::Error::Unauthorized,
+            );
+            return;
+        }
         let description = Some(editor.description.text.trim())
             .filter(|t| !t.is_empty())
             .map(str::to_string);
@@ -459,6 +552,9 @@ impl Lyra {
             self.show_error_toast(tr!("playlist.offline_edit"));
             return;
         }
+        if !self.can_mutate_library_playlists() {
+            return;
+        }
         if self.is_playlist_write_pending(id) {
             self.show_playlist_busy();
             return;
@@ -489,19 +585,28 @@ impl Lyra {
                 epoch.request(|| be.catalog.add_playlist_tracks(&target, &tracks_sent))
             },
             move |s, ()| {
-                if !s.end_playlist_write(&id_done, token) {
+                let Some(reload_after) = s.end_playlist_write(&id_done, token) else {
                     return;
-                }
+                };
                 if let Some(Load::Ready(playlist)) = s.playlists.get(&id_done) {
                     let tracks = playlist.tracks.clone();
                     s.sync_visible_playlist_tracks(&id_done, tracks);
                 }
-            },
-            move |s, _| {
-                if !s.end_playlist_write(&id_undo, token) {
-                    return;
+                if reload_after {
+                    s.reload_playlist_from_server(&id_done);
                 }
+            },
+            move |s, err| {
+                let Some(reload_after) = s.end_playlist_write(&id_undo, token) else {
+                    return;
+                };
+                let epoch = s.settings.epoch();
+                s.note_session_error(err);
+                let keep_reload = reload_after && epoch.current();
                 s.revert_added(&id_undo, &tracks, before);
+                if keep_reload {
+                    s.reload_playlist_from_server(&id_undo);
+                }
             },
         );
     }
@@ -778,7 +883,7 @@ mod tests {
     use super::*;
     use crate::app::Saved;
     use crate::backend::Backend;
-    use lyra_core::Track;
+    use lyra_core::{Credentials, Track};
 
     fn song(id: &str) -> Track {
         Track {
@@ -1330,5 +1435,160 @@ mod tests {
         assert_eq!(lyra.toast, toast_before);
         assert!(!lyra.is_playlist_write_pending(&id));
         assert!(!lyra.playlists.contains_key(&id));
+    }
+
+    #[test]
+    fn signed_out_or_relinking_playlists_reject_mutations_without_writes() {
+        let (mut lyra, id) = app_with_playlist("Locked", vec![song("a"), song("b")]);
+        lyra.defer_spawns = true;
+        let before_ids = ids(&lyra, &id);
+        let before_server = server_ids(&lyra, &id);
+        lyra.be.mock = false;
+        lyra.settings.account = crate::app::AccountUi::SignedOut;
+        lyra.settings.creds = Credentials::default();
+
+        assert!(!lyra.can_edit_playlist(&id));
+        assert!(!lyra.can_reorder(&id));
+        assert!(!lyra.can_delete_playlist(&id));
+        assert!(!lyra.can_remove_playlist_track(&id));
+        lyra.move_playlist_track(&id, 0, 1);
+        lyra.remove_playlist_track(&id, 0);
+        lyra.add_tracks_to_playlist(&id, vec![song("c")]);
+        lyra.delete_playlist_prompt = Some(DeletePlaylistPrompt {
+            id: id.clone(),
+            title: "Locked".into(),
+            track_count: Some(2),
+        });
+        lyra.confirm_delete_playlist();
+        assert!(lyra.deferred_spawns.is_empty());
+        assert_eq!(ids(&lyra, &id), before_ids);
+        assert_eq!(server_ids(&lyra, &id), before_server);
+
+        // Relinking while the previous credentials still exist must still be rejected.
+        lyra.settings.creds = Credentials {
+            developer_token: "dev".into(),
+            media_user_token: "old".into(),
+            storefront: "us".into(),
+        };
+        lyra.settings.account = crate::app::AccountUi::Linking;
+        assert!(!lyra.can_edit_playlist(&id));
+        lyra.move_playlist_track(&id, 0, 1);
+        lyra.remove_playlist_track(&id, 0);
+        lyra.add_tracks_to_playlist(&id, vec![song("c")]);
+        lyra.delete_playlist_prompt = Some(DeletePlaylistPrompt {
+            id: id.clone(),
+            title: "Locked".into(),
+            track_count: Some(2),
+        });
+        lyra.confirm_delete_playlist();
+        assert!(lyra.deferred_spawns.is_empty());
+        assert_eq!(ids(&lyra, &id), before_ids);
+        assert_eq!(server_ids(&lyra, &id), before_server);
+        assert!(lyra.playlists.contains_key(&id));
+    }
+
+    #[test]
+    fn signed_out_or_relinking_rejects_playlist_creation_before_optimistic_state() {
+        let mut lyra = Lyra::new(Backend::mock(), Saved::default());
+        lyra.sync = true;
+        lyra.boot();
+        lyra.defer_spawns = true;
+        let before_page = lyra.page.clone();
+        let before_playlists = lyra.lib_playlists.ready().unwrap().len();
+        lyra.be.mock = false;
+        lyra.settings.account = crate::app::AccountUi::SignedOut;
+        lyra.settings.creds = Credentials::default();
+
+        lyra.open_new_playlist(vec![song("42")]);
+        lyra.new_playlist.as_mut().unwrap().name = TextEdit::new("Cannot create");
+        lyra.submit_new_playlist();
+        assert!(lyra.deferred_spawns.is_empty());
+        assert_eq!(lyra.page, before_page);
+        assert_eq!(lyra.lib_playlists.ready().unwrap().len(), before_playlists);
+        assert!(
+            lyra.playlists
+                .keys()
+                .all(|key| !key.starts_with(PENDING_PREFIX))
+        );
+        let editor = lyra.new_playlist.as_ref().expect("draft stays open");
+        assert_eq!(editor.name.text, "Cannot create");
+        assert!(
+            lyra.toast
+                .as_ref()
+                .is_some_and(|toast| toast.kind == crate::app::ToastKind::Error)
+        );
+
+        lyra.settings.creds = Credentials {
+            developer_token: "dev".into(),
+            media_user_token: "old".into(),
+            storefront: "us".into(),
+        };
+        lyra.settings.account = crate::app::AccountUi::Linking;
+        lyra.submit_new_playlist();
+        assert!(lyra.deferred_spawns.is_empty());
+        assert!(lyra.new_playlist.is_some());
+        assert!(
+            lyra.playlists
+                .keys()
+                .all(|key| !key.starts_with(PENDING_PREFIX))
+        );
+    }
+
+    #[test]
+    fn stale_playlist_write_completion_cannot_clear_newer_token() {
+        let (mut lyra, id) = app_with_playlist("Tokens", vec![song("a"), song("b")]);
+        let old = lyra.begin_playlist_write(&id).expect("old token");
+        // A lifecycle reset discarded the old entry and a new mutation acquired the playlist.
+        let _ = lyra.playlist_write_pending.remove(&id);
+        let newer = lyra.begin_playlist_write(&id).expect("newer token");
+        assert!(
+            lyra.end_playlist_write(&id, old).is_none(),
+            "stale token must not end the newer write"
+        );
+        assert!(lyra.is_playlist_write_pending(&id));
+        assert_eq!(lyra.playlist_write_pending[&id].token, newer);
+        assert_eq!(lyra.end_playlist_write(&id, newer), Some(false));
+        assert!(!lyra.is_playlist_write_pending(&id));
+    }
+
+    #[test]
+    fn stale_epoch_completion_cannot_clear_newer_playlist_write() {
+        let (mut lyra, id) = app_with_playlist("Reconnect", vec![song("a"), song("b")]);
+        lyra.defer_spawns = true;
+        lyra.move_playlist_track(&id, 0, 1);
+        let stale = lyra.deferred_spawns.remove(0);
+        lyra.sign_out();
+        while !lyra.deferred_spawns.is_empty() {
+            let callback = lyra.deferred_spawns.remove(0);
+            callback(&mut lyra);
+        }
+        lyra.defer_spawns = false;
+        lyra.settings.creds = Credentials {
+            developer_token: "dev".into(),
+            media_user_token: "new".into(),
+            storefront: "us".into(),
+        };
+        lyra.settings.account = crate::app::AccountUi::SignedIn {
+            storefront: "us".into(),
+        };
+        lyra.be.mock = false;
+        lyra.load_playlist(&id);
+        assert!(lyra.playlists[&id].ready().is_some());
+
+        lyra.defer_spawns = true;
+        lyra.move_playlist_track(&id, 0, 1);
+        assert!(lyra.is_playlist_write_pending(&id));
+        let newer_ids = ids(&lyra, &id);
+        let newer = lyra.deferred_spawns.remove(0);
+        let toast_before = lyra.toast.clone();
+        stale(&mut lyra);
+        assert!(
+            lyra.is_playlist_write_pending(&id),
+            "stale epoch callback cannot clear the newer write"
+        );
+        assert_eq!(ids(&lyra, &id), newer_ids);
+        assert_eq!(lyra.toast, toast_before);
+        newer(&mut lyra);
+        assert!(!lyra.is_playlist_write_pending(&id));
     }
 }

@@ -225,6 +225,10 @@ impl Lyra {
 
     /// Forgets Lyra's order for playlist `id` and reloads it in Apple Music's.
     pub fn reset_track_order(&mut self, id: &str) {
+        if self.is_playlist_write_pending(id) {
+            self.show_playlist_busy();
+            return;
+        }
         if self.track_order.remove(id).is_some() {
             self.playlists.remove(id);
             self.lib_view_cache.get_mut().clear();
@@ -755,5 +759,30 @@ mod tests {
         assert!(s.library_sort.playlists_desc);
         s.set_playlists_view(PlaylistsViewMode::List);
         assert_eq!(s.library_sort.playlists_view, PlaylistsViewMode::List);
+    }
+
+    #[test]
+    fn reset_track_order_waits_for_a_pending_playlist_write() {
+        let mut s = with_playlists(&[("p.mine", "Mine")]);
+        s.playlists.insert(
+            "p.mine".into(),
+            Load::Ready(Playlist {
+                id: "p.mine".into(),
+                title: "Mine".into(),
+                is_library: true,
+                can_edit: true,
+                tracks: vec![track("1", "One"), track("2", "Two")],
+                ..Default::default()
+            }),
+        );
+        s.track_order
+            .insert("p.mine".into(), vec!["2".into(), "1".into()]);
+        let token = s.begin_playlist_write("p.mine").expect("write token");
+        s.reset_track_order("p.mine");
+        assert!(s.is_playlist_write_pending("p.mine"));
+        assert!(s.has_custom_order("p.mine"));
+        assert!(s.playlists["p.mine"].ready().is_some());
+        assert_eq!(s.end_playlist_write("p.mine", token), Some(false));
+        assert!(!s.is_playlist_write_pending("p.mine"));
     }
 }
