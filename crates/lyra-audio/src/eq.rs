@@ -41,6 +41,7 @@ const PREAMP_RELEASE_DB: f64 = 1e-3;
 const TINY: f64 = 1e-20;
 /// Longest parametric filter cascade.
 const MAX_PARAM_FILTERS: usize = EQ_PARAM_MAX_FILTERS;
+const _: () = assert!(MAX_PARAM_FILTERS <= u8::MAX as usize);
 
 /// Per-frame coefficient of a one-pole smoother with time constant `secs`.
 fn smoothing(rate: f64, secs: f64) -> f64 {
@@ -189,9 +190,13 @@ impl Band {
     }
 
     #[inline(always)]
-    fn step(&mut self, frame: &mut [f64]) {
+    fn step_fixed<const C: usize>(&mut self, frame: &mut [f64; C]) {
         let [s1, s2] = &mut self.state;
-        for ((x, s1), s2) in frame.iter_mut().zip(s1).zip(s2) {
+        for ((x, s1), s2) in frame
+            .iter_mut()
+            .zip(s1[..C].iter_mut())
+            .zip(s2[..C].iter_mut())
+        {
             let v3 = *x - *s2;
             let v1 = self.a1 * *s1 + self.a2 * v3;
             let v2 = *s2 + self.a2 * *s1 + self.a3 * v3;
@@ -199,6 +204,30 @@ impl Band {
             *s2 = 2.0 * v2 - *s2;
             *x += self.mix * v1;
         }
+    }
+
+    #[inline(always)]
+    fn step_block_fixed<const C: usize>(&mut self, block: &mut [[f64; C]]) {
+        let a1 = self.a1;
+        let a2 = self.a2;
+        let a3 = self.a3;
+        let mix = self.mix;
+        let mut s1 = [0.0f64; C];
+        let mut s2 = [0.0f64; C];
+        s1.copy_from_slice(&self.state[0][..C]);
+        s2.copy_from_slice(&self.state[1][..C]);
+        for frame in block {
+            for ((x, s1), s2) in frame.iter_mut().zip(s1.iter_mut()).zip(s2.iter_mut()) {
+                let v3 = *x - *s2;
+                let v1 = a1 * *s1 + a2 * v3;
+                let v2 = *s2 + a2 * *s1 + a3 * v3;
+                *s1 = 2.0 * v1 - *s1;
+                *s2 = 2.0 * v2 - *s2;
+                *x += mix * v1;
+            }
+        }
+        self.state[0][..C].copy_from_slice(&s1);
+        self.state[1][..C].copy_from_slice(&s2);
     }
 }
 
@@ -235,10 +264,16 @@ impl PreparedEqualizer {
         let param_mode = !eq.parametric.is_empty();
         let mut param = [None; MAX_PARAM_FILTERS];
         let auto_preamp_db = if param_mode {
+            let mut any_active = false;
             for (slot, filter) in param.iter_mut().zip(eq.parametric.as_slice()) {
                 *slot = lyra_core::filter_biquad(*filter, rate);
+                any_active |= slot.is_some();
             }
-            lyra_core::parametric_auto_preamp_db_for_rate(&eq.parametric, rate)
+            if any_active {
+                lyra_core::parametric_auto_preamp_db_for_rate(&eq.parametric, rate)
+            } else {
+                0.0
+            }
         } else {
             lyra_core::auto_preamp_db_for_rate(&eq.bands_db, rate)
         };
@@ -262,74 +297,199 @@ impl PreparedEqualizer {
 }
 
 /// Fixed-capacity biquad cascade with per-channel state, kept entirely on the stack/struct.
+///
+/// Active filters are packed densely into `0..active_len` so rendering and denormal sweeps only
+/// visit live sections instead of scanning all [`MAX_PARAM_FILTERS`] slots. `slots[i]` keeps each
+/// active section's original index in [`PreparedEqualizer::param`] for equality checks and state
+/// handoff across crossfades.
 #[derive(Clone, Copy, Debug)]
 struct ParamChain {
-    filters: [Option<Biquad>; MAX_PARAM_FILTERS],
+    active: [Biquad; MAX_PARAM_FILTERS],
+    slots: [u8; MAX_PARAM_FILTERS],
+    active_len: usize,
     states: [[[f64; 2]; MAX_CHANNELS]; MAX_PARAM_FILTERS],
 }
 
 impl Default for ParamChain {
     fn default() -> Self {
         Self {
-            filters: [None; MAX_PARAM_FILTERS],
+            active: [Biquad::IDENTITY; MAX_PARAM_FILTERS],
+            slots: [0; MAX_PARAM_FILTERS],
+            active_len: 0,
             states: [[[0.0; 2]; MAX_CHANNELS]; MAX_PARAM_FILTERS],
         }
     }
 }
 
 impl ParamChain {
-    fn from_prepared(prepared: &PreparedEqualizer) -> Self {
-        Self {
-            filters: prepared.param,
-            ..Self::default()
+    fn is_identity(&self) -> bool {
+        self.active_len == 0
+    }
+
+    fn clear(&mut self) {
+        if self.active_len > 0 {
+            self.states[..self.active_len].fill([[0.0; 2]; MAX_CHANNELS]);
+            self.active_len = 0;
         }
     }
 
-    fn is_identity(&self) -> bool {
-        self.filters.iter().all(Option::is_none)
+    fn load_prepared(&mut self, prepared: &PreparedEqualizer) {
+        let prev_len = self.active_len;
+        let mut next_len = 0usize;
+        for (slot, entry) in prepared.param.iter().enumerate() {
+            let Some(biquad) = *entry else {
+                continue;
+            };
+            self.active[next_len] = biquad;
+            self.slots[next_len] = slot as u8;
+            next_len += 1;
+        }
+        let dirty = next_len.max(prev_len);
+        if dirty > 0 {
+            self.states[..dirty].fill([[0.0; 2]; MAX_CHANNELS]);
+        }
+        self.active_len = next_len;
     }
 
-    fn filters(&self) -> &[Option<Biquad>; MAX_PARAM_FILTERS] {
-        &self.filters
+    /// Loads `prepared` in place while keeping the running state of filters that did not change
+    /// at the same slot across a crossfade.
+    fn load_prepared_with_states(&mut self, prepared: &PreparedEqualizer, old: &Self) {
+        let prev_len = self.active_len;
+        let mut next_len = 0usize;
+        let mut old_idx = 0usize;
+        for (slot, entry) in prepared.param.iter().enumerate() {
+            let Some(biquad) = *entry else {
+                continue;
+            };
+            let slot_u8 = slot as u8;
+            while old_idx < old.active_len && old.slots[old_idx] < slot_u8 {
+                old_idx += 1;
+            }
+            self.active[next_len] = biquad;
+            self.slots[next_len] = slot_u8;
+            if old_idx < old.active_len
+                && old.slots[old_idx] == slot_u8
+                && old.active[old_idx] == biquad
+            {
+                self.states[next_len] = old.states[old_idx];
+            } else {
+                self.states[next_len] = [[0.0; 2]; MAX_CHANNELS];
+            }
+            next_len += 1;
+        }
+        if prev_len > next_len {
+            self.states[next_len..prev_len].fill([[0.0; 2]; MAX_CHANNELS]);
+        }
+        self.active_len = next_len;
     }
 
-    /// Keeps the running state of filters that did not change across a crossfade.
-    fn copy_matching_states(&mut self, old: &Self) {
-        let Self { filters, states } = self;
-        for ((filter, state), (old_filter, old_state)) in filters
-            .iter()
-            .zip(states.iter_mut())
-            .zip(old.filters.iter().zip(old.states.iter()))
-        {
-            if filter.is_some() && *filter == *old_filter {
-                *state = *old_state;
+    fn take_from(&mut self, src: &mut Self) {
+        let prev_len = self.active_len;
+        let next_len = src.active_len;
+        self.active[..next_len].copy_from_slice(&src.active[..next_len]);
+        self.slots[..next_len].copy_from_slice(&src.slots[..next_len]);
+        self.states[..next_len].copy_from_slice(&src.states[..next_len]);
+        if prev_len > next_len {
+            self.states[next_len..prev_len].fill([[0.0; 2]; MAX_CHANNELS]);
+        }
+        self.active_len = next_len;
+        src.clear();
+    }
+
+    fn matches_prepared(&self, target: &[Option<Biquad>; MAX_PARAM_FILTERS]) -> bool {
+        let mut next = 0usize;
+        for (slot, entry) in target.iter().enumerate() {
+            match entry {
+                Some(biquad) => {
+                    if next >= self.active_len
+                        || usize::from(self.slots[next]) != slot
+                        || self.active[next] != *biquad
+                    {
+                        return false;
+                    }
+                    next += 1;
+                }
+                None => {
+                    if next < self.active_len && usize::from(self.slots[next]) == slot {
+                        return false;
+                    }
+                }
             }
         }
+        next == self.active_len
     }
 
     #[inline(always)]
-    fn process_frame(&mut self, frame: &mut [f64]) {
-        let Self { filters, states } = self;
-        for (index, slot) in filters.iter().enumerate() {
-            let Some(filter) = *slot else {
-                continue;
-            };
-            let filter_states = &mut states[index];
-            for (channel, sample) in frame.iter_mut().enumerate() {
-                let state = &mut filter_states[channel];
+    fn process_frame_fixed<const C: usize>(&mut self, frame: &mut [f64; C]) {
+        let Self {
+            active,
+            active_len,
+            states,
+            ..
+        } = self;
+        for (filter, filter_states) in active[..*active_len].iter().zip(&mut states[..*active_len])
+        {
+            let b0 = filter.b0;
+            let b1 = filter.b1;
+            let b2 = filter.b2;
+            let a1 = filter.a1;
+            let a2 = filter.a2;
+            for (sample, state) in frame.iter_mut().zip(filter_states[..C].iter_mut()) {
                 let input = *sample;
-                let out = filter.b0 * input + state[0];
-                state[0] = filter.b1 * input - filter.a1 * out + state[1];
-                state[1] = filter.b2 * input - filter.a2 * out;
+                let out = b0 * input + state[0];
+                state[0] = b1 * input - a1 * out + state[1];
+                state[1] = b2 * input - a2 * out;
                 *sample = out;
             }
         }
     }
 
+    #[inline(always)]
+    fn process_block_fixed<const C: usize>(&mut self, block: &mut [[f64; C]]) {
+        let Self {
+            active,
+            active_len,
+            states,
+            ..
+        } = self;
+        for (filter, filter_states) in active[..*active_len].iter().zip(&mut states[..*active_len])
+        {
+            let b0 = filter.b0;
+            let b1 = filter.b1;
+            let b2 = filter.b2;
+            let a1 = filter.a1;
+            let a2 = filter.a2;
+            let mut s0 = [0.0f64; C];
+            let mut s1 = [0.0f64; C];
+            for ((d0, d1), state) in s0.iter_mut().zip(s1.iter_mut()).zip(&filter_states[..C]) {
+                *d0 = state[0];
+                *d1 = state[1];
+            }
+            for frame in block.iter_mut() {
+                for ((sample, z0), z1) in frame.iter_mut().zip(s0.iter_mut()).zip(s1.iter_mut()) {
+                    let input = *sample;
+                    let out = b0 * input + *z0;
+                    *z0 = b1 * input - a1 * out + *z1;
+                    *z1 = b2 * input - a2 * out;
+                    *sample = out;
+                }
+            }
+            for ((&v0, &v1), state) in s0.iter().zip(s1.iter()).zip(&mut filter_states[..C]) {
+                state[0] = v0;
+                state[1] = v1;
+            }
+        }
+    }
+
     fn sweep(&mut self) {
-        for state in self.states.iter_mut().flatten().flatten() {
-            if state.abs() < TINY {
-                *state = 0.0;
+        for filter_states in &mut self.states[..self.active_len] {
+            for state in filter_states {
+                if state[0].abs() < TINY {
+                    state[0] = 0.0;
+                }
+                if state[1].abs() < TINY {
+                    state[1] = 0.0;
+                }
             }
         }
     }
@@ -441,10 +601,10 @@ impl EqFilter {
         self.warmup = 0;
         self.gliding = false;
         self.pending_target = None;
-        self.param_next = ParamChain::default();
+        self.param_next.clear();
         self.param_mix = 1.0;
         if prepared.param_mode {
-            self.param = ParamChain::from_prepared(prepared);
+            self.param.load_prepared(prepared);
             self.param_on = !self.param.is_identity();
             self.graphic_on = false;
             for band in &mut self.bands {
@@ -454,13 +614,14 @@ impl EqFilter {
             }
             self.bypassed = self.is_settled_flat();
         } else {
-            self.param = ParamChain::default();
+            self.param.clear();
             self.param_on = false;
             self.graphic_on = true;
             for (band, &raw) in self.bands.iter_mut().zip(&prepared.eq.bands_db) {
                 let target = if band.g > 0.0 { db(raw) } else { 0.0 };
                 band.set_target(target);
                 band.gain_db = Glide::at(band.gain_db.target);
+                band.state = [[0.0; MAX_CHANNELS]; 2];
                 band.tune();
             }
             self.bypassed = self.is_settled_flat();
@@ -515,16 +676,6 @@ impl EqFilter {
             || self.warmup > 0
     }
 
-    fn curves_settled_for_preamp(&self) -> bool {
-        self.pending_target.is_none()
-            && !(self.param_on && self.param_mix < 1.0)
-            && self.warmup == 0
-            && (!self.graphic_on
-                || self.bands[..self.usable_len]
-                    .iter()
-                    .all(|b| b.gain_db.near(PREAMP_RELEASE_DB)))
-    }
-
     fn aim_preamp(&mut self, target_preamp: f64, auto_preamp: bool, target_needed: f64) {
         self.preamp_desired_db = target_preamp;
         self.preamp_auto = auto_preamp;
@@ -559,8 +710,10 @@ impl EqFilter {
         };
     }
 
-    fn graphic_bands_flat(&self) -> bool {
-        self.bands[..self.usable_len].iter().all(Band::is_identity)
+    fn zero_graphic_states(&mut self) {
+        for band in &mut self.bands[..self.usable_len] {
+            band.state = [[0.0; MAX_CHANNELS]; 2];
+        }
     }
 
     fn apply_graphic_target(&mut self, prepared: &PreparedEqualizer) {
@@ -580,7 +733,7 @@ impl EqFilter {
             // Fade the parametric cascade to dry first, then wake the 10-band curve.
             self.pending_target = Some(*prepared);
             if !self.param_next.is_identity() || self.param_mix >= 1.0 {
-                self.param_next = ParamChain::default();
+                self.param_next.clear();
                 self.param_mix = 0.0;
             }
             self.aim_preamp(
@@ -606,15 +759,13 @@ impl EqFilter {
         }
 
         if self.bypassed || !self.graphic_on {
-            for band in &mut self.bands[..self.usable_len] {
-                band.state = [[0.0; MAX_CHANNELS]; 2];
-            }
+            self.zero_graphic_states();
             if target_bands[..self.usable_len].iter().any(|&g| g != 0.0) {
                 self.warmup = (f64::from(self.rate) * WARMUP_SECS) as usize;
             }
         }
-        self.param = ParamChain::default();
-        self.param_next = ParamChain::default();
+        self.param.clear();
+        self.param_next.clear();
         self.param_mix = 1.0;
         self.param_on = false;
         self.pending_target = None;
@@ -637,6 +788,7 @@ impl EqFilter {
         if self.bypassed {
             self.warmup = 0;
             self.graphic_on = false;
+            self.zero_graphic_states();
         }
     }
 
@@ -659,7 +811,7 @@ impl EqFilter {
             }
             if !target_active {
                 self.pending_target = Some(*prepared);
-                self.param_next = ParamChain::default();
+                self.param_next.clear();
                 self.param_mix = 0.0;
                 self.aim_preamp(
                     prepared.target_preamp_db,
@@ -670,16 +822,15 @@ impl EqFilter {
                 self.bypassed = false;
                 return;
             }
-            if self.param.filters() == &prepared.param
+            if self.param.matches_prepared(&prepared.param)
                 && self.preamp_desired_db == prepared.target_preamp_db
             {
                 self.pending_target = None;
                 return;
             }
             self.pending_target = None;
-            let mut next = ParamChain::from_prepared(prepared);
-            next.copy_matching_states(&self.param);
-            self.param_next = next;
+            self.param_next
+                .load_prepared_with_states(prepared, &self.param);
             self.param_mix = 0.0;
             self.aim_preamp(
                 prepared.target_preamp_db,
@@ -699,8 +850,8 @@ impl EqFilter {
                     band.set_target(0.0);
                 }
             }
-            self.param = ParamChain::default();
-            self.param_next = ParamChain::from_prepared(prepared);
+            self.param.clear();
+            self.param_next.load_prepared(prepared);
             self.param_mix = 0.0;
             self.param_on = true;
             self.aim_preamp(
@@ -720,8 +871,8 @@ impl EqFilter {
                 band.set_target(0.0);
             }
         }
-        self.param = ParamChain::default();
-        self.param_next = ParamChain::default();
+        self.param.clear();
+        self.param_next.clear();
         self.param_mix = 1.0;
         self.param_on = false;
         self.pending_target = None;
@@ -740,6 +891,7 @@ impl EqFilter {
         if self.bypassed {
             self.warmup = 0;
             self.graphic_on = false;
+            self.zero_graphic_states();
         }
     }
 
@@ -760,7 +912,17 @@ impl EqFilter {
     }
 
     #[inline(always)]
-    fn process_frame(&mut self, frame: &mut [f64]) -> bool {
+    fn advance_sweep_counter(&mut self, frames: usize) {
+        let rem = frames % SWEEP_BLOCK;
+        if rem >= self.until_sweep {
+            self.until_sweep = self.until_sweep + SWEEP_BLOCK - rem;
+        } else {
+            self.until_sweep -= rem;
+        }
+    }
+
+    #[inline(always)]
+    fn process_frame_fixed<const C: usize>(&mut self, frame: &mut [f64; C]) -> bool {
         if self.warmup > 0 {
             self.warmup -= 1;
         } else if self.gliding {
@@ -774,28 +936,27 @@ impl EqFilter {
         // earlier higher-preamp samples ring out at the new higher band gain.
         if self.graphic_on {
             for band in &mut self.bands[..self.usable_len] {
-                band.step(frame);
+                band.step_fixed(frame);
             }
         }
         if self.param_on {
             if self.param_mix >= 1.0 {
-                self.param.process_frame(frame);
+                self.param.process_frame_fixed(frame);
             } else {
-                let len = frame.len();
-                let mut input = [0.0; MAX_CHANNELS];
-                input[..len].copy_from_slice(frame);
-                let mut old = input;
-                self.param.process_frame(&mut old[..len]);
-                let mut new = input;
-                self.param_next.process_frame(&mut new[..len]);
+                let mut new = *frame;
+                self.param.process_frame_fixed(frame);
+                self.param_next.process_frame_fixed(&mut new);
                 let mix = self.param_mix;
-                for (sample, (a, b)) in frame.iter_mut().zip(old.iter().zip(new.iter())) {
-                    *sample = *a + (*b - *a) * mix;
+                for (old_sample, new_sample) in frame.iter_mut().zip(new) {
+                    *old_sample += (new_sample - *old_sample) * mix;
                 }
             }
         }
-        for x in frame {
-            *x *= self.preamp_linear;
+        if self.preamp_linear != 1.0 {
+            let preamp = self.preamp_linear;
+            for x in frame {
+                *x *= preamp;
+            }
         }
         self.until_sweep -= 1;
         if self.until_sweep == 0 {
@@ -805,41 +966,160 @@ impl EqFilter {
     }
 
     #[inline(always)]
-    fn process_i32_frames(&mut self, samples: &mut [i32], channels: usize) {
-        for slot in samples.chunks_exact_mut(channels) {
-            let mut frame = [0.0; MAX_CHANNELS];
-            for (x, &s) in frame[..channels].iter_mut().zip(slot.iter()) {
-                *x = f64::from(s);
+    fn process_steady_block_fixed<const C: usize>(&mut self, block: &mut [[f64; C]]) {
+        if self.graphic_on {
+            for band in &mut self.bands[..self.usable_len] {
+                band.step_block_fixed(block);
             }
-            if !self.process_frame(&mut frame[..channels]) {
-                break;
+        }
+        if self.param_on {
+            self.param.process_block_fixed(block);
+        }
+    }
+
+    fn process_steady_i32_fixed<const C: usize>(&mut self, mut frames: &mut [[i32; C]]) {
+        debug_assert!(!self.gliding && self.warmup == 0 && !self.bypassed);
+        debug_assert!(!self.param_on || self.param_mix >= 1.0);
+        if !self.graphic_on && !self.param_on {
+            let preamp = self.preamp_linear;
+            for slot in frames.iter_mut() {
+                for s in slot {
+                    *s = round_i32(f64::from(*s) * preamp);
+                }
             }
-            for (s, x) in slot.iter_mut().zip(frame) {
-                *s = round_i32(x);
+            self.advance_sweep_counter(frames.len());
+            return;
+        }
+        let mut buf = [[0.0f64; C]; SWEEP_BLOCK];
+        while !frames.is_empty() {
+            let count = frames.len().min(self.until_sweep);
+            let (chunk, rest) = frames.split_at_mut(count);
+            frames = rest;
+            let block = &mut buf[..count];
+            for (dst, src) in block.iter_mut().zip(chunk.iter()) {
+                for (x, &s) in dst.iter_mut().zip(src.iter()) {
+                    *x = f64::from(s);
+                }
+            }
+            self.process_steady_block_fixed(block);
+            let preamp = self.preamp_linear;
+            if preamp == 1.0 {
+                for (dst, src) in chunk.iter_mut().zip(block.iter()) {
+                    for (s, &x) in dst.iter_mut().zip(src.iter()) {
+                        *s = round_i32(x);
+                    }
+                }
+            } else {
+                for (dst, src) in chunk.iter_mut().zip(block.iter()) {
+                    for (s, &x) in dst.iter_mut().zip(src.iter()) {
+                        *s = round_i32(x * preamp);
+                    }
+                }
+            }
+            self.until_sweep -= count;
+            if self.until_sweep == 0 {
+                self.sweep();
             }
         }
     }
 
-    #[inline(always)]
-    fn process_byte_frames(&mut self, bytes: &mut [u8], channels: usize) {
-        let stride = channels * size_of::<i32>();
-        for slot in bytes.chunks_exact_mut(stride) {
-            let mut frame = [0.0; MAX_CHANNELS];
-            for (x, b) in frame[..channels].iter_mut().zip(slot.as_chunks::<4>().0) {
-                *x = f64::from(i32::from_le_bytes(*b));
+    fn process_steady_bytes_fixed<const C: usize>(&mut self, mut frames: &mut [[[u8; 4]; C]]) {
+        debug_assert!(!self.gliding && self.warmup == 0 && !self.bypassed);
+        debug_assert!(!self.param_on || self.param_mix >= 1.0);
+        if !self.graphic_on && !self.param_on {
+            let preamp = self.preamp_linear;
+            for slot in frames.iter_mut() {
+                for b in slot {
+                    *b = round_i32(f64::from(i32::from_le_bytes(*b)) * preamp).to_le_bytes();
+                }
             }
-            if !self.process_frame(&mut frame[..channels]) {
-                break;
+            self.advance_sweep_counter(frames.len());
+            return;
+        }
+        let mut buf = [[0.0f64; C]; SWEEP_BLOCK];
+        while !frames.is_empty() {
+            let count = frames.len().min(self.until_sweep);
+            let (chunk, rest) = frames.split_at_mut(count);
+            frames = rest;
+            let block = &mut buf[..count];
+            for (dst, src) in block.iter_mut().zip(chunk.iter()) {
+                for (x, b) in dst.iter_mut().zip(src.iter()) {
+                    *x = f64::from(i32::from_le_bytes(*b));
+                }
             }
-            for (b, x) in slot.as_chunks_mut::<4>().0.iter_mut().zip(frame) {
-                *b = round_i32(x).to_le_bytes();
+            self.process_steady_block_fixed(block);
+            let preamp = self.preamp_linear;
+            if preamp == 1.0 {
+                for (dst, src) in chunk.iter_mut().zip(block.iter()) {
+                    for (b, &x) in dst.iter_mut().zip(src.iter()) {
+                        *b = round_i32(x).to_le_bytes();
+                    }
+                }
+            } else {
+                for (dst, src) in chunk.iter_mut().zip(block.iter()) {
+                    for (b, &x) in dst.iter_mut().zip(src.iter()) {
+                        *b = round_i32(x * preamp).to_le_bytes();
+                    }
+                }
+            }
+            self.until_sweep -= count;
+            if self.until_sweep == 0 {
+                self.sweep();
             }
         }
+    }
+
+    fn process_i32_fixed<const C: usize>(&mut self, samples: &mut [i32]) {
+        let (mut frames, _) = samples.as_chunks_mut::<C>();
+        while !frames.is_empty() && (self.warmup > 0 || self.gliding) {
+            let (head, tail) = frames.split_at_mut(1);
+            let slot = &mut head[0];
+            let mut frame = [0.0; C];
+            for (x, &s) in frame.iter_mut().zip(slot.iter()) {
+                *x = f64::from(s);
+            }
+            if !self.process_frame_fixed(&mut frame) {
+                return;
+            }
+            for (s, x) in slot.iter_mut().zip(frame) {
+                *s = round_i32(x);
+            }
+            frames = tail;
+        }
+        if self.bypassed || frames.is_empty() {
+            return;
+        }
+        self.process_steady_i32_fixed(frames);
+    }
+
+    fn process_bytes_fixed<const C: usize>(&mut self, bytes: &mut [u8]) {
+        let (words, _) = bytes.as_chunks_mut::<4>();
+        let (mut frames, _) = words.as_chunks_mut::<C>();
+        while !frames.is_empty() && (self.warmup > 0 || self.gliding) {
+            let (head, tail) = frames.split_at_mut(1);
+            let slot = &mut head[0];
+            let mut frame = [0.0; C];
+            for (x, b) in frame.iter_mut().zip(slot.iter()) {
+                *x = f64::from(i32::from_le_bytes(*b));
+            }
+            if !self.process_frame_fixed(&mut frame) {
+                return;
+            }
+            for (b, x) in slot.iter_mut().zip(frame) {
+                *b = round_i32(x).to_le_bytes();
+            }
+            frames = tail;
+        }
+        if self.bypassed || frames.is_empty() {
+            return;
+        }
+        self.process_steady_bytes_fixed(frames);
     }
 
     #[cold]
     #[inline(never)]
     fn glide(&mut self) {
+        let prev_preamp_db = self.preamp_db.now;
         if self.preamp_two_pole {
             self.preamp_lead += (self.preamp_db.target - self.preamp_lead) * self.preamp_speed;
             if (self.preamp_db.target - self.preamp_lead).abs() <= SETTLED_DB {
@@ -851,14 +1131,31 @@ impl EqFilter {
             {
                 self.preamp_db.now = self.preamp_db.target;
             }
-        } else {
+        } else if !self.preamp_db.settled() {
             self.preamp_db.step(self.preamp_speed);
             self.preamp_lead = self.preamp_db.now;
         }
-        for band in &mut self.bands[..self.usable_len] {
-            if !band.gain_db.settled() {
-                band.gain_db.step(self.speed);
-                band.tune();
+        if self.preamp_db.now != prev_preamp_db {
+            self.preamp_linear = db_to_linear(self.preamp_db.now);
+        }
+        let mut band_gliding = false;
+        let mut bands_near = true;
+        let mut bands_flat = true;
+        if self.graphic_on {
+            for band in &mut self.bands[..self.usable_len] {
+                if !band.gain_db.settled() {
+                    band.gain_db.step(self.speed);
+                    band.tune();
+                }
+                if !band.gain_db.settled() {
+                    band_gliding = true;
+                }
+                if !band.gain_db.near(PREAMP_RELEASE_DB) {
+                    bands_near = false;
+                }
+                if !band.is_identity() {
+                    bands_flat = false;
+                }
             }
         }
         let mut param_finished = false;
@@ -866,37 +1163,35 @@ impl EqFilter {
             self.param_mix += self.param_step;
             if self.param_mix >= 1.0 {
                 self.param_mix = 1.0;
-                let next = self.param_next;
-                self.param_next = ParamChain::default();
-                if next.is_identity() {
-                    self.param = ParamChain::default();
+                if self.param_next.is_identity() {
+                    self.param.clear();
+                    self.param_next.clear();
                     self.param_on = false;
                 } else {
-                    self.param = next;
+                    self.param.take_from(&mut self.param_next);
                     self.param_on = true;
                 }
                 param_finished = true;
             }
         }
-        self.preamp_linear = db_to_linear(self.preamp_db.now);
         if param_finished && let Some(target) = self.pending_target.take() {
             self.apply_prepared(&target);
             return;
         }
-        if self.graphic_on && self.graphic_bands_flat() && self.param_on {
+        if self.graphic_on && bands_flat && self.param_on {
             self.graphic_on = false;
+            self.zero_graphic_states();
         }
-        if self.curves_settled_for_preamp() && self.preamp_db.target != self.preamp_desired_db {
+        let param_gliding = self.param_on && self.param_mix < 1.0;
+        let curves_settled_for_preamp =
+            self.pending_target.is_none() && !param_gliding && self.warmup == 0 && bands_near;
+        if curves_settled_for_preamp && self.preamp_db.target != self.preamp_desired_db {
             self.set_preamp_goal(
                 self.preamp_desired_db,
                 self.preamp_auto,
                 self.preamp_needed_db,
             );
         }
-        let band_gliding = self.bands[..self.usable_len]
-            .iter()
-            .any(|b| !b.gain_db.settled());
-        let param_gliding = self.param_on && self.param_mix < 1.0;
         let settled = self.preamp_db.settled()
             && !band_gliding
             && !param_gliding
@@ -907,6 +1202,7 @@ impl EqFilter {
             if self.bypassed {
                 self.warmup = 0;
                 self.graphic_on = false;
+                self.zero_graphic_states();
             }
         }
     }
@@ -915,17 +1211,21 @@ impl EqFilter {
     #[inline(never)]
     fn sweep(&mut self) {
         self.until_sweep = SWEEP_BLOCK;
-        for state in self
-            .bands
-            .iter_mut()
-            .flat_map(|b| b.state.as_flattened_mut())
-        {
-            if state.abs() < TINY {
-                *state = 0.0;
+        if self.graphic_on {
+            for band in &mut self.bands[..self.usable_len] {
+                for state in band.state.as_flattened_mut() {
+                    if state.abs() < TINY {
+                        *state = 0.0;
+                    }
+                }
             }
         }
-        self.param.sweep();
-        self.param_next.sweep();
+        if self.param_on {
+            self.param.sweep();
+            if self.param_mix < 1.0 {
+                self.param_next.sweep();
+            }
+        }
     }
 
     /// Filters interleaved stereo full-scale i32 samples in place.
@@ -939,10 +1239,16 @@ impl EqFilter {
         if channels == 0 || channels > MAX_CHANNELS || self.is_bypassed() {
             return;
         }
-        if channels == 2 {
-            self.process_i32_frames(samples, 2);
-        } else {
-            self.process_i32_frames(samples, channels);
+        match channels {
+            1 => self.process_i32_fixed::<1>(samples),
+            2 => self.process_i32_fixed::<2>(samples),
+            3 => self.process_i32_fixed::<3>(samples),
+            4 => self.process_i32_fixed::<4>(samples),
+            5 => self.process_i32_fixed::<5>(samples),
+            6 => self.process_i32_fixed::<6>(samples),
+            7 => self.process_i32_fixed::<7>(samples),
+            8 => self.process_i32_fixed::<8>(samples),
+            _ => {}
         }
     }
 
@@ -952,10 +1258,16 @@ impl EqFilter {
         if channels == 0 || channels > MAX_CHANNELS || self.is_bypassed() {
             return;
         }
-        if channels == 2 {
-            self.process_byte_frames(bytes, 2);
-        } else {
-            self.process_byte_frames(bytes, channels);
+        match channels {
+            1 => self.process_bytes_fixed::<1>(bytes),
+            2 => self.process_bytes_fixed::<2>(bytes),
+            3 => self.process_bytes_fixed::<3>(bytes),
+            4 => self.process_bytes_fixed::<4>(bytes),
+            5 => self.process_bytes_fixed::<5>(bytes),
+            6 => self.process_bytes_fixed::<6>(bytes),
+            7 => self.process_bytes_fixed::<7>(bytes),
+            8 => self.process_bytes_fixed::<8>(bytes),
+            _ => {}
         }
     }
 }
@@ -1853,6 +2165,992 @@ mod tests {
             filter.preamp_db.target > -3.5 && filter.preamp_db.target < -2.5,
             "graphic preamp never released: {}",
             filter.preamp_db.target
+        );
+    }
+
+    /// Reference implementation mirroring the original per-frame, 24-slot scan, full-state sweep
+    /// algorithm so equivalence and microbenchmark tests share one exact baseline.
+    struct NaiveEqRef {
+        bands: [Band; 10],
+        usable_len: usize,
+        graphic_on: bool,
+        param_filters: [Option<Biquad>; MAX_PARAM_FILTERS],
+        param_states: [[[f64; 2]; MAX_CHANNELS]; MAX_PARAM_FILTERS],
+        param_next_filters: [Option<Biquad>; MAX_PARAM_FILTERS],
+        param_next_states: [[[f64; 2]; MAX_CHANNELS]; MAX_PARAM_FILTERS],
+        pending_filters: Option<[Option<Biquad>; MAX_PARAM_FILTERS]>,
+        param_mix: f64,
+        param_step: f64,
+        param_on: bool,
+        preamp_db: f64,
+        preamp_linear: f64,
+        gliding: bool,
+        until_sweep: usize,
+    }
+
+    impl NaiveEqRef {
+        fn with_settings(rate: u32, eq: Option<&Equalizer>) -> Self {
+            let prepared = PreparedEqualizer::prepare(rate, eq);
+            let mut bands = EQ_BANDS_HZ.map(|freq| Band::new(rate, freq));
+            let usable_len = bands.iter().take_while(|b| b.g > 0.0).count();
+            let mut param_filters = [None; MAX_PARAM_FILTERS];
+            let (graphic_on, param_on) = if prepared.param_mode {
+                param_filters = prepared.param;
+                (false, param_filters.iter().any(Option::is_some))
+            } else {
+                for (band, &raw) in bands.iter_mut().zip(&prepared.eq.bands_db) {
+                    let target = if band.g > 0.0 { db(raw) } else { 0.0 };
+                    band.set_target(target);
+                    band.gain_db = Glide::at(band.gain_db.target);
+                    band.tune();
+                }
+                let flat = prepared.target_preamp_db == 0.0
+                    && bands[..usable_len].iter().all(Band::is_identity);
+                (!flat, false)
+            };
+            Self {
+                bands,
+                usable_len,
+                graphic_on,
+                param_filters,
+                param_states: [[[0.0; 2]; MAX_CHANNELS]; MAX_PARAM_FILTERS],
+                param_next_filters: [None; MAX_PARAM_FILTERS],
+                param_next_states: [[[0.0; 2]; MAX_CHANNELS]; MAX_PARAM_FILTERS],
+                pending_filters: None,
+                param_mix: 1.0,
+                param_step: 1.0 / (f64::from(rate.max(1)) * PARAM_GLIDE_SECS),
+                param_on,
+                preamp_db: prepared.target_preamp_db,
+                preamp_linear: db_to_linear(prepared.target_preamp_db),
+                gliding: false,
+                until_sweep: SWEEP_BLOCK,
+            }
+        }
+
+        /// Starts a fixed-preamp parametric crossfade matching `EqFilter::apply_param_target`.
+        fn start_param_crossfade(&mut self, prepared: &PreparedEqualizer) {
+            assert!(prepared.param_mode);
+            assert_eq!(prepared.target_preamp_db, self.preamp_db);
+            self.param_next_filters = prepared.param;
+            self.param_next_states = [[[0.0; 2]; MAX_CHANNELS]; MAX_PARAM_FILTERS];
+            for (index, next_filter) in self.param_next_filters.iter().enumerate() {
+                if next_filter.is_some() && *next_filter == self.param_filters[index] {
+                    self.param_next_states[index] = self.param_states[index];
+                }
+            }
+            self.param_mix = 0.0;
+            self.param_on = true;
+            self.gliding = true;
+        }
+
+        /// Mirrors `EqFilter::apply_param_target` for active parametric targets with a fixed
+        /// manual preamp, including queuing while a crossfade is still running.
+        fn apply_or_queue_param_target(&mut self, prepared: &PreparedEqualizer) {
+            assert!(prepared.param_mode);
+            assert_eq!(prepared.target_preamp_db, self.preamp_db);
+            assert!(prepared.param.iter().any(Option::is_some));
+            if self.param_on {
+                if self.param_mix < 1.0 {
+                    self.pending_filters = Some(prepared.param);
+                    return;
+                }
+                if self.param_filters == prepared.param {
+                    self.pending_filters = None;
+                    return;
+                }
+                self.pending_filters = None;
+                self.start_param_crossfade(prepared);
+                return;
+            }
+            self.pending_filters = None;
+            self.param_filters = [None; MAX_PARAM_FILTERS];
+            self.param_states = [[[0.0; 2]; MAX_CHANNELS]; MAX_PARAM_FILTERS];
+            self.start_param_crossfade(prepared);
+        }
+
+        fn run_chain(
+            filters: &[Option<Biquad>; MAX_PARAM_FILTERS],
+            states: &mut [[[f64; 2]; MAX_CHANNELS]; MAX_PARAM_FILTERS],
+            frame: &mut [f64],
+        ) {
+            for (index, slot) in filters.iter().enumerate() {
+                let Some(filter) = *slot else {
+                    continue;
+                };
+                let filter_states = &mut states[index];
+                for (channel, sample) in frame.iter_mut().enumerate() {
+                    let state = &mut filter_states[channel];
+                    let input = *sample;
+                    let out = filter.b0 * input + state[0];
+                    state[0] = filter.b1 * input - filter.a1 * out + state[1];
+                    state[1] = filter.b2 * input - filter.a2 * out;
+                    *sample = out;
+                }
+            }
+        }
+
+        fn sweep(&mut self) {
+            self.until_sweep = SWEEP_BLOCK;
+            for state in self
+                .bands
+                .iter_mut()
+                .flat_map(|b| b.state.as_flattened_mut())
+            {
+                if state.abs() < TINY {
+                    *state = 0.0;
+                }
+            }
+            for state in self.param_states.iter_mut().flatten().flatten() {
+                if state.abs() < TINY {
+                    *state = 0.0;
+                }
+            }
+            for state in self.param_next_states.iter_mut().flatten().flatten() {
+                if state.abs() < TINY {
+                    *state = 0.0;
+                }
+            }
+        }
+
+        fn process_frame(&mut self, frame: &mut [f64]) {
+            if self.gliding {
+                if self.param_on && self.param_mix < 1.0 {
+                    self.param_mix += self.param_step;
+                    if self.param_mix >= 1.0 {
+                        self.param_mix = 1.0;
+                        self.param_filters = self.param_next_filters;
+                        self.param_states = self.param_next_states;
+                        self.param_next_filters = [None; MAX_PARAM_FILTERS];
+                        self.param_next_states = [[[0.0; 2]; MAX_CHANNELS]; MAX_PARAM_FILTERS];
+                        self.param_on = self.param_filters.iter().any(Option::is_some);
+                        if let Some(next) = self.pending_filters.take()
+                            && !(self.param_on && self.param_filters == next)
+                        {
+                            self.param_next_filters = next;
+                            self.param_next_states = [[[0.0; 2]; MAX_CHANNELS]; MAX_PARAM_FILTERS];
+                            for (index, next_filter) in self.param_next_filters.iter().enumerate() {
+                                if next_filter.is_some()
+                                    && *next_filter == self.param_filters[index]
+                                {
+                                    self.param_next_states[index] = self.param_states[index];
+                                }
+                            }
+                            self.param_mix = 0.0;
+                            self.param_on = true;
+                            self.gliding = true;
+                        }
+                    }
+                }
+                self.preamp_linear = db_to_linear(self.preamp_db);
+                if !(self.param_on && self.param_mix < 1.0) {
+                    self.gliding = false;
+                }
+            }
+            if self.graphic_on {
+                for band in &mut self.bands[..self.usable_len] {
+                    let [s1, s2] = &mut band.state;
+                    for ((x, s1), s2) in frame.iter_mut().zip(s1).zip(s2) {
+                        let v3 = *x - *s2;
+                        let v1 = band.a1 * *s1 + band.a2 * v3;
+                        let v2 = *s2 + band.a2 * *s1 + band.a3 * v3;
+                        *s1 = 2.0 * v1 - *s1;
+                        *s2 = 2.0 * v2 - *s2;
+                        *x += band.mix * v1;
+                    }
+                }
+            }
+            if self.param_on {
+                if self.param_mix >= 1.0 {
+                    Self::run_chain(&self.param_filters, &mut self.param_states, frame);
+                } else {
+                    let len = frame.len();
+                    let mut input = [0.0; MAX_CHANNELS];
+                    input[..len].copy_from_slice(frame);
+                    let mut old = input;
+                    Self::run_chain(&self.param_filters, &mut self.param_states, &mut old[..len]);
+                    let mut new = input;
+                    Self::run_chain(
+                        &self.param_next_filters,
+                        &mut self.param_next_states,
+                        &mut new[..len],
+                    );
+                    let mix = self.param_mix;
+                    for (sample, (a, b)) in frame.iter_mut().zip(old.iter().zip(new.iter())) {
+                        *sample = *a + (*b - *a) * mix;
+                    }
+                }
+            }
+            for x in frame {
+                *x *= self.preamp_linear;
+            }
+            self.until_sweep -= 1;
+            if self.until_sweep == 0 {
+                self.sweep();
+            }
+        }
+
+        fn process_channels(&mut self, samples: &mut [i32], channels: usize) {
+            for slot in samples.chunks_exact_mut(channels) {
+                let mut frame = [0.0; MAX_CHANNELS];
+                for (x, &s) in frame[..channels].iter_mut().zip(slot.iter()) {
+                    *x = f64::from(s);
+                }
+                self.process_frame(&mut frame[..channels]);
+                for (s, x) in slot.iter_mut().zip(frame) {
+                    *s = round_i32(x);
+                }
+            }
+        }
+
+        fn process_le_bytes(&mut self, bytes: &mut [u8], channels: usize) {
+            let stride = channels * size_of::<i32>();
+            for slot in bytes.chunks_exact_mut(stride) {
+                let mut frame = [0.0; MAX_CHANNELS];
+                for (x, b) in frame[..channels].iter_mut().zip(slot.as_chunks::<4>().0) {
+                    *x = f64::from(i32::from_le_bytes(*b));
+                }
+                self.process_frame(&mut frame[..channels]);
+                for (b, x) in slot.as_chunks_mut::<4>().0.iter_mut().zip(frame) {
+                    *b = round_i32(x).to_le_bytes();
+                }
+            }
+        }
+    }
+
+    fn sparse_param_eq(preamp_db: f32, auto_preamp: bool, variant: usize) -> Equalizer {
+        let mut parametric = ParamEq::default();
+        for slot in 0..20 {
+            let filter = match (slot, variant) {
+                (0, _) => param_filter(ParamFilterKind::LowShelf, 120.0, 4.5, 0.707),
+                (5, 0) => param_filter(ParamFilterKind::Peak, 1_000.0, 5.5, 1.4),
+                (5, _) => param_filter(ParamFilterKind::Peak, 1_400.0, -4.0, 2.2),
+                (12, 0) => ParamFilter {
+                    enabled: false,
+                    ..param_filter(ParamFilterKind::Peak, 3_000.0, 3.0, 1.0)
+                },
+                (12, _) => param_filter(ParamFilterKind::HighShelf, 6_000.0, 3.5, 0.707),
+                (17, 0) => param_filter(ParamFilterKind::Notch, 4_000.0, 0.0, 4.0),
+                (17, _) => ParamFilter {
+                    enabled: false,
+                    ..param_filter(ParamFilterKind::Notch, 4_000.0, 0.0, 4.0)
+                },
+                // Zero-gain peaking filters compile to None and exercise sparse compaction.
+                _ => param_filter(ParamFilterKind::Peak, 500.0 + slot as f32 * 200.0, 0.0, 1.0),
+            };
+            assert!(parametric.push(filter));
+        }
+        Equalizer {
+            preamp_db,
+            auto_preamp,
+            bands_db: [0.0; 10],
+            parametric,
+        }
+    }
+
+    /// Slot-20 shelf survives edits that disable earlier active slots, shifting its packed index.
+    fn shelf_slot20_param_eq(preamp_db: f32, variant: usize) -> Equalizer {
+        let mut parametric = ParamEq::default();
+        for slot in 0..21 {
+            let filter = match (slot, variant) {
+                (0, 0) => param_filter(ParamFilterKind::LowShelf, 120.0, 4.5, 0.707),
+                (5, 0) => param_filter(ParamFilterKind::Peak, 1_000.0, 5.5, 1.4),
+                (20, _) => param_filter(ParamFilterKind::HighShelf, 6_000.0, 3.5, 0.707),
+                _ => param_filter(ParamFilterKind::Peak, 500.0 + slot as f32 * 200.0, 0.0, 1.0),
+            };
+            assert!(parametric.push(filter));
+        }
+        Equalizer {
+            preamp_db,
+            auto_preamp: false,
+            bands_db: [0.0; 10],
+            parametric,
+        }
+    }
+
+    fn dense_param_eq(count: usize, auto_preamp: bool) -> Equalizer {
+        let mut parametric = ParamEq::default();
+        for index in 0..count {
+            assert!(parametric.push(param_filter(
+                ParamFilterKind::ALL[index % ParamFilterKind::ALL.len()],
+                30.0 * 500.0_f32.powf(index as f32 / (count.max(2) - 1) as f32),
+                if index % 2 == 0 { 4.5 } else { -3.5 },
+                0.7 + (index % 4) as f32 * 0.6,
+            )));
+        }
+        Equalizer {
+            preamp_db: 0.0,
+            auto_preamp,
+            bands_db: [0.0; 10],
+            parametric,
+        }
+    }
+
+    fn multichannel_signal(rate: u32, frames: usize, channels: usize) -> Vec<i32> {
+        let mut out = Vec::with_capacity(frames * channels);
+        for frame in 0..frames {
+            let t = frame as f64 / f64::from(rate);
+            for ch in 0..channels {
+                let f1 = 110.0 + ch as f64 * 37.0;
+                let f2 = 1_350.0 + ch as f64 * 173.0;
+                let f3 = 7_500.0 + ch as f64 * 211.0;
+                let x = 0.25 * (std::f64::consts::TAU * f1 * t).sin()
+                    + 0.2 * (std::f64::consts::TAU * f2 * t).cos()
+                    + 0.12 * (std::f64::consts::TAU * f3 * t).sin();
+                out.push(round_i32(x * FULL_SCALE));
+            }
+        }
+        out
+    }
+
+    fn i32s_to_le_bytes(samples: &[i32]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(samples.len() * size_of::<i32>());
+        for &s in samples {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn le_bytes_to_i32s(bytes: &[u8]) -> Vec<i32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| i32::from_le_bytes(*b))
+            .collect()
+    }
+
+    fn dft_mag_db(samples: &[i32], channels: usize, channel: usize, rate: u32, freq: f64) -> f64 {
+        let frames = samples.len() / channels;
+        let step = std::f64::consts::TAU * freq / f64::from(rate);
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        for (i, frame) in samples.chunks_exact(channels).enumerate() {
+            let x = f64::from(frame[channel]) / FULL_SCALE;
+            let (sin, cos) = (step * i as f64).sin_cos();
+            re += x * cos;
+            im += x * sin;
+        }
+        let mag = 2.0 * f64::hypot(re, im) / frames.max(1) as f64;
+        20.0 * mag.max(1e-15).log10()
+    }
+
+    fn check_param_crossfade_script(
+        label: &str,
+        rate: u32,
+        channels: usize,
+        frames: usize,
+        initial: &Equalizer,
+        edits: &[(usize, PreparedEqualizer)],
+    ) {
+        let source = multichannel_signal(rate, frames, channels);
+
+        let mut expected = source.clone();
+        let mut naive = NaiveEqRef::with_settings(rate, Some(initial));
+        let mut at = 0usize;
+        for (frame, prepared) in edits {
+            assert!(*frame >= at && *frame <= frames);
+            if *frame > at {
+                naive.process_channels(&mut expected[at * channels..*frame * channels], channels);
+            }
+            at = *frame;
+            naive.apply_or_queue_param_target(prepared);
+        }
+        if at < frames {
+            naive.process_channels(&mut expected[at * channels..], channels);
+        }
+
+        let mut actual = source.clone();
+        let mut filter = EqFilter::with_settings(rate, Some(initial));
+        let mut at = 0usize;
+        for (frame, prepared) in edits {
+            if *frame > at {
+                filter.process_channels(&mut actual[at * channels..*frame * channels], channels);
+            }
+            at = *frame;
+            filter.set_prepared(Some(prepared));
+        }
+        if at < frames {
+            filter.process_channels(&mut actual[at * channels..], channels);
+        }
+        assert_eq!(
+            actual, expected,
+            "{label} ({rate} Hz, {channels} ch) i32 mismatch"
+        );
+
+        let mut bytes = i32s_to_le_bytes(&source);
+        let mut byte_filter = EqFilter::with_settings(rate, Some(initial));
+        let mut at = 0usize;
+        for (frame, prepared) in edits {
+            if *frame > at {
+                byte_filter.process_le_bytes(
+                    &mut bytes[at * channels * 4..*frame * channels * 4],
+                    channels,
+                );
+            }
+            at = *frame;
+            byte_filter.set_prepared(Some(prepared));
+        }
+        if at < frames {
+            byte_filter.process_le_bytes(&mut bytes[at * channels * 4..], channels);
+        }
+        assert_eq!(
+            le_bytes_to_i32s(&bytes),
+            expected,
+            "{label} ({rate} Hz, {channels} ch) le_bytes mismatch"
+        );
+    }
+
+    #[test]
+    fn steady_and_crossfade_eq_match_naive_reference_bit_for_bit() {
+        let curves = [
+            ("sparse-param-auto", sparse_param_eq(0.0, true, 0)),
+            ("sparse-param-manual", sparse_param_eq(-3.0, false, 0)),
+            ("dense-24-param", dense_param_eq(MAX_PARAM_FILTERS, true)),
+            (
+                "preamp-only-param",
+                Equalizer {
+                    preamp_db: -6.0,
+                    auto_preamp: false,
+                    bands_db: [0.0; 10],
+                    parametric: {
+                        let mut p = ParamEq::default();
+                        assert!(p.push(ParamFilter {
+                            enabled: false,
+                            ..ParamFilter::default()
+                        }));
+                        p
+                    },
+                },
+            ),
+            ("graphic-dance-auto", preset(EqualizerPreset::Dance, true)),
+            (
+                "graphic-dance-manual",
+                preset(EqualizerPreset::Dance, false),
+            ),
+        ];
+
+        for (name, eq) in &curves {
+            for (rate, channels) in [
+                (44_100u32, 1usize),
+                (48_000, 2),
+                (48_000, 3),
+                (48_000, 6),
+                (96_000, 8),
+            ] {
+                let frames = 640;
+                let source = multichannel_signal(rate, frames, channels);
+
+                let mut expected = source.clone();
+                NaiveEqRef::with_settings(rate, Some(eq)).process_channels(&mut expected, channels);
+
+                let mut actual = source.clone();
+                EqFilter::with_settings(rate, Some(eq)).process_channels(&mut actual, channels);
+                assert_eq!(
+                    actual, expected,
+                    "{name} ({rate} Hz, {channels} ch) i32 mismatch"
+                );
+
+                let mut bytes = i32s_to_le_bytes(&source);
+                EqFilter::with_settings(rate, Some(eq)).process_le_bytes(&mut bytes, channels);
+                assert_eq!(
+                    le_bytes_to_i32s(&bytes),
+                    expected,
+                    "{name} ({rate} Hz, {channels} ch) le_bytes mismatch"
+                );
+
+                // Non-aligned chunk splits must preserve sweep boundaries and PCM bit-for-bit.
+                let mut chunked = source.clone();
+                let mut chunk_filter = EqFilter::with_settings(rate, Some(eq));
+                let mut at = 0usize;
+                for &chunk_frames in &[1usize, 17, 63, 64, 65, 199, 231] {
+                    let end = (at + chunk_frames).min(frames);
+                    chunk_filter
+                        .process_channels(&mut chunked[at * channels..end * channels], channels);
+                    at = end;
+                }
+                assert_eq!(at, frames);
+                assert_eq!(
+                    chunked, expected,
+                    "{name} ({rate} Hz, {channels} ch) chunk mismatch"
+                );
+            }
+        }
+
+        // Verify live parametric crossfade with preserved untouched slots, modified slots, added
+        // slots, and disabled slots matches the naive reference bit-for-bit across crossfade end.
+        let rate = 48_000u32;
+        let curve_a = sparse_param_eq(-3.0, false, 0);
+        let curve_b = sparse_param_eq(-3.0, false, 1);
+        let prep_b = PreparedEqualizer::prepare(rate, Some(&curve_b));
+        let source = multichannel_signal(rate, 4_096, 2);
+        let mut expected = source.clone();
+        let mut naive = NaiveEqRef::with_settings(rate, Some(&curve_a));
+        naive.process_channels(&mut expected[..512 * 2], 2);
+        naive.start_param_crossfade(&prep_b);
+        naive.process_channels(&mut expected[512 * 2..], 2);
+
+        let mut actual = source.clone();
+        let mut filter = EqFilter::with_settings(rate, Some(&curve_a));
+        filter.process_channels(&mut actual[..512 * 2], 2);
+        filter.set(Some(&curve_b));
+        filter.process_channels(&mut actual[512 * 2..], 2);
+        assert_eq!(
+            actual, expected,
+            "parametric crossfade mismatch vs naive reference"
+        );
+
+        let mut bytes = i32s_to_le_bytes(&source);
+        let mut byte_filter = EqFilter::with_settings(rate, Some(&curve_a));
+        byte_filter.process_le_bytes(&mut bytes[..512 * 2 * 4], 2);
+        byte_filter.set(Some(&curve_b));
+        byte_filter.process_le_bytes(&mut bytes[512 * 2 * 4..], 2);
+        assert_eq!(
+            le_bytes_to_i32s(&bytes),
+            expected,
+            "parametric crossfade le_bytes mismatch vs naive reference"
+        );
+
+        // A slot-20 shelf survives while earlier active slots drop out, shifting its packed
+        // index; its running state must still hand off across the crossfade.
+        let shelf_a = shelf_slot20_param_eq(-3.0, 0);
+        let shelf_b = shelf_slot20_param_eq(-3.0, 1);
+        let prep_shelf_b = PreparedEqualizer::prepare(rate, Some(&shelf_b));
+        check_param_crossfade_script(
+            "slot-20 shelf packed-index shift",
+            rate,
+            2,
+            4_096,
+            &shelf_a,
+            &[(512, prep_shelf_b)],
+        );
+
+        // Queued transitions wait for the running crossfade: the queued slot-20 shelf target
+        // shifts packed index through state handoff, and a later queued target overrides an
+        // earlier pending one.
+        let queue_initial = sparse_param_eq(-3.0, false, 0);
+        let queue_b = shelf_slot20_param_eq(-3.0, 0);
+        let queue_c = shelf_slot20_param_eq(-3.0, 1);
+        let queue_d = sparse_param_eq(-3.0, false, 1);
+        let queue_e = shelf_slot20_param_eq(-3.0, 0);
+        let prep_queue_b = PreparedEqualizer::prepare(rate, Some(&queue_b));
+        let prep_queue_c = PreparedEqualizer::prepare(rate, Some(&queue_c));
+        let prep_queue_d = PreparedEqualizer::prepare(rate, Some(&queue_d));
+        let prep_queue_e = PreparedEqualizer::prepare(rate, Some(&queue_e));
+        check_param_crossfade_script(
+            "queued transitions with packed-index shift",
+            rate,
+            2,
+            12_288,
+            &queue_initial,
+            &[
+                (512, prep_queue_b),
+                (812, prep_queue_c),
+                (4_212, prep_queue_d),
+                (4_312, prep_queue_e),
+            ],
+        );
+    }
+
+    #[test]
+    fn parametric_long_silence_leaves_no_denormals_behind() {
+        let rate = 44_100u32;
+        for eq in [
+            sparse_param_eq(0.0, false, 0),
+            dense_param_eq(MAX_PARAM_FILTERS, true),
+        ] {
+            let mut filter = EqFilter::with_settings(rate, Some(&eq));
+            let mut source = tone(rate, 440.0, 0.8, rate as usize / 10, 2);
+            source.resize(source.len() + rate as usize * 2 * 3, 0);
+            stream(&mut filter, &source, 2, |_, filter| {
+                let mut states = filter.param.states.iter().flatten().flatten();
+                assert!(states.all(|s| *s == 0.0 || s.is_normal()));
+            });
+            let mut states = filter.param.states.iter().flatten().flatten();
+            assert!(states.all(|&s| s == 0.0));
+        }
+    }
+
+    #[test]
+    fn tiny_state_sweep_covers_all_channels_across_layout_changes() {
+        let rate = 48_000;
+        let tiny = TINY / 2.0;
+        let shelf_a = shelf_slot20_param_eq(-3.0, 0);
+        let shelf_b = shelf_slot20_param_eq(-3.0, 1);
+        let mut filter = EqFilter::with_settings(rate, Some(&shelf_a));
+        for filter_states in &mut filter.param.states[..filter.param.active_len] {
+            for state in filter_states {
+                state[0] = tiny;
+                state[1] = -tiny;
+            }
+        }
+        // Start a crossfade that drops earlier slots and shifts the surviving slot-20 shelf
+        // into a new packed index while carrying its states across all channels.
+        filter.set(Some(&shelf_b));
+        for filter_states in &mut filter.param_next.states[..filter.param_next.active_len] {
+            for state in filter_states {
+                state[0] = tiny;
+                state[1] = -tiny;
+            }
+        }
+        filter.sweep();
+        let param_states = filter.param.states[..filter.param.active_len]
+            .iter()
+            .flatten()
+            .flatten();
+        assert!(param_states.copied().all(|s| s == 0.0));
+        let next_states = filter.param_next.states[..filter.param_next.active_len]
+            .iter()
+            .flatten()
+            .flatten();
+        assert!(next_states.copied().all(|s| s == 0.0));
+
+        let mut graphic =
+            EqFilter::with_settings(rate, Some(&preset(EqualizerPreset::Dance, false)));
+        for band in &mut graphic.bands[..graphic.usable_len] {
+            for state in band.state.as_flattened_mut() {
+                *state = tiny;
+            }
+        }
+        graphic.sweep();
+        for band in &graphic.bands[..graphic.usable_len] {
+            assert!(band.state.as_flattened().iter().all(|&s| s == 0.0));
+        }
+    }
+
+    #[test]
+    fn parametric_output_level_and_spectrum_before_after_across_rates() {
+        let curve = param_eq(
+            &[
+                param_filter(ParamFilterKind::LowShelf, 120.0, 4.5, 0.707),
+                param_filter(ParamFilterKind::Peak, 1_000.0, 6.0, 1.4),
+                param_filter(ParamFilterKind::Peak, 4_000.0, -6.0, 2.0),
+                param_filter(ParamFilterKind::HighShelf, 10_000.0, 3.0, 0.707),
+            ],
+            false,
+        );
+        let curve_auto = Equalizer {
+            auto_preamp: true,
+            ..curve
+        };
+        let probes = [80.0f64, 1_000.0, 4_000.0, 14_000.0];
+
+        for rate in [44_100u32, 48_000, 96_000, 192_000] {
+            // 0.1 s settle + 0.1 s exact-integer-cycle DFT measurement window for every 10 Hz bin.
+            let window = rate as usize / 10;
+            let total_frames = window * 2;
+            let dry: Vec<i32> = (0..total_frames)
+                .flat_map(|i| {
+                    let t = i as f64 / f64::from(rate);
+                    let sum: f64 = probes
+                        .iter()
+                        .map(|&hz| 0.08 * (std::f64::consts::TAU * hz * t).sin())
+                        .sum();
+                    let sample = round_i32(sum * FULL_SCALE);
+                    [sample, sample]
+                })
+                .collect();
+
+            // Bypassed before-state is exact PCM passthrough (0.0 dB level and spectrum delta).
+            let mut bypassed = dry.clone();
+            let mut flat_filter = EqFilter::with_settings(rate, None);
+            assert!(flat_filter.is_bypassed());
+            flat_filter.process(&mut bypassed);
+            assert_eq!(bypassed, dry);
+
+            let dry_window = &dry[window * 2..];
+            let dry_rms = rms_db(&dry);
+
+            for (label, eq) in [("manual", curve), ("auto-preamp", curve_auto)] {
+                let mut wet = dry.clone();
+                let mut filter = EqFilter::with_settings(rate, Some(&eq));
+                filter.process(&mut wet);
+                let wet_window = &wet[window * 2..];
+                let preamp_db = if eq.auto_preamp {
+                    f64::from(lyra_core::parametric_auto_preamp_db_for_rate(
+                        &eq.parametric,
+                        rate,
+                    ))
+                } else {
+                    0.0
+                };
+                for &hz in &probes {
+                    let before_db = dft_mag_db(dry_window, 2, 0, rate, hz);
+                    let after_db = dft_mag_db(wet_window, 2, 0, rate, hz);
+                    let expected_delta = f64::from(lyra_core::parametric_gain_db(
+                        &eq.parametric,
+                        rate,
+                        hz as f32,
+                    )) + preamp_db;
+                    let measured_delta = after_db - before_db;
+                    assert!(
+                        (measured_delta - expected_delta).abs() < 0.08,
+                        "{label} @ {rate} Hz, {hz} Hz: delta {measured_delta:+.3} dB vs expected {expected_delta:+.3} dB"
+                    );
+                }
+                let wet_rms = rms_db(&wet);
+                if eq.auto_preamp {
+                    // Auto-preamp lowers the boosted peak back to <= unity so overall RMS drops.
+                    assert!(
+                        wet_rms < dry_rms - 2.0,
+                        "{label} @ {rate} Hz: expected auto-preamp level drop, got {wet_rms:.2} vs {dry_rms:.2} dBFS"
+                    );
+                    assert_eq!(clipped(&wet), 0, "{label} @ {rate} Hz clipped");
+                } else {
+                    // Manual mode with net boosts raises overall RMS measurably above dry.
+                    assert!(
+                        wet_rms > dry_rms + 2.0,
+                        "{label} @ {rate} Hz: expected manual boost level rise, got {wet_rms:.2} vs {dry_rms:.2} dBFS"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rapid_peq_editor_drags_stay_smooth_unclipped_and_converge_to_target_spectrum() {
+        for rate in [44_100u32, 48_000, 96_000] {
+            let drag_stride = if rate >= 96_000 { 1_024 } else { 512 };
+            let steps = 24usize;
+            let drag_frames = drag_stride * steps;
+            let settle_frames = rate as usize * 3 / 4;
+            let total_frames = drag_frames + settle_frames;
+
+            let drag_curve = |step: usize| {
+                let frac = step as f32 / (steps - 1) as f32;
+                let freq = 120.0 * (50.0_f32).powf(frac);
+                let gain = -9.0 + 21.0 * frac;
+                let q = 0.7 + 3.0 * frac;
+                param_eq(
+                    &[
+                        param_filter(ParamFilterKind::LowShelf, 120.0, 3.0, 0.707),
+                        param_filter(ParamFilterKind::Peak, freq, gain, q),
+                        param_filter(ParamFilterKind::HighShelf, 8_000.0, -2.5, 0.707),
+                    ],
+                    true,
+                )
+            };
+            let final_curve = drag_curve(steps - 1);
+
+            // 1. Click-free waveform bend check on a low-frequency tone under rapid drags.
+            let amplitude = 0.25;
+            let source = tone(rate, 100.0, amplitude, total_frames, 2);
+            let mut filter = EqFilter::with_settings(rate, Some(&drag_curve(0)));
+            let mut out = source.clone();
+            for step in 0..steps {
+                let start = step * drag_stride * 2;
+                let end = (step + 1) * drag_stride * 2;
+                let prepared = PreparedEqualizer::prepare(rate, Some(&drag_curve(step)));
+                filter.set_prepared(Some(&prepared));
+                filter.process(&mut out[start..end]);
+            }
+            filter.process(&mut out[drag_frames * 2..]);
+            let left: Vec<f64> = out
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|frame| f64::from(frame[0]) / FULL_SCALE)
+                .collect();
+            let bend = left
+                .windows(3)
+                .fold(0.0f64, |max, w| max.max((w[2] - 2.0 * w[1] + w[0]).abs()));
+            assert!(
+                bend < 0.01 * amplitude,
+                "rapid PEQ drag @ {rate} Hz clicked: bend {bend}"
+            );
+
+            // 2. High-level headroom check under rapid drags (zero clipping at 0.92 FS).
+            let hot = tone(rate, 1_000.0, 0.92, total_frames, 2);
+            let mut hot_filter = EqFilter::with_settings(rate, Some(&drag_curve(0)));
+            let mut hot_out = hot.clone();
+            for step in 0..steps {
+                let start = step * drag_stride * 2;
+                let end = (step + 1) * drag_stride * 2;
+                hot_filter.set(Some(&drag_curve(step)));
+                hot_filter.process(&mut hot_out[start..end]);
+            }
+            hot_filter.process(&mut hot_out[drag_frames * 2..]);
+            assert_eq!(
+                clipped(&hot_out),
+                0,
+                "rapid PEQ drag @ {rate} Hz clipped at peak {}",
+                peak(&hot_out)
+            );
+
+            // 3. Settled spectrum after rapid drag matches a fresh filter at the final curve.
+            let window = rate as usize / 10;
+            let probes = [100.0f64, 1_000.0, 6_000.0, 10_000.0];
+            let probe_signal: Vec<i32> = (0..window * 2)
+                .flat_map(|i| {
+                    let t = i as f64 / f64::from(rate);
+                    let sum: f64 = probes
+                        .iter()
+                        .map(|&hz| 0.08 * (std::f64::consts::TAU * hz * t).sin())
+                        .sum();
+                    let sample = round_i32(sum * FULL_SCALE);
+                    [sample, sample]
+                })
+                .collect();
+            let mut dragged_probe = probe_signal.clone();
+            filter.process(&mut dragged_probe);
+            let mut fresh_probe = probe_signal.clone();
+            EqFilter::with_settings(rate, Some(&final_curve)).process(&mut fresh_probe);
+            for &hz in &probes {
+                let dragged_db = dft_mag_db(&dragged_probe[window * 2..], 2, 0, rate, hz);
+                let fresh_db = dft_mag_db(&fresh_probe[window * 2..], 2, 0, rate, hz);
+                assert!(
+                    (dragged_db - fresh_db).abs() < 0.08,
+                    "post-drag spectrum @ {rate} Hz, {hz} Hz: {dragged_db:.3} vs {fresh_db:.3} dBFS"
+                );
+            }
+
+            // 4. Returning to flat settles into an exact bit-for-bit bypass.
+            filter.set_prepared(None);
+            let mut drain = vec![0i32; rate as usize * 2];
+            filter.process(&mut drain);
+            assert!(
+                filter.is_bypassed(),
+                "rapid-drag filter @ {rate} Hz did not return to exact bypass"
+            );
+            let mut ramp: Vec<i32> = (0..1024)
+                .map(|i: i64| ((i * 7_919_993) % (1 << 32) - (1 << 31)) as i32)
+                .collect();
+            ramp.extend([i32::MIN, i32::MAX, 0, -1]);
+            let expected = ramp.clone();
+            filter.process(&mut ramp);
+            assert_eq!(ramp, expected);
+        }
+    }
+
+    /// Reproducible side-by-side comparison of optimized `EqFilter` against the original
+    /// per-frame, 24-slot scan, full-state sweep algorithm.
+    ///
+    /// Run with:
+    /// `cargo test --release -p lyra-audio --lib eq::tests::bench_eq_steady_and_crossfade_vs_naive_reference -- --ignored --nocapture`
+    #[test]
+    #[ignore = "release microbenchmark"]
+    fn bench_eq_steady_and_crossfade_vs_naive_reference() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn median_us(iterations: usize, mut run: impl FnMut()) -> f64 {
+            run();
+            let mut trials = [0.0f64; 5];
+            for slot in &mut trials {
+                let start = Instant::now();
+                for _ in 0..iterations {
+                    run();
+                }
+                *slot = start.elapsed().as_secs_f64() * 1e6 / iterations as f64;
+            }
+            trials.sort_by(f64::total_cmp);
+            trials[2]
+        }
+
+        let cases: [(&str, u32, usize, usize, Equalizer); 4] = [
+            (
+                "stereo 48k, 3 active sparse PEQ filters (le_bytes, 1024f)",
+                48_000,
+                2,
+                4_000,
+                sparse_param_eq(0.0, true, 0),
+            ),
+            (
+                "stereo 192k, 24 PEQ filters (le_bytes, 1024f)",
+                192_000,
+                2,
+                1_500,
+                dense_param_eq(MAX_PARAM_FILTERS, true),
+            ),
+            (
+                "5.1 48k, 10 PEQ filters (le_bytes, 1024f)",
+                48_000,
+                6,
+                1_500,
+                dense_param_eq(10, true),
+            ),
+            (
+                "stereo 48k, 10-band graphic Dance (le_bytes, 1024f)",
+                48_000,
+                2,
+                3_000,
+                preset(EqualizerPreset::Dance, true),
+            ),
+        ];
+
+        for (label, rate, channels, iterations, eq) in cases {
+            let source = i32s_to_le_bytes(&multichannel_signal(rate, 1024, channels));
+            let mut check_opt = source.clone();
+            let mut check_ref = source.clone();
+            EqFilter::with_settings(rate, Some(&eq)).process_le_bytes(&mut check_opt, channels);
+            NaiveEqRef::with_settings(rate, Some(&eq)).process_le_bytes(&mut check_ref, channels);
+            assert_eq!(check_opt, check_ref, "{label}: equivalence check failed");
+
+            let mut opt_filter = EqFilter::with_settings(rate, Some(&eq));
+            let mut opt_buf = source.clone();
+            let opt_us = median_us(iterations, || {
+                opt_buf.copy_from_slice(&source);
+                opt_filter.process_le_bytes(black_box(&mut opt_buf), channels);
+                black_box(&opt_buf);
+            });
+
+            let mut ref_filter = NaiveEqRef::with_settings(rate, Some(&eq));
+            let mut ref_buf = source.clone();
+            let ref_us = median_us(iterations, || {
+                ref_buf.copy_from_slice(&source);
+                ref_filter.process_le_bytes(black_box(&mut ref_buf), channels);
+                black_box(&ref_buf);
+            });
+
+            println!(
+                "{label}: naive {ref_us:.2} us, optimized {opt_us:.2} us ({:.2}x)",
+                ref_us / opt_us.max(1e-9)
+            );
+        }
+
+        // Active crossfade comparison (3 active sparse filters, fixed manual preamp).
+        // Each 2560-frame block covers the full 50 ms (2400-frame) crossfade plus landing so both
+        // implementations execute the exact same crossfade, state handoff, and landing work.
+        let rate = 48_000u32;
+        let curve_a = sparse_param_eq(-3.0, false, 0);
+        let curve_b = sparse_param_eq(-3.0, false, 1);
+        let prep_a = PreparedEqualizer::prepare(rate, Some(&curve_a));
+        let prep_b = PreparedEqualizer::prepare(rate, Some(&curve_b));
+        let source = i32s_to_le_bytes(&multichannel_signal(rate, 2_560, 2));
+
+        let mut check_opt = source.clone();
+        let mut opt_eq = EqFilter::with_settings(rate, Some(&curve_a));
+        opt_eq.set_prepared(Some(&prep_b));
+        opt_eq.process_le_bytes(&mut check_opt, 2);
+
+        let mut check_ref = source.clone();
+        let mut ref_eq = NaiveEqRef::with_settings(rate, Some(&curve_a));
+        ref_eq.start_param_crossfade(&prep_b);
+        ref_eq.process_le_bytes(&mut check_ref, 2);
+        assert_eq!(check_opt, check_ref, "crossfade equivalence check failed");
+
+        let mut opt_toggle = true;
+        let mut opt_buf = source.clone();
+        let opt_us = median_us(1_000, || {
+            opt_buf.copy_from_slice(&source);
+            opt_eq.set_prepared(Some(if opt_toggle { &prep_a } else { &prep_b }));
+            opt_toggle = !opt_toggle;
+            opt_eq.process_le_bytes(black_box(&mut opt_buf), 2);
+            black_box(&opt_buf);
+        });
+
+        let mut ref_toggle = true;
+        let mut ref_buf = source.clone();
+        let ref_us = median_us(1_000, || {
+            ref_buf.copy_from_slice(&source);
+            ref_eq.start_param_crossfade(if ref_toggle { &prep_a } else { &prep_b });
+            ref_toggle = !ref_toggle;
+            ref_eq.process_le_bytes(black_box(&mut ref_buf), 2);
+            black_box(&ref_buf);
+        });
+
+        println!(
+            "stereo 48k, full 3-filter PEQ crossfade (le_bytes, 2560f): naive {ref_us:.2} us, optimized {opt_us:.2} us ({:.2}x)",
+            ref_us / opt_us.max(1e-9)
         );
     }
 }
