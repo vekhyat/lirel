@@ -277,35 +277,38 @@ pub struct EqProfile {
 impl EqProfile {
     /// Reads a profile text. Returns `None` when the text has no valid profile lines.
     pub fn parse(text: &str) -> Option<Self> {
-        let mut preamp = 0.0_f32;
+        if text.len() > EQ_PROFILE_MAX_BYTES {
+            return None;
+        }
+        let mut preamp = 0.0_f64;
         let mut filters = ParamEq::default();
         let mut skipped = 0usize;
         let mut known = false;
         for raw in text.lines() {
-            let line = raw.trim_start_matches('\u{feff}').trim();
-            if line.is_empty() || line.starts_with('#') {
+            let line = clean_profile_line(raw);
+            if line.is_empty() {
                 continue;
             }
             let Some((name, rest)) = line.split_once(':') else {
                 // Plain prose and blank labels are not profile settings.
                 continue;
             };
-            let name = name.trim().to_ascii_lowercase();
-            if name == "preamp" {
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("preamp") {
                 match rest.split_whitespace().next().and_then(parse_number) {
                     Some(gain) => {
-                        preamp += gain;
+                        preamp += f64::from(gain);
                         known = true;
                     }
                     None => skipped += 1,
                 }
-            } else if name == "filter" || name.starts_with("filter ") {
+            } else if is_filter_label(name) {
                 let words = rest.split_whitespace().collect::<Vec<_>>();
                 if words.is_empty() {
                     skipped += 1;
                     continue;
                 }
-                if words.iter().any(|w| w.eq_ignore_ascii_case("none")) {
+                if is_empty_filter(&words) {
                     // `Filter 1: ON None`: Equalizer APO's empty slot.
                     continue;
                 }
@@ -322,7 +325,7 @@ impl EqProfile {
             return None;
         }
         let preamp_db = if preamp.is_finite() {
-            preamp.clamp(EQ_PREAMP_MIN_DB, EQ_PREAMP_MAX_DB)
+            preamp.clamp(f64::from(EQ_PREAMP_MIN_DB), f64::from(EQ_PREAMP_MAX_DB)) as f32
         } else {
             0.0
         };
@@ -335,29 +338,89 @@ impl EqProfile {
 
     /// Writes the profile in Equalizer APO's text format.
     pub fn write(&self) -> String {
-        let mut text = format!("Preamp: {:.1} dB\n", self.preamp_db);
+        let mut text = format!("Preamp: {} dB\n", format_f32(self.preamp_db, 1));
         for (index, filter) in self.filters.as_slice().iter().enumerate() {
             let state = if filter.enabled { "ON" } else { "OFF" };
             let gain = if filter.kind.has_gain() {
-                format!(" Gain {:.1} dB", filter.gain)
+                format!(" Gain {} dB", format_f32(filter.gain, 1))
             } else {
                 String::new()
             };
             text.push_str(&format!(
-                "Filter {}: {state} {} Fc {} Hz{gain} Q {:.3}\n",
+                "Filter {}: {state} {} Fc {} Hz{gain} Q {}\n",
                 index + 1,
                 filter.kind.apo_name(),
-                filter.frequency.round(),
-                filter.q
+                format_f32(filter.frequency, 0),
+                format_f32(filter.q, 3)
             ));
         }
         text
     }
 }
 
+fn format_f32(value: f32, minimum_decimals: usize) -> String {
+    let formatted = match minimum_decimals {
+        0 => format!("{value:.0}"),
+        1 => format!("{value:.1}"),
+        _ => format!("{value:.3}"),
+    };
+    if formatted.parse::<f32>().ok() == Some(value) {
+        formatted
+    } else {
+        format!("{value}")
+    }
+}
+
+fn clean_profile_line(raw: &str) -> &str {
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let comment = match (trimmed.find('#'), trimmed.find("//")) {
+        (Some(hash), Some(slashes)) => hash.min(slashes),
+        (Some(hash), None) => hash,
+        (None, Some(slashes)) => slashes,
+        (None, None) => trimmed.len(),
+    };
+    trimmed[..comment].trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+fn is_filter_label(name: &str) -> bool {
+    name.split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("filter"))
+}
+
+fn is_empty_filter(words: &[&str]) -> bool {
+    words
+        .first()
+        .is_some_and(|word| word.eq_ignore_ascii_case("none"))
+        || words
+            .get(1)
+            .is_some_and(|word| word.eq_ignore_ascii_case("none"))
+}
+
 fn parse_number(word: &str) -> Option<f32> {
-    let value: f32 = word.replace(',', ".").parse().ok()?;
-    value.is_finite().then_some(value)
+    fn parse_plain(word: &str) -> Option<f32> {
+        let value: f32 = word.replace(',', ".").parse().ok()?;
+        value.is_finite().then_some(value)
+    }
+    let word = word.trim();
+    if word.is_empty() {
+        return None;
+    }
+    if let Some(value) = parse_plain(word) {
+        return Some(value);
+    }
+    for suffix in ["db", "hz"] {
+        if word.len() <= suffix.len() {
+            continue;
+        }
+        let split = word.len() - suffix.len();
+        if let Some((number, unit)) = word.split_at_checked(split)
+            && unit.eq_ignore_ascii_case(suffix)
+        {
+            return parse_plain(number.trim());
+        }
+    }
+    None
 }
 
 fn parse_filter(words: &[&str]) -> Option<ParamFilter> {
@@ -368,10 +431,12 @@ fn parse_filter(words: &[&str]) -> Option<ParamFilter> {
     };
     let kind = match words.get(1)?.to_ascii_uppercase().as_str() {
         "PK" | "PEQ" | "MODAL" | "PEAK" | "BELL" => ParamFilterKind::Peak,
-        "LS" | "LSC" | "LSQ" | "LOWSHELF" | "LOW_SHELF" => ParamFilterKind::LowShelf,
-        "HS" | "HSC" | "HSQ" | "HIGHSHELF" | "HIGH_SHELF" => ParamFilterKind::HighShelf,
-        "LP" | "LPQ" | "LOWPASS" | "LOW_PASS" => ParamFilterKind::LowPass,
-        "HP" | "HPQ" | "HIGHPASS" | "HIGH_PASS" => ParamFilterKind::HighPass,
+        "LS" | "LSC" | "LSQ" | "LOWSHELF" | "LOW_SHELF" | "LOW-SHELF" => ParamFilterKind::LowShelf,
+        "HS" | "HSC" | "HSQ" | "HIGHSHELF" | "HIGH_SHELF" | "HIGH-SHELF" => {
+            ParamFilterKind::HighShelf
+        }
+        "LP" | "LPQ" | "LPF" | "LOWPASS" | "LOW_PASS" | "LOW-PASS" => ParamFilterKind::LowPass,
+        "HP" | "HPQ" | "HPF" | "HIGHPASS" | "HIGH_PASS" | "HIGH-PASS" => ParamFilterKind::HighPass,
         "NO" | "NOTCH" => ParamFilterKind::Notch,
         _ => return None,
     };
@@ -583,6 +648,14 @@ pub fn filter_biquad(filter: ParamFilter, rate: u32) -> Option<Biquad> {
 
 /// Summed response of a parametric curve at `frequency` Hz, in dB.
 pub fn parametric_gain_db(curve: &ParamEq, rate: u32, frequency: f32) -> f32 {
+    let sections = curve
+        .as_slice()
+        .iter()
+        .filter_map(|&filter| filter_biquad(filter, rate));
+    response_at(sections, rate, frequency)
+}
+
+fn response_at(sections: impl Iterator<Item = Biquad>, rate: u32, frequency: f32) -> f32 {
     if rate == 0 || !frequency.is_finite() || frequency <= 0.0 {
         return 0.0;
     }
@@ -590,10 +663,8 @@ pub fn parametric_gain_db(curve: &ParamEq, rate: u32, frequency: f32) -> f32 {
     let frequency = f64::from(frequency).clamp(0.0, nyquist * 0.999);
     let turn = std::f64::consts::TAU * frequency / f64::from(rate);
     let mut db = 0.0;
-    for filter in curve.as_slice() {
-        if let Some(biquad) = filter_biquad(*filter, rate) {
-            db += biquad.magnitude_db_at_turn(turn);
-        }
+    for biquad in sections {
+        db += biquad.magnitude_db_at_turn(turn);
     }
     db as f32
 }
@@ -601,8 +672,17 @@ pub fn parametric_gain_db(curve: &ParamEq, rate: u32, frequency: f32) -> f32 {
 /// Fills `out` with the summed curve response for each frequency in `freqs`.
 /// `out` and `freqs` are paired from the start; extra elements of `out` are left alone.
 pub fn parametric_response_db(curve: &ParamEq, rate: u32, freqs: &[f32], out: &mut [f32]) {
+    // Each graph point uses the same coefficients. Prepare the cascade once per draw.
+    let mut sections = [Biquad::IDENTITY; EQ_PARAM_MAX_FILTERS];
+    let mut used = 0;
+    for &filter in curve.as_slice() {
+        if let Some(section) = filter_biquad(filter, rate) {
+            sections[used] = section;
+            used += 1;
+        }
+    }
     for (frequency, slot) in freqs.iter().zip(out.iter_mut()) {
-        *slot = parametric_gain_db(curve, rate, *frequency);
+        *slot = response_at(sections[..used].iter().copied(), rate, *frequency);
     }
 }
 
@@ -634,15 +714,15 @@ fn parametric_peak_db_for_rate(curve: &ParamEq, rate: u32) -> f64 {
         let Some(section) = filter_biquad(*filter, rate) else {
             continue;
         };
-        if filter.kind.has_gain() && filter.gain > 0.0 {
-            any_boost = true;
-        }
-        // Q above 0.707 makes low/high-pass resonant, which can rise above unity too.
-        if matches!(
-            filter.kind,
-            ParamFilterKind::LowPass | ParamFilterKind::HighPass
-        ) && filter.q > std::f32::consts::FRAC_1_SQRT_2
-        {
+        let filter = filter.sane();
+        let resonant = filter.q > std::f32::consts::FRAC_1_SQRT_2;
+        let may_boost = match filter.kind {
+            ParamFilterKind::Peak => filter.gain > 0.0,
+            ParamFilterKind::LowShelf | ParamFilterKind::HighShelf => filter.gain > 0.0 || resonant,
+            ParamFilterKind::LowPass | ParamFilterKind::HighPass => resonant,
+            ParamFilterKind::Notch => false,
+        };
+        if may_boost {
             any_boost = true;
         }
         sections[used] = section;
@@ -652,8 +732,10 @@ fn parametric_peak_db_for_rate(curve: &ParamEq, rate: u32) -> f64 {
         return 0.0;
     }
     let sections = &sections[..used];
-    let highest = (nyquist * 0.999).min(f64::from(EQ_PARAM_FREQ_MAX));
-    let lowest = f64::from(EQ_PARAM_FREQ_MIN).min(highest);
+    // Scan the whole stream band, not just 20 Hz..20 kHz: a resonant filter at the edge of
+    // the editable range can peak below 20 Hz or between 20 kHz and Nyquist.
+    let highest = nyquist * 0.999;
+    let lowest = 1.0_f64.min(highest);
     let ratio = (highest / lowest).max(1.0);
     let at = |frequency: f64| -> f64 {
         let turn = std::f64::consts::TAU * frequency / f64::from(rate);
@@ -665,22 +747,101 @@ fn parametric_peak_db_for_rate(curve: &ParamEq, rate: u32) -> f64 {
     // Include DC and Nyquist: shelves reach their full plateau at the edges of the band,
     // beyond any log grid that stops at 20 Hz / 20 kHz.
     let mut peak = at(0.0).max(at(nyquist));
-    const GRID: usize = 256;
+    let mut probe_frequency = lowest;
+    let mut probe_peak = f64::NEG_INFINITY;
+    const GRID: usize = 512;
     for step in 0..GRID {
         let fraction = step as f64 / (GRID - 1) as f64;
-        let frequency = lowest * ratio.powf(fraction);
-        peak = peak.max(at(frequency));
+        let frequency = if ratio > 1.0 {
+            lowest * ratio.powf(fraction)
+        } else {
+            lowest
+        };
+        let db = at(frequency);
+        peak = peak.max(db);
+        if db > probe_peak {
+            probe_peak = db;
+            probe_frequency = frequency;
+        }
     }
+    // Resonant shelves and pass filters can peak well away from their cutoff. Probe the
+    // usual ratios around every active filter, then refine the best candidate locally.
+    const SCALES: [f64; 13] = [
+        0.25,
+        0.35,
+        0.5,
+        std::f64::consts::FRAC_1_SQRT_2,
+        0.94,
+        0.99,
+        1.0,
+        1.01,
+        1.06,
+        std::f64::consts::SQRT_2,
+        2.0,
+        2.8,
+        4.0,
+    ];
     for filter in curve.as_slice() {
         if filter.is_noop() {
             continue;
         }
-        let centre = f64::from(filter.frequency);
-        for scale in [0.94, 0.97, 0.99, 1.0, 1.01, 1.03, 1.06] {
+        let centre = f64::from(filter.sane().frequency);
+        for scale in SCALES {
             let frequency = centre * scale;
-            if (f64::from(EQ_PARAM_FREQ_MIN)..nyquist * 0.999).contains(&frequency) {
-                peak = peak.max(at(frequency));
+            if (lowest..=highest).contains(&frequency) {
+                let db = at(frequency);
+                peak = peak.max(db);
+                if db > probe_peak {
+                    probe_peak = db;
+                    probe_frequency = frequency;
+                }
             }
+        }
+    }
+    // Near Nyquist, digital warping can move a resonant peak far from its cutoff. The pole
+    // angle tracks it closely, so probe every section there too.
+    for section in sections {
+        if section.a2 <= 0.0 || !section.a2.is_finite() {
+            continue;
+        }
+        let radius = section.a2.sqrt();
+        let cos = -section.a1 / (2.0 * radius);
+        if !cos.is_finite() || cos.abs() > 1.0 {
+            continue;
+        }
+        let frequency = cos.acos() / std::f64::consts::TAU * f64::from(rate);
+        if (lowest..=highest).contains(&frequency) {
+            let db = at(frequency);
+            peak = peak.max(db);
+            if db > probe_peak {
+                probe_peak = db;
+                probe_frequency = frequency;
+            }
+        }
+    }
+    if ratio > 1.0 && probe_peak.is_finite() {
+        let mut span = ratio.powf(1.5 / (GRID - 1) as f64);
+        let mut best_frequency = probe_frequency;
+        let mut best_db = probe_peak;
+        const LOCAL: usize = 33;
+        for _ in 0..3 {
+            let low = (best_frequency / span).max(lowest);
+            let high = (best_frequency * span).min(highest);
+            if high <= low {
+                break;
+            }
+            let log_low = low.ln();
+            let log_step = (high.ln() - log_low) / (LOCAL - 1) as f64;
+            for step in 0..LOCAL {
+                let frequency = (log_low + log_step * step as f64).exp();
+                let db = at(frequency);
+                peak = peak.max(db);
+                if db > best_db {
+                    best_db = db;
+                    best_frequency = frequency;
+                }
+            }
+            span = (log_step * 1.5).exp();
         }
     }
     peak
@@ -1089,5 +1250,509 @@ mod tests {
         let loaded: EqualizerSettings = serde_json::from_str(&many).unwrap();
         assert_eq!(loaded.mode, EqualizerMode::Parametric);
         assert_eq!(loaded.parametric.len(), EQ_PARAM_MAX_FILTERS);
+    }
+
+    #[test]
+    fn profile_parser_handles_real_autoeq_and_squiglink_profiles() {
+        let text = "\u{feff}// Squiglink export\r\n\
+            # AutoEq ParametricEQ.txt\r\n\
+            Preamp: -6.2 dB # headroom\r\n\
+            Filter 1: ON PK Fc 105 Hz Gain -3.1 dB Q 0.70 # none of these are empty\r\n\
+            Filter 2: OFF PK Fc 2134.5 Hz Gain 1.25 dB Q 1.41\r\n\
+            Filter\t3:\tON\tLSQ\tFc\t105 Hz\tGain\t5.5 dB\tQ\t0.70\r\n\
+            Filter 4: ON HSQ Fc 8000 Hz Gain -2.5 dB Q 0.70\r\n\
+            Filter 5: ON LPQ Fc 12000 Hz Q 0.707\r\n\
+            Filter 6: ON HPQ Fc 30 Hz Q 0.71\r\n\
+            Filter 7: ON NO Fc 1000 Hz Q 4\r\n\
+            Filter 8: ON None\r\n\
+            Filter 9: ON PK Fc 100,5 Hz Gain -1,5 dB Q 1,2\r\n";
+        let profile = EqProfile::parse(text).expect("AutoEq profile");
+        assert_eq!(profile.preamp_db, -6.2);
+        assert_eq!(profile.skipped, 0);
+        assert_eq!(profile.filters.len(), 8);
+        let filters = profile.filters.as_slice();
+
+        assert_eq!(filters[0].kind, ParamFilterKind::Peak);
+        assert_eq!(
+            (filters[0].frequency, filters[0].gain, filters[0].q),
+            (105.0, -3.1, 0.7)
+        );
+        assert!(!filters[1].enabled);
+        assert_eq!(filters[1].kind, ParamFilterKind::Peak);
+        assert_eq!(
+            (filters[1].frequency, filters[1].gain, filters[1].q),
+            (2134.5, 1.25, 1.41)
+        );
+        assert_eq!(filters[2].kind, ParamFilterKind::LowShelf);
+        assert_eq!((filters[2].frequency, filters[2].gain), (105.0, 5.5));
+        assert_eq!(filters[3].kind, ParamFilterKind::HighShelf);
+        assert_eq!((filters[3].frequency, filters[3].gain), (8000.0, -2.5));
+        assert_eq!(filters[4].kind, ParamFilterKind::LowPass);
+        assert_eq!(filters[4].frequency, 12000.0);
+        assert_eq!(filters[4].gain, 0.0);
+        assert!((filters[4].q - 0.707).abs() < 1e-4);
+        assert_eq!(filters[5].kind, ParamFilterKind::HighPass);
+        assert_eq!(filters[5].frequency, 30.0);
+        assert_eq!(filters[6].kind, ParamFilterKind::Notch);
+        assert_eq!(filters[6].frequency, 1000.0);
+        assert_eq!(filters[6].q, 4.0);
+        assert_eq!(filters[7].kind, ParamFilterKind::Peak);
+        assert_eq!(
+            (filters[7].frequency, filters[7].gain, filters[7].q),
+            (100.5, -1.5, 1.2)
+        );
+
+        let written = profile.write();
+        assert!(written.starts_with("Preamp: -6.2 dB\n"), "{written}");
+        assert!(
+            written.contains("Filter 2: OFF PK Fc 2134.5 Hz Gain 1.25 dB Q 1.410\n"),
+            "{written}"
+        );
+        assert!(
+            written.contains("Filter 3: ON LSC Fc 105 Hz Gain 5.5 dB Q 0.700\n"),
+            "{written}"
+        );
+        assert!(
+            written.contains("Filter 5: ON LPQ Fc 12000 Hz Q 0.707\n"),
+            "{written}"
+        );
+        assert!(
+            written.contains("Filter 7: ON NO Fc 1000 Hz Q 4.000\n"),
+            "{written}"
+        );
+        let again = EqProfile::parse(&written).expect("round trip");
+        assert_eq!(again, profile);
+    }
+
+    #[test]
+    fn profile_write_round_trips_precise_values_exactly() {
+        let mut filters = ParamEq::default();
+        assert!(filters.push(ParamFilter {
+            enabled: false,
+            kind: ParamFilterKind::HighShelf,
+            frequency: 123.456,
+            gain: -2.345,
+            q: 1.2345,
+        }));
+        assert!(filters.push(ParamFilter {
+            kind: ParamFilterKind::Notch,
+            frequency: 4321.75,
+            q: 3.75,
+            ..ParamFilter::default()
+        }));
+        let profile = EqProfile {
+            preamp_db: -4.567,
+            filters,
+            skipped: 0,
+        };
+        let written = profile.write();
+        let again = EqProfile::parse(&written).expect("round trip");
+        assert_eq!(again, profile, "{written}");
+    }
+
+    #[test]
+    fn profile_parser_accepts_bandwidth_octave_forms() {
+        for text in [
+            "Filter 1: ON PK Fc 100 Hz Gain 3 dB BW Oct 1.0",
+            "Filter 1: ON PK Fc 100 Hz Gain 3 dB BW 1.0 Oct",
+        ] {
+            let profile = EqProfile::parse(text).expect("bandwidth profile");
+            let q = profile.filters.get(0).expect("filter").q;
+            assert!(
+                (q - std::f32::consts::SQRT_2).abs() < 0.001,
+                "{text}: Q {q}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_parser_rejects_oversized_text() {
+        let mut text = String::from("Preamp: 0 dB\n");
+        text.push_str(&"#".repeat(EQ_PROFILE_MAX_BYTES));
+        assert!(text.len() > EQ_PROFILE_MAX_BYTES);
+        assert_eq!(EqProfile::parse(&text), None);
+    }
+
+    #[test]
+    fn filter_biquads_match_known_rbj_coefficients_and_responses() {
+        check_vector(
+            48_000,
+            ParamFilter {
+                kind: ParamFilterKind::Peak,
+                frequency: 1_000.0,
+                gain: 6.0,
+                q: 1.0,
+                ..ParamFilter::default()
+            },
+            Biquad {
+                b0: 1.0439530869903351,
+                b1: -1.8953207239365961,
+                b2: 0.86772228475985658,
+                a1: -1.8953207239365961,
+                a2: 0.91167537175019153,
+            },
+            &[
+                (50.0, 0.016205812799),
+                (1_000.0, 6.0),
+                (4_000.0, 0.405311744389),
+            ],
+        );
+        check_vector(
+            48_000,
+            ParamFilter {
+                kind: ParamFilterKind::LowShelf,
+                frequency: 200.0,
+                gain: 6.0,
+                q: std::f32::consts::FRAC_1_SQRT_2,
+                ..ParamFilter::default()
+            },
+            Biquad {
+                b0: 1.006445577957727,
+                b1: -1.9686123518033387,
+                b2: 0.96312005764931263,
+                a1: -1.9688501068689701,
+                a2: 0.96932788054140862,
+            },
+            &[
+                (20.0, 5.999351357042),
+                (200.0, 3.0),
+                (1_000.0, 0.010304614611),
+                (12_000.0, 0.000000190587),
+            ],
+        );
+        check_vector(
+            48_000,
+            ParamFilter {
+                kind: ParamFilterKind::HighShelf,
+                frequency: 4_000.0,
+                gain: -6.0,
+                q: std::f32::consts::FRAC_1_SQRT_2,
+                ..ParamFilter::default()
+            },
+            Biquad {
+                b0: 0.56782827167123406,
+                b1: -0.6576195550945696,
+                b2: 0.23823122021615709,
+                a1: -1.3859918534299243,
+                a2: 0.53443179022274601,
+            },
+            &[
+                (50.0, -0.000000144398),
+                (1_000.0, -0.023127528150),
+                (4_000.0, -3.0),
+                (16_000.0, -5.996286236282),
+            ],
+        );
+        check_vector(
+            48_000,
+            ParamFilter {
+                kind: ParamFilterKind::LowPass,
+                frequency: 1_000.0,
+                q: std::f32::consts::FRAC_1_SQRT_2,
+                ..ParamFilter::default()
+            },
+            Biquad {
+                b0: 0.0039161266548842404,
+                b1: 0.0078322533097684808,
+                b2: 0.0039161266548842404,
+                a1: -1.8153410800793885,
+                a2: 0.83100558669892555,
+            },
+            &[
+                (100.0, -0.000431824738),
+                (1_000.0, -3.010300105292),
+                (4_000.0, -24.476443677479),
+            ],
+        );
+        check_vector(
+            48_000,
+            ParamFilter {
+                kind: ParamFilterKind::HighPass,
+                frequency: 1_000.0,
+                q: std::f32::consts::FRAC_1_SQRT_2,
+                ..ParamFilter::default()
+            },
+            Biquad {
+                b0: 0.91158666669457855,
+                b1: -1.8231733333891571,
+                b2: 0.91158666669457855,
+                a1: -1.8153410800793885,
+                a2: 0.83100558669892555,
+            },
+            &[
+                (100.0, -40.025013656939),
+                (1_000.0, -3.010300105292),
+                (4_000.0, -0.015520876854),
+            ],
+        );
+        check_vector(
+            48_000,
+            ParamFilter {
+                kind: ParamFilterKind::Notch,
+                frequency: 1_000.0,
+                q: 4.0,
+                ..ParamFilter::default()
+            },
+            Biquad {
+                b0: 0.9839461568496084,
+                b1: -1.9510567221541071,
+                b2: 0.9839461568496084,
+                a1: -1.9510567221541071,
+                a2: 0.96789231369921691,
+            },
+            &[(500.0, -0.118573671854), (2_000.0, -0.117323299171)],
+        );
+        check_vector(
+            44_100,
+            ParamFilter {
+                kind: ParamFilterKind::Peak,
+                frequency: 1_000.0,
+                gain: 6.0,
+                q: 1.0,
+                ..ParamFilter::default()
+            },
+            Biquad {
+                b0: 1.0476300262002127,
+                b1: -1.8849912524567818,
+                b2: 0.85665646092212566,
+                a1: -1.8849912524567818,
+                a2: 0.90428648712233828,
+            },
+            &[(1_000.0, 6.0)],
+        );
+        check_vector(
+            96_000,
+            ParamFilter {
+                kind: ParamFilterKind::Peak,
+                frequency: 1_000.0,
+                gain: 6.0,
+                q: 1.0,
+                ..ParamFilter::default()
+            },
+            Biquad {
+                b0: 1.0225198963229445,
+                b1: -1.9505605464201641,
+                b2: 0.93222591091954377,
+                a1: -1.9505605464201641,
+                a2: 0.95474580724248836,
+            },
+            &[(1_000.0, 6.0), (5_000.0, 0.262541164210)],
+        );
+    }
+
+    #[test]
+    fn cascade_response_is_sum_of_sections_and_matches_complex_product() {
+        let mut curve = ParamEq::default();
+        assert!(curve.push(ParamFilter {
+            kind: ParamFilterKind::Peak,
+            frequency: 105.0,
+            gain: -3.1,
+            q: 0.70,
+            ..ParamFilter::default()
+        }));
+        assert!(curve.push(ParamFilter {
+            kind: ParamFilterKind::LowShelf,
+            frequency: 200.0,
+            gain: 5.5,
+            q: std::f32::consts::FRAC_1_SQRT_2,
+            ..ParamFilter::default()
+        }));
+        assert!(curve.push(ParamFilter {
+            kind: ParamFilterKind::HighShelf,
+            frequency: 8_000.0,
+            gain: -2.0,
+            q: 0.707,
+            ..ParamFilter::default()
+        }));
+        assert!(curve.push(ParamFilter {
+            kind: ParamFilterKind::HighPass,
+            frequency: 30.0,
+            q: 0.71,
+            ..ParamFilter::default()
+        }));
+        assert!(curve.push(ParamFilter {
+            enabled: false,
+            kind: ParamFilterKind::Peak,
+            frequency: 1_000.0,
+            gain: 12.0,
+            ..ParamFilter::default()
+        }));
+        assert!(curve.push(ParamFilter {
+            kind: ParamFilterKind::LowShelf,
+            frequency: 500.0,
+            gain: 0.0,
+            ..ParamFilter::default()
+        }));
+
+        let freqs = [30.0_f32, 105.0, 500.0, 1_000.0, 4_000.0, 12_000.0];
+        for rate in [44_100, 48_000, 96_000] {
+            let sections = curve
+                .as_slice()
+                .iter()
+                .filter_map(|filter| filter_biquad(*filter, rate))
+                .collect::<Vec<_>>();
+            assert_eq!(sections.len(), 4);
+            let mut batch = [0.0; 6];
+            parametric_response_db(&curve, rate, &freqs, &mut batch);
+            assert_eq!(batch, freqs.map(|f| parametric_gain_db(&curve, rate, f)));
+            for &frequency in &freqs {
+                let mut response = (1.0_f64, 0.0_f64);
+                for &section in &sections {
+                    let section_response = direct_response(section, rate, frequency);
+                    response = (
+                        response.0 * section_response.0 - response.1 * section_response.1,
+                        response.0 * section_response.1 + response.1 * section_response.0,
+                    );
+                }
+                let direct_db = 20.0 * response.0.hypot(response.1).log10();
+                let section_sum = sections
+                    .iter()
+                    .map(|section| section.magnitude_db(rate, frequency))
+                    .sum::<f64>();
+                assert!(
+                    (direct_db - section_sum).abs() < 1e-9,
+                    "{rate} Hz, {frequency} Hz: direct {direct_db}, sum {section_sum}"
+                );
+                let curve_db = f64::from(parametric_gain_db(&curve, rate, frequency));
+                assert!(
+                    (curve_db - direct_db).abs() < 1e-4,
+                    "{rate} Hz, {frequency} Hz: curve {curve_db}, direct {direct_db}"
+                );
+            }
+        }
+
+        let mut out = [123.0_f32; 7];
+        parametric_response_db(&curve, 48_000, &freqs, &mut out);
+        for (frequency, slot) in freqs.iter().zip(out.iter()) {
+            assert_eq!(*slot, parametric_gain_db(&curve, 48_000, *frequency));
+        }
+        assert_eq!(out[freqs.len()], 123.0);
+    }
+
+    #[test]
+    fn automatic_preamp_covers_resonant_shelves_and_pass_filters_at_all_rates() {
+        let filters = [
+            ParamFilter {
+                kind: ParamFilterKind::LowShelf,
+                frequency: 1_000.0,
+                gain: -12.0,
+                q: 20.0,
+                ..ParamFilter::default()
+            },
+            ParamFilter {
+                kind: ParamFilterKind::HighShelf,
+                frequency: 1_000.0,
+                gain: 12.0,
+                q: 20.0,
+                ..ParamFilter::default()
+            },
+            ParamFilter {
+                kind: ParamFilterKind::HighShelf,
+                frequency: 1_000.0,
+                gain: -12.0,
+                q: 20.0,
+                ..ParamFilter::default()
+            },
+            ParamFilter {
+                kind: ParamFilterKind::LowPass,
+                frequency: 1_000.0,
+                q: 20.0,
+                ..ParamFilter::default()
+            },
+            ParamFilter {
+                kind: ParamFilterKind::HighPass,
+                frequency: 1_000.0,
+                q: 20.0,
+                ..ParamFilter::default()
+            },
+        ];
+        for rate in [44_100, 48_000, 96_000, 192_000] {
+            let nyquist = rate as f32 * 0.5;
+            let highest = (nyquist * 0.999).min(EQ_PARAM_FREQ_MAX);
+            for &filter in &filters {
+                let mut curve = ParamEq::default();
+                assert!(curve.push(filter));
+                let preamp = parametric_auto_preamp_db_for_rate(&curve, rate);
+                assert!(preamp < -15.0, "{filter:?} at {rate}: preamp {preamp}");
+                let worst_rate = parametric_auto_preamp_db(&curve);
+                assert!(
+                    worst_rate <= preamp,
+                    "{filter:?} at {rate}: shared preamp {worst_rate} > {preamp}"
+                );
+
+                const STEPS: usize = 400;
+                for step in 0..STEPS {
+                    let fraction = step as f32 / (STEPS - 1) as f32;
+                    let frequency =
+                        EQ_PARAM_FREQ_MIN * (highest / EQ_PARAM_FREQ_MIN).powf(fraction);
+                    let gain = parametric_gain_db(&curve, rate, frequency) + preamp;
+                    assert!(
+                        gain <= 0.05,
+                        "{filter:?} at {rate} Hz, {frequency} Hz: {gain} dB after preamp"
+                    );
+                }
+                for ratio in [
+                    0.5_f32,
+                    std::f32::consts::FRAC_1_SQRT_2,
+                    0.94,
+                    0.99,
+                    1.0,
+                    1.01,
+                    1.06,
+                    std::f32::consts::SQRT_2,
+                    2.0,
+                ] {
+                    let frequency = filter.frequency * ratio;
+                    if frequency > 0.0 && frequency < nyquist {
+                        let gain = parametric_gain_db(&curve, rate, frequency) + preamp;
+                        assert!(
+                            gain <= 0.05,
+                            "{filter:?} at {rate} Hz, {frequency} Hz: {gain} dB after preamp"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_vector(rate: u32, filter: ParamFilter, expected: Biquad, responses: &[(f32, f64)]) {
+        let section = filter_biquad(filter, rate).expect("biquad section");
+        for (name, actual, wanted) in [
+            ("b0", section.b0, expected.b0),
+            ("b1", section.b1, expected.b1),
+            ("b2", section.b2, expected.b2),
+            ("a1", section.a1, expected.a1),
+            ("a2", section.a2, expected.a2),
+        ] {
+            assert!(
+                (actual - wanted).abs() < 1e-9,
+                "{:?} at {rate} Hz: {name} {actual} != {wanted}",
+                filter.kind
+            );
+        }
+        for &(frequency, wanted) in responses {
+            let actual = section.magnitude_db(rate, frequency);
+            assert!(
+                (actual - wanted).abs() < 1e-6,
+                "{:?} at {rate} Hz, {frequency} Hz: {actual} != {wanted}",
+                filter.kind
+            );
+        }
+    }
+
+    fn direct_response(section: Biquad, rate: u32, frequency: f32) -> (f64, f64) {
+        let turn = std::f64::consts::TAU * f64::from(frequency) / f64::from(rate);
+        let (sin, cos) = turn.sin_cos();
+        let sin2 = 2.0 * sin * cos;
+        let cos2 = cos * cos - sin * sin;
+        let num_re = section.b0 + section.b1 * cos + section.b2 * cos2;
+        let num_im = -section.b1 * sin - section.b2 * sin2;
+        let den_re = 1.0 + section.a1 * cos + section.a2 * cos2;
+        let den_im = -section.a1 * sin - section.a2 * sin2;
+        let den_sq = den_re * den_re + den_im * den_im;
+        (
+            (num_re * den_re + num_im * den_im) / den_sq,
+            (num_im * den_re - num_re * den_im) / den_sq,
+        )
     }
 }

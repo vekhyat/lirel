@@ -23,7 +23,26 @@ pub fn read_bounded_text(reader: impl Read) -> Result<String, EqProfileError> {
     if bytes.len() > EQ_PROFILE_MAX_BYTES {
         return Err(EqProfileError::TooLarge);
     }
+    decode_profile_bytes(bytes)
+}
+
+fn decode_profile_bytes(bytes: Vec<u8>) -> Result<String, EqProfileError> {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return decode_utf16(&bytes[2..], u16::from_le_bytes);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return decode_utf16(&bytes[2..], u16::from_be_bytes);
+    }
     String::from_utf8(bytes).map_err(|_| EqProfileError::NotProfile)
+}
+
+fn decode_utf16(bytes: &[u8], decode: fn([u8; 2]) -> u16) -> Result<String, EqProfileError> {
+    let (pairs, trailing) = bytes.as_chunks::<2>();
+    if !trailing.is_empty() {
+        return Err(EqProfileError::NotProfile);
+    }
+    let units = pairs.iter().copied().map(decode).collect::<Vec<_>>();
+    String::from_utf16(&units).map_err(|_| EqProfileError::NotProfile)
 }
 
 /// Outcome of importing a profile text: parsed profile, or a typed error.
@@ -77,5 +96,59 @@ mod tests {
 
         let huge = FileHandle::from_bytes("huge.txt", vec![b'#'; EQ_PROFILE_MAX_BYTES + 10]);
         assert_eq!(read_profile_handle(&huge), Err(EqProfileError::TooLarge));
+    }
+
+    #[test]
+    fn profile_handles_accept_autoeq_bom_crlf_and_utf16_text() {
+        let mut utf8 = Vec::from(&b"\xEF\xBB\xBF"[..]);
+        utf8.extend_from_slice(b"# AutoEq\r\nPreamp: -6.2 dB\r\n");
+        utf8.extend_from_slice(b"Filter 1: ON PK Fc 105 Hz Gain -3.1 dB Q 0.70\r\n");
+        utf8.extend_from_slice(b"Filter 2: OFF LSC Fc 105 Hz Gain 5.5 dB Q 0.70\r\n");
+        let profile = read_profile_handle(&FileHandle::from_bytes("autoeq.txt", utf8))
+            .expect("UTF-8 BOM profile");
+        assert_eq!(profile.preamp_db, -6.2);
+        assert_eq!(profile.skipped, 0);
+        assert_eq!(profile.filters.len(), 2);
+        assert_eq!(profile.filters.get(0).expect("filter").frequency, 105.0);
+        assert!(!profile.filters.get(1).expect("filter").enabled);
+
+        let text = "// Squiglink\r\nPreamp: -6.2 dB\r\n\
+            Filter 1: ON PK Fc 105 Hz Gain -3.1 dB Q 0.70\r\n";
+        let mut utf16_le: Vec<u8> = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let profile = read_profile_handle(&FileHandle::from_bytes("squiglink.txt", utf16_le))
+            .expect("UTF-16LE profile");
+        assert_eq!(profile.preamp_db, -6.2);
+        assert_eq!(profile.filters.len(), 1);
+
+        let mut utf16_be: Vec<u8> = vec![0xFE, 0xFF];
+        for unit in text.encode_utf16() {
+            utf16_be.extend_from_slice(&unit.to_be_bytes());
+        }
+        let profile = read_profile_handle(&FileHandle::from_bytes("squiglink-be.txt", utf16_be))
+            .expect("UTF-16BE profile");
+        assert_eq!(profile.preamp_db, -6.2);
+        assert_eq!(profile.filters.len(), 1);
+    }
+
+    #[test]
+    fn bounded_parsing_rejects_oversized_and_non_text_profiles() {
+        let oversized = "#".repeat(EQ_PROFILE_MAX_BYTES + 1);
+        assert_eq!(
+            parse_bounded_text(&oversized),
+            Err(EqProfileError::TooLarge)
+        );
+        let invalid = FileHandle::from_bytes("binary.txt", vec![0xFF, 0x00, 0xFE]);
+        assert_eq!(
+            read_profile_handle(&invalid),
+            Err(EqProfileError::NotProfile)
+        );
+        let odd_utf16 = FileHandle::from_bytes("odd.txt", vec![0xFF, 0xFE, b'A']);
+        assert_eq!(
+            read_profile_handle(&odd_utf16),
+            Err(EqProfileError::NotProfile)
+        );
     }
 }
