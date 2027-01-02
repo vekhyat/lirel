@@ -21,6 +21,23 @@ pub struct TrackInfoSheet {
     pub album_copyright: Option<String>,
 }
 
+/// Which numeric cell of a parametric filter is being edited inline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EqNumericField {
+    Frequency,
+    Gain,
+    Q,
+}
+
+/// In-progress typed edit of one parametric filter cell.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EqNumericDraft {
+    pub index: usize,
+    pub field: EqNumericField,
+    pub text: String,
+    pub original: f32,
+}
+
 /// Longest name kept for a user-saved equalizer preset, in characters.
 pub const EQ_NAMED_PRESET_NAME_MAX: usize = 48;
 /// Most user-saved equalizer presets kept.
@@ -570,6 +587,20 @@ impl Lyra {
         }
     }
 
+    /// Copies [`Self::eq_preset_name`] into the owned Rune text model when code changes it.
+    pub(crate) fn sync_eq_preset_name_input(&mut self) {
+        if self.eq_preset_name_input.text != self.eq_preset_name {
+            let name = self.eq_preset_name.clone();
+            self.eq_preset_name_input.replace_text(name);
+        }
+    }
+
+    /// Sets the preset name in both the plain string and its owned Rune text model.
+    pub(crate) fn set_eq_preset_name(&mut self, name: impl Into<String>) {
+        self.eq_preset_name = name.into();
+        self.sync_eq_preset_name_input();
+    }
+
     pub fn open_equalizer(&mut self) {
         self.output_picker_open = false;
         self.quality_popover_open = false;
@@ -577,6 +608,8 @@ impl Lyra {
         self.playlist_menu = None;
         self.info_sheet = None;
         self.eq_preset_menu_open = false;
+        self.eq_numeric_draft = None;
+        self.sync_eq_preset_name_input();
         self.eq_param_selected = self
             .eq_param_selected
             .min(self.equalizer.parametric.len().saturating_sub(1));
@@ -588,12 +621,14 @@ impl Lyra {
         self.eq_preset_menu_open = false;
         self.eq_drag = None;
         self.eq_profile_notice = None;
+        self.eq_numeric_draft = None;
     }
 
     pub fn set_equalizer_mode(&mut self, mode: EqualizerMode) {
         if self.equalizer.mode == mode {
             return;
         }
+        self.eq_numeric_draft = None;
         // Entering the parametric editor for the first time carries over a shaped 10-band
         // curve instead of dropping it.
         if mode == EqualizerMode::Parametric
@@ -624,6 +659,7 @@ impl Lyra {
         if !self.equalizer.parametric.push(ParamFilter::default()) {
             return false;
         }
+        self.eq_numeric_draft = None;
         self.equalizer.mode = EqualizerMode::Parametric;
         self.equalizer.enabled = true;
         self.eq_param_selected = self.equalizer.parametric.len() - 1;
@@ -636,6 +672,7 @@ impl Lyra {
         if self.equalizer.parametric.remove(index).is_none() {
             return false;
         }
+        self.eq_numeric_draft = None;
         self.eq_param_selected = self
             .eq_param_selected
             .min(self.equalizer.parametric.len().saturating_sub(1));
@@ -652,6 +689,7 @@ impl Lyra {
         let mut updated = *filter;
         updated.kind = kind;
         *filter = updated.sane();
+        self.eq_numeric_draft = None;
         self.eq_param_selected = index;
         self.equalizer.mode = EqualizerMode::Parametric;
         self.equalizer.enabled = true;
@@ -735,6 +773,7 @@ impl Lyra {
         self.equalizer.auto_preamp = false;
         self.equalizer.preamp = profile.preamp_db.clamp(EQ_PREAMP_MIN_DB, EQ_PREAMP_MAX_DB);
         self.equalizer.parametric = profile.filters;
+        self.eq_numeric_draft = None;
         self.eq_param_selected = 0;
         self.eq_preset_menu_open = false;
         self.eq_profile_notice = Some((
@@ -819,7 +858,7 @@ impl Lyra {
         } else {
             return false;
         }
-        self.eq_preset_name = name;
+        self.set_eq_preset_name(name);
         self.save_soon();
         true
     }
@@ -838,6 +877,7 @@ impl Lyra {
         self.equalizer.auto_preamp = preset.auto_preamp;
         self.equalizer.preamp = preset.preamp;
         self.equalizer.parametric = preset.parametric;
+        self.eq_numeric_draft = None;
         self.eq_param_selected = self
             .eq_param_selected
             .min(self.equalizer.parametric.len().saturating_sub(1));
@@ -924,6 +964,7 @@ impl Lyra {
         self.equalizer.preamp = 0.0;
         self.equalizer.apply_preset(EqualizerPreset::Flat);
         self.equalizer.parametric.clear();
+        self.eq_numeric_draft = None;
         self.eq_param_selected = 0;
         self.eq_profile_notice = None;
         self.commit_equalizer();
@@ -956,6 +997,7 @@ impl Lyra {
         self.output_picker_open = false;
         self.quality_popover_open = false;
         self.eq_open = false;
+        self.eq_numeric_draft = None;
         self.apply_cached_track_ids(&mut track);
 
         let mut album_tracks = None;
@@ -1836,5 +1878,64 @@ mod tests {
         // Paused still counts as an active stream.
         s.status.state = lyra_core::PlayerState::Paused;
         assert_eq!(s.active_sample_rate(), Some(192_000));
+    }
+
+    #[test]
+    fn numeric_draft_clears_when_filters_are_replaced_or_closed() {
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        s.open_equalizer();
+        s.set_equalizer_mode(EqualizerMode::Parametric);
+        assert!(s.add_equalizer_filter());
+        let draft = || EqNumericDraft {
+            index: 0,
+            field: EqNumericField::Gain,
+            text: "-3.5".into(),
+            original: 0.0,
+        };
+
+        s.eq_numeric_draft = Some(draft());
+        s.close_equalizer();
+        assert!(s.eq_numeric_draft.is_none());
+
+        s.open_equalizer();
+        s.eq_numeric_draft = Some(draft());
+        s.reset_equalizer();
+        assert!(s.eq_numeric_draft.is_none());
+
+        assert!(s.add_equalizer_filter());
+        s.eq_numeric_draft = Some(draft());
+        s.apply_equalizer_profile(EqProfile {
+            preamp_db: 0.0,
+            filters: ParamEq::default(),
+            skipped: 0,
+        });
+        assert!(s.eq_numeric_draft.is_none());
+
+        assert!(s.add_equalizer_filter());
+        s.eq_preset_name = "  Desk Bass  ".into();
+        assert!(s.save_named_eq_preset());
+        assert_eq!(s.eq_preset_name, "Desk Bass");
+        assert_eq!(s.eq_preset_name_input.text, "Desk Bass");
+        s.eq_numeric_draft = Some(draft());
+        s.load_named_eq_preset(0);
+        assert!(s.eq_numeric_draft.is_none());
+
+        s.eq_numeric_draft = Some(draft());
+        assert!(s.remove_equalizer_filter(0));
+        assert!(s.eq_numeric_draft.is_none());
+
+        assert!(s.add_equalizer_filter());
+        s.eq_numeric_draft = Some(draft());
+        s.set_equalizer_filter_kind(0, ParamFilterKind::HighPass);
+        assert!(s.eq_numeric_draft.is_none());
+
+        s.eq_numeric_draft = Some(draft());
+        s.set_equalizer_mode(EqualizerMode::Graphic);
+        assert!(s.eq_numeric_draft.is_none());
+
+        s.eq_numeric_draft = Some(draft());
+        assert!(s.add_equalizer_filter());
+        assert!(s.eq_numeric_draft.is_none());
     }
 }

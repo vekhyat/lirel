@@ -415,12 +415,12 @@ impl Lyra {
             return;
         }
         let primary = id.to_string();
-        self.spawn_change(
+        self.spawn_account_change(
             "library-add",
             tr!("toast.library_failed"),
             {
                 let primary = primary.clone();
-                move |be| be.add_to_library(kind, &primary)
+                move |be, epoch| epoch.request(|| be.add_to_library(kind, &primary))
             },
             move |s, ()| {
                 let now = crate::recommend::now_unix_secs();
@@ -433,7 +433,7 @@ impl Lyra {
                 }
                 s.refresh_library_lists(kind);
             },
-            move |s| {
+            move |s, _| {
                 if s.library_added.contains(&library_mark(kind, &primary)) {
                     s.revert_library(&fresh);
                 }
@@ -1682,15 +1682,20 @@ impl Lyra {
         }
         let ticket = self.startup.ticket(snapshot);
         let (catalog_epoch, library_epoch) = (self.catalog_gen, self.library_epoch);
+        self.startup_load_seq = self.startup_load_seq.wrapping_add(1);
+        let request = self.startup_load_seq;
+        self.startup_loads.insert(name, request);
         self.spawn(
             name,
             move |be| startup::remember(ticket, fetch(be)),
             move |s, r| {
                 if catalog_epoch != s.catalog_gen
                     || (check_lib_epoch && library_epoch != s.library_epoch)
+                    || s.startup_loads.get(name) != Some(&request)
                 {
                     return false;
                 }
+                s.startup_loads.remove(name);
                 if let Ok(v) = &r {
                     on_ready(s, v);
                 }
@@ -2061,6 +2066,9 @@ impl Lyra {
         let ticket = self.startup.ticket("made-for-you");
         let heavy_ticket = self.startup.ticket("heavy-rotation");
         let epoch = self.catalog_gen;
+        self.startup_load_seq = self.startup_load_seq.wrapping_add(1);
+        let request = self.startup_load_seq;
+        self.startup_loads.insert("made for you", request);
         self.spawn(
             "made for you",
             move |be| {
@@ -2069,9 +2077,10 @@ impl Lyra {
                 (mixes, heavy)
             },
             move |s, (r, heavy)| {
-                if epoch != s.catalog_gen {
+                if epoch != s.catalog_gen || s.startup_loads.get("made for you") != Some(&request) {
                     return false;
                 }
+                s.startup_loads.remove("made for you");
                 let on_page = s.sync || s.page == Page::Library(LibTab::MadeForYou);
                 if let Ok(mixes) = &r
                     && on_page
@@ -3421,6 +3430,55 @@ mod tests {
             app.deferred_spawns.remove(0)(&mut app);
         }
         assert!(app.lib_songs.ready().is_some(), "Songs never loaded");
+    }
+
+    #[test]
+    fn overlapping_library_list_refresh_keeps_the_newest_answer() {
+        let mut app = player();
+        app.be
+            .catalog
+            .create_library_playlist("Older list", None, &[])
+            .unwrap();
+        app.defer_spawns = true;
+        app.startup.force_refresh = true;
+        app.load_library_playlists();
+        app.startup.force_refresh = false;
+        let older = app.deferred_spawns.remove(0);
+        app.deferred_spawns.clear();
+
+        app.be
+            .catalog
+            .create_library_playlist("Newer list", None, &[])
+            .unwrap();
+        app.startup.force_refresh = true;
+        app.load_library_playlists();
+        app.startup.force_refresh = false;
+        let newer = app.deferred_spawns.remove(0);
+        app.deferred_spawns.clear();
+
+        newer(&mut app);
+        older(&mut app);
+        let list = app.lib_playlists.ready().expect("playlist list ready");
+        assert!(
+            list.iter().any(|playlist| playlist.title == "Newer list"),
+            "a slower older refresh must not overwrite the newest library list"
+        );
+    }
+
+    #[test]
+    fn library_add_completion_after_account_change_does_not_refresh_lists() {
+        let mut app = player();
+        app.defer_spawns = true;
+        app.add_album_to_library("album-3");
+        let completion = app.deferred_spawns.remove(0);
+        app.deferred_spawns.clear();
+        app.sign_out();
+        app.deferred_spawns.clear();
+        completion(&mut app);
+        assert!(
+            app.deferred_spawns.is_empty(),
+            "an old account's library add must not refresh the new session's lists"
+        );
     }
 
     #[test]

@@ -4,8 +4,6 @@
 mod peq_graph;
 
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::collections::HashMap;
 
 use lyra_core::{
     AudioOutputDevice, EQ_BAND_LABELS, EQ_PARAM_FREQ_MAX, EQ_PARAM_FREQ_MIN, EQ_PARAM_GAIN_MAX_DB,
@@ -14,11 +12,13 @@ use lyra_core::{
     ParamFilter, ParamFilterKind, QualityPref, StreamQuality, TransitionMode,
 };
 use rune::{
-    Align, Anim, Color, Cursor, Drag, El, Phase, ScrollSpec, Side, Spring, TextEdit, Transition,
-    Tx, col, el, row, text_input,
+    Align, Anim, Color, Cursor, Drag, El, Phase, ScrollSpec, Side, Spring, Transition, Tx, col, el,
+    row, text_input,
 };
 
-use crate::app::{BIT_PERFECT_OUTPUT, Load, Lyra, PlaybarStyle, gestures::Surface};
+use crate::app::{
+    BIT_PERFECT_OUTPUT, EqNumericDraft, EqNumericField, Load, Lyra, PlaybarStyle, gestures::Surface,
+};
 use crate::icons;
 use crate::theme::{self, Theme};
 use crate::ui::kit::{self, ChildOpt, flex_col, ic, icon_btn, secondary_btn, toggle_btn};
@@ -1862,61 +1862,14 @@ impl ParamField {
             Self::Q => s.set_equalizer_filter_q_preview(index, value),
         }
     }
-}
 
-struct NumericDraft {
-    app: usize,
-    index: usize,
-    field: ParamField,
-    text: String,
-    original: f32,
-}
-
-struct PresetTextModel {
-    ptr: *mut TextEdit,
-    synced: String,
-}
-
-thread_local! {
-    static NUMERIC_DRAFT: RefCell<Option<NumericDraft>> = RefCell::new(None);
-    static PRESET_TEXT_MODELS: RefCell<HashMap<(usize, &'static str), PresetTextModel>> =
-        RefCell::new(HashMap::new());
-}
-
-fn app_addr(s: &Lyra) -> usize {
-    s as *const Lyra as usize
-}
-
-/// Keeps one Rune `TextEdit` per app and field alive so the preset-name field can use native
-/// text editing (spaces, IME, clipboard) while the app model stays a plain `String`.
-fn preset_text_model(
-    s: &Lyra,
-    slot: &'static str,
-    value: &str,
-) -> (*const TextEdit, *mut TextEdit) {
-    let app = app_addr(s);
-    PRESET_TEXT_MODELS.with(|models| {
-        let mut models = models.borrow_mut();
-        let entry = models.entry((app, slot)).or_insert_with(|| {
-            let leaked: &'static mut TextEdit = Box::leak(Box::new(TextEdit::new(value)));
-            PresetTextModel {
-                ptr: leaked as *mut TextEdit,
-                synced: value.to_owned(),
-            }
-        });
-        if entry.synced != value {
-            // SAFETY: `entry.ptr` comes from `Box::leak` and is only touched on this UI thread
-            // while building the view or handling field events.
-            let model = unsafe { &mut *entry.ptr };
-            if model.text != value {
-                model.text = value.to_owned();
-                model.anchor = 0;
-                model.focus = model.text.len();
-            }
-            entry.synced = value.to_owned();
+    fn draft_field(self) -> EqNumericField {
+        match self {
+            Self::Frequency => EqNumericField::Frequency,
+            Self::Gain => EqNumericField::Gain,
+            Self::Q => EqNumericField::Q,
         }
-        (entry.ptr as *const TextEdit, entry.ptr)
-    })
+    }
 }
 
 fn numeric_char_allowed(field: ParamField, ch: char) -> bool {
@@ -1929,63 +1882,50 @@ fn numeric_char_allowed(field: ParamField, ch: char) -> bool {
     }
 }
 
-fn numeric_draft_text(app: usize, index: usize, field: ParamField) -> Option<String> {
-    NUMERIC_DRAFT.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .filter(|draft| draft.app == app && draft.index == index && draft.field == field)
-            .map(|draft| draft.text.clone())
-    })
+fn numeric_draft_matches(draft: &EqNumericDraft, index: usize, field: ParamField) -> bool {
+    draft.index == index && draft.field == field.draft_field()
 }
 
-fn numeric_draft_exists(app: usize, index: usize, field: ParamField) -> bool {
-    NUMERIC_DRAFT.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .is_some_and(|draft| draft.app == app && draft.index == index && draft.field == field)
-    })
+fn numeric_draft_text(s: &Lyra, index: usize, field: ParamField) -> Option<String> {
+    s.eq_numeric_draft
+        .as_ref()
+        .filter(|draft| numeric_draft_matches(draft, index, field))
+        .map(|draft| draft.text.clone())
 }
 
-fn numeric_draft_take(app: usize, index: usize, field: ParamField) -> Option<NumericDraft> {
-    NUMERIC_DRAFT.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot
-            .as_ref()
-            .is_some_and(|draft| draft.app == app && draft.index == index && draft.field == field)
-        {
-            slot.take()
-        } else {
-            None
-        }
-    })
+fn numeric_draft_exists(s: &Lyra, index: usize, field: ParamField) -> bool {
+    s.eq_numeric_draft
+        .as_ref()
+        .is_some_and(|draft| numeric_draft_matches(draft, index, field))
+}
+
+fn numeric_draft_take(s: &mut Lyra, index: usize, field: ParamField) -> Option<EqNumericDraft> {
+    if numeric_draft_exists(s, index, field) {
+        s.eq_numeric_draft.take()
+    } else {
+        None
+    }
 }
 
 fn numeric_edit(
-    s: &Lyra,
+    s: &mut Lyra,
     index: usize,
     field: ParamField,
     initial: &str,
     edit: impl FnOnce(&mut String),
 ) -> String {
-    let app = app_addr(s);
-    NUMERIC_DRAFT.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let matches = slot
-            .as_ref()
-            .is_some_and(|draft| draft.app == app && draft.index == index && draft.field == field);
-        if !matches {
-            *slot = Some(NumericDraft {
-                app,
-                index,
-                field,
-                text: initial.to_owned(),
-                original: field.current(s, index),
-            });
-        }
-        let draft = slot.as_mut().expect("numeric draft");
-        edit(&mut draft.text);
-        draft.text.clone()
-    })
+    if !numeric_draft_exists(s, index, field) {
+        let original = field.current(s, index);
+        s.eq_numeric_draft = Some(EqNumericDraft {
+            index,
+            field: field.draft_field(),
+            text: initial.to_owned(),
+            original,
+        });
+    }
+    let draft = s.eq_numeric_draft.as_mut().expect("numeric draft");
+    edit(&mut draft.text);
+    draft.text.clone()
 }
 
 fn numeric_draft_apply(s: &mut Lyra, index: usize, field: ParamField, text: &str) {
@@ -1995,8 +1935,7 @@ fn numeric_draft_apply(s: &mut Lyra, index: usize, field: ParamField, text: &str
 }
 
 fn numeric_draft_commit(s: &mut Lyra, index: usize, field: ParamField) {
-    let app = app_addr(s);
-    if let Some(draft) = numeric_draft_take(app, index, field) {
+    if let Some(draft) = numeric_draft_take(s, index, field) {
         let value = field.parse(&draft.text).unwrap_or(draft.original);
         field.preview(s, index, value);
         s.commit_equalizer_filter();
@@ -2011,8 +1950,7 @@ fn nudge_filter_value(
     fine: bool,
     page: bool,
 ) {
-    let app = app_addr(s);
-    let _ = numeric_draft_take(app, index, field);
+    let _ = numeric_draft_take(s, index, field);
     let current = field.current(s, index);
     let next = field.nudge(current, direction, fine, page);
     field.preview(s, index, next);
@@ -2061,9 +1999,8 @@ fn handle_numeric_key(s: &mut Lyra, index: usize, field: ParamField, e: &rune::K
             true
         }
         rune::Key::Escape => {
-            let app = app_addr(s);
-            if numeric_draft_exists(app, index, field) {
-                if let Some(draft) = numeric_draft_take(app, index, field) {
+            if numeric_draft_exists(s, index, field) {
+                if let Some(draft) = numeric_draft_take(s, index, field) {
                     field.preview(s, index, draft.original);
                     s.commit_equalizer_filter();
                 }
@@ -2093,16 +2030,14 @@ fn handle_numeric_key(s: &mut Lyra, index: usize, field: ParamField, e: &rune::K
             true
         }
         rune::Key::Home => {
-            let app = app_addr(s);
-            let _ = numeric_draft_take(app, index, field);
+            let _ = numeric_draft_take(s, index, field);
             field.preview(s, index, field.min());
             s.eq_param_selected = index;
             s.commit_equalizer_filter();
             true
         }
         rune::Key::End => {
-            let app = app_addr(s);
-            let _ = numeric_draft_take(app, index, field);
+            let _ = numeric_draft_take(s, index, field);
             field.preview(s, index, field.max());
             s.eq_param_selected = index;
             s.commit_equalizer_filter();
@@ -2138,15 +2073,12 @@ fn preamp_suggestion_text(suggestion: f32, active_rate: Option<u32>) -> String {
 }
 
 fn eq_named_presets_section(s: &Lyra, t: Theme) -> El {
-    let (name_model, name_ptr) = preset_text_model(s, "eq-named-name", s.eq_preset_name.as_str());
-    // SAFETY: the pointer is leaked in `preset_text_model` and only read during this build.
-    let name_model = unsafe { &*name_model };
     let field_fill = if t.dark {
         Color::WHITE.alpha(0.06)
     } else {
         Color::BLACK.alpha(0.04)
     };
-    let name_input = text_input(name_model, theme::BODY)
+    let name_input = text_input(&s.eq_preset_name_input, theme::BODY)
         .key("eq-named-name")
         .label(tr!("sound.eq_preset_name"))
         .grow(1.0)
@@ -2155,14 +2087,14 @@ fn eq_named_presets_section(s: &Lyra, t: Theme) -> El {
         .single_line()
         .placeholder(tr!("sound.eq_preset_name_placeholder"), t.text3)
         .color(t.text)
-        .on_edit(move |_s: &mut Lyra| unsafe { &mut *name_ptr })
-        .on_input_change(move |s: &mut Lyra, _tx: &mut Tx| {
-            // SAFETY: same UI-thread model, touched only while this field handles input.
-            s.eq_preset_name = unsafe { &*name_ptr }.text.clone();
+        .on_edit(|s: &mut Lyra| &mut s.eq_preset_name_input)
+        .on_input_change(|s: &mut Lyra, _tx: &mut Tx| {
+            let text = s.eq_preset_name_input.text.clone();
+            s.eq_preset_name = text;
         })
-        .on_submit(move |s: &mut Lyra, _tx: &mut Tx| {
-            // SAFETY: same UI-thread model; reading its text after the runtime applied Enter.
-            s.eq_preset_name = unsafe { &*name_ptr }.text.clone();
+        .on_submit(|s: &mut Lyra, _tx: &mut Tx| {
+            let text = s.eq_preset_name_input.text.clone();
+            s.eq_preset_name = text;
             save_named_eq_preset_ui(s);
         });
     let name_box = el()
@@ -2224,7 +2156,7 @@ fn eq_named_presets_section(s: &Lyra, t: Theme) -> El {
                     s.load_named_eq_preset(index);
                     let loaded_name = s.eq_named_presets.get(index).map(|p| p.name.clone());
                     if let Some(name) = loaded_name {
-                        s.eq_preset_name = name;
+                        s.set_eq_preset_name(name);
                     }
                 })
                 .child(
@@ -2303,8 +2235,7 @@ fn eq_numeric_field(
     width: f32,
     t: Theme,
 ) -> El {
-    let app = app_addr(s);
-    let draft = numeric_draft_text(app, index, field);
+    let draft = numeric_draft_text(s, index, field);
     let editing = draft.is_some();
     let value = field.get(&filter);
     let text = match draft.as_deref() {
@@ -4808,6 +4739,60 @@ mod tests {
         rt.frame(0.2);
         assert!(rt.state.eq_named_presets.is_empty());
         assert!(rt.find("eq-named-empty").is_some());
+    }
+
+    #[test]
+    fn parametric_numeric_draft_is_owned_and_preset_load_updates_text_model() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.open_equalizer();
+        app.set_equalizer_mode(EqualizerMode::Parametric);
+        assert!(app.add_equalizer_filter());
+        app.eq_preset_name = "Desk Bass".into();
+        assert!(app.save_named_eq_preset());
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 2600.0), Env::default());
+        rt.on_key = Some(crate::keys::on_key);
+        rt.frame(0.0);
+        rt.frame(0.5);
+
+        rt.update(|_, tx| tx.focus("eq-param-row-0-frequency", true));
+        rt.frame(0.05);
+        type_text(&mut rt, "440");
+        assert_eq!(
+            rt.state
+                .eq_numeric_draft
+                .as_ref()
+                .map(|draft| draft.text.as_str()),
+            Some("440")
+        );
+        rt.update(|s, _| s.reset_equalizer());
+        rt.frame(0.1);
+        assert!(rt.state.eq_numeric_draft.is_none());
+
+        rt.update(|s, _| {
+            assert!(s.add_equalizer_filter());
+        });
+        rt.frame(0.1);
+        rt.update(|_, tx| tx.focus("eq-param-row-0-gain", true));
+        rt.frame(0.05);
+        type_text(&mut rt, "-2");
+        assert!(rt.state.eq_numeric_draft.is_some());
+        rt.update(|s, _| s.close_equalizer());
+        rt.frame(0.1);
+        assert!(rt.state.eq_numeric_draft.is_none());
+
+        rt.update(|s, _| s.open_equalizer());
+        rt.frame(0.1);
+        rt.update(|_, tx| tx.focus("eq-named-name", true));
+        rt.frame(0.05);
+        type_text(&mut rt, "s");
+        assert_eq!(rt.state.eq_preset_name, "Desk Basss");
+        assert_eq!(rt.state.eq_preset_name_input.text, "Desk Basss");
+        rt.click("eq-named-row-0");
+        rt.frame(0.2);
+        assert_eq!(rt.state.eq_preset_name, "Desk Bass");
+        assert_eq!(rt.state.eq_preset_name_input.text, "Desk Bass");
     }
 
     #[test]

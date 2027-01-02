@@ -71,7 +71,7 @@ pub use prefs::{
 };
 pub use scrobble::{LastFmState, LastFmStatus};
 pub use smart_playlists::{RulePicker, SmartPlaylistEditor, SmartRuleDraft};
-pub use sound::{NamedEqPreset, TrackInfoSheet};
+pub use sound::{EqNumericDraft, EqNumericField, NamedEqPreset, TrackInfoSheet};
 pub use updates::UpdateUi;
 #[cfg(test)]
 pub(crate) use zoom::window_min_size;
@@ -610,6 +610,10 @@ pub struct Lyra {
     pub eq_profile_notice: Option<(String, bool)>,
     /// Name typed in the parametric equalizer's named-preset field.
     pub eq_preset_name: String,
+    /// Owned Rune model backing the named-preset name field.
+    pub eq_preset_name_input: TextEdit,
+    /// In-progress inline edit of one parametric filter numeric cell.
+    pub eq_numeric_draft: Option<EqNumericDraft>,
     /// User-saved named parametric equalizer presets.
     pub eq_named_presets: Vec<NamedEqPreset>,
     pub equalizer: EqualizerSettings,
@@ -778,6 +782,9 @@ pub struct Lyra {
     pub library_added: HashSet<String>,
     /// Bumped when a library list is refreshed so an older fetch cannot overwrite it.
     library_epoch: u64,
+    /// Latest startup fetch request per list; a slower older answer cannot overwrite it.
+    pub(super) startup_loads: HashMap<&'static str, u64>,
+    startup_load_seq: u64,
     /// Transient "Link copied" notice. `until` is a `clock` timestamp.
     pub toast: Option<Toast>,
     pub settings: SettingsState,
@@ -1123,6 +1130,8 @@ impl Lyra {
             eq_param_selected: 0,
             eq_profile_notice: None,
             eq_preset_name: String::new(),
+            eq_preset_name_input: TextEdit::new(""),
+            eq_numeric_draft: None,
             eq_named_presets: sound::sanitize_named_eq_presets(saved.eq_named_presets.clone()),
             equalizer: saved.equalizer.clone(),
             transition_mode,
@@ -1213,6 +1222,8 @@ impl Lyra {
             old_sound: None,
             library_added: HashSet::new(),
             library_epoch: 0,
+            startup_loads: HashMap::new(),
+            startup_load_seq: 0,
             toast: None,
             settings: SettingsState::default(),
             reduce_motion: saved.reduce_motion,

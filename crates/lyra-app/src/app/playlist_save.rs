@@ -315,8 +315,11 @@ impl Lyra {
     pub(super) fn handle_playlist_create_uncertain(&mut self, title: &str, err: &Error) {
         self.note_session_error(err);
         let before = std::mem::replace(&mut self.startup.force_refresh, true);
+        let on_playlists = self.page == super::Page::Library(super::LibTab::Playlists);
         self.library_changed();
-        self.load_library_playlists();
+        if !on_playlists {
+            self.load_library_playlists();
+        }
         self.startup.force_refresh = before;
         self.toast = Some(Toast {
             text: tr!("playlist.create_response_uncertain", title = title),
