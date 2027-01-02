@@ -212,14 +212,29 @@ impl Lyra {
         changed
     }
 
+    fn library_pin_hydration_current(&self) -> bool {
+        self.pin_hydration == Some(self.library_hydration_key())
+    }
+
+    fn invalidate_library_pin_hydration(&mut self) {
+        self.pin_hydration = None;
+        self.pin_hydrate_seq = self.pin_hydrate_seq.wrapping_add(1);
+    }
+
     /// Reads the complete paged account pin list, keeping existing state on failure.
     pub fn hydrate_library_pins(&mut self) {
         if !self.uses_server_pins() || !self.can_spawn() {
             return;
         }
+        // A current-key load or in-flight load already covers this catalog/account epoch.
+        // Mutations, refresh and account switches clear or advance the key above.
+        if !self.startup.force_refresh && self.library_pin_hydration_current() {
+            return;
+        }
         self.pin_hydrate_seq = self.pin_hydrate_seq.wrapping_add(1);
         let seq = self.pin_hydrate_seq;
         let epoch = self.catalog_gen;
+        self.pin_hydration = Some(self.library_hydration_key());
         self.spawn(
             "library pins",
             move |be| be.catalog.library_pins(),
@@ -236,10 +251,21 @@ impl Lyra {
         if epoch != self.catalog_gen || seq != self.pin_hydrate_seq {
             return false;
         }
+        if self
+            .pin_hydration
+            .is_some_and(|key| key != self.library_hydration_key())
+        {
+            self.pin_hydration = None;
+            return false;
+        }
         match result {
-            Ok(pins) => self.apply_library_pins(pins),
+            Ok(pins) => {
+                self.pin_hydration = Some(self.library_hydration_key());
+                self.apply_library_pins(pins)
+            }
             Err(err) => {
                 log::debug!("library pins hydration unavailable: {err}");
+                self.pin_hydration = None;
                 false
             }
         }
@@ -461,6 +487,7 @@ impl Lyra {
             self.mark_playlist_catalog_linked(&pending.id);
         }
         self.apply_library_pins(pins);
+        self.invalidate_library_pin_hydration();
         let title = pending.title;
         match pending.action {
             PlaylistPinAction::Pin => self.show_toast(tr!("playlist.pinned", title = title)),
@@ -482,6 +509,7 @@ impl Lyra {
         self.pinned_playlists = pending.before_pins;
         self.playlist_pin_positions = pending.before_positions;
         self.playlist_order_cache.get_mut().clear();
+        self.invalidate_library_pin_hydration();
         self.bump_pin_revision();
         self.save_soon();
     }
@@ -598,6 +626,7 @@ impl Lyra {
         }
         self.song_pin_pending.remove(id);
         self.apply_library_pins(pins);
+        self.invalidate_library_pin_hydration();
         if desired {
             self.show_toast(tr!("toast.song_pinned", title = title));
         } else {
@@ -615,6 +644,7 @@ impl Lyra {
         } else {
             self.song_pins.remove(id);
         }
+        self.invalidate_library_pin_hydration();
         self.bump_pin_revision();
     }
 
@@ -637,6 +667,7 @@ impl Lyra {
         }
         if changed {
             self.playlist_order_cache.get_mut().clear();
+            self.invalidate_library_pin_hydration();
             self.bump_pin_revision();
         }
     }
@@ -664,6 +695,7 @@ impl Lyra {
         self.song_pin_pending.clear();
         self.song_pin_seq = self.song_pin_seq.wrapping_add(1);
         self.pin_hydrate_seq = self.pin_hydrate_seq.wrapping_add(1);
+        self.pin_hydration = None;
         self.catalog_linked_playlists.clear();
         self.playlist_order_cache.get_mut().clear();
         if had_server_state {
@@ -718,7 +750,9 @@ mod tests {
         let local_order = app.playlist_order.clone();
         let downloads_before = app.downloads.collections.ready().cloned();
         app.defer_spawns = false;
+        app.startup.force_refresh = true;
         app.hydrate_library_pins();
+        app.startup.force_refresh = false;
 
         assert_eq!(app.pinned_playlists, ["pl-2", "pl-0"]);
         assert!(app.is_playlist_pinned("pl-2"));
@@ -737,6 +771,95 @@ mod tests {
         assert_eq!(
             app.playlist_pin_positions.get("pl-2").map(String::as_str),
             Some("pin-pos-0001")
+        );
+    }
+
+    #[test]
+    fn hydration_guards_skip_repeats_and_invalidate_on_mutation_refresh_and_account_change() {
+        let (mut app, mock) = app_with_mock();
+        // Headless mock boot already hydrates the account's pins once.
+        let booted = mock.library_pin_reads();
+        assert!(booted >= 1, "boot hydrates the mock account's pins");
+        app.hydrate_library_pins();
+        assert_eq!(
+            mock.library_pin_reads(),
+            booted,
+            "a boot-loaded pin list is not walked again"
+        );
+
+        // Loading guard: a forced request does not restart while its completion is queued.
+        app.defer_spawns = true;
+        app.startup.force_refresh = true;
+        app.hydrate_library_pins();
+        app.startup.force_refresh = false;
+        let reads = mock.library_pin_reads();
+        assert_eq!(
+            reads,
+            booted + 1,
+            "a forced refresh reads the pin list once"
+        );
+        app.hydrate_library_pins();
+        assert_eq!(
+            mock.library_pin_reads(),
+            reads,
+            "a loading pin walk must not be restarted"
+        );
+        app.deferred_spawns.remove(0)(&mut app);
+        app.defer_spawns = false;
+        app.hydrate_library_pins();
+        assert_eq!(
+            mock.library_pin_reads(),
+            reads,
+            "the completed pin load stays guarded"
+        );
+
+        // A pin mutation invalidates the guard even though its confirmation refreshed pins.
+        let reads = mock.library_pin_reads();
+        app.toggle_playlist_pin("pl-1");
+        assert!(
+            app.is_playlist_pinned("pl-1"),
+            "mutation updates pin presentation immediately"
+        );
+        let after_mutation = mock.library_pin_reads();
+        assert_eq!(after_mutation, reads + 1);
+        app.hydrate_library_pins();
+        assert_eq!(
+            mock.library_pin_reads(),
+            after_mutation + 1,
+            "mutation invalidates pin hydration"
+        );
+        assert!(
+            app.is_playlist_pinned("pl-1"),
+            "refreshed hydration keeps mutated pin presentation"
+        );
+        let loaded = mock.library_pin_reads();
+        app.hydrate_library_pins();
+        assert_eq!(mock.library_pin_reads(), loaded);
+
+        // A manual refresh invalidates pins hydration and starts one new read.
+        let reads = mock.library_pin_reads();
+        app.refresh();
+        assert_eq!(
+            mock.library_pin_reads(),
+            reads + 1,
+            "refresh invalidates pin hydration"
+        );
+
+        // Account switch clears the guard; the new session hydrates once and then skips.
+        app.sign_out();
+        let reads = mock.library_pin_reads();
+        app.reload_for_account();
+        assert_eq!(
+            mock.library_pin_reads(),
+            reads + 1,
+            "account switch hydrates pins for the new session"
+        );
+        let reads = mock.library_pin_reads();
+        app.hydrate_library_pins();
+        assert_eq!(
+            mock.library_pin_reads(),
+            reads,
+            "the new session's pins stay guarded"
         );
     }
 

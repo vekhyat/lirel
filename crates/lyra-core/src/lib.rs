@@ -337,6 +337,33 @@ pub struct Album {
     pub other_versions: Vec<Album>,
 }
 
+/// Fast first-paint payload returned by [`Catalog::album_summary`].
+#[derive(Clone, Debug, Default)]
+pub struct AlbumCore {
+    pub album: Album,
+    /// Remaining track pagination URL when an album has more than one page of tracks.
+    pub extra_tracks_next: Option<String>,
+    /// Linked catalog album ID when `album` came from a library album (`l.*`).
+    pub catalog_id: Option<String>,
+    /// True when secondary details (`more_by`, `related`, `other_versions`, popular marks,
+    /// catalog enrichment, or remaining track pages) should follow asynchronously.
+    pub needs_details: bool,
+}
+
+/// Secondary album enrichment returned asynchronously by [`Catalog::album_details`].
+#[derive(Clone, Debug, Default)]
+pub struct AlbumDetails {
+    /// Full catalog album when enriching a library album (`l.*`) with catalog metadata.
+    pub catalog_album: Option<Album>,
+    /// Additional tracks beyond page 1 (for >100-track albums).
+    pub extra_tracks: Vec<Track>,
+    pub more_by: Vec<Album>,
+    pub related: Vec<Album>,
+    pub other_versions: Vec<Album>,
+    /// Artist's top songs used to mark popular tracks on the album.
+    pub top_songs: Vec<Track>,
+}
+
 impl Album {
     /// Full release date when Apple sent one, otherwise the year.
     pub fn release_label(&self) -> Option<String> {
@@ -1702,6 +1729,24 @@ pub trait Catalog: Send + Sync {
         Ok(BrowseHome::default())
     }
     fn album(&self, id: &str) -> Result<Album>;
+    /// Whether [`Catalog::album_summary`] returns a fast 1-RTT core payload separate from
+    /// secondary enrichment (`more_by`, `related`, `other_versions`, popular marks, extra pages).
+    fn splits_album_summary(&self) -> bool {
+        false
+    }
+    /// Fast 1-RTT album core (metadata + page 1 tracks, plus any already-cached artist context).
+    fn album_summary(&self, id: &str) -> Result<AlbumCore> {
+        Ok(AlbumCore {
+            album: self.album(id)?,
+            extra_tracks_next: None,
+            catalog_id: None,
+            needs_details: false,
+        })
+    }
+    /// Secondary album details fetched asynchronously after [`Catalog::album_summary`].
+    fn album_details(&self, _id: &str, _core: &AlbumCore) -> Result<AlbumDetails> {
+        Ok(AlbumDetails::default())
+    }
     fn playlist(&self, id: &str) -> Result<Playlist>;
     /// An artist with every album.
     fn artist(&self, id: &str) -> Result<Artist>;
@@ -1760,10 +1805,24 @@ pub trait Catalog: Send + Sync {
     /// Songs are that response's album tracks when Apple includes them.
     /// <https://developer.apple.com/documentation/applemusicapi/get-a-library-artist-s-relationship-directly-by-name>
     fn library_artist(&self, id: &str) -> Result<Artist>;
+    /// Whether [`Catalog::library_artist`] already hydrates the account favourite mark on
+    /// the detail response. When true, callers must not retry the catalog request in the UI.
+    fn hydrates_library_artist_favorites(&self) -> bool {
+        false
+    }
     /// Personal mixes from the "Made for You" recommendations group, plus Replay
     /// library playlists. Apple documents no separate Replay endpoint.
     /// <https://developer.apple.com/documentation/applemusicapi/get-a-recommendation>
     fn made_for_you(&self) -> Result<Vec<Playlist>>;
+    /// Filters a loaded library before sending its personal mixes to the background worker.
+    fn is_personal_mix(&self, _playlist: &Playlist) -> bool {
+        true
+    }
+    /// [`Catalog::made_for_you`] using library playlists the caller already loaded.
+    /// Catalogs without a reuse path ignore the hint and answer via [`Catalog::made_for_you`].
+    fn made_for_you_with_library(&self, _library_playlists: &[Playlist]) -> Result<Vec<Playlist>> {
+        self.made_for_you()
+    }
     /// The albums, playlists and stations the user plays most:
     /// `GET /v1/me/history/heavy-rotation`. Shown with Made for You, not on Home.
     /// <https://developer.apple.com/documentation/applemusicapi/get-heavy-rotation-content>

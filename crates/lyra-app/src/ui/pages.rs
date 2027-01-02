@@ -482,6 +482,237 @@ pub(crate) fn shelf(
     )
 }
 
+const VIRTUAL_SHELF_MIN: usize = 24;
+const VIRTUAL_GRID_MIN: usize = 32;
+
+trait ShelfSource {
+    fn count(&self) -> usize;
+    fn item<'a>(&'a self, s: &'a Lyra, index: usize) -> Option<ItemRef<'a>>;
+}
+
+struct ShelfAt<F> {
+    count: usize,
+    item_at: F,
+}
+
+impl<F> ShelfSource for ShelfAt<F>
+where
+    F: for<'a> Fn(&'a Lyra, usize) -> Option<ItemRef<'a>>,
+{
+    fn count(&self) -> usize {
+        self.count
+    }
+
+    fn item<'a>(&'a self, s: &'a Lyra, index: usize) -> Option<ItemRef<'a>> {
+        (self.item_at)(s, index)
+    }
+}
+
+fn state_source<F>(count: usize, item_at: F) -> Rc<dyn ShelfSource>
+where
+    F: for<'a> Fn(&'a Lyra, usize) -> Option<ItemRef<'a>> + 'static,
+{
+    Rc::new(ShelfAt { count, item_at })
+}
+
+struct HomeShelfSource {
+    shelf_index: usize,
+    count: usize,
+}
+
+impl ShelfSource for HomeShelfSource {
+    fn count(&self) -> usize {
+        self.count
+    }
+
+    fn item<'a>(&'a self, s: &'a Lyra, index: usize) -> Option<ItemRef<'a>> {
+        s.home
+            .ready()
+            .and_then(|shelves| shelves.get(self.shelf_index))
+            .and_then(|sh| sh.items.get(index))
+            .map(ItemRef::from)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SearchShelfKind {
+    Albums,
+    Artists,
+    Playlists,
+    Stations,
+}
+
+struct SearchStateSource {
+    count: usize,
+    kind: SearchShelfKind,
+}
+
+impl ShelfSource for SearchStateSource {
+    fn count(&self) -> usize {
+        self.count
+    }
+
+    fn item<'a>(&'a self, s: &'a Lyra, index: usize) -> Option<ItemRef<'a>> {
+        let r = s.results.ready()?;
+        match self.kind {
+            SearchShelfKind::Albums => r.albums.get(index).map(ItemRef::Album),
+            SearchShelfKind::Artists => r.artists.get(index).map(ItemRef::Artist),
+            SearchShelfKind::Playlists => r.playlists.get(index).map(ItemRef::Playlist),
+            SearchShelfKind::Stations => r.stations.get(index).map(ItemRef::Station),
+        }
+    }
+}
+
+struct SearchArcSource {
+    results: Arc<LibrarySearchResults>,
+    count: usize,
+    kind: SearchShelfKind,
+}
+
+impl ShelfSource for SearchArcSource {
+    fn count(&self) -> usize {
+        self.count
+    }
+
+    fn item<'a>(&'a self, _: &'a Lyra, index: usize) -> Option<ItemRef<'a>> {
+        let r = &self.results.results;
+        match self.kind {
+            SearchShelfKind::Albums => r.albums.get(index).map(ItemRef::Album),
+            SearchShelfKind::Artists => r.artists.get(index).map(ItemRef::Artist),
+            SearchShelfKind::Playlists => r.playlists.get(index).map(ItemRef::Playlist),
+            SearchShelfKind::Stations => r.stations.get(index).map(ItemRef::Station),
+        }
+    }
+}
+
+struct ShelfMeta {
+    unique: Rc<[bool]>,
+    featured_idx: Option<usize>,
+    ids_hash: u64,
+}
+
+fn hash_artwork_ref(h: &mut DefaultHasher, art: Option<&lyra_core::Artwork>) {
+    match art {
+        Some(a) => {
+            1u8.hash(h);
+            a.url_template.hash(h);
+            a.width.hash(h);
+            a.height.hash(h);
+            a.bg_color.hash(h);
+            a.text_color1.hash(h);
+            a.text_color2.hash(h);
+        }
+        None => 0u8.hash(h),
+    }
+}
+
+fn hash_item_ref(h: &mut DefaultHasher, it: ItemRef<'_>) {
+    match it {
+        ItemRef::Album(_) => 0u8,
+        ItemRef::Playlist(_) => 1u8,
+        ItemRef::Artist(_) => 2u8,
+        ItemRef::Station(_) => 3u8,
+        ItemRef::Track(_) => 4u8,
+    }
+    .hash(h);
+    it.id().hash(h);
+    it.title().hash(h);
+    it.subtitle().hash(h);
+    hash_artwork_ref(h, it.artwork());
+    match it {
+        ItemRef::Album(a) => {
+            a.explicit.hash(h);
+            a.in_library.hash(h);
+            a.artist_id.hash(h);
+            a.tracks.len().hash(h);
+            a.tracks.first().map(|t| t.id.as_str()).hash(h);
+        }
+        ItemRef::Playlist(p) => {
+            p.is_library.hash(h);
+            p.in_library.hash(h);
+            p.can_edit.hash(h);
+            p.is_favorites.hash(h);
+            p.tracks.len().hash(h);
+            p.tracks.first().map(|t| t.id.as_str()).hash(h);
+        }
+        ItemRef::Artist(a) => {
+            a.partial.hash(h);
+            a.genre.hash(h);
+            a.favorite.hash(h);
+        }
+        ItemRef::Station(st) => {
+            st.is_live.hash(h);
+            st.tagline.hash(h);
+        }
+        ItemRef::Track(t) => {
+            match t.availability {
+                Availability::Available => 0u8,
+                Availability::Unavailable => 1u8,
+                Availability::Unreleased => 2u8,
+            }
+            .hash(h);
+            t.playable().hash(h);
+            t.is_music_video.hash(h);
+            t.explicit.hash(h);
+            t.in_library.hash(h);
+            t.album_id.hash(h);
+            t.artist_id.hash(h);
+            t.duration_ms.hash(h);
+        }
+    }
+}
+
+fn shelf_meta<'a>(
+    source: &'a dyn ShelfSource,
+    s: &'a Lyra,
+    feature_first_album: bool,
+) -> ShelfMeta {
+    let count = source.count();
+    let mut unique = Vec::with_capacity(count);
+    let mut seen: HashSet<&'a str> = HashSet::with_capacity(count);
+    let mut featured_idx = None;
+    let mut ids = DefaultHasher::new();
+    for idx in 0..count {
+        let Some(it) = source.item(s, idx) else {
+            unique.push(false);
+            idx.hash(&mut ids);
+            0u8.hash(&mut ids);
+            continue;
+        };
+        let id = it.id();
+        let is_unique = !id.trim().is_empty() && seen.insert(id);
+        if feature_first_album && featured_idx.is_none() && it.is_album() {
+            featured_idx = Some(idx);
+        }
+        idx.hash(&mut ids);
+        hash_item_ref(&mut ids, it);
+        unique.push(is_unique);
+    }
+    let mut framed = DefaultHasher::new();
+    count.hash(&mut framed);
+    ids.finish().hash(&mut framed);
+    ShelfMeta {
+        unique: Rc::from(unique),
+        featured_idx,
+        ids_hash: framed.finish(),
+    }
+}
+
+fn attach_flight_stage_fallback(s: &Lyra, card_el: El) -> El {
+    if !s.flight_stage_fallback_mount() {
+        return card_el;
+    }
+    let seq = s.page_seq();
+    card_el.on_mount(move |s: &mut Lyra, tx: &mut rune::Tx| {
+        if let Some(target_y) = s.finish_flight_stage(seq) {
+            tx.animated();
+            tx.scroll_to_instant_f64(Lyra::scroll_anchor_key(seq), 0.0, target_y);
+        } else {
+            tx.live_only();
+        }
+    })
+}
+
 /// Shelf builder accepting any exact-size iterator of [`ItemRef`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shelf_iter<'a, I>(
@@ -540,6 +771,225 @@ where
         kit::horizontal_strip("strip-scroll", strip, 20.0)
     };
     rise(col().key(key).w_full().gap(10.0).child(hdr).child(body), i)
+}
+
+/// Live-indexed shelf builder. Large state-backed shelves window with [`El::virtual_cols`];
+/// small ones keep the original eager rendering exact.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shelf_iter_at<F>(
+    s: &Lyra,
+    key: &str,
+    title: &str,
+    count: usize,
+    item_at: F,
+    card: f32,
+    width: f32,
+    feature_first_album: bool,
+    expandable: bool,
+    i: usize,
+    t: Theme,
+) -> El
+where
+    F: for<'a> Fn(&'a Lyra, usize) -> Option<ItemRef<'a>> + 'static,
+{
+    let source = state_source(count, item_at);
+    shelf_from_source(
+        s,
+        key,
+        title,
+        source,
+        card,
+        width,
+        feature_first_album,
+        expandable,
+        i,
+        t,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shelf_from_source(
+    s: &Lyra,
+    key: &str,
+    title: &str,
+    source: Rc<dyn ShelfSource>,
+    card: f32,
+    width: f32,
+    feature_first_album: bool,
+    expandable: bool,
+    i: usize,
+    t: Theme,
+) -> El {
+    let count = source.count();
+    let card = shelf_card_width(card, width);
+    let expanded = expandable && s.expanded_shelf.as_deref() == Some(key);
+    let hdr = shelf_header(key, title, expandable, expanded, count, card, width, t);
+    let meta = shelf_meta(&*source, s, feature_first_album);
+    let body = if expanded {
+        grid_from_source(
+            s,
+            "expanded-grid",
+            key,
+            Rc::clone(&source),
+            &meta,
+            width,
+            true,
+            t,
+        )
+    } else if count == 0 {
+        let strip = row()
+            .key("strip")
+            .gap(18.0)
+            .pb(8.0)
+            .pt(4.0)
+            .pr(if expandable { PAD } else { 8.0 });
+        kit::horizontal_strip("strip-scroll", strip, 20.0)
+    } else if count >= VIRTUAL_SHELF_MIN {
+        shelf_virtual_strip(
+            key,
+            count,
+            card,
+            width,
+            expandable,
+            feature_first_album,
+            &meta,
+            t,
+            Rc::clone(&source),
+        )
+    } else {
+        shelf_original_strip(
+            s,
+            &*source,
+            count,
+            key,
+            card,
+            expandable,
+            feature_first_album,
+            t,
+        )
+    };
+    rise(col().key(key).w_full().gap(10.0).child(hdr).child(body), i)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shelf_original_strip<'a>(
+    s: &'a Lyra,
+    source: &'a dyn ShelfSource,
+    count: usize,
+    key: &str,
+    card: f32,
+    expandable: bool,
+    feature_first_album: bool,
+    t: Theme,
+) -> El {
+    let mut strip = row()
+        .key("strip")
+        .gap(18.0)
+        .pb(8.0)
+        .pt(4.0)
+        .pr(if expandable { PAD } else { 8.0 });
+    let mut featured_used = false;
+    let mut seen: HashSet<&'a str> = HashSet::with_capacity(count);
+    for idx in 0..count {
+        let Some(it) = source.item(s, idx) else {
+            continue;
+        };
+        let unique = !it.id().trim().is_empty() && seen.insert(it.id());
+        let featured = if feature_first_album && !featured_used && it.is_album() {
+            featured_used = true;
+            Some("featured")
+        } else {
+            None
+        };
+        let dup_key =
+            (featured.is_none() && !unique).then(|| format!("card-{key}-{}#{idx}", it.id()));
+        let key_override = featured.or(dup_key.as_deref());
+        strip = strip.child(kit::item_card_ref_guarded(
+            s,
+            it,
+            key,
+            card,
+            key_override,
+            unique,
+            t,
+        ));
+    }
+    kit::horizontal_strip("strip-scroll", strip, 20.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shelf_virtual_strip(
+    key: &str,
+    count: usize,
+    card: f32,
+    width: f32,
+    expandable: bool,
+    feature_first_album: bool,
+    meta: &ShelfMeta,
+    t: Theme,
+    source: Rc<dyn ShelfSource>,
+) -> El {
+    let key_scope: Rc<str> = Rc::from(key);
+    let build_scope = Rc::clone(&key_scope);
+    let key_source = Rc::clone(&source);
+    let build_source = Rc::clone(&source);
+    let unique = Rc::clone(&meta.unique);
+    let build_unique = Rc::clone(&meta.unique);
+    let featured_idx = meta.featured_idx;
+    let version = (
+        crate::i18n::revision(),
+        card.to_bits(),
+        width.to_bits(),
+        feature_first_album,
+        featured_idx,
+        meta.ids_hash,
+    );
+    let strip = row()
+        .key("strip")
+        .gap(18.0)
+        .pb(8.0)
+        .pt(4.0)
+        .pr(if expandable { PAD } else { 8.0 })
+        .virtual_cols(
+            count,
+            card,
+            move |s: &Lyra, idx| {
+                let Some(item) = key_source.item(s, idx) else {
+                    return Cow::Owned(format!("card-{}-missing-{idx}", key_scope.as_ref()));
+                };
+                if featured_idx == Some(idx) {
+                    Cow::Borrowed("featured")
+                } else if unique.get(idx).copied().unwrap_or(false) {
+                    Cow::Owned(format!("card-{}-{}", key_scope.as_ref(), item.id()))
+                } else {
+                    Cow::Owned(format!("card-{}-{}#{idx}", key_scope.as_ref(), item.id()))
+                }
+            },
+            move |s: &Lyra, idx| {
+                let Some(it) = build_source.item(s, idx) else {
+                    return el();
+                };
+                let unique = build_unique.get(idx).copied().unwrap_or(false);
+                let featured = (featured_idx == Some(idx)).then_some("featured");
+                let dup_key = (featured.is_none() && !unique)
+                    .then(|| format!("card-{}-{}#{idx}", build_scope.as_ref(), it.id()));
+                let key_override = featured.or(dup_key.as_deref());
+                let card_el = kit::item_card_ref_guarded(
+                    s,
+                    it,
+                    build_scope.as_ref(),
+                    card,
+                    key_override,
+                    unique,
+                    t,
+                );
+                attach_flight_stage_fallback(s, card_el)
+            },
+        )
+        .virtual_rows_version(version)
+        .virtual_overscan(1.0, 0.5)
+        .virtual_fill(VirtualFill::Lazy);
+    kit::horizontal_strip("strip-scroll", strip, 20.0)
 }
 
 fn shelf_card_width(card: f32, width: f32) -> f32 {
@@ -616,15 +1066,9 @@ fn home_shelf(
     let expanded = s.expanded_shelf.as_deref() == Some(key);
     let hdr = shelf_header(key, title, true, expanded, count, card, width, t);
     let body = if expanded {
-        grid_iter_scoped(
-            s,
-            "expanded-grid",
-            key,
-            items.iter().map(ItemRef::from),
-            width,
-            true,
-            t,
-        )
+        let source: Rc<dyn ShelfSource> = Rc::new(HomeShelfSource { shelf_index, count });
+        let meta = shelf_meta(&*source, s, false);
+        grid_from_source(s, "expanded-grid", key, source, &meta, width, true, t)
     } else if items.is_empty() {
         let strip = row().key("strip").gap(18.0).pb(8.0).pt(4.0).pr(PAD);
         kit::horizontal_strip("strip-scroll", strip, 20.0)
@@ -734,23 +1178,26 @@ fn home_shelf(
     )
 }
 
-/// Standard expandable horizontal shelf (`card` width, non-featured).
+/// Reads items live by index from state, so large shelves can window
+/// without cloning their payloads. Small shelves keep the original eager rendering.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn shelf_row<'a, I>(
+pub(crate) fn shelf_row_at<F>(
     s: &Lyra,
     key: &str,
     title: &str,
-    items: I,
+    count: usize,
+    item_at: F,
     card: f32,
     width: f32,
     i: usize,
     t: Theme,
 ) -> El
 where
-    I: IntoIterator<Item = ItemRef<'a>>,
-    I::IntoIter: ExactSizeIterator,
+    F: for<'a> Fn(&'a Lyra, usize) -> Option<ItemRef<'a>> + 'static,
 {
-    shelf_iter(s, key, title, items, card, width, false, true, i, t)
+    shelf_iter_at(
+        s, key, title, count, item_at, card, width, false, true, i, t,
+    )
 }
 
 /// Keep the original grid at the default zoom. On either side, gain or
@@ -827,8 +1274,185 @@ fn grid_iter_scoped<'a>(
     g
 }
 
+#[allow(clippy::too_many_arguments)]
+fn grid_from_source(
+    s: &Lyra,
+    container_key: &str,
+    first_row_scope: &str,
+    source: Rc<dyn ShelfSource>,
+    meta: &ShelfMeta,
+    w: f32,
+    skip_first_row_rise: bool,
+    t: Theme,
+) -> El {
+    let library = matches!(s.page, Page::Library(_));
+    let zoom = if library { s.library_sort.grid_zoom } else { 0 };
+    let (cols, card, gap) = library_grid(w, zoom);
+    let count = source.count();
+    if count < VIRTUAL_GRID_MIN {
+        let mut g = row()
+            .key(container_key)
+            .w_full()
+            .flex_wrap()
+            .gaps(24.0, gap);
+        if library {
+            g = g.on_magnify(Lyra::magnify_grid);
+        }
+        let share_first_row = first_row_scope != container_key;
+        for idx in 0..count {
+            let Some(it) = source.item(s, idx) else {
+                continue;
+            };
+            let unique = meta.unique.get(idx).copied().unwrap_or(false);
+            let in_first_row = idx < cols;
+            let scope = if share_first_row && in_first_row {
+                first_row_scope
+            } else {
+                container_key
+            };
+            let dup_key = (!unique).then(|| format!("card-{scope}-{}#{idx}", it.id()));
+            let card_el =
+                kit::item_card_ref_guarded(s, it, scope, card, dup_key.as_deref(), unique, t);
+            let child = if skip_first_row_rise && in_first_row {
+                card_el
+            } else {
+                let step = if skip_first_row_rise { idx - cols } else { idx };
+                rise(card_el, step.min(10))
+            };
+            g = g.child(child);
+        }
+        return g;
+    }
+    grid_items_scoped_source(
+        s,
+        container_key,
+        first_row_scope,
+        source,
+        meta,
+        w,
+        skip_first_row_rise,
+        t,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grid_items_scoped_source(
+    s: &Lyra,
+    container_key: &str,
+    first_row_scope: &str,
+    source: Rc<dyn ShelfSource>,
+    meta: &ShelfMeta,
+    w: f32,
+    skip_first_row_rise: bool,
+    t: Theme,
+) -> El {
+    let library = matches!(s.page, Page::Library(_));
+    let zoom = if library { s.library_sort.grid_zoom } else { 0 };
+    let (cols, card, gap) = library_grid(w, zoom);
+    let count = source.count();
+    let share_first_row = first_row_scope != container_key;
+    let container: Rc<str> = Rc::from(container_key);
+    let first_scope: Rc<str> = Rc::from(first_row_scope);
+    let version = (
+        cols,
+        w.to_bits(),
+        card.to_bits(),
+        skip_first_row_rise,
+        meta.ids_hash,
+        container.as_ref(),
+        first_scope.as_ref(),
+    );
+    let key_container = Rc::clone(&container);
+    let key_first = Rc::clone(&first_scope);
+    let key_source = Rc::clone(&source);
+    let key_unique = Rc::clone(&meta.unique);
+    let missing_scope = Rc::clone(&container);
+    let build_container = Rc::clone(&container);
+    let build_first = Rc::clone(&first_scope);
+    let build_source = Rc::clone(&source);
+    let build_unique = Rc::clone(&meta.unique);
+    let ready = Rc::new(std::cell::Cell::new(false));
+    let ready_build = Rc::clone(&ready);
+    let ready_layout = Rc::clone(&ready);
+    let grid = virtual_card_grid_with(
+        Rc::clone(&container),
+        count,
+        cols,
+        card,
+        gap,
+        library,
+        zoom,
+        version,
+        move |s: &Lyra, idx| {
+            let Some(item) = key_source.item(s, idx) else {
+                return Cow::Owned(format!("card-{}-missing-{idx}", missing_scope.as_ref()));
+            };
+            let scope = if share_first_row && idx < cols {
+                key_first.as_ref()
+            } else {
+                key_container.as_ref()
+            };
+            if key_unique.get(idx).copied().unwrap_or(false) {
+                Cow::Owned(format!("card-{scope}-{}", item.id()))
+            } else {
+                Cow::Owned(format!("card-{scope}-{}#{idx}", item.id()))
+            }
+        },
+        move |s: &Lyra, idx| {
+            let Some(it) = build_source.item(s, idx) else {
+                return el();
+            };
+            let unique = build_unique.get(idx).copied().unwrap_or(false);
+            let scope = if share_first_row && idx < cols {
+                build_first.as_ref()
+            } else {
+                build_container.as_ref()
+            };
+            let dup_key = (!unique).then(|| format!("card-{scope}-{}#{idx}", it.id()));
+            let mut card_el =
+                kit::item_card_ref_guarded(s, it, scope, card, dup_key.as_deref(), unique, t)
+                    .h(card + GRID_CAPTION_H);
+            card_el = attach_flight_stage_fallback(s, card_el);
+            if !ready_build.get() && !(skip_first_row_rise && idx < cols) {
+                let step = if skip_first_row_rise { idx - cols } else { idx };
+                card_el = rise(card_el, step.min(10));
+            }
+            card_el
+        },
+    );
+    grid.on_layout_tx(move |_: &mut Lyra, _, tx| {
+        ready_layout.set(true);
+        tx.live_only();
+    })
+}
+
 pub(super) const GRID_ROW_GAP: f32 = 24.0;
 pub(super) const GRID_CAPTION_H: f32 = 46.0;
+
+#[allow(clippy::too_many_arguments)]
+fn virtual_card_grid_with<H: Hash>(
+    key: Rc<str>,
+    count: usize,
+    cols: usize,
+    card: f32,
+    gap: f32,
+    magnify: bool,
+    zoom: i8,
+    version: H,
+    key_at: impl for<'a> Fn(&'a Lyra, usize) -> Cow<'a, str> + 'static,
+    build_at: impl Fn(&Lyra, usize) -> El + 'static,
+) -> El {
+    let mut grid = col().key(key).w_full();
+    if magnify {
+        grid = grid.on_magnify(Lyra::magnify_grid);
+    }
+    grid.gaps(GRID_ROW_GAP, gap)
+        .virtual_grid(count, (card, card + GRID_CAPTION_H), key_at, build_at)
+        .virtual_grid_cols(cols)
+        .virtual_rows_version((crate::i18n::revision(), version, zoom))
+        .virtual_overscan(1.0, 0.5)
+        .virtual_fill(VirtualFill::Lazy)
+}
 
 /// Virtualized 2D card grid for large library collections (only visible rows mount).
 pub(super) fn virtual_card_grid(
@@ -841,47 +1465,32 @@ pub(super) fn virtual_card_grid(
     item_at: impl for<'a> Fn(&'a Lyra, usize) -> Option<ItemRef<'a>> + Clone + 'static,
 ) -> El {
     let (cols, card, gap) = library_grid(w, zoom);
+    let key_rc: Rc<str> = Rc::from(key);
+    let key_for_key = Rc::clone(&key_rc);
+    let key_for_build = Rc::clone(&key_rc);
     let item_for_key = item_at.clone();
-    col()
-        .key(key)
-        .w_full()
-        .on_magnify(Lyra::magnify_grid)
-        .gaps(GRID_ROW_GAP, gap)
-        .virtual_grid(
-            count,
-            (card, card + GRID_CAPTION_H),
-            move |s: &Lyra, i| match item_for_key(s, i) {
-                Some(it) => Cow::Owned(format!("card-{key}-{}-{i}", it.id())),
-                None => Cow::Owned(format!("card-{key}-missing-{i}")),
-            },
-            move |s: &Lyra, i| match item_at(s, i) {
-                Some(it) => {
-                    let mut card_el =
-                        item_card_ref(s, it, key, card, None, t).h(card + GRID_CAPTION_H);
-                    if s.flight_stage_fallback_mount() {
-                        let seq = s.page_seq();
-                        card_el = card_el.on_mount(move |s: &mut Lyra, tx: &mut rune::Tx| {
-                            if let Some(target_y) = s.finish_flight_stage(seq) {
-                                tx.animated();
-                                tx.scroll_to_instant_f64(
-                                    Lyra::scroll_anchor_key(seq),
-                                    0.0,
-                                    target_y,
-                                );
-                            } else {
-                                tx.live_only();
-                            }
-                        });
-                    }
-                    card_el
-                }
-                None => el(),
-            },
-        )
-        .virtual_grid_cols(cols)
-        .virtual_rows_version((crate::i18n::revision(), version, zoom))
-        .virtual_overscan(1.0, 0.5)
-        .virtual_fill(VirtualFill::Lazy)
+    virtual_card_grid_with(
+        key_rc,
+        count,
+        cols,
+        card,
+        gap,
+        true,
+        zoom,
+        version,
+        move |s: &Lyra, i| match item_for_key(s, i) {
+            Some(it) => Cow::Owned(format!("card-{}-{}-{i}", key_for_key.as_ref(), it.id())),
+            None => Cow::Owned(format!("card-{}-missing-{i}", key_for_key.as_ref())),
+        },
+        move |s: &Lyra, i| match item_at(s, i) {
+            Some(it) => {
+                let card_el = item_card_ref(s, it, key_for_build.as_ref(), card, None, t)
+                    .h(card + GRID_CAPTION_H);
+                attach_flight_stage_fallback(s, card_el)
+            }
+            None => el(),
+        },
+    )
 }
 
 // ── Home ─────────────────────────────────────────────────────────────────────
@@ -1324,6 +1933,54 @@ fn search(s: &Lyra, w: f32, sidebar_docked: bool, t: Theme) -> El {
     }
 }
 
+fn search_source(
+    library: Option<&Arc<LibrarySearchResults>>,
+    kind: SearchShelfKind,
+    count: usize,
+) -> Rc<dyn ShelfSource> {
+    match library {
+        Some(lib) => Rc::new(SearchArcSource {
+            results: Arc::clone(lib),
+            count,
+            kind,
+        }),
+        None => Rc::new(SearchStateSource { count, kind }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_shelf_row(
+    s: &Lyra,
+    key: &str,
+    title: &str,
+    library: Option<&Arc<LibrarySearchResults>>,
+    kind: SearchShelfKind,
+    count: usize,
+    card: f32,
+    w: f32,
+    i: usize,
+    t: Theme,
+) -> El {
+    let source = search_source(library, kind, count);
+    shelf_from_source(s, key, title, source, card, w, false, true, i, t)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_grid(
+    s: &Lyra,
+    container_key: &str,
+    first_row_scope: &str,
+    library: Option<&Arc<LibrarySearchResults>>,
+    kind: SearchShelfKind,
+    count: usize,
+    w: f32,
+    t: Theme,
+) -> El {
+    let source = search_source(library, kind, count);
+    let meta = shelf_meta(&*source, s, false);
+    grid_from_source(s, container_key, first_row_scope, source, &meta, w, true, t)
+}
+
 fn search_results_body(
     mut c: El,
     s: &Lyra,
@@ -1333,7 +1990,10 @@ fn search_results_body(
     w: f32,
     t: Theme,
 ) -> El {
-    let smart_playlists = library.map_or(&[][..], |(lib, _)| lib.smart_playlists.as_slice());
+    let lib_snapshot = library.map(|(lib, _)| Arc::clone(lib));
+    let smart_playlists = lib_snapshot
+        .as_ref()
+        .map_or(&[][..], |lib| lib.smart_playlists.as_slice());
     let filter = match s.search_filter {
         SearchFilter::Songs if r.songs.is_empty() => SearchFilter::All,
         SearchFilter::Albums if r.albums.is_empty() => SearchFilter::All,
@@ -1373,7 +2033,10 @@ fn search_results_body(
         SearchFilter::All => {
             let mut idx = 1;
             if !r.top.is_empty() || !r.songs.is_empty() {
-                c = c.child(rise(top_results(s, &r.top, &r.songs, w, t), idx));
+                c = c.child(rise(
+                    top_results(s, &r.top, &r.songs, lib_snapshot.as_ref(), w, t),
+                    idx,
+                ));
                 idx += 1;
             }
             let companions = top_companions(&r.top);
@@ -1390,11 +2053,13 @@ fn search_results_body(
                 idx += 1;
             }
             if !r.albums.is_empty() {
-                c = c.child(shelf_row(
+                c = c.child(search_shelf_row(
                     s,
                     "res-albums",
                     tr!("label.albums"),
-                    r.albums.iter().map(ItemRef::Album),
+                    lib_snapshot.as_ref(),
+                    SearchShelfKind::Albums,
+                    r.albums.len(),
                     168.0,
                     w,
                     idx,
@@ -1403,11 +2068,13 @@ fn search_results_body(
                 idx += 1;
             }
             if !r.artists.is_empty() {
-                c = c.child(shelf_row(
+                c = c.child(search_shelf_row(
                     s,
                     "res-artists",
                     tr!("label.artists"),
-                    r.artists.iter().map(ItemRef::Artist),
+                    lib_snapshot.as_ref(),
+                    SearchShelfKind::Artists,
+                    r.artists.len(),
                     152.0,
                     w,
                     idx,
@@ -1430,11 +2097,13 @@ fn search_results_body(
                 idx += 1;
             }
             if !r.playlists.is_empty() {
-                c = c.child(shelf_row(
+                c = c.child(search_shelf_row(
                     s,
                     "res-playlists",
                     tr!("label.playlists"),
-                    r.playlists.iter().map(ItemRef::Playlist),
+                    lib_snapshot.as_ref(),
+                    SearchShelfKind::Playlists,
+                    r.playlists.len(),
                     168.0,
                     w,
                     idx,
@@ -1443,11 +2112,13 @@ fn search_results_body(
                 idx += 1;
             }
             if !r.stations.is_empty() {
-                c = c.child(shelf_row(
+                c = c.child(search_shelf_row(
                     s,
                     "res-stations",
                     tr!("label.stations"),
-                    r.stations.iter().map(ItemRef::Station),
+                    lib_snapshot.as_ref(),
+                    SearchShelfKind::Stations,
+                    r.stations.len(),
                     168.0,
                     w,
                     idx,
@@ -1493,7 +2164,7 @@ fn search_results_body(
                         let Some(tr) = song(s, snapshot.as_deref(), i) else {
                             return el();
                         };
-                        let selected = tr.clone();
+                        let press_snapshot = snapshot.clone();
                         song_row(
                             s,
                             tr,
@@ -1504,7 +2175,13 @@ fn search_results_body(
                             None,
                             t,
                             move |s: &mut Lyra| {
-                                s.play_tracks(vec![selected.clone()], Start::Track(0))
+                                let played = match &press_snapshot {
+                                    Some(lib) => lib.results.songs.get(i).cloned(),
+                                    None => s.results.ready().and_then(|r| r.songs.get(i)).cloned(),
+                                };
+                                if let Some(track) = played {
+                                    s.play_tracks(vec![track], Start::Track(0));
+                                }
                             },
                         )
                     },
@@ -1528,13 +2205,14 @@ fn search_results_body(
                     &tr!("search.count_albums", count = r.albums.len()),
                     t,
                 ))
-                .child(grid_iter_scoped(
+                .child(search_grid(
                     s,
                     "grid-res-albums",
                     "res-albums",
-                    r.albums.iter().map(ItemRef::Album),
+                    lib_snapshot.as_ref(),
+                    SearchShelfKind::Albums,
+                    r.albums.len(),
                     w,
-                    true,
                     t,
                 )),
         ),
@@ -1547,13 +2225,14 @@ fn search_results_body(
                     &tr!("search.count_artists", count = r.artists.len()),
                     t,
                 ))
-                .child(grid_iter_scoped(
+                .child(search_grid(
                     s,
                     "grid-res-artists",
                     "res-artists",
-                    r.artists.iter().map(ItemRef::Artist),
+                    lib_snapshot.as_ref(),
+                    SearchShelfKind::Artists,
+                    r.artists.len(),
                     w,
-                    true,
                     t,
                 )),
         ),
@@ -1582,13 +2261,14 @@ fn search_results_body(
                             &tr!("search.count_playlists", count = r.playlists.len()),
                             t,
                         ))
-                        .child(grid_iter_scoped(
+                        .child(search_grid(
                             s,
                             "grid-res-playlists",
                             "res-playlists",
-                            r.playlists.iter().map(ItemRef::Playlist),
+                            lib_snapshot.as_ref(),
+                            SearchShelfKind::Playlists,
+                            r.playlists.len(),
                             w,
-                            true,
                             t,
                         )),
                 );
@@ -1604,13 +2284,14 @@ fn search_results_body(
                     &tr!("search.count_stations", count = r.stations.len()),
                     t,
                 ))
-                .child(grid_iter_scoped(
+                .child(search_grid(
                     s,
                     "grid-res-stations",
                     "res-stations",
-                    r.stations.iter().map(ItemRef::Station),
+                    lib_snapshot.as_ref(),
+                    SearchShelfKind::Stations,
+                    r.stations.len(),
                     w,
-                    true,
                     t,
                 )),
         ),
@@ -2014,7 +2695,14 @@ fn play_top_result(s: &mut Lyra, item: &Item, fallback_songs: &[Track]) {
     }
 }
 
-fn top_results(s: &Lyra, top: &[Item], songs: &[Track], w: f32, t: Theme) -> El {
+fn top_results(
+    s: &Lyra,
+    top: &[Item],
+    songs: &[Track],
+    lib_snapshot: Option<&Arc<LibrarySearchResults>>,
+    w: f32,
+    t: Theme,
+) -> El {
     let stacked = w < 690.0;
     let left_w = if stacked { w } else { 320.0f32.min(w * 0.42) };
     let mut r = if stacked { col() } else { row() }
@@ -2273,7 +2961,7 @@ fn top_results(s: &Lyra, top: &[Item], songs: &[Track], w: f32, t: Theme) -> El 
         list = list.w_full();
     }
     for (i, tr) in songs.iter().take(5).enumerate() {
-        let selected = tr.clone();
+        let press_lib = lib_snapshot.cloned();
         list = list.child(song_row(
             s,
             tr,
@@ -2283,7 +2971,15 @@ fn top_results(s: &Lyra, top: &[Item], songs: &[Track], w: f32, t: Theme) -> El 
             false,
             None,
             t,
-            move |s: &mut Lyra| s.play_tracks(vec![selected.clone()], Start::Track(0)),
+            move |s: &mut Lyra| {
+                let played = match &press_lib {
+                    Some(lib) => lib.results.songs.get(i).cloned(),
+                    None => s.results.ready().and_then(|r| r.songs.get(i)).cloned(),
+                };
+                if let Some(track) = played {
+                    s.play_tracks(vec![track], Start::Track(0));
+                }
+            },
         ));
     }
     r.child(list)
@@ -2568,6 +3264,34 @@ pub(crate) fn song_row(
     t: Theme,
     on_press: impl Fn(&mut Lyra) + 'static,
 ) -> El {
+    let reorder_allowed = in_playlist.is_some_and(|p| s.can_reorder(p));
+    song_row_inner(
+        s,
+        tr,
+        i,
+        with_thumb,
+        album_col_w,
+        show_number,
+        in_playlist,
+        reorder_allowed,
+        t,
+        on_press,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn song_row_inner(
+    s: &Lyra,
+    tr: &Track,
+    i: usize,
+    with_thumb: bool,
+    album_col_w: Option<f32>,
+    show_number: bool,
+    in_playlist: Option<&str>,
+    reorder_allowed: bool,
+    t: Theme,
+    on_press: impl Fn(&mut Lyra) + 'static,
+) -> El {
     let playable = tr.playable();
     let current = playable && s.now.as_ref().is_some_and(|n| n.id == tr.id);
     let playing = current && s.is_playing();
@@ -2651,7 +3375,7 @@ pub(crate) fn song_row(
         track: Box::new(tr.clone()),
         playlist: in_playlist.map(|p| (p.to_string(), i)),
     });
-    let reorder = in_playlist.filter(|p| s.can_reorder(p));
+    let reorder = in_playlist.filter(|_| reorder_allowed);
     let drag = s
         .row_drag
         .as_ref()
@@ -2711,12 +3435,16 @@ pub(crate) fn song_row(
         );
     r = if playable {
         if tr.is_music_video {
-            let video = tr.clone();
+            let video_target = Rc::clone(&target);
             r.hover(t.hover)
                 .press(t.press)
                 .role("button")
                 .label(tr!("action.watch_video", title = tr.title))
-                .on_press(move |s: &mut Lyra| s.open_video(&video))
+                .on_press(move |s: &mut Lyra| {
+                    if let MenuTarget::Track { track, .. } = &*video_target {
+                        s.open_video(track.as_ref());
+                    }
+                })
         } else {
             r.hover(t.hover)
                 .press(t.press)
@@ -2801,7 +3529,7 @@ pub(crate) fn song_row(
 
     let title_col = if with_thumb {
         let artist_el = if !tr.artist.is_empty() && s.can_open_track_artist(tr) {
-            let artist_track = tr.clone();
+            let artist_target = Rc::clone(&target);
             row().w_full().min_w(0.0).child(
                 row()
                     .key(format!("row-artist-{}-{i}", tr.id))
@@ -2812,7 +3540,11 @@ pub(crate) fn song_row(
                     .focusable(true)
                     .cursor(Cursor::Pointer)
                     .hover_group()
-                    .on_press(move |s: &mut Lyra| s.open_track_artist(&artist_track))
+                    .on_press(move |s: &mut Lyra| {
+                        if let MenuTarget::Track { track, .. } = &*artist_target {
+                            s.open_track_artist(track.as_ref());
+                        }
+                    })
                     .child(
                         text(tr.artist.as_str())
                             .font(theme::SMALL)
@@ -2843,7 +3575,7 @@ pub(crate) fn song_row(
 
     let album_col = album_col_w.map(|aw| {
         if !tr.album.is_empty() && s.can_open_track_album(tr) {
-            let album_track = tr.clone();
+            let album_target = Rc::clone(&target);
             row().w(aw).min_w(0.0).child(
                 row()
                     .key(format!("row-album-{}-{i}", tr.id))
@@ -2854,7 +3586,11 @@ pub(crate) fn song_row(
                     .focusable(true)
                     .cursor(Cursor::Pointer)
                     .hover_group()
-                    .on_press(move |s: &mut Lyra| s.open_track_album(&album_track))
+                    .on_press(move |s: &mut Lyra| {
+                        if let MenuTarget::Track { track, .. } = &*album_target {
+                            s.open_track_album(track.as_ref());
+                        }
+                    })
                     .child(
                         text(tr.album.as_str())
                             .font(theme::SMALL)
@@ -3248,18 +3984,21 @@ fn album_shelves(s: &Lyra, album: &Album, w: f32, t: Theme) -> Option<El> {
     let mut body = col().key("album-shelves").w_full().pt(28.0).gap(28.0);
     let mut i = 0usize;
     let more_title = (!album.more_by.is_empty()).then(|| more_by_title(&album.artist));
-    for (base_key, title, list) in [
+    for (list_kind, base_key, title, list) in [
         (
+            0usize,
             "more-by",
             more_title.as_deref().unwrap_or(""),
             &album.more_by,
         ),
         (
+            1,
             "related-albums",
             tr!("collection.also_like"),
             &album.related,
         ),
         (
+            2,
             "other-versions",
             tr!("collection.other_versions"),
             &album.other_versions,
@@ -3267,11 +4006,21 @@ fn album_shelves(s: &Lyra, album: &Album, w: f32, t: Theme) -> Option<El> {
     ] {
         if !list.is_empty() {
             let key = format!("{base_key}-{}", album.id);
-            body = body.child(shelf_row(
+            let album_id: Rc<str> = Rc::from(album.id.as_str());
+            body = body.child(shelf_row_at(
                 s,
                 &key,
                 title,
-                list.iter().map(ItemRef::Album),
+                list.len(),
+                move |s: &Lyra, idx| {
+                    let album = s.albums.get(album_id.as_ref()).and_then(Load::ready)?;
+                    let list = match list_kind {
+                        0 => &album.more_by,
+                        1 => &album.related,
+                        _ => &album.other_versions,
+                    };
+                    list.get(idx).map(ItemRef::Album)
+                },
                 168.0,
                 w,
                 i,
@@ -3673,6 +4422,7 @@ fn playlist_track_scroller(
     t: Theme,
 ) -> El {
     let empty_filter = filtered && !tracks.is_empty() && indices.is_empty();
+    let can_reorder = s.can_reorder(playlist_id);
     let list_body = if empty_filter {
         kit::empty_state(
             "playlist-filter-empty",
@@ -3741,7 +4491,7 @@ fn playlist_track_scroller(
                     };
                     let play_pid = Arc::clone(&row_pid);
                     let play_indices = Arc::clone(&row_indices);
-                    song_row(
+                    song_row_inner(
                         s,
                         tr,
                         i,
@@ -3749,18 +4499,19 @@ fn playlist_track_scroller(
                         album_col_w,
                         true,
                         Some(&row_pid),
+                        can_reorder,
                         t,
                         move |s: &mut Lyra| s.play_playlist_filtered(&play_pid, &play_indices, i),
                     )
                 },
             )
-            .virtual_rows_version((crate::i18n::revision(), version))
+            .virtual_rows_version((crate::i18n::revision(), can_reorder, version))
             .virtual_overscan(1.0, 0.5)
             .virtual_fill(VirtualFill::Lazy);
         let drag_proxy = s
             .row_drag
             .as_ref()
-            .filter(|d| d.armed && d.playlist == playlist_id && s.can_reorder(playlist_id))
+            .filter(|d| d.armed && d.playlist == playlist_id && can_reorder)
             .and_then(|d| {
                 let tr = tracks.get(*indices.get(d.from)?)?;
                 Some(
@@ -3799,7 +4550,7 @@ fn playlist_track_scroller(
         .child(head)
         .child(tools)
         .child(if !empty_filter && album_col_w.is_some() {
-            tracklist_head(album_col_w, s.can_reorder(playlist_id), t)
+            tracklist_head(album_col_w, can_reorder, t)
         } else {
             kit::divider(t)
         })
@@ -7141,6 +7892,81 @@ mod tests {
                 "expected {title:?} once, texts={texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn large_non_home_shelf_and_expanded_grid_window_without_losing_keys() {
+        use lyra_core::Album;
+        use rune::{Env, Runtime};
+
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.boot();
+        let mut album = lyra_core::mock::album(0);
+        album.tracks.clear();
+        album.more_by.clear();
+        album.other_versions.clear();
+        album.related = (0..120)
+            .map(|i| Album {
+                id: format!("rel-{i:03}"),
+                title: format!("Related {i:03}"),
+                artist: "Neon Tides".into(),
+                ..Album::default()
+            })
+            .collect();
+        let album_id = album.id.clone();
+        let shelf_key = format!("related-albums-{album_id}");
+        app.albums.insert(album_id.clone(), Load::Ready(album));
+        app.go(Page::Album(album_id.clone()));
+        let mut rt = Runtime::new(app, crate::ui::view, (1280.0, 640.0), Env::default());
+        settle_nav(&mut rt);
+
+        let shelf_cards = |rt: &Runtime<Lyra>| {
+            let prefix = format!("card-{shelf_key}-");
+            rt.elements()
+                .into_iter()
+                .filter(|e| {
+                    !e.exiting && e.key.as_deref().is_some_and(|key| key.starts_with(&prefix))
+                })
+                .count()
+        };
+        let strip_cards = shelf_cards(&rt);
+        assert!(
+            strip_cards > 0 && strip_cards < 80,
+            "large related shelf must mount only its window, got {strip_cards} of 120"
+        );
+
+        rt.update(|s, _| s.expanded_shelf = Some(shelf_key.clone()));
+        settle_nav(&mut rt);
+        assert!(rt.find("expanded-grid").is_some());
+        let grid_prefix = format!("card-{shelf_key}-");
+        let grid_cards = rt
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                if e.exiting {
+                    return false;
+                }
+                let Some(key) = e.key.as_deref() else {
+                    return false;
+                };
+                key.starts_with(&grid_prefix) || key.starts_with("card-expanded-grid-")
+            })
+            .count();
+        assert!(
+            grid_cards < 80,
+            "expanded grid must mount only its window, got {grid_cards} of 120"
+        );
+        assert!(
+            rt.elements().iter().any(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with(&grid_prefix))
+            }),
+            "expanded first row must keep the shelf card keys for continuations"
+        );
+        assert!(rt.duplicate_keys().is_empty());
     }
 
     #[test]

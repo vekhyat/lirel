@@ -14,6 +14,7 @@ use super::{Load, Lyra};
 /// Cached sidebar playlist indices so unchanged frames avoid rebuilding HashMaps/HashSets.
 #[derive(Default)]
 pub(crate) struct PlaylistOrderCache {
+    pub(crate) revision: u64,
     ptr: usize,
     len: usize,
     first_id: String,
@@ -25,7 +26,10 @@ pub(crate) struct PlaylistOrderCache {
 
 impl PlaylistOrderCache {
     pub fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            revision: self.revision.wrapping_add(1),
+            ..Self::default()
+        };
     }
 
     fn matches(&self, list: &[Playlist], pinned: &[String], order: &[String]) -> bool {
@@ -353,6 +357,7 @@ impl Lyra {
                 }
             }
             *cache = PlaylistOrderCache {
+                revision: cache.revision,
                 ptr: list.as_ptr() as usize,
                 len: list.len(),
                 first_id: list.first().map_or_else(String::new, |p| p.id.clone()),

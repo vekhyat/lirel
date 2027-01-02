@@ -5,9 +5,10 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use lyra_core::{Playlist, Track};
-use rune::{col, text};
+use rune::{GrowthSpec, VirtualFill, col, text};
 
 use crate::app::Lyra;
 use crate::theme::{self, Theme};
@@ -46,14 +47,32 @@ pub fn new_playlist_label(count: usize) -> &'static str {
     }
 }
 
-/// Pins in pin order, then the other library playlists newest `dateAdded` first.
-/// Playlists with no date stay in library order after the dated ones.
-pub fn rows(s: &Lyra) -> Vec<AddRow> {
-    let Some(list) = s.lib_playlists.ready() else {
-        return Vec::new();
-    };
-    let pin_pos: HashMap<&str, usize> = s
-        .pinned_playlists
+struct AddMenuModel {
+    indices: Arc<[usize]>,
+    generation: u64,
+}
+
+pub(crate) struct AddMenuCache {
+    order_revision: u64,
+    count: Option<usize>,
+    lib_gen: u64,
+    pin_revision: u64,
+    pinned: Vec<String>,
+    model: Arc<AddMenuModel>,
+}
+
+impl AddMenuCache {
+    fn matches(&self, s: &Lyra, lib_gen: u64, pin_revision: u64) -> bool {
+        self.order_revision == s.playlist_order_cache.borrow().revision
+            && self.count == s.lib_playlists.ready().map(Vec::len)
+            && self.lib_gen == lib_gen
+            && self.pin_revision == pin_revision
+            && self.pinned.as_slice() == s.pinned_playlists.as_slice()
+    }
+}
+
+fn sorted_indices(list: &[Playlist], pinned: &[String]) -> Vec<usize> {
+    let pin_pos: HashMap<&str, usize> = pinned
         .iter()
         .enumerate()
         .map(|(i, id)| (id.as_str(), i))
@@ -71,9 +90,53 @@ pub fn rows(s: &Lyra) -> Vec<AddRow> {
             (None, None) => b.date_added.cmp(&a.date_added).then_with(|| ia.cmp(ib)),
         }
     });
-    indexed
-        .into_iter()
-        .map(|(_, playlist)| AddRow {
+    indexed.into_iter().map(|(i, _)| i).collect()
+}
+
+fn menu_model(s: &Lyra) -> Arc<AddMenuModel> {
+    let lib_gen = s.lib_view_cache.borrow().generation();
+    let pin_revision = s.pin_revision;
+    let mut slot = s.add_menu_cache.borrow_mut();
+    if let Some(cache) = slot.as_ref()
+        && cache.matches(s, lib_gen, pin_revision)
+    {
+        return Arc::clone(&cache.model);
+    }
+    let generation = slot
+        .as_ref()
+        .map_or(0, |cache| cache.model.generation)
+        .wrapping_add(1);
+    let indices = s
+        .lib_playlists
+        .ready()
+        .map_or_else(Vec::new, |list| sorted_indices(list, &s.pinned_playlists));
+    let model = Arc::new(AddMenuModel {
+        indices: indices.into(),
+        generation,
+    });
+    *slot = Some(AddMenuCache {
+        order_revision: s.playlist_order_cache.borrow().revision,
+        count: s.lib_playlists.ready().map(Vec::len),
+        lib_gen,
+        pin_revision,
+        pinned: s.pinned_playlists.clone(),
+        model: Arc::clone(&model),
+    });
+    model
+}
+
+/// Pins in pin order, then the other library playlists newest `dateAdded` first.
+/// Playlists with no date stay in library order after the dated ones.
+pub fn rows(s: &Lyra) -> Vec<AddRow> {
+    let Some(list) = s.lib_playlists.ready() else {
+        return Vec::new();
+    };
+    let model = menu_model(s);
+    model
+        .indices
+        .iter()
+        .filter_map(|&idx| list.get(idx))
+        .map(|playlist| AddRow {
             id: playlist.id.clone(),
             title: playlist.title.clone(),
             enabled: can_add(playlist),
@@ -83,8 +146,6 @@ pub fn rows(s: &Lyra) -> Vec<AddRow> {
 
 /// The in-app menu. Native menus use the same rows as a submenu.
 pub fn menu(s: &Lyra, open: &AddPlaylistMenu, t: Theme) -> rune::El {
-    let tracks = Rc::new(open.tracks.clone());
-    let new_tracks = Rc::clone(&tracks);
     let mut list = col()
         .key("add-pl-items")
         .w(260.0)
@@ -110,27 +171,64 @@ pub fn menu(s: &Lyra, open: &AddPlaylistMenu, t: Theme) -> rune::El {
             28.0,
             None,
             t,
-            move |s: &mut Lyra, _| s.open_new_playlist((*new_tracks).clone()),
-        ));
-    let playlist_rows = rows(s);
-    if !playlist_rows.is_empty() {
-        list = list.child(kit::padded_divider(8.0, 4.0, t.sep, t).key("add-pl-sep"));
-    }
-    for row in playlist_rows {
-        let id = row.id;
-        let row_tracks = Rc::clone(&tracks);
-        list = list.child(kit::menu_row(
-            &format!("add-pl-{id}"),
-            &row.title,
-            row.enabled,
-            28.0,
-            None,
-            t,
             move |s: &mut Lyra, _| {
-                s.add_playlist = None;
-                s.add_tracks_to_playlist(&id, (*row_tracks).clone());
+                let tracks = s.add_playlist.take().map(|m| m.tracks).unwrap_or_default();
+                s.open_new_playlist(tracks);
             },
         ));
+    let model = menu_model(s);
+    let count = model.indices.len();
+    if count > 0 {
+        list = list.child(kit::padded_divider(8.0, 4.0, t.sep, t).key("add-pl-sep"));
+        let generation = model.generation;
+        let key_indices = Arc::clone(&model.indices);
+        let row_indices = Arc::clone(&model.indices);
+        let rows = col()
+            .key("add-pl-rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows_key_with(
+                count,
+                28.0,
+                move |s: &Lyra, i, emit| {
+                    let playlist = key_indices
+                        .get(i)
+                        .and_then(|&idx| s.lib_playlists.ready()?.get(idx));
+                    match playlist {
+                        Some(playlist) => {
+                            super::emit_key(&["add-pl-", playlist.id.as_str()], emit);
+                        }
+                        None => emit(&format!("add-pl-missing-{i}")),
+                    }
+                },
+                move |s: &Lyra, i| {
+                    let Some(playlist) = row_indices
+                        .get(i)
+                        .and_then(|&idx| s.lib_playlists.ready()?.get(idx))
+                    else {
+                        return rune::el();
+                    };
+                    let id: Rc<str> = Rc::from(playlist.id.as_str());
+                    let key = format!("add-pl-{}", playlist.id);
+                    kit::menu_row(
+                        &key,
+                        &playlist.title,
+                        can_add(playlist),
+                        28.0,
+                        None,
+                        t,
+                        move |s: &mut Lyra, _| {
+                            let tracks =
+                                s.add_playlist.take().map(|m| m.tracks).unwrap_or_default();
+                            s.add_tracks_to_playlist(&id, tracks);
+                        },
+                    )
+                },
+            )
+            .virtual_rows_version((crate::i18n::revision(), generation))
+            .virtual_overscan(1.0, 0.5)
+            .virtual_fill(VirtualFill::Lazy);
+        list = list.child(rows);
     }
     kit::menu_popover(
         list,
@@ -203,5 +301,39 @@ mod tests {
         assert_eq!(new_playlist_label(1), "New Playlist…");
         assert_eq!(new_playlist_label(2), "Add to New Playlist…");
         assert_eq!(new_playlist_label(12), "Add to New Playlist…");
+    }
+
+    #[test]
+    fn rows_cache_reuses_sorted_indices_and_invalidates_on_revision_change() {
+        let mut backend = Backend::mock();
+        let local = std::sync::Arc::new(lyra_core::mock::MockCatalog::default());
+        local.set_library_pins_supported(false);
+        backend.catalog = local;
+        let mut lyra = Lyra::new(backend, Saved::default());
+        lyra.lib_playlists = Load::Ready(
+            (0..300)
+                .map(|i| {
+                    playlist(
+                        &format!("pl-{i:03}"),
+                        &format!("Playlist {i:03}"),
+                        true,
+                        Some("2026-01-01T00:00:00Z"),
+                    )
+                })
+                .collect(),
+        );
+        let first = rows(&lyra);
+        assert_eq!(first.len(), 300);
+        assert_eq!(first[0].id, "pl-000");
+        let again = rows(&lyra);
+        assert_eq!(again[0].id, "pl-000");
+        // Same-length in-place date edit: revision clear must reorder rows.
+        if let Load::Ready(list) = &mut lyra.lib_playlists {
+            list[135].date_added = Some("2027-01-01T00:00:00Z".into());
+        }
+        lyra.lib_view_cache.get_mut().clear();
+        let updated = rows(&lyra);
+        assert_eq!(updated[0].id, "pl-135");
+        assert_eq!(updated[1].id, "pl-000");
     }
 }

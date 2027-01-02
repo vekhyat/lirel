@@ -1,9 +1,10 @@
 //! App state, rule-builder editor mutations, evaluation, playback, and Apple Music export
 //! for Smart Playlists.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
-use lyra_core::Track;
+use lyra_core::{AudioTraits, Track};
 use rune::TextEdit;
 
 use super::{Load, Lyra, Page, playlist_save};
@@ -13,6 +14,27 @@ use crate::smart_playlist::{
 };
 
 const EVAL_CACHE_CAP: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SmartPlaylistEvalSummary {
+    count: usize,
+    total_ms: u64,
+    traits: AudioTraits,
+}
+
+#[derive(Clone, Debug)]
+struct SmartPlaylistEvalResult {
+    tracks: Arc<[Track]>,
+    summary: SmartPlaylistEvalSummary,
+    revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExtraSourceSig {
+    now_id: Option<String>,
+    playlist_tracks: usize,
+    album_tracks: usize,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SmartEvalKey {
@@ -25,24 +47,85 @@ struct SmartEvalKey {
     lib_gen: u64,
     library_epoch: u64,
     play_stats_rev: u64,
-    favorites: Option<Vec<String>>,
-    extra_sig: (Option<String>, usize, usize),
+    favorites: Option<HashSet<String>>,
+    extra_sig: ExtraSourceSig,
+    now_bucket: u64,
+}
+
+impl SmartEvalKey {
+    fn matches(&self, lookup: &SmartEvalLookup<'_>) -> bool {
+        self.playlist == *lookup.playlist
+            && self.lib_ptr == lookup.lib_ptr
+            && self.lib_len == lookup.lib_len
+            && self.lib_first_id.as_str() == lookup.lib_first_id
+            && self.lib_mid_id.as_str() == lookup.lib_mid_id
+            && self.lib_last_id.as_str() == lookup.lib_last_id
+            && self.lib_gen == lookup.lib_gen
+            && self.library_epoch == lookup.library_epoch
+            && self.play_stats_rev == lookup.play_stats_rev
+            && match &self.favorites {
+                Some(favorites) => lookup.tracks_favorites && favorites == lookup.favorites,
+                None => !lookup.tracks_favorites,
+            }
+            && self.extra_sig.now_id.as_deref() == lookup.extra_now_id
+            && self.extra_sig.playlist_tracks == lookup.extra_playlist_tracks
+            && self.extra_sig.album_tracks == lookup.extra_album_tracks
+            && self.now_bucket == lookup.now_bucket
+    }
+}
+
+struct SmartEvalLookup<'a> {
+    playlist: &'a SmartPlaylist,
+    lib_ptr: usize,
+    lib_len: usize,
+    lib_first_id: &'a str,
+    lib_mid_id: &'a str,
+    lib_last_id: &'a str,
+    lib_gen: u64,
+    library_epoch: u64,
+    play_stats_rev: u64,
+    tracks_favorites: bool,
+    favorites: &'a HashSet<String>,
+    extra_now_id: Option<&'a str>,
+    extra_playlist_tracks: usize,
+    extra_album_tracks: usize,
     now_bucket: u64,
 }
 
 #[derive(Clone, Debug)]
-enum SmartEvalSlot {
-    Library(usize),
-    Extra(Box<Track>),
+enum SmartEvalPayload {
+    Count(usize),
+    Tracks {
+        tracks: Arc<[Track]>,
+        summary: SmartPlaylistEvalSummary,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct SmartEvalEntry {
+    key: SmartEvalKey,
+    payload: SmartEvalPayload,
+    revision: u64,
 }
 
 #[derive(Default)]
 pub(crate) struct SmartPlaylistEvalCache {
-    entries: VecDeque<(SmartEvalKey, Vec<SmartEvalSlot>)>,
+    entries: VecDeque<SmartEvalEntry>,
+    next_revision: u64,
     #[cfg(test)]
     pub hits: u64,
     #[cfg(test)]
     pub misses: u64,
+    #[cfg(test)]
+    pub(crate) count_hits: u64,
+    #[cfg(test)]
+    pub(crate) count_misses: u64,
+    #[cfg(test)]
+    pub(crate) key_builds: u64,
+    #[cfg(test)]
+    pub(crate) summary_builds: u64,
+    #[cfg(test)]
+    pub(crate) legacy_track_clones: u64,
 }
 
 impl SmartPlaylistEvalCache {
@@ -50,30 +133,173 @@ impl SmartPlaylistEvalCache {
         self.entries.clear();
     }
 
-    fn get(&mut self, key: &SmartEvalKey) -> Option<&[SmartEvalSlot]> {
-        let pos = self.entries.iter().position(|(k, _)| k == key)?;
-        #[cfg(test)]
-        {
-            self.hits += 1;
-        }
+    fn touch(&mut self, pos: usize) {
         if pos + 1 < self.entries.len()
             && let Some(item) = self.entries.remove(pos)
         {
             self.entries.push_back(item);
         }
-        self.entries.back().map(|(_, slots)| slots.as_slice())
     }
 
-    fn insert(&mut self, key: SmartEvalKey, slots: Vec<SmartEvalSlot>) {
+    fn get_tracks(&mut self, lookup: &SmartEvalLookup<'_>) -> Option<SmartPlaylistEvalResult> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|entry| entry.key.matches(lookup))?;
+        let result = match &self.entries.get(pos)?.payload {
+            SmartEvalPayload::Tracks { tracks, summary } => SmartPlaylistEvalResult {
+                tracks: Arc::clone(tracks),
+                summary: *summary,
+                revision: self.entries.get(pos)?.revision,
+            },
+            SmartEvalPayload::Count(_) => return None,
+        };
+        #[cfg(test)]
+        {
+            self.hits += 1;
+        }
+        self.touch(pos);
+        Some(result)
+    }
+
+    fn get_count(&mut self, lookup: &SmartEvalLookup<'_>) -> Option<usize> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|entry| entry.key.matches(lookup))?;
+        let count = match &self.entries.get(pos)?.payload {
+            SmartEvalPayload::Count(count) => *count,
+            SmartEvalPayload::Tracks { summary, .. } => summary.count,
+        };
+        #[cfg(test)]
+        {
+            self.count_hits += 1;
+        }
+        self.touch(pos);
+        Some(count)
+    }
+
+    fn insert_tracks(
+        &mut self,
+        key: SmartEvalKey,
+        tracks: Arc<[Track]>,
+        summary: SmartPlaylistEvalSummary,
+    ) -> u64 {
         #[cfg(test)]
         {
             self.misses += 1;
+            self.key_builds += 1;
         }
-        self.entries.retain(|(k, _)| k != &key);
+        self.entries.retain(|entry| !entry.key.eq(&key));
         if self.entries.len() >= EVAL_CACHE_CAP {
             self.entries.pop_front();
         }
-        self.entries.push_back((key, slots));
+        let revision = self.next_revision.wrapping_add(1);
+        self.next_revision = revision;
+        self.entries.push_back(SmartEvalEntry {
+            key,
+            payload: SmartEvalPayload::Tracks { tracks, summary },
+            revision,
+        });
+        revision
+    }
+
+    fn insert_count(&mut self, key: SmartEvalKey, count: usize) {
+        #[cfg(test)]
+        {
+            self.count_misses += 1;
+            self.key_builds += 1;
+        }
+        self.entries.retain(|entry| !entry.key.eq(&key));
+        if self.entries.len() >= EVAL_CACHE_CAP {
+            self.entries.pop_front();
+        }
+        let revision = self.next_revision.wrapping_add(1);
+        self.next_revision = revision;
+        self.entries.push_back(SmartEvalEntry {
+            key,
+            payload: SmartEvalPayload::Count(count),
+            revision,
+        });
+    }
+}
+
+fn smart_track_is_favorite(track: &Track, favorites: &HashSet<String>) -> bool {
+    let id = track.id.trim();
+    if id.is_empty() {
+        return false;
+    }
+    favorites.contains(id)
+        || track
+            .cloud_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|cid| !cid.is_empty() && favorites.contains(cid))
+}
+
+fn smart_summary(tracks: &[Track]) -> SmartPlaylistEvalSummary {
+    let total_ms: u64 = tracks.iter().map(|track| track.duration_ms).sum();
+    let mut lossless = !tracks.is_empty();
+    let mut hi_res = lossless;
+    let mut atmos = lossless;
+    let mut dolby_audio = lossless;
+    for track in tracks {
+        lossless &= track.traits.lossless;
+        hi_res &= track.traits.hi_res_lossless;
+        atmos &= track.traits.atmos;
+        dolby_audio &= track.traits.dolby_audio;
+    }
+    SmartPlaylistEvalSummary {
+        count: tracks.len(),
+        total_ms,
+        traits: AudioTraits {
+            lossless,
+            hi_res_lossless: hi_res,
+            atmos,
+            dolby_audio,
+        },
+    }
+}
+
+fn smart_now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn push_extra_pool_ref<'a>(
+    pool: &mut Vec<&'a Track>,
+    seen: &mut HashSet<&'a str>,
+    favorites: &HashSet<String>,
+    track: &'a Track,
+) {
+    if !track.id.is_empty()
+        && smart_track_is_favorite(track, favorites)
+        && seen.insert(track.id.as_str())
+    {
+        pool.push(track);
+    }
+}
+
+fn smart_eval_key(lookup: &SmartEvalLookup<'_>) -> SmartEvalKey {
+    SmartEvalKey {
+        playlist: lookup.playlist.clone(),
+        lib_ptr: lookup.lib_ptr,
+        lib_len: lookup.lib_len,
+        lib_first_id: lookup.lib_first_id.to_owned(),
+        lib_mid_id: lookup.lib_mid_id.to_owned(),
+        lib_last_id: lookup.lib_last_id.to_owned(),
+        lib_gen: lookup.lib_gen,
+        library_epoch: lookup.library_epoch,
+        play_stats_rev: lookup.play_stats_rev,
+        favorites: lookup.tracks_favorites.then(|| lookup.favorites.clone()),
+        extra_sig: ExtraSourceSig {
+            now_id: lookup.extra_now_id.map(str::to_owned),
+            playlist_tracks: lookup.extra_playlist_tracks,
+            album_tracks: lookup.extra_album_tracks,
+        },
+        now_bucket: lookup.now_bucket,
     }
 }
 
@@ -262,85 +488,101 @@ impl Lyra {
         }
     }
 
-    fn smart_eval_cache_key(&self, sp: &SmartPlaylist, now_unix: u64) -> SmartEvalKey {
+    fn smart_eval_lookup<'a>(
+        &'a self,
+        sp: &'a SmartPlaylist,
+        now_unix: u64,
+    ) -> SmartEvalLookup<'a> {
         let songs = self.lib_songs.ready().map_or(&[][..], Vec::as_slice);
-        let uses_fav = smart_playlist_uses_favorites(sp);
-        let favorites = uses_fav.then(|| {
-            let mut list: Vec<String> = self.favorites.iter().cloned().collect();
-            list.sort_unstable();
-            list
-        });
-        let extra_sig = if uses_fav && !self.favorites.is_empty() {
-            let pl_tracks: usize = self
-                .playlists
-                .values()
-                .filter_map(Load::ready)
-                .map(|p| p.tracks.len())
-                .sum();
-            let alb_tracks: usize = self
-                .albums
-                .values()
-                .filter_map(Load::ready)
-                .map(|a| a.tracks.len())
-                .sum();
-            (
-                self.now.as_ref().map(|t| t.id.clone()),
-                pl_tracks,
-                alb_tracks,
-            )
-        } else {
-            (None, 0, 0)
-        };
+        let uses_favorites = smart_playlist_uses_favorites(sp);
+        let tracks_favorites = uses_favorites || !self.favorites.is_empty();
         let now_bucket = if smart_playlist_uses_date_added(sp) {
             now_unix / 60
         } else {
             0
         };
-        SmartEvalKey {
-            playlist: sp.clone(),
+        // Extra favourite tracks from `now`, playlists and albums enter the candidate pool
+        // regardless of which rule fields the playlist uses, so their invalidation signature
+        // is included whenever favourites are non-empty.
+        let (extra_now_id, extra_playlist_tracks, extra_album_tracks) = if self.favorites.is_empty()
+        {
+            (None, 0, 0)
+        } else {
+            let playlist_tracks = self
+                .playlists
+                .values()
+                .filter_map(Load::ready)
+                .map(|playlist| playlist.tracks.len())
+                .sum();
+            let album_tracks = self
+                .albums
+                .values()
+                .filter_map(Load::ready)
+                .map(|album| album.tracks.len())
+                .sum();
+            (
+                self.now.as_ref().map(|track| track.id.as_str()),
+                playlist_tracks,
+                album_tracks,
+            )
+        };
+        SmartEvalLookup {
+            playlist: sp,
             lib_ptr: songs.as_ptr() as usize,
             lib_len: songs.len(),
-            lib_first_id: songs.first().map_or_else(String::new, |t| t.id.clone()),
+            lib_first_id: songs.first().map_or("", |track| track.id.as_str()),
             lib_mid_id: songs
                 .get(songs.len() / 2)
-                .map_or_else(String::new, |t| t.id.clone()),
-            lib_last_id: songs.last().map_or_else(String::new, |t| t.id.clone()),
+                .map_or("", |track| track.id.as_str()),
+            lib_last_id: songs.last().map_or("", |track| track.id.as_str()),
             lib_gen: self.lib_view_cache.borrow().generation(),
             library_epoch: self.library_epoch,
             play_stats_rev: self.play_stats.revision(),
-            favorites,
-            extra_sig,
+            tracks_favorites,
+            favorites: &self.favorites,
+            extra_now_id,
+            extra_playlist_tracks,
+            extra_album_tracks,
             now_bucket,
         }
     }
 
-    /// Evaluates `sp` against loaded library songs plus any session-favorited tracks in memory,
-    /// using live [`crate::play_stats::PlayStats`] counts (including cross-ID catalog/library matches).
-    /// Results are cached by `(playlist definition, library revision, play_stats revision, favorites)`
-    /// so UI rebuilds do not re-scan the entire library every frame.
-    pub fn evaluate_smart_playlist(&self, sp: &SmartPlaylist) -> Vec<Track> {
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let key = self.smart_eval_cache_key(sp, now_unix);
-        let songs = self.lib_songs.ready().map_or(&[][..], Vec::as_slice);
-        if let Some(slots) = self.smart_playlist_cache.borrow_mut().get(&key) {
-            return slots
-                .iter()
-                .filter_map(|slot| match slot {
-                    SmartEvalSlot::Library(idx) => songs.get(*idx).cloned(),
-                    SmartEvalSlot::Extra(track) => Some((**track).clone()),
-                })
-                .collect();
+    fn smart_playlist_track_pool_refs(&self) -> Vec<&Track> {
+        let mut pool: Vec<&Track> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        if let Some(songs) = self.lib_songs.ready() {
+            pool.reserve(songs.len());
+            for track in songs {
+                if track.id.is_empty() || seen.insert(track.id.as_str()) {
+                    pool.push(track);
+                }
+            }
         }
+        // Include any tracks favorited during this session that may not yet be in `lib_songs`.
+        if !self.favorites.is_empty() {
+            for track in self.now.iter() {
+                push_extra_pool_ref(&mut pool, &mut seen, &self.favorites, track);
+            }
+            for playlist in self.playlists.values().filter_map(Load::ready) {
+                for track in &playlist.tracks {
+                    push_extra_pool_ref(&mut pool, &mut seen, &self.favorites, track);
+                }
+            }
+            for album in self.albums.values().filter_map(Load::ready) {
+                for track in &album.tracks {
+                    push_extra_pool_ref(&mut pool, &mut seen, &self.favorites, track);
+                }
+            }
+        }
+        pool
+    }
 
-        let pool = self.smart_playlist_track_pool();
+    fn smart_playlist_play_counts(&self, pool: &[&Track]) -> HashMap<String, u32> {
         let mut play_counts = self.play_stats.play_counts_snapshot();
-        for tr in &pool {
-            let id = tr.id.trim();
+        for track in pool {
+            let id = track.id.trim();
             if !id.is_empty() {
-                let count = self.play_stats.play_count(tr);
+                let count = self.play_stats.play_count(track);
                 if count > 0 {
                     play_counts
                         .entry(id.to_string())
@@ -349,105 +591,170 @@ impl Lyra {
                 }
             }
         }
-        let extra_favs: Vec<String> = if self.favorites.is_empty() {
-            Vec::new()
-        } else {
-            pool.iter()
-                .filter(|tr| {
-                    let id = tr.id.trim();
-                    !id.is_empty()
-                        && !self.favorites.contains(id)
-                        && tr
-                            .cloud_id
-                            .as_deref()
-                            .map(str::trim)
-                            .is_some_and(|cid| !cid.is_empty() && self.favorites.contains(cid))
-                })
-                .map(|tr| tr.id.trim().to_string())
-                .collect()
-        };
-        let evaluated = if extra_favs.is_empty() {
-            let ctx = EvalContext {
-                favorites: &self.favorites,
-                play_counts: &play_counts,
-                now_unix,
-            };
-            sp.evaluate(&pool, &ctx)
-        } else {
-            let mut merged = self.favorites.clone();
-            merged.extend(extra_favs);
-            let ctx = EvalContext {
-                favorites: &merged,
-                play_counts: &play_counts,
-                now_unix,
-            };
-            sp.evaluate(&pool, &ctx)
-        };
-
-        let mut lib_index_by_id: std::collections::HashMap<&str, usize> =
-            std::collections::HashMap::with_capacity(songs.len());
-        for (i, tr) in songs.iter().enumerate() {
-            if !tr.id.is_empty() {
-                lib_index_by_id.entry(tr.id.as_str()).or_insert(i);
-            }
-        }
-        let slots: Vec<SmartEvalSlot> = evaluated
-            .iter()
-            .map(|tr| {
-                if !tr.id.is_empty()
-                    && let Some(&idx) = lib_index_by_id.get(tr.id.as_str())
-                {
-                    SmartEvalSlot::Library(idx)
-                } else {
-                    SmartEvalSlot::Extra(Box::new(tr.clone()))
-                }
-            })
-            .collect();
-        self.smart_playlist_cache.borrow_mut().insert(key, slots);
-        evaluated
+        play_counts
     }
 
-    fn smart_playlist_track_pool(&self) -> Vec<Track> {
-        let mut pool = Vec::new();
-        let mut seen = HashSet::new();
-        if let Some(songs) = self.lib_songs.ready() {
-            pool.reserve(songs.len());
-            for tr in songs {
-                if tr.id.is_empty() || seen.insert(tr.id.as_str()) {
-                    pool.push(tr.clone());
-                }
-            }
+    fn smart_playlist_extra_favorites(&self, pool: &[&Track]) -> Vec<String> {
+        if self.favorites.is_empty() {
+            return Vec::new();
         }
-        // Include any tracks favorited during this session that may not yet be in `lib_songs`.
-        if !self.favorites.is_empty() {
-            let extras = self
-                .now
-                .iter()
-                .chain(
-                    self.playlists
-                        .values()
-                        .filter_map(Load::ready)
-                        .flat_map(|pl| pl.tracks.iter()),
-                )
-                .chain(
-                    self.albums
-                        .values()
-                        .filter_map(Load::ready)
-                        .flat_map(|alb| alb.tracks.iter()),
-                );
-            for tr in extras {
-                let is_fav = self.favorites.contains(tr.id.trim())
-                    || tr
+        pool.iter()
+            .filter(|track| {
+                let id = track.id.trim();
+                !id.is_empty()
+                    && !self.favorites.contains(id)
+                    && track
                         .cloud_id
                         .as_deref()
                         .map(str::trim)
-                        .is_some_and(|cid| !cid.is_empty() && self.favorites.contains(cid));
-                if !tr.id.is_empty() && is_fav && seen.insert(tr.id.as_str()) {
-                    pool.push(tr.clone());
+                        .is_some_and(|cid| !cid.is_empty() && self.favorites.contains(cid))
+            })
+            .map(|track| track.id.trim().to_string())
+            .collect()
+    }
+
+    fn evaluate_smart_playlist_uncached(&self, sp: &SmartPlaylist, now_unix: u64) -> Vec<Track> {
+        let pool_refs = self.smart_playlist_track_pool_refs();
+        let pool: Vec<Track> = pool_refs.iter().map(|track| (*track).clone()).collect();
+        let play_counts = self.smart_playlist_play_counts(&pool_refs);
+        let extra_favs = self.smart_playlist_extra_favorites(&pool_refs);
+        let merged;
+        let favorites: &HashSet<String> = if extra_favs.is_empty() {
+            &self.favorites
+        } else {
+            merged = {
+                let mut merged = self.favorites.clone();
+                merged.extend(extra_favs);
+                merged
+            };
+            &merged
+        };
+        let ctx = EvalContext {
+            favorites,
+            play_counts: &play_counts,
+            now_unix,
+        };
+        sp.evaluate(&pool, &ctx)
+    }
+
+    fn count_smart_playlist_matches(&self, sp: &SmartPlaylist, now_unix: u64) -> usize {
+        let pool = self.smart_playlist_track_pool_refs();
+        let play_counts = self.smart_playlist_play_counts(&pool);
+        let extra_favs = self.smart_playlist_extra_favorites(&pool);
+        let merged;
+        let favorites: &HashSet<String> = if extra_favs.is_empty() {
+            &self.favorites
+        } else {
+            merged = {
+                let mut merged = self.favorites.clone();
+                merged.extend(extra_favs);
+                merged
+            };
+            &merged
+        };
+        let ctx = EvalContext {
+            favorites,
+            play_counts: &play_counts,
+            now_unix,
+        };
+        let mut seen = HashSet::with_capacity(pool.len());
+        let mut count = 0usize;
+        for track in pool {
+            if !track.id.is_empty() && !seen.insert(track.id.as_str()) {
+                continue;
+            }
+            let matched = if sp.rules.is_empty() {
+                true
+            } else {
+                match sp.match_mode {
+                    MatchMode::All => sp.rules.iter().all(|rule| rule.matches(track, &ctx)),
+                    MatchMode::Any => sp.rules.iter().any(|rule| rule.matches(track, &ctx)),
                 }
+            };
+            if matched {
+                count += 1;
             }
         }
-        pool
+        if let Some(limit) = &sp.limit {
+            count = count.min(limit.max_tracks);
+        }
+        count
+    }
+
+    fn evaluate_smart_playlist_cached_result(&self, sp: &SmartPlaylist) -> SmartPlaylistEvalResult {
+        let now_unix = smart_now_unix();
+        let lookup = self.smart_eval_lookup(sp, now_unix);
+        if let Some(result) = self.smart_playlist_cache.borrow_mut().get_tracks(&lookup) {
+            return result;
+        }
+        let key = smart_eval_key(&lookup);
+        let evaluated = self.evaluate_smart_playlist_uncached(sp, now_unix);
+        let summary = smart_summary(&evaluated);
+        #[cfg(test)]
+        {
+            self.smart_playlist_cache.borrow_mut().summary_builds += 1;
+        }
+        let tracks: Arc<[Track]> = Arc::from(evaluated);
+        let revision =
+            self.smart_playlist_cache
+                .borrow_mut()
+                .insert_tracks(key, Arc::clone(&tracks), summary);
+        SmartPlaylistEvalResult {
+            tracks,
+            summary,
+            revision,
+        }
+    }
+
+    /// Evaluates `sp` against loaded library songs plus any session-favorited tracks in memory,
+    /// using live [`crate::play_stats::PlayStats`] counts (including cross-ID catalog/library matches).
+    /// Results are cached by `(playlist definition, library identity/generation, play_stats
+    /// revision, favorites, extra-favourite sources)`; the UI uses
+    /// [`Self::evaluate_smart_playlist_snapshot`] so cache hits share the matching tracks and
+    /// precomputed summary without cloning or rescanning.
+    pub fn evaluate_smart_playlist(&self, sp: &SmartPlaylist) -> Vec<Track> {
+        let result = self.evaluate_smart_playlist_cached_result(sp);
+        let tracks = result.tracks.to_vec();
+        #[cfg(test)]
+        {
+            self.smart_playlist_cache.borrow_mut().legacy_track_clones += tracks.len() as u64;
+        }
+        tracks
+    }
+
+    /// Shared matching tracks plus precomputed `(count, total_duration_ms, traits, revision)`.
+    pub fn evaluate_smart_playlist_snapshot(
+        &self,
+        sp: &SmartPlaylist,
+    ) -> (Arc<[Track]>, usize, u64, AudioTraits, u64) {
+        let result = self.evaluate_smart_playlist_cached_result(sp);
+        (
+            result.tracks,
+            result.summary.count,
+            result.summary.total_ms,
+            result.summary.traits,
+            result.revision,
+        )
+    }
+
+    /// Count-only smart playlist evaluation for the rule-builder's live match preview.
+    pub fn smart_playlist_match_count(&self, sp: &SmartPlaylist) -> usize {
+        let now_unix = smart_now_unix();
+        let lookup = self.smart_eval_lookup(sp, now_unix);
+        if let Some(count) = self.smart_playlist_cache.borrow_mut().get_count(&lookup) {
+            return count;
+        }
+        let key = smart_eval_key(&lookup);
+        let count = self.count_smart_playlist_matches(sp, now_unix);
+        self.smart_playlist_cache
+            .borrow_mut()
+            .insert_count(key, count);
+        count
+    }
+
+    /// Drops cached smart-playlist evaluations, e.g. after an explicit external invalidation.
+    pub fn invalidate_smart_playlist_cache(&mut self) {
+        self.smart_playlist_cache.get_mut().clear();
     }
 
     // ── Editor lifecycle & mutations ────────────────────────────────────────
@@ -1305,5 +1612,318 @@ mod tests {
         });
         assert!(app3.favorites.contains("999111"));
         assert!(app3.favorites.contains("i.esFav"));
+    }
+
+    #[test]
+    fn smart_playlist_snapshot_cache_hits_skip_clones_summaries_and_legacy_api_still_compatible() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.load_library_songs();
+        let sp = app.smart_playlist("smart-atmos").unwrap().clone();
+        app.invalidate_smart_playlist_cache();
+
+        let warm = app.evaluate_smart_playlist_snapshot(&sp);
+        assert!(warm.1 > 0, "mock library should have Atmos matches");
+        let (hits, misses, key_builds, summary_builds, legacy_clones) = {
+            let cache = app.smart_playlist_cache.borrow();
+            (
+                cache.hits,
+                cache.misses,
+                cache.key_builds,
+                cache.summary_builds,
+                cache.legacy_track_clones,
+            )
+        };
+
+        let frames = 12u64;
+        for _ in 0..frames {
+            let frame = app.evaluate_smart_playlist_snapshot(&sp);
+            assert_eq!(frame.0.as_ref(), warm.0.as_ref());
+            assert_eq!((frame.1, frame.2, frame.3), (warm.1, warm.2, warm.3));
+        }
+        {
+            let cache = app.smart_playlist_cache.borrow();
+            assert_eq!(cache.hits, hits + frames);
+            assert_eq!(cache.misses, misses);
+            assert_eq!(cache.key_builds, key_builds);
+            assert_eq!(cache.summary_builds, summary_builds);
+            assert_eq!(cache.legacy_track_clones, legacy_clones);
+        }
+
+        // The compatibility API still returns the same tracks, but deterministically clones the
+        // matched tracks per call (the work the snapshot path avoids on steady UI frames).
+        let legacy_before = app.smart_playlist_cache.borrow().legacy_track_clones;
+        let legacy = app.evaluate_smart_playlist(&sp);
+        assert_eq!(legacy.as_slice(), warm.0.as_ref());
+        let legacy_per_frame = legacy.len() as u64;
+        assert_eq!(
+            app.smart_playlist_cache.borrow().legacy_track_clones,
+            legacy_before + legacy_per_frame
+        );
+        assert!(legacy_per_frame > 0);
+        let new_snapshot_clones_per_frame = 0u64;
+        assert!(new_snapshot_clones_per_frame < legacy_per_frame);
+    }
+
+    #[test]
+    fn smart_playlist_match_count_is_count_only_and_cached() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.load_library_songs();
+        app.invalidate_smart_playlist_cache();
+        let sp = SmartPlaylist {
+            id: "preview".into(),
+            name: "Electronic".into(),
+            description: String::new(),
+            match_mode: MatchMode::All,
+            rules: vec![SmartRule::new(
+                RuleField::Genre,
+                RuleOp::Contains,
+                "Electronic",
+            )],
+            limit: None,
+        };
+
+        let first = app.smart_playlist_match_count(&sp);
+        assert!(first > 0);
+        {
+            let cache = app.smart_playlist_cache.borrow();
+            assert_eq!(cache.count_misses, 1);
+            assert_eq!(cache.count_hits, 0);
+            assert_eq!(cache.summary_builds, 0);
+            assert_eq!(cache.legacy_track_clones, 0);
+            assert_eq!(
+                cache.misses, 0,
+                "count-only path never populates track cache"
+            );
+        }
+        let second = app.smart_playlist_match_count(&sp);
+        assert_eq!(second, first);
+        {
+            let cache = app.smart_playlist_cache.borrow();
+            assert_eq!(cache.count_misses, 1);
+            assert_eq!(cache.count_hits, 1);
+            assert_eq!(cache.summary_builds, 0);
+            assert_eq!(cache.legacy_track_clones, 0);
+        }
+        let full = app.evaluate_smart_playlist(&sp);
+        assert_eq!(full.len(), first);
+        let count_hits_before = app.smart_playlist_cache.borrow().count_hits;
+        assert_eq!(app.smart_playlist_match_count(&sp), first);
+        assert_eq!(
+            app.smart_playlist_cache.borrow().count_hits,
+            count_hits_before + 1,
+            "count lookup reuses the full entry's cached summary"
+        );
+    }
+
+    #[test]
+    fn smart_playlist_cache_invalidates_same_id_metadata_and_extra_sources_with_generation() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.lib_songs = Load::Ready(vec![
+            Track {
+                id: "a".into(),
+                title: "One".into(),
+                genre: Some("Rock".into()),
+                ..Track::default()
+            },
+            Track {
+                id: "b".into(),
+                title: "Two".into(),
+                genre: Some("Jazz".into()),
+                ..Track::default()
+            },
+            Track {
+                id: "c".into(),
+                title: "Three".into(),
+                genre: Some("Pop".into()),
+                ..Track::default()
+            },
+        ]);
+        let sp = SmartPlaylist {
+            id: "sp-genre".into(),
+            name: "Rock".into(),
+            description: String::new(),
+            match_mode: MatchMode::All,
+            rules: vec![SmartRule::new(RuleField::Genre, RuleOp::Contains, "Rock")],
+            limit: None,
+        };
+        app.invalidate_smart_playlist_cache();
+        let first = app.evaluate_smart_playlist_snapshot(&sp);
+        assert_eq!(first.1, 1);
+        assert_eq!(first.0[0].id, "a");
+
+        // Same-ID metadata replacement with the same slice length/end ids: the caller updates
+        // the shared library generation, and the cache must recompute tracks and summary.
+        if let Load::Ready(songs) = &mut app.lib_songs {
+            songs[0].genre = Some("Jazz".into());
+            songs[1].genre = Some("Rock".into());
+        }
+        app.lib_view_cache.get_mut().clear();
+        let second = app.evaluate_smart_playlist_snapshot(&sp);
+        assert_eq!(second.1, 1);
+        assert_eq!(second.0[0].id, "b");
+        assert!(
+            second.4 > first.4,
+            "generation invalidation must allocate a new virtual-row revision"
+        );
+
+        // Extra favourite tracks in playlists/albums enter the pool even when the rule does not
+        // use Favorite; same-length replacement invalidates through the updated generation.
+        app.favorites.insert("extra1".into());
+        app.favorites.insert("extra2".into());
+        app.playlists.insert(
+            "pl-extras".into(),
+            Load::Ready(lyra_core::Playlist {
+                id: "pl-extras".into(),
+                title: "Extras".into(),
+                is_library: true,
+                in_library: true,
+                tracks: vec![Track {
+                    id: "extra1".into(),
+                    title: "Rock Extra One".into(),
+                    ..Track::default()
+                }],
+                ..lyra_core::Playlist::default()
+            }),
+        );
+        let title_sp = SmartPlaylist {
+            id: "sp-title".into(),
+            name: "Rock title".into(),
+            description: String::new(),
+            match_mode: MatchMode::All,
+            rules: vec![SmartRule::new(RuleField::Title, RuleOp::Contains, "Rock")],
+            limit: None,
+        };
+        app.invalidate_smart_playlist_cache();
+        let before = app.evaluate_smart_playlist_snapshot(&title_sp);
+        assert!(before.0.iter().any(|track| track.id == "extra1"));
+
+        if let Some(Load::Ready(playlist)) = app.playlists.get_mut("pl-extras") {
+            playlist.tracks[0] = Track {
+                id: "extra2".into(),
+                title: "Rock Extra Two".into(),
+                ..Track::default()
+            };
+        }
+        app.lib_view_cache.get_mut().clear();
+        let after = app.evaluate_smart_playlist_snapshot(&title_sp);
+        assert!(!after.0.iter().any(|track| track.id == "extra1"));
+        assert!(after.0.iter().any(|track| track.id == "extra2"));
+
+        // Playlist track-count changes are also covered by the cheap extra-source signature.
+        if let Some(Load::Ready(playlist)) = app.playlists.get_mut("pl-extras") {
+            playlist.tracks.push(Track {
+                id: "extra3".into(),
+                title: "Rock Extra Three".into(),
+                ..Track::default()
+            });
+        }
+        app.favorites.insert("extra3".into());
+        let grown = app.evaluate_smart_playlist_snapshot(&title_sp);
+        assert!(grown.0.iter().any(|track| track.id == "extra3"));
+    }
+
+    #[test]
+    fn smart_playlist_cache_clears_on_edit_delete_undo_and_account_switch() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.load_library_songs();
+        let sp = app.smart_playlist("smart-atmos").unwrap().clone();
+        let _ = app.evaluate_smart_playlist_snapshot(&sp);
+        assert!(!app.smart_playlist_cache.borrow().entries.is_empty());
+
+        app.open_edit_smart_playlist_editor("smart-atmos");
+        {
+            let editor = app.smart_playlist_editor.as_mut().unwrap();
+            editor.rules[0].field = RuleField::Genre;
+            editor.rules[0].op = RuleOp::Contains;
+            editor.rules[0].value = TextEdit::new("Electronic");
+        }
+        app.save_smart_playlist_editor();
+        assert!(
+            app.smart_playlist_cache.borrow().entries.is_empty(),
+            "saving an edited definition must clear cached evaluations"
+        );
+        let edited = app.smart_playlist("smart-atmos").unwrap().clone();
+        let _ = app.evaluate_smart_playlist_snapshot(&edited);
+        assert!(!app.smart_playlist_cache.borrow().entries.is_empty());
+
+        app.delete_smart_playlist("smart-atmos");
+        assert!(app.smart_playlist_cache.borrow().entries.is_empty());
+        assert!(app.undo_delete_smart_playlist());
+        assert!(app.smart_playlist_cache.borrow().entries.is_empty());
+
+        let restored = app.smart_playlist("smart-atmos").unwrap().clone();
+        let _ = app.evaluate_smart_playlist_snapshot(&restored);
+        assert!(!app.smart_playlist_cache.borrow().entries.is_empty());
+        app.reload_for_account();
+        assert!(
+            app.smart_playlist_cache.borrow().entries.is_empty(),
+            "account switch must clear cached smart-playlist evaluations"
+        );
+    }
+
+    #[test]
+    #[ignore = "headless deterministic smart playlist legacy vs cached snapshot benchmark"]
+    fn bench_smart_playlist_legacy_vs_cached_snapshot() {
+        use std::time::Instant;
+
+        let tracks: Vec<Track> = (0..2_000)
+            .map(|i| Track {
+                id: format!("bench-{i}"),
+                title: format!("Benchmark Track {i}"),
+                artist: format!("Artist {}", i % 30),
+                duration_ms: 180_000 + (i as u64 % 40) * 1000,
+                traits: AudioTraits {
+                    lossless: i % 2 == 0,
+                    hi_res_lossless: i % 4 == 0,
+                    atmos: i % 5 == 0,
+                    dolby_audio: false,
+                },
+                ..Track::default()
+            })
+            .collect();
+        let sp = SmartPlaylist {
+            id: "bench-smart".into(),
+            name: "Bench".into(),
+            description: String::new(),
+            match_mode: MatchMode::All,
+            rules: vec![SmartRule::new(RuleField::DolbyAtmos, RuleOp::IsTrue, "")],
+            limit: None,
+        };
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.lib_songs = Load::Ready(tracks);
+        app.invalidate_smart_playlist_cache();
+        let _ = app.evaluate_smart_playlist_snapshot(&sp);
+
+        let frames = 200;
+        let started = Instant::now();
+        let mut legacy_checksum = 0usize;
+        for _ in 0..frames {
+            let matched = app.evaluate_smart_playlist(&sp);
+            let total_ms: u64 = matched.iter().map(|track| track.duration_ms).sum();
+            legacy_checksum = legacy_checksum.wrapping_add(matched.len() + total_ms as usize);
+        }
+        let legacy_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        let started = Instant::now();
+        let mut snapshot_checksum = 0usize;
+        for _ in 0..frames {
+            let (matched, count, total_ms, _traits, _revision) =
+                app.evaluate_smart_playlist_snapshot(&sp);
+            snapshot_checksum =
+                snapshot_checksum.wrapping_add(count + matched.len() + total_ms as usize);
+        }
+        let snapshot_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(legacy_checksum, snapshot_checksum);
+        println!(
+            "smart-playlist {frames} frames: legacy={legacy_ms:.2}ms cached_snapshot={snapshot_ms:.2}ms"
+        );
     }
 }

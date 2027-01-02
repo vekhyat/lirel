@@ -16,6 +16,7 @@ mod library_write;
 mod locale;
 mod lyrics;
 mod map;
+mod paging;
 mod pins;
 mod playlists;
 mod profile;
@@ -33,9 +34,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lyra_core::net;
 use lyra_core::{
-    Album, Artist, BrowseHome, CancelToken, Catalog, Credentials, FavoriteState, Genre,
-    GenreDetail, Item, Lyrics, MotionCover, MotionTarget, Playlist, SearchResults,
-    SearchSuggestions, Shelf, StationGenre, Track,
+    Album, AlbumCore, AlbumDetails, Artist, BrowseHome, CancelToken, Catalog, Credentials,
+    FavoriteState, Genre, GenreDetail, Item, Lyrics, MotionCover, MotionTarget, Playlist,
+    SearchResults, SearchSuggestions, Shelf, StationGenre, Track,
 };
 use serde::de::DeserializeOwned;
 
@@ -74,9 +75,11 @@ const MAX_REC_EXPAND_REQUESTS: usize = 12;
 const MAX_RECENTLY_PLAYED_PAGES: usize = 2;
 const JSON_BODY_LIMIT: u64 = 16 * 1024 * 1024;
 const ALBUM_INCLUDE: &str = "tracks,artists,library";
-const ALBUM_SONG_INCLUDE: &str = "artists,composers,library";
+const ALBUM_SONG_INCLUDE: &str = "artists,library";
 const PLAYLIST_INCLUDE: &str = "tracks,library";
-const PLAYLIST_SONG_INCLUDE: &str = "albums,artists,library";
+// Asking Apple for `albums` on 100 playlist songs adds multi-second server latency;
+// song attributes already carry `albumName` and album clicks resolve IDs on demand.
+const PLAYLIST_SONG_INCLUDE: &str = "artists,library";
 /// Enough for 100,000 songs, the most Apple keeps in one library.
 const MAX_PAGES: usize = 1000;
 /// Apple sends `tags` only when asked. They mark Favorite Songs, whatever its title.
@@ -338,6 +341,8 @@ struct Inner {
     /// The web token a test's Apple gives next; without one it gives the same again.
     #[cfg(test)]
     next_token: Mutex<Option<String>>,
+    #[cfg(test)]
+    persist_locale_cache: AtomicBool,
     storefront_lock: Mutex<()>,
     locale: Mutex<Option<locale::Cache>>,
     cache: Mutex<CatalogCache>,
@@ -394,6 +399,8 @@ impl AppleMusic {
                 on_token_renewed: OnceLock::new(),
                 #[cfg(test)]
                 next_token: Mutex::new(None),
+                #[cfg(test)]
+                persist_locale_cache: AtomicBool::new(false),
                 storefront_lock: Mutex::new(()),
                 locale: Mutex::new(None),
                 cache: Mutex::new(CatalogCache::default()),
@@ -413,6 +420,8 @@ impl AppleMusic {
                 on_token_renewed: OnceLock::new(),
                 #[cfg(test)]
                 next_token: Mutex::new(None),
+                #[cfg(test)]
+                persist_locale_cache: AtomicBool::new(false),
                 storefront_lock: Mutex::new(()),
                 locale: Mutex::new(None),
                 cache: Mutex::new(CatalogCache::default()),
@@ -441,6 +450,24 @@ impl AppleMusic {
         {
             false
         }
+    }
+
+    fn locale_cache_allowed(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.inner.persist_locale_cache.load(Ordering::Acquire) || !self.is_custom_test_base()
+        }
+        #[cfg(not(test))]
+        {
+            !self.is_custom_test_base()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_persisted_locale_cache(&self) {
+        self.inner
+            .persist_locale_cache
+            .store(true, Ordering::Release);
     }
 
     fn absolute_url(&self, url_or_path: &str) -> String {
@@ -524,7 +551,7 @@ impl AppleMusic {
         let tag =
             locale::language_from_storefront(locale::system_language_tag(), fallback, Some(sf));
         if !tag.is_empty() {
-            if !self.is_custom_test_base() {
+            if self.locale_cache_allowed() {
                 locale::remember_storefront_language(&encoded, &tag);
             }
             *lock(&self.inner.locale) = Some(locale::Cache {
@@ -591,23 +618,12 @@ impl AppleMusic {
         Ok(artist.favorite)
     }
 
-    fn hydrate_library_artist_favorite(&self, artist: &mut Artist) -> lyra_core::Result<()> {
-        if artist.favorite.is_known() {
-            return Ok(());
-        }
-        let Some(catalog_id) = artist.catalog_id.as_deref().map(str::trim).filter(|id| {
-            !id.is_empty()
-                && !id.starts_with("r.")
-                && !id.starts_with("l.")
-                && !id.starts_with("p.")
-        }) else {
-            return Ok(());
-        };
+    fn library_artist_favorite_state(
+        &self,
+        catalog_id: &str,
+    ) -> lyra_core::Result<Option<FavoriteState>> {
         match self.catalog_artist_favorite_state(catalog_id) {
-            Ok(state) => {
-                artist.favorite = state;
-                Ok(())
-            }
+            Ok(state) => Ok(Some(state)),
             Err(err)
                 if matches!(
                     err,
@@ -618,7 +634,7 @@ impl AppleMusic {
             }
             Err(err) => {
                 log::debug!("library artist favorite unavailable for {catalog_id}: {err}");
-                Ok(())
+                Ok(None)
             }
         }
     }
@@ -669,7 +685,7 @@ impl AppleMusic {
         if let Some(tag) = check() {
             return Ok(tag);
         }
-        if !self.is_custom_test_base()
+        if self.locale_cache_allowed()
             && let Some(tag) = locale::cached_storefront_language(&storefront)
         {
             *lock(&self.inner.locale) = Some(locale::Cache {
@@ -679,7 +695,7 @@ impl AppleMusic {
             return Ok(tag);
         }
         let tag = self.lookup_language(&storefront);
-        if !self.is_custom_test_base() {
+        if self.locale_cache_allowed() {
             locale::remember_storefront_language(&storefront, &tag);
         }
         *lock(&self.inner.locale) = Some(locale::Cache {
@@ -995,6 +1011,7 @@ impl AppleMusic {
             query,
             JSON_BODY_LIMIT,
             |candidate| self.url_allowed(candidate),
+            true,
         )
     }
 
@@ -1318,6 +1335,77 @@ impl AppleMusic {
         Ok(out)
     }
 
+    /// Typed pages fetched with bounded ordered parallel offset batches where the endpoint's
+    /// cursors are unambiguous. Callers that need a complete list collect every page before
+    /// returning it, so the UI never renders a partial list.
+    fn collect_typed_streaming<T, U>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        max_pages: usize,
+        map: impl FnMut(T) -> Option<U>,
+        on_page: &mut dyn FnMut(Vec<U>) -> bool,
+    ) -> lyra_core::Result<()>
+    where
+        T: DeserializeOwned + Send,
+    {
+        let first: ApiPage<T> = self.get_query_typed(path, query)?;
+        let start_offset = query
+            .iter()
+            .find(|(key, _)| *key == "offset")
+            .and_then(|(_, value)| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let limit_hint = query
+            .iter()
+            .find(|(key, _)| *key == "limit")
+            .and_then(|(_, value)| value.parse::<usize>().ok());
+        let first_url = format!("{path}?offset={start_offset}");
+        let fetch = |url: &str| -> lyra_core::Result<paging::Page<T>> {
+            let extra = missing_page_query(url, query);
+            let page: ApiPage<T> = self.fetch_typed(url, &extra)?;
+            Ok(paging::Page {
+                items: page.data,
+                next: page.next,
+            })
+        };
+        paging::stream_pages(
+            paging::PageStart::Fetched {
+                page: paging::Page {
+                    items: first.data,
+                    next: first.next,
+                },
+                url: first_url,
+                offset: Some(start_offset),
+            },
+            limit_hint,
+            max_pages,
+            fetch,
+            map,
+            |url| self.absolute_url(url),
+            |url| self.url_allowed(url),
+            on_page,
+        )
+    }
+
+    /// Collects every page before returning so callers only ever see a complete list.
+    fn collect_typed_complete<T, U>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        max_pages: usize,
+        map: impl FnMut(T) -> Option<U>,
+    ) -> lyra_core::Result<Vec<U>>
+    where
+        T: DeserializeOwned + Send,
+    {
+        let mut out = Vec::new();
+        self.collect_typed_streaming(path, query, max_pages, map, &mut |page| {
+            out.extend(page);
+            true
+        })?;
+        Ok(out)
+    }
+
     /// Library songs from `offset`, by the page. Stops when `on_page` returns `false`.
     fn library_songs_from(
         &self,
@@ -1347,9 +1435,10 @@ impl AppleMusic {
         ];
         let mut delivered = false;
         for (i, query) in queries.iter().enumerate() {
-            let result = self.collect_typed_paged(
+            let result = self.collect_typed_streaming(
                 "/v1/me/library/songs",
                 query,
+                MAX_PAGES,
                 map::into_track,
                 &mut |page| {
                     delivered = true;
@@ -1423,33 +1512,64 @@ impl AppleMusic {
         Ok(out)
     }
 
-    fn collect_catalog_max(
+    fn recommendation_first_page(
         &self,
-        path: &str,
-        query: &[(&str, &str)],
-        max_pages: usize,
-    ) -> lyra_core::Result<Vec<serde_json::Value>> {
-        let mut page = self.get_catalog(path, query)?;
-        let next = next_link(&page);
-        let mut items = take_data_array(&mut page);
-        if max_pages > 1
-            && let Some(next) = next
-        {
-            match paginate_max_with(
-                &next,
-                max_pages - 1,
-                |u| self.absolute_url(u),
-                |u| self.url_allowed(u),
-                |url| self.get_api(url),
-            ) {
-                Ok(more) => items.extend(more),
-                Err(lyra_core::Error::SessionExpired) => {
-                    return Err(lyra_core::Error::SessionExpired);
+    ) -> lyra_core::Result<(paging::Page<serde_json::Value>, Option<usize>)> {
+        let path = "/v1/me/recommendations";
+        match self.get_catalog(path, HOME_REC_QUERY) {
+            Ok(value) => {
+                let page = value_page_from(value);
+                if !page.items.is_empty() {
+                    return Ok((page, None));
                 }
-                Err(err) => log::warn!("pagination stopped early for {path}: {err}"),
+            }
+            Err(lyra_core::Error::SessionExpired) => {
+                return Err(lyra_core::Error::SessionExpired);
+            }
+            Err(err) => {
+                log::warn!("listen-now recommendations unavailable, falling back: {err}");
             }
         }
-        Ok(items)
+        let value = self.get_catalog(path, &[("limit", "10")])?;
+        Ok((value_page_from(value), Some(10)))
+    }
+
+    fn recommendation_later_pages(
+        &self,
+        next: String,
+        previous_len: usize,
+        limit_hint: Option<usize>,
+    ) -> lyra_core::Result<Vec<serde_json::Value>> {
+        let fetch = |url: &str| -> lyra_core::Result<paging::Page<serde_json::Value>> {
+            Ok(value_page_from(self.get_api(url)?))
+        };
+        let mut more = Vec::new();
+        let result = paging::stream_pages(
+            paging::PageStart::After {
+                previous_len,
+                url: "/v1/me/recommendations?offset=0".into(),
+                offset: Some(0),
+                next,
+            },
+            limit_hint,
+            MAX_HOME_REC_PAGES.saturating_sub(1),
+            fetch,
+            Some,
+            |url| self.absolute_url(url),
+            |url| self.url_allowed(url),
+            &mut |page| {
+                more.extend(page);
+                true
+            },
+        );
+        match result {
+            Ok(()) => Ok(more),
+            Err(lyra_core::Error::SessionExpired) => Err(lyra_core::Error::SessionExpired),
+            Err(err) => {
+                log::warn!("pagination stopped early for /v1/me/recommendations: {err}");
+                Ok(more)
+            }
+        }
     }
 
     fn charts_home(&self) -> lyra_core::Result<Vec<Shelf>> {
@@ -1475,27 +1595,13 @@ impl AppleMusic {
         if let Some(cached) = self.cached_recommendations(&sf, &tag) {
             return Ok(cached);
         }
-        let mut recs = match self.collect_catalog_max(
-            "/v1/me/recommendations",
-            HOME_REC_QUERY,
-            MAX_HOME_REC_PAGES,
-        ) {
-            Ok(recs) if !recs.is_empty() => recs,
-            Err(lyra_core::Error::SessionExpired) => return Err(lyra_core::Error::SessionExpired),
-            Ok(_) => self.collect_catalog_max(
-                "/v1/me/recommendations",
-                &[("limit", "10")],
-                MAX_HOME_REC_PAGES,
-            )?,
-            Err(err) => {
-                log::warn!("listen-now recommendations unavailable, falling back: {err}");
-                self.collect_catalog_max(
-                    "/v1/me/recommendations",
-                    &[("limit", "10")],
-                    MAX_HOME_REC_PAGES,
-                )?
-            }
-        };
+        let (first, limit_hint) = self.recommendation_first_page()?;
+        let first_len = first.items.len();
+        let outer_next = first.next.filter(|next| !next.is_empty());
+        let mut recs = first.items;
+        if let Some(next) = outer_next {
+            recs.extend(self.recommendation_later_pages(next, first_len, limit_hint)?);
+        }
         map::dedupe_recommendations(&mut recs);
         self.expand_recommendations_parallel(&mut recs)?;
         let non_empty = !recs.is_empty();
@@ -1724,7 +1830,7 @@ impl AppleMusic {
             &[
                 ("include", ALBUM_INCLUDE),
                 ("include[songs]", ALBUM_SONG_INCLUDE),
-                ("extend", "editorialNotes,extendedAssetUrls"),
+                ("extend", "editorialNotes"),
                 ("views", album_views::VIEWS),
             ],
         )?;
@@ -1775,6 +1881,121 @@ impl AppleMusic {
         );
         map::mark_popular_tracks(&mut album, &top_songs);
         Ok(album)
+    }
+
+    fn catalog_album_core(&self, id: &str) -> lyra_core::Result<AlbumCore> {
+        let sf = self.storefront()?;
+        let id = path_id(id)?;
+        let page: ApiPage<RawResource> = self.get_catalog_typed(
+            &format!("/v1/catalog/{sf}/albums/{id}"),
+            &[
+                ("include", ALBUM_INCLUDE),
+                ("include[songs]", ALBUM_SONG_INCLUDE),
+                ("extend", "editorialNotes"),
+            ],
+        )?;
+        let mut resource = page
+            .data
+            .into_iter()
+            .next()
+            .ok_or(lyra_core::Error::NotFound)?;
+        let tracks_next = resource
+            .relationships
+            .as_mut()
+            .and_then(|r| r.tracks.next.take());
+        let mut album = map::into_album(resource, true).ok_or(lyra_core::Error::NotFound)?;
+        // A multi-page album must not become Ready (for counts, total duration or playback)
+        // until every track page has arrived. Single-page albums still finish in one RTT.
+        if let Some(next) = tracks_next.as_deref() {
+            self.extend_tracks(Some(next), &mut album.tracks)?;
+        }
+        map::inherit_album(
+            &mut album.tracks,
+            &album.id,
+            &album.title,
+            &album.artist,
+            album.artist_id.as_deref(),
+            album.genre.as_deref(),
+            album.release_date.as_deref(),
+        );
+        if let Some(artist_id) = album.artist_id.as_deref()
+            && let Some(cached) = self.cached_artist_context(&sf, artist_id)
+        {
+            album.more_by = cached
+                .albums
+                .iter()
+                .filter(|a| a.id != album.id && !a.title.is_empty())
+                .take(24)
+                .cloned()
+                .collect();
+            map::mark_popular_tracks(&mut album, &cached.top_songs);
+        }
+        Ok(AlbumCore {
+            album,
+            extra_tracks_next: None,
+            catalog_id: None,
+            needs_details: true,
+        })
+    }
+
+    fn fetch_album_views(&self, sf: &str, id: &str) -> (Vec<Album>, Vec<Album>) {
+        let Ok(encoded) = path_id(id) else {
+            return (Vec::new(), Vec::new());
+        };
+        let Ok(page) = self.get_catalog_typed::<ApiPage<RawResource>>(
+            &format!("/v1/catalog/{sf}/albums/{encoded}"),
+            &[("views", album_views::VIEWS)],
+        ) else {
+            return (Vec::new(), Vec::new());
+        };
+        let Some(views) = page.data.into_iter().next().and_then(|r| r.views) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut scratch = Album {
+            id: id.to_string(),
+            ..Album::default()
+        };
+        album_views::apply(&mut scratch, *views);
+        (scratch.related, scratch.other_versions)
+    }
+
+    fn fetch_playlist_first_page(&self, id: &str) -> lyra_core::Result<(Playlist, Option<String>)> {
+        let encoded = path_id(id)?;
+        let page: ApiPage<RawResource> = if id.starts_with("p.") {
+            self.require_user()?;
+            self.get_query_typed(
+                &format!("/v1/me/library/playlists/{encoded}"),
+                &[("include", "tracks,catalog"), PLAYLIST_TAGS],
+            )?
+        } else {
+            let sf = self.storefront()?;
+            self.get_catalog_typed(
+                &format!("/v1/catalog/{sf}/playlists/{encoded}"),
+                &[
+                    ("include", PLAYLIST_INCLUDE),
+                    ("include[songs]", PLAYLIST_SONG_INCLUDE),
+                ],
+            )?
+        };
+        let mut resource = page
+            .data
+            .into_iter()
+            .next()
+            .ok_or(lyra_core::Error::NotFound)?;
+        let tracks_next = resource
+            .relationships
+            .as_mut()
+            .and_then(|r| r.tracks.next.take());
+        let mut playlist =
+            map::into_playlist(resource, Vec::new()).ok_or(lyra_core::Error::NotFound)?;
+        if id.starts_with("p.") {
+            playlist.is_library = true;
+        }
+        let pid = playlist.id.clone();
+        for track in &mut playlist.tracks {
+            track.source = Some(lyra_core::PlaySource::Playlist(pid.clone()));
+        }
+        Ok((playlist, tracks_next))
     }
 
     fn library_album(&self, id: &str) -> lyra_core::Result<Album> {
@@ -1908,41 +2129,58 @@ impl Catalog for AppleMusic {
         }
     }
 
-    fn playlist(&self, id: &str) -> lyra_core::Result<Playlist> {
-        let encoded = path_id(id)?;
-        let page: ApiPage<RawResource> = if id.starts_with("p.") {
-            self.require_user()?;
-            self.get_query_typed(
-                &format!("/v1/me/library/playlists/{encoded}"),
-                &[("include", "tracks,catalog"), PLAYLIST_TAGS],
-            )?
-        } else {
-            let sf = self.storefront()?;
-            self.get_catalog_typed(
-                &format!("/v1/catalog/{sf}/playlists/{encoded}"),
-                &[
-                    ("include", PLAYLIST_INCLUDE),
-                    ("include[songs]", PLAYLIST_SONG_INCLUDE),
-                ],
-            )?
-        };
-        let mut resource = page
-            .data
-            .into_iter()
-            .next()
-            .ok_or(lyra_core::Error::NotFound)?;
-        let tracks_next = resource
-            .relationships
-            .as_mut()
-            .and_then(|r| r.tracks.next.take());
-        let mut playlist =
-            map::into_playlist(resource, Vec::new()).ok_or(lyra_core::Error::NotFound)?;
-        if id.starts_with("p.") {
-            playlist.is_library = true;
+    fn splits_album_summary(&self) -> bool {
+        true
+    }
+
+    fn album_summary(&self, id: &str) -> lyra_core::Result<AlbumCore> {
+        if id.starts_with("l.") {
+            // Library albums use the existing full resolution: catalog enrichment replaces the
+            // library track list, so nothing may be shown or played until that choice is final.
+            return Ok(AlbumCore {
+                album: self.library_album(id)?,
+                extra_tracks_next: None,
+                catalog_id: None,
+                needs_details: false,
+            });
         }
+        self.catalog_album_core(id)
+    }
+
+    fn album_details(&self, id: &str, core: &AlbumCore) -> lyra_core::Result<AlbumDetails> {
+        if id.starts_with("l.") {
+            return Ok(AlbumDetails::default());
+        }
+        let sf = self.storefront()?;
+        let album_id = &core.album.id;
+        let artist_id = core.album.artist_id.as_deref();
+        let ((related, other_versions), (more_by, top_songs)) = std::thread::scope(|s| {
+            let views_h = spawn_inheriting(s, || self.fetch_album_views(&sf, album_id));
+            let ctx_h = artist_id
+                .map(|aid| spawn_inheriting(s, || self.artist_context(&sf, aid, album_id)));
+            let views = views_h.join().unwrap_or_default();
+            let ctx = ctx_h
+                .and_then(|h| h.join().ok())
+                .unwrap_or_else(|| (Vec::new(), Arc::from([])));
+            (views, ctx)
+        });
+        Ok(AlbumDetails {
+            catalog_album: None,
+            extra_tracks: Vec::new(),
+            more_by,
+            related,
+            other_versions,
+            top_songs: top_songs.to_vec(),
+        })
+    }
+
+    fn playlist(&self, id: &str) -> lyra_core::Result<Playlist> {
+        let (mut playlist, tracks_next) = self.fetch_playlist_first_page(id)?;
+        let initial_len = playlist.tracks.len();
         self.extend_tracks(tracks_next.as_deref(), &mut playlist.tracks)?;
-        for track in &mut playlist.tracks {
-            track.source = Some(lyra_core::PlaySource::Playlist(playlist.id.clone()));
+        let pid = playlist.id.clone();
+        for track in &mut playlist.tracks[initial_len..] {
+            track.source = Some(lyra_core::PlaySource::Playlist(pid.clone()));
         }
         Ok(playlist)
     }
@@ -1977,16 +2215,39 @@ impl Catalog for AppleMusic {
             .into_iter()
             .next()
             .ok_or(lyra_core::Error::NotFound)?;
-        if let Some(next) = resource
-            .relationships
-            .as_mut()
-            .and_then(|r| r.albums.next.take())
+        if let Some(rels) = resource.relationships.as_mut()
+            && let Some(next) = rels.albums.next.take()
         {
-            let mut extra = Vec::new();
-            self.paged_typed(&next, MAX_PAGES, |item: RawResource| extra.push(item))?;
-            if let Some(rels) = resource.relationships.as_mut() {
-                rels.albums.data.extend(extra);
-            }
+            let first_items = std::mem::take(&mut rels.albums.data);
+            let mut all_albums = Vec::new();
+            let fetch = |url: &str| -> lyra_core::Result<paging::Page<RawResource>> {
+                let page: ApiPage<RawResource> = self.fetch_typed(url, &[])?;
+                Ok(paging::Page {
+                    items: page.data,
+                    next: page.next,
+                })
+            };
+            paging::stream_pages(
+                paging::PageStart::Fetched {
+                    page: paging::Page {
+                        items: first_items,
+                        next: Some(next),
+                    },
+                    url: format!("{path}?offset=0"),
+                    offset: Some(0),
+                },
+                Some(100),
+                MAX_PAGES,
+                fetch,
+                Some,
+                |url| self.absolute_url(url),
+                |url| self.url_allowed(url),
+                &mut |page| {
+                    all_albums.extend(page);
+                    true
+                },
+            )?;
+            rels.albums.data = all_albums;
         }
         let mut artist = map::into_artist(resource).ok_or(lyra_core::Error::NotFound)?;
         reconcile_artist_favorite(&mut artist, signed_in && !public_fallback);
@@ -2179,18 +2440,20 @@ impl Catalog for AppleMusic {
 
     fn library_playlists(&self) -> lyra_core::Result<Vec<Playlist>> {
         self.require_user()?;
-        self.collect_typed(
+        self.collect_typed_complete(
             "/v1/me/library/playlists",
             &[("limit", "100"), PLAYLIST_TAGS],
+            MAX_PAGES,
             |r| map::into_playlist(r, Vec::new()),
         )
     }
 
     fn library_albums(&self) -> lyra_core::Result<Vec<Album>> {
         self.require_user()?;
-        self.collect_typed(
+        self.collect_typed_complete(
             "/v1/me/library/albums",
             &[("limit", "100"), ("include", "catalog")],
+            MAX_PAGES,
             |r| map::into_album(r, true),
         )
     }
@@ -2225,9 +2488,10 @@ impl Catalog for AppleMusic {
 
     fn recently_added(&self) -> lyra_core::Result<Vec<Item>> {
         self.require_user()?;
-        self.collect_typed(
+        self.collect_typed_complete(
             RECENTLY_ADDED_PATH,
             &[("limit", "25"), ("include", "catalog")],
+            MAX_PAGES,
             map::into_item,
         )
     }
@@ -2236,9 +2500,10 @@ impl Catalog for AppleMusic {
         self.require_user()?;
         // List rows do not show favourite stars; artist detail hydration fetches the
         // account mark on demand instead of issuing a per-artist catalog request storm.
-        self.collect_typed(
+        self.collect_typed_complete(
             "/v1/me/library/artists",
             &[("limit", "100"), ("include", "catalog")],
+            MAX_PAGES,
             library_artists::into_artist,
         )
     }
@@ -2246,7 +2511,7 @@ impl Catalog for AppleMusic {
     fn library_artist(&self, id: &str) -> lyra_core::Result<Artist> {
         self.require_user()?;
         let id = path_id(id)?;
-        let (artist_res, albums_res) = std::thread::scope(|s| {
+        let (artist_res, albums_res, favorite_res) = std::thread::scope(|s| {
             let albums_path = format!("/v1/me/library/artists/{id}/albums");
             let albums_h = spawn_inheriting(s, move || {
                 self.collect_typed(
@@ -2255,24 +2520,48 @@ impl Catalog for AppleMusic {
                     |r| map::into_album(r, true),
                 )
             });
-            let artist_res = self.get_query_typed::<ApiPage<RawResource>>(
-                &format!("/v1/me/library/artists/{id}"),
-                &[("include", "catalog")],
-            );
+            let artist_res = self
+                .get_query_typed::<ApiPage<RawResource>>(
+                    &format!("/v1/me/library/artists/{id}"),
+                    &[("include", "catalog")],
+                )
+                .and_then(|page| {
+                    page.data
+                        .into_iter()
+                        .next()
+                        .and_then(library_artists::into_artist)
+                        .ok_or(lyra_core::Error::NotFound)
+                });
+            // The artist response carries the catalog ID, so account favorite hydration can
+            // overlap the slower albums response instead of waiting for it to finish.
+            let favorite_h = match &artist_res {
+                Ok(artist) if !artist.favorite.is_known() => {
+                    library_artist_favorite_catalog_id(artist).map(|catalog_id| {
+                        let catalog_id = catalog_id.to_string();
+                        spawn_inheriting(s, move || self.library_artist_favorite_state(&catalog_id))
+                    })
+                }
+                _ => None,
+            };
             let albums_res = albums_h.join().unwrap_or_else(|_| {
                 Err(lyra_core::Error::Other(
                     "library artist worker panicked".into(),
                 ))
             });
-            (artist_res, albums_res)
+            let favorite_res = favorite_h.map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    Err(lyra_core::Error::Other(
+                        "library artist favorite worker panicked".into(),
+                    ))
+                })
+            });
+            (artist_res, albums_res, favorite_res)
         });
-        let mut artist = artist_res?
-            .data
-            .into_iter()
-            .next()
-            .and_then(library_artists::into_artist)
-            .ok_or(lyra_core::Error::NotFound)?;
+        let mut artist = artist_res?;
         artist.albums = albums_res?;
+        if let Some(state) = favorite_res.transpose()?.flatten() {
+            artist.favorite = state;
+        }
         artist.top_songs = artist
             .albums
             .iter()
@@ -2282,8 +2571,11 @@ impl Catalog for AppleMusic {
                 t
             })
             .collect();
-        self.hydrate_library_artist_favorite(&mut artist)?;
         Ok(artist)
+    }
+
+    fn hydrates_library_artist_favorites(&self) -> bool {
+        true
     }
 
     fn made_for_you(&self) -> lyra_core::Result<Vec<Playlist>> {
@@ -2300,6 +2592,23 @@ impl Catalog for AppleMusic {
         Ok(library_artists::merge_made_for_you_with_library(
             &recs_res?.made_for_you,
             &library_res?,
+        ))
+    }
+
+    fn is_personal_mix(&self, playlist: &Playlist) -> bool {
+        library_artists::is_personal_playlist(&playlist.title)
+    }
+
+    fn made_for_you_with_library(
+        &self,
+        library_playlists: &[Playlist],
+    ) -> lyra_core::Result<Vec<Playlist>> {
+        self.require_user()?;
+        let _ = self.locale_tag()?;
+        let recs = self.load_recommendations()?;
+        Ok(library_artists::merge_made_for_you_with_library(
+            &recs.made_for_you,
+            library_playlists,
         ))
     }
 
@@ -2323,6 +2632,7 @@ impl Catalog for AppleMusic {
             &[],
             10 * 1024 * 1024,
             https_no_userinfo,
+            false,
         )?;
         if let Some(err) = map_http_status(fetched.status, fetched.retry_after) {
             return Err(err);
@@ -2514,33 +2824,49 @@ impl Catalog for AppleMusic {
     }
 }
 
-/// Prefer syllable lyrics, falling back to line-timed lyrics unless rate-limited/offline.
+fn parse_lyrics_page(page: ApiPage<RawLyricsItem>) -> lyra_core::Result<Lyrics> {
+    let attrs = page
+        .data
+        .into_iter()
+        .next()
+        .ok_or(lyra_core::Error::NotFound)?
+        .attributes;
+    for candidate in [attrs.ttml_localizations, attrs.ttml].into_iter().flatten() {
+        let parsed = lyrics::parse_ttml(&candidate);
+        if !parsed.lines.is_empty() {
+            return Ok(parsed);
+        }
+    }
+    Err(lyra_core::Error::NotFound)
+}
+
+/// Fetches syllable and line lyrics in parallel, preferring syllables while retaining the
+/// sequential fallback's error rules (rate limits/offline keep the syllable error).
 /// `NotFound` means that Apple has neither.
 fn fetch_lyrics(
-    mut get: impl FnMut(&str) -> lyra_core::Result<ApiPage<RawLyricsItem>>,
+    get: impl Fn(&str) -> lyra_core::Result<ApiPage<RawLyricsItem>> + Sync,
 ) -> lyra_core::Result<Lyrics> {
-    let parse = |page: ApiPage<RawLyricsItem>| {
-        let attrs = page
-            .data
-            .into_iter()
-            .next()
-            .ok_or(lyra_core::Error::NotFound)?
-            .attributes;
-        for candidate in [attrs.ttml_localizations, attrs.ttml].into_iter().flatten() {
-            let parsed = lyrics::parse_ttml(&candidate);
-            if !parsed.lines.is_empty() {
-                return Ok(parsed);
-            }
-        }
-        Err(lyra_core::Error::NotFound)
-    };
-    match get("syllable-lyrics").and_then(parse) {
+    let (syllable, line) = std::thread::scope(|scope| {
+        let syllable = spawn_inheriting(scope, || get("syllable-lyrics"));
+        let line = spawn_inheriting(scope, || get("lyrics"));
+        let syllable = syllable
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        let line = line
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        (syllable, line)
+    });
+    let syllable = syllable.and_then(parse_lyrics_page);
+    let line = line.and_then(parse_lyrics_page);
+    match syllable {
         Ok(lyrics) => Ok(lyrics),
         Err(err) if lyric_failure_blocks_fallback(&err) => Err(err),
         // That there are no line lyrics says nothing about the request that failed.
-        Err(first) => match get("lyrics").and_then(parse) {
+        Err(first) => match line {
+            Ok(lyrics) => Ok(lyrics),
             Err(lyra_core::Error::NotFound) => Err(first),
-            other => other,
+            Err(other) => Err(other),
         },
     }
 }
@@ -2792,6 +3118,10 @@ pub(crate) fn map_ureq(err: ureq::Error) -> lyra_core::Error {
 }
 
 /// Idempotent GET with redirect allowlist and bounded retry/backoff.
+///
+/// `catalog` marks idempotent catalog/API reads that may answer slowly on a connection used
+/// within [`lyra_core::net`]'s recent window, allowing them to wait longer before a retry on a
+/// fresh connection.
 pub(crate) fn get_limited(
     agent: &ureq::Agent,
     start_url: &str,
@@ -2799,16 +3129,17 @@ pub(crate) fn get_limited(
     query: &[(&str, &str)],
     limit: u64,
     allow: impl Fn(&str) -> bool,
+    catalog: bool,
 ) -> lyra_core::Result<HttpText> {
     if retries_blocked() {
-        return get_once(agent, start_url, headers, query, limit, &allow);
+        return get_once(agent, start_url, headers, query, limit, &allow, catalog);
     }
     if search_cancelled() {
         return Err(lyra_core::Error::Other("search replaced".into()));
     }
     let mut attempt = 1u32;
     loop {
-        match get_once(agent, start_url, headers, query, limit, &allow) {
+        match get_once(agent, start_url, headers, query, limit, &allow, catalog) {
             Ok(fetched)
                 if (fetched.status == 429 || (500..600).contains(&fetched.status))
                     && attempt < MAX_ATTEMPTS =>
@@ -2863,6 +3194,7 @@ fn get_once(
     query: &[(&str, &str)],
     limit: u64,
     allow: impl Fn(&str) -> bool,
+    catalog: bool,
 ) -> lyra_core::Result<HttpText> {
     if !allow(start_url) {
         return Err(lyra_core::Error::Other("refused request url".into()));
@@ -2884,6 +3216,8 @@ fn get_once(
         };
         let mut response = if retries_blocked() {
             request().call()
+        } else if catalog {
+            net::ask_catalog(MAX_IDLE, || request().call())
         } else {
             net::ask(MAX_IDLE, || request().call())
         }
@@ -3084,6 +3418,7 @@ fn paginate(
     paginate_max_with(first_url, MAX_PAGES, absolute_api, api_host_allowed, fetch)
 }
 
+#[cfg(test)]
 fn paginate_max_with(
     first_url: &str,
     max_pages: usize,
@@ -3189,6 +3524,12 @@ fn next_link(page: &serde_json::Value) -> Option<String> {
         .and_then(serde_json::Value::as_str)
         .filter(|v| !v.is_empty())
         .map(str::to_string)
+}
+
+fn value_page_from(mut value: serde_json::Value) -> paging::Page<serde_json::Value> {
+    let next = next_link(&value);
+    let items = take_data_array(&mut value);
+    paging::Page { items, next }
 }
 
 fn take_data_array(page: &mut serde_json::Value) -> Vec<serde_json::Value> {
@@ -3483,6 +3824,13 @@ fn path_id(id: &str) -> lyra_core::Result<String> {
     }
 }
 
+/// Catalog artist ID that can carry a library artist's account favourite mark.
+fn library_artist_favorite_catalog_id(artist: &Artist) -> Option<&str> {
+    artist.catalog_id.as_deref().map(str::trim).filter(|id| {
+        !id.is_empty() && !id.starts_with("r.") && !id.starts_with("l.") && !id.starts_with("p.")
+    })
+}
+
 /// `inFavorites` is only meaningful for a signed-in account request.
 fn reconcile_artist_favorite(artist: &mut Artist, signed_in: bool) {
     if !signed_in {
@@ -3560,6 +3908,12 @@ mod tests {
     fn catalog_reads_ask_for_the_library_relationship() {
         assert!(ALBUM_INCLUDE.split(',').any(|part| part == "library"));
         assert!(ALBUM_SONG_INCLUDE.split(',').any(|part| part == "library"));
+        assert!(
+            !ALBUM_SONG_INCLUDE
+                .split(',')
+                .any(|part| part == "composers"),
+            "composerName is already in song attributes; expanding composers slows album opens"
+        );
         assert!(PLAYLIST_INCLUDE.split(',').any(|part| part == "library"));
         assert!(
             PLAYLIST_SONG_INCLUDE
@@ -3572,9 +3926,10 @@ mod tests {
                 .any(|part| part == "artists")
         );
         assert!(
-            PLAYLIST_SONG_INCLUDE
+            !PLAYLIST_SONG_INCLUDE
                 .split(',')
-                .any(|part| part == "albums")
+                .any(|part| part == "albums"),
+            "albums expansion adds multi-second latency per 100 songs; album links resolve on demand"
         );
     }
 
@@ -3918,31 +4273,42 @@ mod lyric_fetch_tests {
         serde_json::from_str(json).unwrap()
     }
 
+    fn requested(calls: std::sync::Mutex<Vec<String>>) -> Vec<String> {
+        let mut calls = calls.into_inner().unwrap();
+        calls.sort();
+        calls
+    }
+
     #[test]
     fn prefers_syllables_and_falls_back_on_empty_resources() {
         for has_syllables in [true, false] {
-            let mut calls = Vec::new();
+            let calls = std::sync::Mutex::new(Vec::new());
             let got = fetch_lyrics(|kind| {
-                calls.push(kind.to_string());
+                calls.lock().unwrap().push(kind.to_string());
                 if kind == "syllable-lyrics" && !has_syllables {
                     return Ok(page(r#"{"data":[]}"#));
                 }
-                Ok(page(
-                    r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Hello</p>"}}]}"#,
-                ))
+                let json = if kind == "syllable-lyrics" {
+                    r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Syllable</p>"}}]}"#
+                } else {
+                    r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Line</p>"}}]}"#
+                };
+                Ok(page(json))
             })
             .unwrap();
-            assert_eq!(got.lines[0].text, "Hello");
-            assert_eq!(calls[0], "syllable-lyrics");
-            assert_eq!(calls.len(), if has_syllables { 1 } else { 2 });
+            assert_eq!(
+                got.lines[0].text,
+                if has_syllables { "Syllable" } else { "Line" }
+            );
+            assert_eq!(requested(calls), ["lyrics", "syllable-lyrics"]);
         }
     }
 
     #[test]
     fn a_syllable_server_error_still_tries_line_lyrics() {
-        let mut calls = Vec::new();
+        let calls = std::sync::Mutex::new(Vec::new());
         let got = fetch_lyrics(|kind| {
-            calls.push(kind.to_string());
+            calls.lock().unwrap().push(kind.to_string());
             if kind == "syllable-lyrics" {
                 return Err(lyra_core::Error::Network("HTTP 500".into()));
             }
@@ -3952,19 +4318,56 @@ mod lyric_fetch_tests {
         })
         .unwrap();
         assert_eq!(got.lines[0].text, "Hello");
-        assert_eq!(calls, ["syllable-lyrics", "lyrics"]);
+        assert_eq!(requested(calls), ["lyrics", "syllable-lyrics"]);
 
         for err_msg in ["HTTP 429; retry after 30s", "connection reset"] {
-            let mut calls = Vec::new();
-            assert!(
-                fetch_lyrics(|kind| {
-                    calls.push(kind.to_string());
+            let calls = std::sync::Mutex::new(Vec::new());
+            let result = fetch_lyrics(|kind| {
+                calls.lock().unwrap().push(kind.to_string());
+                if kind == "syllable-lyrics" {
                     Err(lyra_core::Error::Network(err_msg.into()))
-                })
-                .is_err()
+                } else {
+                    Ok(page(
+                        r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Line</p>"}}]}"#,
+                    ))
+                }
+            });
+            assert!(
+                matches!(&result, Err(lyra_core::Error::Network(msg)) if msg.as_str() == err_msg),
+                "rate limits/offline keep the syllable error even when line lyrics succeed"
             );
-            assert_eq!(calls, ["syllable-lyrics"]);
+            assert_eq!(requested(calls), ["lyrics", "syllable-lyrics"]);
         }
+    }
+
+    #[test]
+    fn line_lyric_failure_preserves_the_previous_fallback_error() {
+        let result = fetch_lyrics(|kind| {
+            if kind == "syllable-lyrics" {
+                Err(lyra_core::Error::Network("HTTP 500".into()))
+            } else {
+                Err(lyra_core::Error::NotFound)
+            }
+        });
+        assert!(matches!(
+            result,
+            Err(lyra_core::Error::Network(ref msg)) if msg.as_str() == "HTTP 500"
+        ));
+
+        let result = fetch_lyrics(|kind| {
+            if kind == "syllable-lyrics" {
+                Err(lyra_core::Error::NotFound)
+            } else {
+                Err(lyra_core::Error::Network("HTTP 500".into()))
+            }
+        });
+        assert!(matches!(
+            result,
+            Err(lyra_core::Error::Network(ref msg)) if msg.as_str() == "HTTP 500"
+        ));
+
+        let result = fetch_lyrics(|_| Err(lyra_core::Error::NotFound));
+        assert!(matches!(result, Err(lyra_core::Error::NotFound)));
     }
 }
 
@@ -5981,6 +6384,48 @@ mod network_and_cache_tests {
     }
 
     #[test]
+    fn persisted_storefront_language_skips_storefront_request_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storefront-languages.json");
+        let _cache = crate::locale::use_test_cache_file(path);
+        let (sf_json, genres_json) = (fixture("storefront.json"), fixture("genres.json"));
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.contains("/genres") {
+                Some((200, genres_json.clone()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let first = test_client(&server.base, "us");
+        first.use_persisted_locale_cache();
+        let first_genres = first.genres().unwrap();
+        assert_eq!(server.count_matching("/v1/storefronts/us"), 1);
+        assert_eq!(server.count_matching("/v1/catalog/us/genres"), 1);
+
+        // A fresh client and empty in-memory cache are a restart reading the same file.
+        crate::locale::clear_memory();
+        server.clear_requests();
+        let second = test_client(&server.base, "us");
+        second.use_persisted_locale_cache();
+        assert_eq!(second.genres().unwrap(), first_genres);
+        assert_eq!(
+            server.count_matching("/v1/storefronts/"),
+            0,
+            "persisted language must avoid the storefront round-trip"
+        );
+        assert_eq!(server.total_requests(), 1);
+
+        // A different storefront must not reuse the first storefront's cached language.
+        server.clear_requests();
+        let other = test_client(&server.base, "gb");
+        other.use_persisted_locale_cache();
+        let _ = other.genres().unwrap();
+        assert_eq!(server.count_matching("/v1/storefronts/gb"), 1);
+    }
+
+    #[test]
     fn account_storefront_caches_language_and_skips_second_storefront_request() {
         let (sf_json, genres_json) = (fixture("storefront.json"), fixture("genres.json"));
         let server = FakeAmp::start(move |_, path, _| {
@@ -6437,6 +6882,51 @@ mod network_and_cache_tests {
     }
 
     #[test]
+    fn library_artist_overlaps_favorite_hydration_with_albums_after_artist_response() {
+        let lib_row = r#"{"id":"r.overlap","type":"library-artists","attributes":{"name":"Overlap"},"relationships":{"catalog":{"data":[{"id":"c.overlap","type":"artists","attributes":{"name":"Overlap"}}]}}}"#;
+        let single = format!(r#"{{"data":[{lib_row}]}}"#);
+        let catalog = r#"{"data":[{"id":"c.overlap","type":"artists","attributes":{"name":"Overlap","inFavorites":true}}]}"#;
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let overlapped = Arc::new(AtomicBool::new(false));
+        let gate_bg = Arc::clone(&gate);
+        let overlapped_bg = Arc::clone(&overlapped);
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, fixture("storefront.json")))
+            } else if path.starts_with("/v1/me/library/artists/r.overlap/albums") {
+                let (lock, changed) = &*gate_bg;
+                let favorite_started = lock.lock().unwrap();
+                let (favorite_started, wait) = changed
+                    .wait_timeout_while(favorite_started, Duration::from_secs(2), |started| {
+                        !*started
+                    })
+                    .unwrap();
+                overlapped_bg.store(*favorite_started && !wait.timed_out(), Ordering::SeqCst);
+                Some((200, r#"{"data":[]}"#.into()))
+            } else if path.starts_with("/v1/me/library/artists/r.overlap") {
+                Some((200, single.clone()))
+            } else if path.contains("/v1/catalog/us/artists/c.overlap") {
+                let (lock, changed) = &*gate_bg;
+                *lock.lock().unwrap() = true;
+                changed.notify_all();
+                Some((200, catalog.into()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+
+        let detail = Catalog::library_artist(&client, "r.overlap").unwrap();
+        assert_eq!(detail.favorite, FavoriteState::Favorite);
+        assert!(
+            overlapped.load(Ordering::SeqCst),
+            "favorite hydration must start while albums are still pending"
+        );
+    }
+
+    #[test]
     fn artist_summary_requests_top_songs_latest_release_and_both_header_images() {
         let mut artist: serde_json::Value =
             serde_json::from_str(&fixture("artist_views.json")).unwrap();
@@ -6664,6 +7154,49 @@ mod network_and_cache_tests {
         assert!(mixes.iter().any(|p| p.title == "Replay 2025"));
         assert_eq!(server.count_matching("/v1/me/recommendations"), 0);
         assert_eq!(server.count_matching("/v1/me/library/playlists"), 1);
+    }
+
+    #[test]
+    fn made_for_you_with_loaded_library_skips_the_library_playlist_refetch() {
+        let (sf_json, recs_json) = (
+            fixture("storefront.json"),
+            fixture("recommendations_made_for_you.json"),
+        );
+        let playlists_json = serde_json::json!({
+            "data": [{ "id": "p.replay", "type": "library-playlists", "attributes": { "name": "Replay 2025", "canEdit": false } }]
+        })
+        .to_string();
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.starts_with("/v1/me/recommendations") {
+                Some((200, recs_json.clone()))
+            } else if path.starts_with("/v1/me/library/playlists") {
+                Some((200, playlists_json.clone()))
+            } else {
+                Some((200, r#"{"data":[]}"#.into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        assert!(!client.home().unwrap().is_empty());
+        let loaded_library = Catalog::library_playlists(&client).unwrap();
+        server.clear_requests();
+
+        // Before: made_for_you refetches library playlists even when the app already has them.
+        let before = client.made_for_you().unwrap();
+        assert_eq!(server.count_matching("/v1/me/library/playlists"), 1);
+        assert!(before.iter().any(|p| p.title == "Replay 2025"));
+        server.clear_requests();
+
+        // After: passing the loaded list avoids the extra library playlist round trip.
+        let after = client.made_for_you_with_library(&loaded_library).unwrap();
+        assert_eq!(server.count_matching("/v1/me/library/playlists"), 0);
+        assert_eq!(server.count_matching("/v1/me/recommendations"), 0);
+        assert_eq!(
+            after.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(),
+            before.iter().map(|p| p.title.as_str()).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -7479,5 +8012,1272 @@ mod network_and_cache_tests {
             "Recovered"
         );
         assert_eq!(server.total_requests(), 0);
+    }
+
+    #[test]
+    fn lyrics_fetches_syllable_and_line_in_parallel_and_prefers_syllable() {
+        let sf_json = fixture("storefront.json");
+        let gate = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let overlapped = Arc::new(AtomicBool::new(false));
+        let gate_bg = Arc::clone(&gate);
+        let overlapped_bg = Arc::clone(&overlapped);
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.contains("/songs/parallel-track/") {
+                let (lock, ready) = &*gate_bg;
+                let mut arrived = lock.lock().unwrap();
+                *arrived += 1;
+                ready.notify_all();
+                if *arrived < 2 {
+                    let (arrived, wait) = ready
+                        .wait_timeout_while(arrived, Duration::from_secs(1), |n| *n < 2)
+                        .unwrap();
+                    if !wait.timed_out() && *arrived >= 2 {
+                        overlapped_bg.store(true, Ordering::SeqCst);
+                    }
+                } else {
+                    overlapped_bg.store(true, Ordering::SeqCst);
+                }
+                let body = if path.contains("/syllable-lyrics") {
+                    r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Syllable</p>"}}]}"#
+                } else {
+                    r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Line</p>"}}]}"#
+                };
+                Some((200, body.into()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+        forbid_retries_on_this_thread();
+
+        let lyrics = client.lyrics("parallel-track").unwrap();
+        assert_eq!(lyrics.lines[0].text, "Syllable");
+        assert!(
+            overlapped.load(Ordering::SeqCst),
+            "syllable and line lyric requests must overlap"
+        );
+        assert_eq!(
+            server.count_matching("/songs/parallel-track/syllable-lyrics"),
+            1
+        );
+        assert_eq!(server.count_matching("/songs/parallel-track/lyrics"), 1);
+    }
+
+    #[test]
+    fn lyrics_cache_clears_for_refresh_and_account_credentials() {
+        let sf_json = fixture("storefront.json");
+        let version = Arc::new(AtomicUsize::new(0));
+        let version_bg = Arc::clone(&version);
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.contains("/songs/cached-track/") {
+                let kind = if path.contains("/syllable-lyrics") {
+                    "Syllable"
+                } else {
+                    "Line"
+                };
+                let text = format!("{kind}{}", version_bg.load(Ordering::SeqCst));
+                Some((
+                    200,
+                    serde_json::json!({
+                        "data": [{ "attributes": { "ttml": format!("<p begin='0s'>{text}</p>") } }]
+                    })
+                    .to_string(),
+                ))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+        forbid_retries_on_this_thread();
+
+        assert_eq!(
+            client.lyrics("cached-track").unwrap().lines[0].text,
+            "Syllable0"
+        );
+        server.clear_requests();
+        assert_eq!(
+            client.lyrics("cached-track").unwrap().lines[0].text,
+            "Syllable0"
+        );
+        assert_eq!(server.total_requests(), 0);
+
+        version.store(1, Ordering::SeqCst);
+        client.clear_cache();
+        server.clear_requests();
+        assert_eq!(
+            client.lyrics("cached-track").unwrap().lines[0].text,
+            "Syllable1"
+        );
+        assert_eq!(server.total_requests(), 2);
+
+        version.store(2, Ordering::SeqCst);
+        let creds = Credentials {
+            media_user_token: "mut-other".into(),
+            ..client.credentials()
+        };
+        client.set_credentials(creds);
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+        assert_eq!(
+            client.lyrics("cached-track").unwrap().lines[0].text,
+            "Syllable2"
+        );
+        assert_eq!(server.total_requests(), 2);
+    }
+
+    #[test]
+    #[ignore = "deterministic local loopback HTTP latency benchmark"]
+    fn bench_album_and_playlist_open_latency() {
+        use std::io::{BufRead, BufReader};
+        use std::time::Instant;
+
+        const RTT: Duration = Duration::from_millis(150);
+        const SLOW_TTFB: Duration = Duration::from_millis(2300);
+
+        struct BenchServer {
+            base: String,
+            port: u16,
+            paths: Arc<Mutex<Vec<String>>>,
+            stop: Arc<AtomicBool>,
+            join: Option<thread::JoinHandle<()>>,
+        }
+
+        impl BenchServer {
+            fn start(
+                handler: impl Fn(&str) -> (Duration, u16, String) + Send + Sync + 'static,
+            ) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let paths = Arc::new(Mutex::new(Vec::new()));
+                let stop = Arc::new(AtomicBool::new(false));
+                let handler = Arc::new(handler);
+                let (paths_bg, stop_bg) = (Arc::clone(&paths), Arc::clone(&stop));
+                let join = thread::spawn(move || {
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        let Ok((stream, _)) = listener.accept() else {
+                            break;
+                        };
+                        if stop_bg.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let (handler, paths) = (Arc::clone(&handler), Arc::clone(&paths_bg));
+                        thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                            let mut writer = stream.try_clone().unwrap();
+                            let mut reader = BufReader::new(stream);
+                            loop {
+                                let mut req_line = String::new();
+                                match reader.read_line(&mut req_line) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {}
+                                }
+                                let target =
+                                    req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                                let mut content_len = 0usize;
+                                loop {
+                                    let mut hdr = String::new();
+                                    match reader.read_line(&mut hdr) {
+                                        Ok(0) | Err(_) => return,
+                                        Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                                        Ok(_) => {
+                                            if let Some((k, v)) = hdr.split_once(':')
+                                                && k.eq_ignore_ascii_case("content-length")
+                                            {
+                                                content_len = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                                if content_len > 0 {
+                                    let mut sink = vec![0u8; content_len];
+                                    if std::io::Read::read_exact(&mut reader, &mut sink).is_err() {
+                                        break;
+                                    }
+                                }
+                                paths.lock().unwrap().push(target.clone());
+                                let (delay, status, body) = handler(&target);
+                                if !delay.is_zero() {
+                                    thread::sleep(delay);
+                                }
+                                let resp = format!(
+                                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                if writer.write_all(resp.as_bytes()).is_err()
+                                    || writer.flush().is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+                Self {
+                    base: format!("http://127.0.0.1:{port}"),
+                    port,
+                    paths,
+                    stop,
+                    join: Some(join),
+                }
+            }
+
+            fn requests(&self) -> Vec<String> {
+                self.paths.lock().unwrap().clone()
+            }
+
+            fn clear(&self) {
+                self.paths.lock().unwrap().clear();
+            }
+        }
+
+        impl Drop for BenchServer {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                let _ = TcpStream::connect(("127.0.0.1", self.port));
+                if let Some(join) = self.join.take() {
+                    let _ = join.join();
+                }
+            }
+        }
+
+        fn bench_agent() -> ureq::Agent {
+            let config = ureq::Agent::config_builder()
+                .max_idle_connections(32)
+                .max_idle_connections_per_host(8)
+                .max_idle_age(MAX_IDLE)
+                .timeout_resolve(Some(Duration::from_secs(4)))
+                .timeout_connect(Some(Duration::from_secs(4)))
+                .timeout_send_request(Some(Duration::from_secs(10)))
+                .timeout_recv_response(Some(Duration::from_secs(12)))
+                .timeout_global(Some(Duration::from_secs(25)))
+                .https_only(false)
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .build();
+            ureq::Agent::with_parts(
+                config,
+                net::connector(),
+                ureq::unversioned::resolver::DefaultResolver::default(),
+            )
+        }
+
+        fn make_songs(
+            prefix: &str,
+            start: usize,
+            count: usize,
+            library: bool,
+        ) -> Vec<serde_json::Value> {
+            (start..start + count)
+                .map(|i| {
+                    let id = if library {
+                        format!("i.{prefix}{i}")
+                    } else {
+                        format!("{}", 10_000 + i)
+                    };
+                    let mut attrs = serde_json::json!({
+                        "name": format!("Track {i}"),
+                        "artistName": "Bench Artist",
+                        "albumName": "Bench Album",
+                        "durationInMillis": 210_000,
+                        "trackNumber": i + 1,
+                        "discNumber": 1,
+                        "composerName": "Bench Composer",
+                        "playParams": if library {
+                            serde_json::json!({"id": id, "catalogId": format!("{}", 20_000 + i), "kind": "song"})
+                        } else {
+                            serde_json::json!({"id": id, "kind": "song"})
+                        }
+                    });
+                    if !library {
+                        attrs["artwork"] = serde_json::json!({
+                            "url": "https://example.invalid/{w}x{h}bb.jpg",
+                            "bgColor": "112233"
+                        });
+                    }
+                    serde_json::json!({
+                        "id": id,
+                        "type": if library { "library-songs" } else { "songs" },
+                        "attributes": attrs
+                    })
+                })
+                .collect()
+        }
+
+        fn album_payload(
+            id: &str,
+            artist_id: &str,
+            tracks: Vec<serde_json::Value>,
+            next: Option<&str>,
+        ) -> String {
+            let mut tracks_rel = serde_json::json!({ "data": tracks });
+            if let Some(n) = next {
+                tracks_rel["next"] = serde_json::json!(n);
+            }
+            serde_json::json!({
+                "data": [{
+                    "id": id,
+                    "type": "albums",
+                    "attributes": {
+                        "name": format!("Album {id}"),
+                        "artistName": "Bench Artist",
+                        "genreNames": ["Electronic"],
+                        "releaseDate": "2024-01-01",
+                        "copyright": "Bench Records",
+                        "artwork": {"url": "https://example.invalid/{w}x{h}bb.jpg", "bgColor": "112233"}
+                    },
+                    "relationships": {
+                        "artists": {"data": [{"id": artist_id, "type": "artists"}]},
+                        "tracks": tracks_rel
+                    },
+                    "views": {
+                        "related-albums": {"data": [{"id": "rel-1", "type": "albums", "attributes": {"name": "Related", "artistName": "Other"}}]},
+                        "other-versions": {"data": [{"id": "alt-1", "type": "albums", "attributes": {"name": "Deluxe", "artistName": "Bench Artist"}}]}
+                    }
+                }]
+            }).to_string()
+        }
+
+        let sf_json = fixture("storefront.json");
+        let std_album = album_payload("alb-std", "art-std", make_songs("s", 0, 15, false), None);
+        let large_album_p1 = album_payload(
+            "alb-large",
+            "art-large",
+            make_songs("lg", 0, 100, false),
+            Some("/v1/catalog/us/albums/alb-large/tracks?offset=100"),
+        );
+        let large_album_p2 = serde_json::json!({
+            "data": make_songs("lg", 100, 20, false)
+        })
+        .to_string();
+        let lib_album = serde_json::json!({
+            "data": [{
+                "id": "l.bench",
+                "type": "library-albums",
+                "attributes": {
+                    "name": "Library Album",
+                    "artistName": "Bench Artist",
+                    "dateAdded": "2025-01-01T00:00:00Z"
+                },
+                "relationships": {
+                    "catalog": {"data": [{"id": "alb-lib-cat", "type": "albums"}]},
+                    "tracks": {"data": make_songs("la", 0, 12, true)}
+                }
+            }]
+        })
+        .to_string();
+        let lib_cat_album = album_payload(
+            "alb-lib-cat",
+            "art-lib",
+            make_songs("lc", 0, 12, false),
+            None,
+        );
+        let slow_album =
+            album_payload("alb-slow", "art-slow", make_songs("sl", 0, 10, false), None);
+        let artist_ctx = serde_json::json!({
+            "data": [{
+                "id": "art-bench",
+                "type": "artists",
+                "attributes": {"name": "Bench Artist"},
+                "relationships": {
+                    "albums": {"data": [{"id": "more-1", "type": "albums", "attributes": {"name": "More Album", "artistName": "Bench Artist"}}]}
+                },
+                "views": {
+                    "top-songs": {"data": [{"id": "10000", "type": "songs", "attributes": {"name": "Track 0", "artistName": "Bench Artist", "playParams": {"id": "10000", "kind": "song"}}}]}
+                }
+            }]
+        })
+        .to_string();
+
+        // 1,000-track catalog & library playlists (10 pages x 100 tracks)
+        let cat_pl_pages: Vec<String> = (0..10)
+            .map(|p| {
+                let next = (p + 1 < 10).then(|| {
+                    format!(
+                        "/v1/catalog/us/playlists/pl.bench/tracks?offset={}",
+                        (p + 1) * 100
+                    )
+                });
+                if p == 0 {
+                    let mut tr = serde_json::json!({"data": make_songs("cp", 0, 100, false)});
+                    if let Some(n) = next {
+                        tr["next"] = serde_json::json!(n);
+                    }
+                    serde_json::json!({
+                        "data": [{
+                            "id": "pl.bench",
+                            "type": "playlists",
+                            "attributes": {"name": "Catalog 1000", "curatorName": "Apple Music"},
+                            "relationships": {"tracks": tr}
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    let mut obj =
+                        serde_json::json!({"data": make_songs("cp", p * 100, 100, false)});
+                    if let Some(n) = next {
+                        obj["next"] = serde_json::json!(n);
+                    }
+                    obj.to_string()
+                }
+            })
+            .collect();
+        let lib_pl_pages: Vec<String> = (0..10)
+            .map(|p| {
+                let next = (p + 1 < 10).then(|| {
+                    format!(
+                        "/v1/me/library/playlists/p.bench/tracks?offset={}",
+                        (p + 1) * 100
+                    )
+                });
+                if p == 0 {
+                    let mut tr = serde_json::json!({"data": make_songs("lp", 0, 100, true)});
+                    if let Some(n) = next {
+                        tr["next"] = serde_json::json!(n);
+                    }
+                    serde_json::json!({
+                        "data": [{
+                            "id": "p.bench",
+                            "type": "library-playlists",
+                            "attributes": {"name": "Library 1000", "canEdit": true},
+                            "relationships": {"tracks": tr}
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    let mut obj = serde_json::json!({"data": make_songs("lp", p * 100, 100, true)});
+                    if let Some(n) = next {
+                        obj["next"] = serde_json::json!(n);
+                    }
+                    obj.to_string()
+                }
+            })
+            .collect();
+
+        let server = BenchServer::start(move |path| {
+            if path.starts_with("/v1/storefronts/") {
+                (Duration::ZERO, 200, sf_json.clone())
+            } else if path.contains("/albums/alb-std?") {
+                (RTT, 200, std_album.clone())
+            } else if path.contains("/albums/alb-large/tracks?offset=100") {
+                (RTT, 200, large_album_p2.clone())
+            } else if path.contains("/albums/alb-large?") {
+                (RTT, 200, large_album_p1.clone())
+            } else if path.contains("/me/library/albums/l.bench?") {
+                (RTT, 200, lib_album.clone())
+            } else if path.contains("/albums/alb-lib-cat?") {
+                (RTT, 200, lib_cat_album.clone())
+            } else if path.contains("/albums/alb-slow?") {
+                (SLOW_TTFB, 200, slow_album.clone())
+            } else if path.contains("/artists/") {
+                (RTT, 200, artist_ctx.clone())
+            } else if path.contains("/playlists/pl.bench/tracks?offset=") {
+                let off: usize = path
+                    .split("offset=")
+                    .nth(1)
+                    .and_then(|s| s.split('&').next())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(100);
+                (RTT, 200, cat_pl_pages[off / 100].clone())
+            } else if path.contains("/playlists/pl.bench?") {
+                (RTT, 200, cat_pl_pages[0].clone())
+            } else if path.contains("/playlists/p.bench/tracks?offset=") {
+                let off: usize = path
+                    .split("offset=")
+                    .nth(1)
+                    .and_then(|s| s.split('&').next())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(100);
+                (RTT, 200, lib_pl_pages[off / 100].clone())
+            } else if path.contains("/playlists/p.bench?") {
+                (RTT, 200, lib_pl_pages[0].clone())
+            } else {
+                (Duration::ZERO, 404, "{}".into())
+            }
+        });
+
+        let client = AppleMusic::with_test_base(
+            Credentials {
+                developer_token: "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJBTVBXZWJQbGF5IiwiZXhwIjoxOTk5OTk5OTk5fQ.sig".into(),
+                media_user_token: "mut-bench".into(),
+                storefront: "us".into(),
+            },
+            server.base.clone(),
+            bench_agent(),
+        );
+        // Warm storefront + keep-alive pool.
+        let _ = client.locale_tag().unwrap();
+
+        println!(
+            "\n=== BENCHMARK (RTT = {}ms, SLOW_TTFB = {}ms) ===",
+            RTT.as_millis(),
+            SLOW_TTFB.as_millis()
+        );
+
+        // 1. Standard catalog album (15 tracks) — 1-RTT album_summary + async album_details
+        server.clear();
+        let t0 = Instant::now();
+        let core = client.album_summary("alb-std").unwrap();
+        let ttft = t0.elapsed();
+        let reqs_first = server.requests();
+        let details = client.album_details("alb-std", &core).unwrap();
+        let total = t0.elapsed();
+        println!(
+            "catalog_album_15:     TTFT={:>5}ms  blocking_RTTs={}  total={:>5}ms  tracks={}  related={}  more_by={}  first_query={}",
+            ttft.as_millis(),
+            reqs_first.len(),
+            total.as_millis(),
+            core.album.tracks.len(),
+            details.related.len(),
+            details.more_by.len(),
+            reqs_first.first().map(String::as_str).unwrap_or("")
+        );
+
+        // 2. Large catalog album (120 tracks, 2 pages) — all track pages before Ready; details additive
+        server.clear();
+        let t0 = Instant::now();
+        let core_lg = client.album_summary("alb-large").unwrap();
+        let ttft = t0.elapsed();
+        let reqs_first = server.requests();
+        let details_lg = client.album_details("alb-large", &core_lg).unwrap();
+        let total = t0.elapsed();
+        println!(
+            "catalog_album_120:    TTFT={:>5}ms  blocking_RTTs={}  total={:>5}ms  first_tracks={}  total_tracks={}",
+            ttft.as_millis(),
+            reqs_first.len(),
+            total.as_millis(),
+            core_lg.album.tracks.len(),
+            core_lg.album.tracks.len() + details_lg.extra_tracks.len()
+        );
+
+        // 3. Library album (l.bench with catalog link) — full catalog enrichment before Ready
+        server.clear();
+        let t0 = Instant::now();
+        let core_lib = client.album_summary("l.bench").unwrap();
+        let ready = t0.elapsed();
+        let reqs_first = server.requests();
+        let details_lib = client.album_details("l.bench", &core_lib).unwrap();
+        let total = t0.elapsed();
+        println!(
+            "library_album_12:     ready={:>5}ms  blocking_RTTs={}  total={:>5}ms  tracks={}  needs_details={}  details_tracks={}",
+            ready.as_millis(),
+            reqs_first.len(),
+            total.as_millis(),
+            core_lib.album.tracks.len(),
+            core_lib.needs_details,
+            details_lib.extra_tracks.len()
+        );
+
+        // 4. Large catalog playlist (1,000 tracks, 10 pages) — complete load before Ready
+        server.clear();
+        let t0 = Instant::now();
+        let playlist = client.playlist("pl.bench").unwrap();
+        let elapsed = t0.elapsed();
+        let reqs = server.requests();
+        println!(
+            "catalog_playlist_1k:  complete={:>5}ms  requests={}  tracks={}  first_query={}",
+            elapsed.as_millis(),
+            reqs.len(),
+            playlist.tracks.len(),
+            reqs.first().map(String::as_str).unwrap_or("")
+        );
+
+        // 5. Large library playlist (1,000 tracks, 10 pages) — complete load before Ready
+        server.clear();
+        let t0 = Instant::now();
+        let playlist = client.playlist("p.bench").unwrap();
+        let elapsed = t0.elapsed();
+        let reqs = server.requests();
+        println!(
+            "library_playlist_1k:  complete={:>5}ms  requests={}  tracks={}",
+            elapsed.as_millis(),
+            reqs.len(),
+            playlist.tracks.len()
+        );
+
+        // 6. Warm keep-alive slow-TTFB (2.3s) request
+        let _ = client.locale_tag();
+        server.clear();
+        let t0 = Instant::now();
+        let _ = client
+            .get_catalog_typed::<ApiPage<RawResource>>(
+                "/v1/catalog/us/albums/alb-slow",
+                &[("include", ALBUM_INCLUDE)],
+            )
+            .unwrap();
+        let elapsed = t0.elapsed();
+        let reqs = server.requests();
+        println!(
+            "warm_keepalive_2300ms: elapsed={:>5}ms  attempts={}",
+            elapsed.as_millis(),
+            reqs.len()
+        );
+    }
+
+    #[test]
+    fn album_summary_returns_tracks_in_one_rtt_and_details_enriches_asynchronously() {
+        let (sf_json, artist_json, album_json) = (
+            fixture("storefront.json"),
+            fixture("artist_views.json"),
+            fixture("album_views.json"),
+        );
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.contains("/artists/5468295") {
+                Some((200, artist_json.clone()))
+            } else if path.contains("/albums/697194953") {
+                Some((200, album_json.clone()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+
+        let core = client.album_summary("697194953").unwrap();
+        assert_eq!(server.total_requests(), 1, "album_summary must take 1 RTT");
+        assert_eq!(server.count_matching("/artists/5468295"), 0);
+        let first_path = server.paths.lock().unwrap()[0].1.clone();
+        assert!(!first_path.contains("extendedAssetUrls"));
+        assert!(!first_path.contains("composers"));
+        assert!(!first_path.contains("views="));
+        assert_eq!(
+            core.album.tracks.len(),
+            2,
+            "single-page album includes every track in the 1-RTT response"
+        );
+        assert!(core.extra_tracks_next.is_none());
+        assert!(core.needs_details);
+
+        server.clear_requests();
+        let details = client.album_details("697194953", &core).unwrap();
+        assert_eq!(server.count_matching("/albums/697194953"), 1);
+        assert_eq!(server.count_matching("/artists/5468295"), 1);
+        assert!(details.catalog_album.is_none());
+        assert!(
+            details.extra_tracks.is_empty(),
+            "details only adds shelves and popularity, never tracks"
+        );
+        assert!(!details.related.is_empty());
+        assert!(!details.other_versions.is_empty());
+        assert!(!details.top_songs.is_empty());
+    }
+
+    #[test]
+    fn album_summary_loads_every_track_page_before_returning() {
+        let sf_json = fixture("storefront.json");
+        let song = |id: &str, name: &str| {
+            serde_json::json!({
+                "id": id,
+                "type": "songs",
+                "attributes": {
+                    "name": name,
+                    "playParams": {"id": id, "kind": "song"}
+                }
+            })
+        };
+        let page1 = serde_json::json!({
+            "data": [{
+                "id": "alb.paged",
+                "type": "albums",
+                "attributes": {
+                    "name": "Paged Album",
+                    "artistName": "Paged Artist",
+                    "genreNames": ["Electronic"],
+                    "releaseDate": "2024-01-02"
+                },
+                "relationships": {
+                    "tracks": {
+                        "data": [song("1", "One"), song("2", "Two")],
+                        "next": "/v1/catalog/us/albums/alb.paged/tracks?offset=2"
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let page2 = serde_json::json!({
+            "data": [song("3", "Three")]
+        })
+        .to_string();
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.contains("/albums/alb.paged/tracks") {
+                Some((200, page2.clone()))
+            } else if path.contains("/albums/alb.paged") {
+                Some((200, page1.clone()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+
+        let core = client.album_summary("alb.paged").unwrap();
+        assert!(core.extra_tracks_next.is_none());
+        assert_eq!(
+            core.album
+                .tracks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "2", "3"]
+        );
+        assert!(core.album.tracks.iter().all(|t| {
+            t.album == "Paged Album"
+                && t.album_id.as_deref() == Some("alb.paged")
+                && t.artist == "Paged Artist"
+                && t.genre.as_deref() == Some("Electronic")
+                && t.release_date.as_deref() == Some("2024-01-02")
+        }));
+        assert_eq!(server.count_matching("/albums/alb.paged/tracks"), 1);
+        assert_eq!(
+            server.total_requests(),
+            2,
+            "album_summary waits for all track pages before returning"
+        );
+    }
+
+    #[test]
+    fn album_summary_resolves_library_catalog_tracks_before_returning() {
+        let sf_json = fixture("storefront.json");
+        let lib_json = serde_json::json!({
+            "data": [{
+                "id": "l.libalbum",
+                "type": "library-albums",
+                "attributes": {
+                    "name": "Library Copy",
+                    "artistName": "Library Artist",
+                    "dateAdded": "2025-01-01T00:00:00Z"
+                },
+                "relationships": {
+                    "catalog": {"data": [{"id": "alb.catalog", "type": "albums"}]},
+                    "tracks": {
+                        "data": [{
+                            "id": "i.libtrack",
+                            "type": "library-songs",
+                            "attributes": {
+                                "name": "Library Track",
+                                "playParams": {
+                                    "id": "i.libtrack",
+                                    "catalogId": "libcat",
+                                    "kind": "song"
+                                }
+                            }
+                        }]
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let catalog_json = serde_json::json!({
+            "data": [{
+                "id": "alb.catalog",
+                "type": "albums",
+                "attributes": {
+                    "name": "Catalog Album",
+                    "artistName": "Catalog Artist",
+                    "releaseDate": "2024-02-03",
+                    "genreNames": ["Pop"]
+                },
+                "relationships": {
+                    "tracks": {
+                        "data": [
+                            {"id": "cat1", "type": "songs", "attributes": {"name": "Catalog One", "playParams": {"id": "cat1", "kind": "song"}}},
+                            {"id": "cat2", "type": "songs", "attributes": {"name": "Catalog Two", "playParams": {"id": "cat2", "kind": "song"}}}
+                        ]
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.contains("/me/library/albums/l.libalbum") {
+                Some((200, lib_json.clone()))
+            } else if path.contains("/albums/alb.catalog") {
+                Some((200, catalog_json.clone()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+
+        let core = client.album_summary("l.libalbum").unwrap();
+        assert!(!core.needs_details, "library albums arrive fully resolved");
+        assert!(core.extra_tracks_next.is_none());
+        assert_eq!(core.album.id, "alb.catalog");
+        assert!(core.album.in_library);
+        assert_eq!(
+            core.album.date_added.as_deref(),
+            Some("2025-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            core.album
+                .tracks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["cat1", "cat2"]
+        );
+        assert_eq!(
+            core.album
+                .tracks
+                .iter()
+                .map(|t| t.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Catalog One", "Catalog Two"]
+        );
+        assert_eq!(server.count_matching("/me/library/albums/l.libalbum"), 1);
+        assert_eq!(server.count_matching("/albums/alb.catalog"), 1);
+
+        server.clear_requests();
+        let details = client.album_details("l.libalbum", &core).unwrap();
+        assert!(details.catalog_album.is_none());
+        assert!(details.extra_tracks.is_empty());
+        assert_eq!(
+            server.total_requests(),
+            0,
+            "library album enrichment must not replace tracks after Ready"
+        );
+    }
+
+    #[test]
+    fn playlist_loads_every_page_completely_before_returning() {
+        let sf_json = fixture("storefront.json");
+        let page1 = serde_json::json!({
+            "data": [{
+                "id": "pl.stream",
+                "type": "playlists",
+                "attributes": {"name": "Streamed"},
+                "relationships": {
+                    "tracks": {
+                        "data": [
+                            {"id": "1", "type": "songs", "attributes": {"name": "One", "artistName": "A", "playParams": {"id": "1", "kind": "song"}}}
+                        ],
+                        "next": "/v1/catalog/us/playlists/pl.stream/tracks?offset=1"
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let page2 = serde_json::json!({
+            "data": [
+                {"id": "2", "type": "songs", "attributes": {"name": "Two", "artistName": "A", "playParams": {"id": "2", "kind": "song"}}}
+            ],
+            "next": "/v1/catalog/us/playlists/pl.stream/tracks?offset=2"
+        })
+        .to_string();
+        let page3 = serde_json::json!({
+            "data": [
+                {"id": "3", "type": "songs", "attributes": {"name": "Three", "artistName": "A", "playParams": {"id": "3", "kind": "song"}}}
+            ]
+        })
+        .to_string();
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.contains("offset=1") {
+                Some((200, page2.clone()))
+            } else if path.contains("offset=2") {
+                Some((200, page3.clone()))
+            } else if path.contains("/playlists/pl.stream?") {
+                Some((200, page1.clone()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+
+        let playlist = client.playlist("pl.stream").unwrap();
+        assert_eq!(playlist.id, "pl.stream");
+        assert_eq!(
+            playlist
+                .tracks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "2", "3"]
+        );
+        assert!(
+            playlist
+                .tracks
+                .iter()
+                .all(|t| t.source == Some(lyra_core::PlaySource::Playlist("pl.stream".into())))
+        );
+        assert_eq!(server.count_matching("/tracks?offset="), 2);
+        assert_eq!(server.total_requests(), 3, "page 1 plus both next pages");
+        let first_path = &server.paths.lock().unwrap()[0].1;
+        assert!(!first_path.contains("albums"));
+    }
+
+    fn library_item_page(
+        kind: &str,
+        offset: usize,
+        count: usize,
+        next: Option<usize>,
+        limit: usize,
+    ) -> String {
+        let data: Vec<serde_json::Value> = (0..count)
+            .map(|i| {
+                let title = format!("item-{kind}-{offset}-{i}");
+                match kind {
+                    "songs" => serde_json::json!({
+                        "id": format!("i.s{offset}-{i}"),
+                        "type": "library-songs",
+                        "attributes": {
+                            "name": title,
+                            "artistName": "Artist",
+                            "playParams": {
+                                "id": format!("i.s{offset}-{i}"),
+                                "catalogId": format!("{}", 1_000_000 + offset * 1000 + i),
+                                "kind": "song"
+                            }
+                        }
+                    }),
+                    "albums" | "recent" => serde_json::json!({
+                        "id": format!("l.a{offset}-{i}"),
+                        "type": "library-albums",
+                        "attributes": {"name": title, "artistName": "Artist"}
+                    }),
+                    "playlists" => serde_json::json!({
+                        "id": format!("p.{offset}-{i}"),
+                        "type": "library-playlists",
+                        "attributes": {"name": title, "canEdit": true}
+                    }),
+                    "artists" => serde_json::json!({
+                        "id": format!("r.{offset}-{i}"),
+                        "type": "library-artists",
+                        "attributes": {"name": title}
+                    }),
+                    _ => unreachable!(),
+                }
+            })
+            .collect();
+        let mut page = serde_json::json!({ "data": data });
+        if let Some(next) = next {
+            let path = match kind {
+                "songs" => "/v1/me/library/songs",
+                "albums" => "/v1/me/library/albums",
+                "playlists" => "/v1/me/library/playlists",
+                "artists" => "/v1/me/library/artists",
+                "recent" => "/v1/me/library/recently-added",
+                _ => unreachable!(),
+            };
+            page["next"] = serde_json::json!(format!("{path}?limit={limit}&offset={next}"));
+        }
+        page.to_string()
+    }
+
+    #[test]
+    fn library_complete_loads_parallelize_later_offsets_preserve_order_and_stop_on_short() {
+        for (kind, step) in [
+            ("songs", 100usize),
+            ("albums", 100),
+            ("playlists", 100),
+            ("artists", 100),
+            ("recent", 25),
+        ] {
+            // First page is one request; the four speculative later offsets must all
+            // arrive before any is answered. Sequential fetching times out and fails.
+            let overlap = Overlap::new(&[1, 5, 5, 5, 5]);
+            let server = FakeAmp::start(move |_, path, seq| {
+                let prefix = match kind {
+                    "songs" => "/v1/me/library/songs",
+                    "albums" => "/v1/me/library/albums",
+                    "playlists" => "/v1/me/library/playlists",
+                    "artists" => "/v1/me/library/artists",
+                    "recent" => "/v1/me/library/recently-added",
+                    _ => unreachable!(),
+                };
+                if !path.starts_with(prefix) {
+                    return Some((404, "{}".into()));
+                }
+                if !overlap.reached(seq) {
+                    return Some((500, "{}".into()));
+                }
+                let offset: usize = path
+                    .split("offset=")
+                    .nth(1)
+                    .and_then(|tail| tail.split('&').next())
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0);
+                let body = if offset == 0 {
+                    library_item_page(kind, 0, step, Some(step), step)
+                } else if offset == step {
+                    library_item_page(kind, offset, step, Some(step * 2), step)
+                } else if offset == step * 2 {
+                    library_item_page(kind, offset, 1, None, step)
+                } else {
+                    library_item_page(kind, offset, step, Some(offset + step), step)
+                };
+                Some((200, body))
+            });
+            let client = test_client(&server.base, "us");
+            let started = Instant::now();
+            let titles: Vec<String> = match kind {
+                "songs" => Catalog::library_songs(&client, 0)
+                    .unwrap()
+                    .into_iter()
+                    .map(|track| track.title)
+                    .collect(),
+                "albums" => Catalog::library_albums(&client)
+                    .unwrap()
+                    .into_iter()
+                    .map(|album| album.title)
+                    .collect(),
+                "playlists" => Catalog::library_playlists(&client)
+                    .unwrap()
+                    .into_iter()
+                    .map(|playlist| playlist.title)
+                    .collect(),
+                "artists" => Catalog::library_artists(&client)
+                    .unwrap()
+                    .into_iter()
+                    .map(|artist| artist.name)
+                    .collect(),
+                "recent" => Catalog::recently_added(&client)
+                    .unwrap()
+                    .into_iter()
+                    .map(|item| item.title().to_string())
+                    .collect(),
+                _ => unreachable!(),
+            };
+            let elapsed = started.elapsed();
+            assert_eq!(
+                server.total_requests(),
+                5,
+                "{kind}: page 1 plus one parallel batch"
+            );
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "{kind}: parallel batch waited sequentially ({elapsed:?})"
+            );
+            assert_eq!(titles.len(), step * 2 + 1, "{kind}");
+            assert_eq!(titles.first().unwrap(), &format!("item-{kind}-0-0"));
+            assert_eq!(
+                titles.last().unwrap(),
+                &format!("item-{kind}-{}-0", step * 2)
+            );
+            assert!(
+                !titles
+                    .iter()
+                    .any(|title| title.contains(&format!("-{}-", step * 3))),
+                "{kind}: speculative pages after the short page were kept"
+            );
+        }
+    }
+
+    #[test]
+    fn library_songs_fallback_runs_only_before_page_one_is_delivered() {
+        let page1 = serde_json::json!({
+            "data": [{
+                "id": "i.one",
+                "type": "library-songs",
+                "attributes": {
+                    "name": "One",
+                    "artistName": "Artist",
+                    "playParams": {"id": "i.one", "catalogId": "1", "kind": "song"}
+                }
+            }],
+            "next": "/v1/me/library/songs?offset=100"
+        })
+        .to_string();
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/me/library/songs") {
+                if path.contains("offset=100") {
+                    Some((400, "{}".into()))
+                } else {
+                    Some((200, page1.clone()))
+                }
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        assert!(Catalog::library_songs(&client, 0).is_err());
+        assert_eq!(
+            server.total_requests(),
+            2,
+            "no fallback re-read after page 1"
+        );
+        assert_eq!(server.count_matching("offset=0"), 1);
+        assert_eq!(server.count_matching("sort=-dateAdded"), 2);
+    }
+
+    #[test]
+    fn artist_album_pages_fetch_in_parallel_keep_order_and_stop_on_short() {
+        let warm_sf = fixture("storefront.json");
+        let album = |offset: usize, i: usize| {
+            serde_json::json!({
+                "id": format!("alb-{offset}-{i}"),
+                "type": "albums",
+                "attributes": {
+                    "name": format!("Album {offset}-{i}"),
+                    "artistName": "Artist"
+                }
+            })
+        };
+        let initial_albums: Vec<_> = (0..100).map(|i| album(0, i)).collect();
+        let artist_json = serde_json::json!({
+            "data": [{
+                "id": "art1",
+                "type": "artists",
+                "attributes": {"name": "Artist"},
+                "relationships": {"albums": {
+                    "data": initial_albums,
+                    "next": "/v1/catalog/us/artists/art1/albums?limit=100&offset=100"
+                }}
+            }]
+        })
+        .to_string();
+        // seq 0 is the warmed storefront lookup; seq 1 is the artist page; seq 2..5 are
+        // the four parallel later album offsets.
+        let overlap = Overlap::new(&[0, 1, 5, 5, 5, 5]);
+        let server = FakeAmp::start(move |_, path, seq| {
+            if path.starts_with("/v1/storefronts/") {
+                return Some((200, warm_sf.clone()));
+            }
+            if path.starts_with("/v1/catalog/us/artists/art1/albums?") {
+                if !overlap.reached(seq) {
+                    return Some((500, "{}".into()));
+                }
+                let offset: usize = path
+                    .split("offset=")
+                    .nth(1)
+                    .and_then(|tail| tail.split('&').next())
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0);
+                let (count, next) = if offset == 200 {
+                    (1, None)
+                } else {
+                    (100, Some(offset + 100))
+                };
+                let data: Vec<_> = (0..count).map(|i| album(offset, i)).collect();
+                let mut page = serde_json::json!({ "data": data });
+                if let Some(next) = next {
+                    page["next"] = serde_json::json!(format!(
+                        "/v1/catalog/us/artists/art1/albums?limit=100&offset={next}"
+                    ));
+                }
+                return Some((200, page.to_string()));
+            }
+            if path.starts_with("/v1/catalog/us/artists/art1?") {
+                if !overlap.reached(seq) {
+                    return Some((500, "{}".into()));
+                }
+                return Some((200, artist_json.clone()));
+            }
+            Some((404, "{}".into()))
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+        let started = Instant::now();
+        let artist = Catalog::artist(&client, "art1").unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(server.total_requests(), 5);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "artist album pages waited sequentially ({elapsed:?})"
+        );
+        assert_eq!(artist.albums.len(), 201);
+        assert_eq!(artist.albums.first().unwrap().id, "alb-0-0");
+        assert_eq!(artist.albums.last().unwrap().id, "alb-200-0");
+        assert!(
+            !artist
+                .albums
+                .iter()
+                .any(|a| a.id.starts_with("alb-300-") || a.id.starts_with("alb-400-")),
+            "pages after the short page were discarded"
+        );
+    }
+
+    #[test]
+    fn home_recommendation_outer_pages_fetch_in_parallel_and_keep_order() {
+        let warm_sf = fixture("storefront.json");
+        let rec = |offset: usize, i: usize| {
+            serde_json::json!({
+                "id": format!("rec-{offset}-{i}"),
+                "type": "personal-recommendation",
+                "attributes": {
+                    "title": {"stringForDisplay": format!("Rec {offset}-{i}")}
+                },
+                "relationships": {"contents": {"data": [{
+                    "id": format!("alb-{offset}-{i}"),
+                    "type": "albums",
+                    "attributes": {
+                        "name": format!("Album {offset}-{i}"),
+                        "artistName": "Artist"
+                    }
+                }]}}
+            })
+        };
+        // seq 0 is the warmed storefront; seq 1 is recommendation page one; seq 2..4 are
+        // the three parallel later recommendation offsets.
+        let overlap = Overlap::new(&[0, 1, 4, 4, 4]);
+        let server = FakeAmp::start(move |_, path, seq| {
+            if path.starts_with("/v1/storefronts/") {
+                return Some((200, warm_sf.clone()));
+            }
+            if !path.starts_with("/v1/me/recommendations") {
+                return Some((404, "{}".into()));
+            }
+            if !overlap.reached(seq) {
+                return Some((500, "{}".into()));
+            }
+            let offset: usize = path
+                .split("offset=")
+                .nth(1)
+                .and_then(|tail| tail.split('&').next())
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            let (count, next) = match offset {
+                0 => (2, Some(2)),
+                2 => (2, Some(4)),
+                4 => (2, Some(6)),
+                _ => (1, None),
+            };
+            let data: Vec<_> = (0..count).map(|i| rec(offset, i)).collect();
+            let mut page = serde_json::json!({ "data": data });
+            if let Some(next) = next {
+                page["next"] =
+                    serde_json::json!(format!("/v1/me/recommendations?limit=2&offset={next}"));
+            }
+            Some((200, page.to_string()))
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+        let started = Instant::now();
+        let mapped = client.load_recommendations().unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(server.total_requests(), 4);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "recommendation pages waited sequentially ({elapsed:?})"
+        );
+        let shelf_ids: Vec<_> = mapped.shelves.iter().map(|shelf| &*shelf.id).collect();
+        assert_eq!(
+            shelf_ids,
+            [
+                "rec-0-0", "rec-0-1", "rec-2-0", "rec-2-1", "rec-4-0", "rec-4-1", "rec-6-0"
+            ]
+        );
     }
 }

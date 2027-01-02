@@ -97,6 +97,10 @@ fn main() {
     if !headless && !mock && !rune::single_instance(&instance_id()) {
         return;
     }
+    // Start reading custom fonts before settings and snapshots load. The worker finishes
+    // before the first frame so saved font choices paint without a fallback flash.
+    let startup_fonts =
+        (!headless && !mock).then(|| app::spawn_custom_font_scan(custom_fonts::fonts_dir(), false));
     // On restart, single_instance waits for the previous process to exit and
     // finish writing its settings.
     let saved = if headless {
@@ -232,6 +236,9 @@ fn main() {
             .init(move || {
                 let offline = saved.offline_mode;
                 let mut s = Lyra::new(Backend::for_launch(mock, offline), saved);
+                if let Some(job) = startup_fonts {
+                    s.finish_startup_custom_fonts(job);
+                }
                 s.sync = false;
                 s.handle = Some(handle.clone());
                 s.start_mpris(handle.clone());

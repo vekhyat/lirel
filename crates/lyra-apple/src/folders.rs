@@ -8,13 +8,15 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use lyra_core::{Error, PlaylistFolder};
 use serde_json::Value;
 
-use crate::{AppleMusic, encode_segment};
+use crate::{AppleMusic, encode_segment, spawn_inheriting};
 
 const ROOT: &str = "p.playlistsroot";
 const FOLDERS_TYPE: &str = "library-playlist-folders";
 const PLAYLISTS_TYPE: &str = "library-playlists";
 const CHILDREN_LIMIT: &str = "100";
 const MAX_DEPTH: usize = 128;
+/// Maximum sibling folder children requests in flight at once.
+const MAX_PARALLEL_FOLDER_FETCHES: usize = 4;
 
 #[derive(Clone, Debug)]
 enum Child {
@@ -34,38 +36,65 @@ pub(crate) fn library_playlist_folders(
     client: &AppleMusic,
 ) -> lyra_core::Result<Vec<PlaylistFolder>> {
     client.require_user()?;
+    let folders = collect_folders(|folder| folder_children(client, folder))?;
+    Ok(tidy(folders))
+}
+
+/// Walks the folder tree breadth-first in bounded parallel batches of siblings. Results are
+/// applied in request order, so completion timing never reorders folders; a shared `seen` set
+/// covers cycles and duplicate references before any folder is fetched or queued twice.
+fn collect_folders(
+    fetch: impl Fn(&str) -> lyra_core::Result<Vec<Child>> + Sync,
+) -> lyra_core::Result<Vec<RawFolder>> {
     let mut folders: Vec<RawFolder> = Vec::new();
     let mut seen = HashSet::from([ROOT.to_string()]);
     let mut queue: VecDeque<(Option<usize>, String)> = VecDeque::from([(None, ROOT.to_string())]);
-    while let Some((parent_index, folder_id)) = queue.pop_front() {
-        let children = folder_children(client, &folder_id)?;
-        for child in children {
-            match child {
-                Child::Folder { id, name } => {
-                    if !seen.insert(id.clone()) {
-                        continue;
+    while !queue.is_empty() {
+        let batch_len = queue.len().min(MAX_PARALLEL_FOLDER_FETCHES);
+        let batch: Vec<(Option<usize>, String)> = queue.drain(..batch_len).collect();
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|(_, folder_id)| spawn_inheriting(scope, || fetch(folder_id.as_str())))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(Error::Other("playlist folder worker panicked".into()))
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        for ((parent_index, _), children) in batch.into_iter().zip(results) {
+            for child in children? {
+                match child {
+                    Child::Folder { id, name } => {
+                        if !seen.insert(id.clone()) {
+                            continue;
+                        }
+                        let parent = parent_index.map(|index| folders[index].id.clone());
+                        let index = folders.len();
+                        folders.push(RawFolder {
+                            id: id.clone(),
+                            name,
+                            parent,
+                            playlists: Vec::new(),
+                        });
+                        queue.push_back((Some(index), id));
                     }
-                    let parent = parent_index.map(|index| folders[index].id.clone());
-                    let index = folders.len();
-                    folders.push(RawFolder {
-                        id: id.clone(),
-                        name,
-                        parent,
-                        playlists: Vec::new(),
-                    });
-                    queue.push_back((Some(index), id));
-                }
-                Child::Playlist { id } => {
-                    if let Some(index) = parent_index
-                        && !folders[index].playlists.contains(&id)
-                    {
-                        folders[index].playlists.push(id);
+                    Child::Playlist { id } => {
+                        if let Some(index) = parent_index
+                            && !folders[index].playlists.contains(&id)
+                        {
+                            folders[index].playlists.push(id);
+                        }
                     }
                 }
             }
         }
     }
-    Ok(tidy(folders))
+    Ok(folders)
 }
 
 fn folder_children(client: &AppleMusic, folder: &str) -> lyra_core::Result<Vec<Child>> {
@@ -316,5 +345,133 @@ mod tests {
         assert_eq!(folders[1].id, "p.c");
         assert_eq!(folders[1].parent.as_deref(), Some("p.a"));
         assert_eq!(folders[1].playlists, ["p.3", "p.4"]);
+    }
+
+    #[test]
+    fn sibling_folders_fetch_concurrently_bounded_and_cycles_are_not_revisited() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Condvar, Mutex};
+        use std::time::Duration;
+
+        let calls = Mutex::new(Vec::<String>::new());
+        let siblings_started = Mutex::new(0usize);
+        let ready = Condvar::new();
+        let active = AtomicUsize::new(0);
+        let max_active = AtomicUsize::new(0);
+        let collected = collect_folders(|id| {
+            calls.lock().unwrap().push(id.to_string());
+            if id == ROOT {
+                return Ok((1..=6)
+                    .map(|n| Child::Folder {
+                        id: format!("p.f{n}"),
+                        name: format!("F{n}"),
+                    })
+                    .collect());
+            }
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_active.fetch_max(now, Ordering::SeqCst);
+            let mut started = siblings_started.lock().unwrap();
+            *started += 1;
+            ready.notify_all();
+            let (started, timed_out) = ready
+                .wait_timeout_while(started, Duration::from_secs(2), |n| {
+                    *n < MAX_PARALLEL_FOLDER_FETCHES
+                })
+                .unwrap();
+            if timed_out.timed_out() {
+                active.fetch_sub(1, Ordering::SeqCst);
+                return Err(Error::Other(
+                    "sibling folders did not start together".into(),
+                ));
+            }
+            drop(started);
+            std::thread::sleep(Duration::from_millis(20));
+            active.fetch_sub(1, Ordering::SeqCst);
+            if id == "p.f1" {
+                Ok(vec![
+                    Child::Folder {
+                        id: "p.f1".into(),
+                        name: "Self".into(),
+                    },
+                    Child::Folder {
+                        id: ROOT.into(),
+                        name: "Root".into(),
+                    },
+                    Child::Folder {
+                        id: "p.f2".into(),
+                        name: "Seen".into(),
+                    },
+                    Child::Playlist { id: "p.one".into() },
+                ])
+            } else {
+                Ok(vec![Child::Playlist {
+                    id: format!("p.{id}"),
+                }])
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            MAX_PARALLEL_FOLDER_FETCHES,
+            "siblings run in one bounded parallel batch"
+        );
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.iter().filter(|id| *id == ROOT).count(), 1);
+        for n in 1..=6 {
+            let id = format!("p.f{n}");
+            assert_eq!(
+                calls.iter().filter(|call| **call == id).count(),
+                1,
+                "{id} fetched once"
+            );
+        }
+        assert_eq!(
+            calls.len(),
+            7,
+            "cycle edges must not fetch folders again: {calls:?}"
+        );
+        drop(calls);
+        let folders = tidy(collected);
+        assert_eq!(folders.len(), 6);
+        assert_eq!(folders[0].playlists, ["p.one"]);
+    }
+
+    #[test]
+    fn sibling_completion_order_keeps_parent_and_sibling_order() {
+        use std::time::Duration;
+
+        let collected = collect_folders(|id| {
+            if id == ROOT {
+                return Ok(vec![
+                    Child::Folder {
+                        id: "p.a".into(),
+                        name: "A".into(),
+                    },
+                    Child::Folder {
+                        id: "p.b".into(),
+                        name: "B".into(),
+                    },
+                    Child::Folder {
+                        id: "p.c".into(),
+                        name: "C".into(),
+                    },
+                ]);
+            }
+            if id == "p.a" {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            Ok(vec![Child::Playlist {
+                id: format!("pl.{id}"),
+            }])
+        })
+        .unwrap();
+        let folders = tidy(collected);
+        assert_eq!(
+            folders.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+            ["p.a", "p.b", "p.c"]
+        );
+        assert_eq!(folders[0].playlists, ["pl.p.a"]);
+        assert_eq!(folders[1].playlists, ["pl.p.b"]);
+        assert_eq!(folders[2].playlists, ["pl.p.c"]);
     }
 }

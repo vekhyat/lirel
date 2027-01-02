@@ -2,7 +2,9 @@
 //! inspector for lyrics and the queue, and full-screen Now Playing with an artwork-driven blur.
 
 use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::PI;
+use std::hash::{Hash, Hasher};
 
 use lyra_core::{StreamQuality, Track};
 use rune::{
@@ -2596,11 +2598,16 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
                 .on_press(|s: &mut Lyra| s.toggle_autoplay()),
         );
     }
-    c = c.child(header).child_opt(
-        s.now
-            .as_ref()
-            .map(|tr| queue_row(s, tr, None, w, true, t, on_dark)),
-    );
+    let surface = queue_surface_version(s, w, t, on_dark);
+    c = c.child(header).child_opt(s.now.as_ref().map(|tr| {
+        let key = queue_row_key(tr, None);
+        let version = queue_row_version(s, surface, tr, None, true);
+        queue_row_memo(key, version, || {
+            #[cfg(test)]
+            note_queue_row_build();
+            queue_row(s, tr, None, w, true, t, on_dark)
+        })
+    }));
 
     let up = s.queue.upcoming_refs(QUEUE_LIMIT);
     let explicit = s.queue.remaining();
@@ -2769,7 +2776,13 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
         } else if is_station && station_user_queued > 0 && k == station_user_queued {
             c = c.child(section(tr!("player.station_up_next")));
         }
-        c = c.child(queue_row(s, tr, Some(k), w, false, t, on_dark));
+        let key = queue_row_key(tr, Some(k));
+        let version = queue_row_version(s, surface, tr, Some(k), false);
+        c = c.child(queue_row_memo(key, version, || {
+            #[cfg(test)]
+            note_queue_row_build();
+            queue_row(s, tr, Some(k), w, false, t, on_dark)
+        }));
     }
     let hidden = if is_station {
         0
@@ -2784,6 +2797,124 @@ pub(super) fn playing_next_list(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> El
             .px(8.0)
             .pt(8.0)
     }))
+}
+
+fn queue_row_key(tr: &Track, k: Option<usize>) -> String {
+    format!("q-{}-{}", tr.id, k.map_or(-1, |k| k as i64))
+}
+
+/// Queue-wide inputs that a row's memoized subtree can depend on. Per-row track fields, art
+/// loading state and drag position join this in [`queue_row_version`].
+fn queue_surface_version(s: &Lyra, w: f32, t: Theme, on_dark: bool) -> u64 {
+    let mut h = DefaultHasher::new();
+    crate::i18n::revision().hash(&mut h);
+    w.to_bits().hash(&mut h);
+    on_dark.hash(&mut h);
+    match s.repeat() {
+        Repeat::Off => 0u8,
+        Repeat::All => 1,
+        Repeat::One => 2,
+    }
+    .hash(&mut h);
+    (
+        s.queue.station().is_some(),
+        s.queue.is_track_station(),
+        s.queue.remaining(),
+        s.queue.suggestion_count(),
+        s.queue.station_user_queued(),
+        s.queue.station_user_queued_count(),
+    )
+        .hash(&mut h);
+    (
+        t.hair.to_bits(),
+        t.surface,
+        t.sidebar_sel,
+        t.hover,
+        t.press,
+        t.sep_subtle,
+        t.art_border,
+        t.text,
+        t.text2,
+        t.text3,
+        t.accent,
+        t.accent_text,
+    )
+        .hash(&mut h);
+    h.finish()
+}
+
+fn queue_row_version(s: &Lyra, surface: u64, tr: &Track, k: Option<usize>, current: bool) -> u64 {
+    let mut h = DefaultHasher::new();
+    surface.hash(&mut h);
+    k.hash(&mut h);
+    current.hash(&mut h);
+    tr.id.hash(&mut h);
+    tr.title.hash(&mut h);
+    tr.artist.hash(&mut h);
+    tr.duration_ms.hash(&mut h);
+    tr.artwork
+        .as_ref()
+        .map(|a| {
+            (
+                a.url_template.as_str(),
+                a.width,
+                a.height,
+                a.bg_color.as_deref(),
+            )
+        })
+        .hash(&mut h);
+    s.art
+        .get(tr.artwork.as_ref())
+        .map(|a| rune::Pixels::signature(&a.px))
+        .hash(&mut h);
+    if current {
+        s.is_playing().hash(&mut h);
+    } else if let Some(k) = k {
+        let drag = match &s.queue_drag {
+            Some(d) if d.from == k && d.dy.abs() >= super::playlists::REORDER_SLOP => {
+                (1u8, d.dy.to_bits())
+            }
+            Some(d) if d.from < k && k <= d.to => (2u8, 0),
+            Some(d) if d.to <= k && k < d.from => (3u8, 0),
+            _ => (0u8, 0),
+        };
+        drag.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn queue_row_memo<H: std::hash::Hash>(key: String, version: H, build: impl FnOnce() -> El) -> El {
+    #[cfg(test)]
+    if !queue_memo_enabled() {
+        return build().key(key);
+    }
+    memo(key, version, build)
+}
+
+#[cfg(test)]
+thread_local! {
+    static QUEUE_MEMO_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static QUEUE_ROW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn queue_memo_enabled() -> bool {
+    !QUEUE_MEMO_OFF.with(|off| off.get())
+}
+
+#[cfg(test)]
+fn set_queue_memo_off(off: bool) {
+    QUEUE_MEMO_OFF.with(|cell| cell.set(off));
+}
+
+#[cfg(test)]
+fn note_queue_row_build() {
+    QUEUE_ROW_BUILDS.with(|builds| builds.set(builds.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+fn take_queue_row_builds() -> usize {
+    QUEUE_ROW_BUILDS.with(|builds| builds.replace(0))
 }
 
 fn draggable_song(mut row: El, s: &Lyra, k: usize, id: String, start: usize, end: usize) -> El {
@@ -2871,7 +3002,6 @@ fn queue_row(
     };
 
     let mut r = row()
-        .key(format!("q-{}-{}", tr.id, k.map_or(-1, |k| k as i64)))
         .w(w)
         .h(QUEUE_ROW_HEIGHT)
         .px(8.0)
@@ -7318,5 +7448,181 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn queue_panel_app(upcoming: usize) -> Lyra {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.autoplay = false;
+        let tracks: Vec<Track> = (0..=upcoming)
+            .map(|i| Track {
+                id: format!("q{i}"),
+                title: format!("Queue Track {i}"),
+                artist: format!("Artist {}", i % 3),
+                album: "Queue Album".into(),
+                duration_ms: 180_000 + i as u64 * 1_000,
+                ..Default::default()
+            })
+            .collect();
+        app.play_tracks(tracks, crate::queue::Start::Track(0));
+        app.status.state = lyra_core::PlayerState::Paused;
+        app.panel = Panel::Queue;
+        app
+    }
+
+    #[test]
+    fn queue_panel_memoizes_fifty_rows_and_preserves_clicks_drag_and_menu() {
+        set_queue_memo_off(false);
+        take_queue_row_builds();
+        let app = queue_panel_app(50);
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..120 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(rt.find("q-q1-0").is_some());
+        assert!(
+            rt.find("q-q50-49").is_some(),
+            "all 50 upcoming rows stay mounted"
+        );
+        let mounted_rows = rt
+            .elements()
+            .iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("q-")))
+            .count();
+        assert!(
+            mounted_rows >= 51,
+            "expected current + 50 rows, got {mounted_rows}"
+        );
+
+        take_queue_row_builds();
+        rt.invalidate();
+        rt.frame(0.016);
+        assert_eq!(
+            take_queue_row_builds(),
+            0,
+            "an unrelated rebuild must reuse all queue row memos"
+        );
+
+        // Dragging past the slop threshold rebuilds only the dragged row and rows whose
+        // offset changes.
+        let (from_x, from_y) = rt.find("q-q1-0").unwrap();
+        let (_, dest_y) = rt.find("q-q3-2").unwrap();
+        rt.pointer_move(from_x, from_y);
+        rt.pointer_down(from_x, from_y);
+        rt.frame(0.05);
+        take_queue_row_builds();
+        rt.pointer_move(from_x, dest_y);
+        rt.frame(0.05);
+        let drag = rt.state.queue_drag.as_ref().expect("drag is active");
+        assert_eq!((drag.from, drag.to), (0, 2));
+        let drag_builds = take_queue_row_builds();
+        assert!(
+            (1..=8).contains(&drag_builds),
+            "only the dragged and shifted rows should rebuild, got {drag_builds}"
+        );
+
+        rt.pointer_up(from_x, dest_y);
+        rt.frame(0.05);
+        assert!(rt.state.queue_drag.is_none());
+        assert!(rt.find("q-q2-0").is_some(), "queue row keys follow reorder");
+        assert!(rt.find("q-q1-2").is_some());
+
+        // The reordered row's menu still targets the track now at index 0.
+        rt.click("queue-more-0");
+        rt.frame(0.05);
+        match rt.state.menu.as_ref().map(|m| &m.target) {
+            Some(MenuTarget::Queue { k, id }) => {
+                assert_eq!(*k, 0);
+                assert_eq!(id, "q2");
+            }
+            other => panic!("expected queue menu for the reordered row, got {other:?}"),
+        }
+        rt.update(|s, _| s.menu = None);
+        rt.frame(0.05);
+
+        // Clicking the reordered row jumps to the track now in that slot.
+        rt.click("q-q2-0");
+        rt.frame(0.05);
+        assert_eq!(rt.state.queue.current().map(|t| t.id.as_str()), Some("q2"));
+        set_queue_memo_off(false);
+    }
+
+    #[test]
+    fn queue_row_memo_tracks_theme_and_play_state() {
+        set_queue_memo_off(false);
+        take_queue_row_builds();
+        let app = queue_panel_app(3);
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..120 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+
+        take_queue_row_builds();
+        rt.update(|s, _| s.accent = crate::theme::Accent::Blue);
+        rt.frame(0.016);
+        let theme_builds = take_queue_row_builds();
+        assert!(
+            theme_builds >= 4,
+            "theme change must rebuild current and upcoming rows, got {theme_builds}"
+        );
+
+        take_queue_row_builds();
+        rt.update(|s, _| s.status.state = lyra_core::PlayerState::Playing);
+        rt.frame(0.016);
+        let play_builds = take_queue_row_builds();
+        assert_eq!(
+            play_builds, 1,
+            "play state should only rebuild the current row"
+        );
+        set_queue_memo_off(false);
+    }
+
+    #[test]
+    #[ignore = "headless queue panel 50-row build timing benchmark"]
+    fn bench_queue_50_rows_headless_build_timing() {
+        use std::time::Instant;
+
+        for memoized in [false, true] {
+            set_queue_memo_off(!memoized);
+            let app = queue_panel_app(50);
+            let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+            rt.frame(0.0);
+            for _ in 0..120 {
+                if !rt.frame(1.0 / 60.0) {
+                    break;
+                }
+            }
+            take_queue_row_builds();
+            let frames = 60usize;
+            let mut ms = Vec::with_capacity(frames);
+            for _ in 0..frames {
+                rt.invalidate();
+                let t0 = Instant::now();
+                rt.frame(1.0 / 60.0);
+                ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            let row_builds = take_queue_row_builds();
+            ms.sort_by(|a, b| a.total_cmp(b));
+            let p50 = ms[ms.len() / 2];
+            let p99 = ms[((ms.len() - 1) as f64 * 0.99).round() as usize];
+            let mean = ms.iter().sum::<f64>() / ms.len() as f64;
+            let mounted_rows = rt
+                .elements()
+                .iter()
+                .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("q-")))
+                .count();
+            println!(
+                "queue-50 memo={memoized} row_builds={row_builds} mounted_rows={mounted_rows} layout_nodes={} text_nodes={} p50_ms={p50:.3} p99_ms={p99:.3} mean_ms={mean:.3}",
+                rt.stats.layout_total_nodes, rt.stats.layout_text_visited_nodes
+            );
+        }
+        set_queue_memo_off(false);
     }
 }

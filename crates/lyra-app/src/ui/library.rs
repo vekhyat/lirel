@@ -421,8 +421,7 @@ enum ArtistEntry {
 
 struct CachedArtistEntries {
     indices: Weak<[usize]>,
-    all_ptr: usize,
-    all_len: usize,
+    selection: Option<(String, Option<usize>)>,
     generation: u64,
     entries: Arc<[ArtistEntry]>,
 }
@@ -452,7 +451,6 @@ fn cached_artist_entries(
     shown: &Arc<[usize]>,
     generation: u64,
 ) -> Arc<[ArtistEntry]> {
-    let (all_ptr, all_len) = (all.as_ptr() as usize, all.len());
     ARTIST_ENTRIES_CACHE.with(|slot| {
         let mut slot = slot.borrow_mut();
         if let Some(cached) = slot.as_ref()
@@ -460,8 +458,6 @@ fn cached_artist_entries(
                 .indices
                 .upgrade()
                 .is_some_and(|live| Arc::ptr_eq(&live, shown))
-            && cached.all_ptr == all_ptr
-            && cached.all_len == all_len
             && cached.generation == generation
         {
             return Arc::clone(&cached.entries);
@@ -469,12 +465,35 @@ fn cached_artist_entries(
         let entries = build_artist_entries(all, shown);
         *slot = Some(CachedArtistEntries {
             indices: Arc::downgrade(shown),
-            all_ptr,
-            all_len,
+            selection: None,
             generation,
             entries: Arc::clone(&entries),
         });
         entries
+    })
+}
+
+/// Cache just the selected row. Building an ID map would allocate a string per artist.
+fn cached_artist_selection(
+    all: &[lyra_core::Artist],
+    shown: &Arc<[usize]>,
+    generation: u64,
+    selected: &str,
+) -> Option<usize> {
+    let entries = cached_artist_entries(all, shown, generation);
+    ARTIST_ENTRIES_CACHE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let cached = slot.as_mut()?;
+        if let Some((id, position)) = &cached.selection
+            && id == selected
+        {
+            return *position;
+        }
+        let position = entries.iter().position(
+            |entry| matches!(*entry, ArtistEntry::Artist(idx) if all[idx].id == selected),
+        );
+        cached.selection = Some((selected.to_owned(), position));
+        position
     })
 }
 
@@ -488,14 +507,10 @@ fn artist_rows(
 ) -> El {
     let generation = s.lib_view_cache.borrow().generation();
     let entries = cached_artist_entries(all, shown, generation);
-    let selected_entry = selected.and_then(|sel| {
-        entries.iter().position(
-            |e| matches!(*e, ArtistEntry::Artist(idx) if all.get(idx).is_some_and(|a| a.id == sel)),
-        )
-    });
+    let selected_entry =
+        selected.and_then(|sel| cached_artist_selection(all, shown, generation, sel));
     let ver = (
         generation,
-        s.lib_artists.ready().map(|list| list.as_ptr() as usize),
         shown.as_ptr() as usize,
         shown.len(),
         shown.first().map(|&i| all[i].id.as_str()),
@@ -588,10 +603,11 @@ fn artist_panes(s: &Lyra, all: &[lyra_core::Artist], shown: &Arc<[usize]>, w: f3
     } else {
         (w - list_w - 21.0).max(180.0)
     };
+    let generation = s.lib_view_cache.borrow().generation();
     let selected = s
         .library_artist_id
         .as_deref()
-        .filter(|id| shown.iter().any(|&i| all[i].id == *id));
+        .filter(|id| cached_artist_selection(all, shown, generation, id).is_some());
     if stacked {
         let (fade_in, fade_out) = theme::page_fade();
         let reduced = t.reduced_motion || s.reduce_motion;
@@ -801,7 +817,7 @@ fn artist_detail(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
         .gap(16.0)
         .child(header)
         .child_opt(actions);
-    if !artist.albums.is_empty() {
+    if (1..=32).contains(&artist.albums.len()) {
         let albums_key = format!("artist-detail-albums-{id}");
         column = column
             .child(kit::section_title(tr!("label.albums"), t))
@@ -811,6 +827,39 @@ fn artist_detail(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
                 artist.albums.iter().map(ItemRef::Album),
                 w,
                 t,
+            ));
+    } else if !artist.albums.is_empty() {
+        let album_artist_id: Arc<str> = Arc::from(id);
+        let count = artist.albums.len();
+        let zoom = if matches!(s.page, Page::Library(_)) {
+            s.library_sort.grid_zoom
+        } else {
+            0
+        };
+        let ver = (
+            id,
+            count,
+            artist.albums.first().map(|a| a.id.as_str()),
+            artist.albums.last().map(|a| a.id.as_str()),
+            s.lib_view_cache.borrow().generation(),
+        );
+        column = column
+            .child(kit::section_title(tr!("label.albums"), t))
+            .child(pages::virtual_card_grid(
+                "lib-artist-albums",
+                count,
+                w,
+                zoom,
+                ver,
+                t,
+                move |s, i| {
+                    s.lib_artist_detail
+                        .get(&*album_artist_id)?
+                        .ready()?
+                        .albums
+                        .get(i)
+                        .map(ItemRef::Album)
+                },
             ));
     }
     if !artist.top_songs.is_empty() {
@@ -875,7 +924,30 @@ fn made_for_you(s: &Lyra, w: f32, t: Theme) -> El {
             .w_full()
             .gap(28.0)
             .child_opt((!mixes.is_empty()).then(|| {
-                pages::grid_iter(s, "lib-made", mixes.iter().map(ItemRef::Playlist), w, t)
+                let count = mixes.len();
+                if count <= 32 {
+                    return pages::grid_iter(
+                        s,
+                        "lib-made",
+                        mixes.iter().map(ItemRef::Playlist),
+                        w,
+                        t,
+                    );
+                }
+                let zoom = if matches!(s.page, Page::Library(_)) {
+                    s.library_sort.grid_zoom
+                } else {
+                    0
+                };
+                let ver = (
+                    count,
+                    mixes.first().map(|p| p.id.as_str()),
+                    mixes.last().map(|p| p.id.as_str()),
+                    s.lib_view_cache.borrow().generation(),
+                );
+                pages::virtual_card_grid("lib-made", count, w, zoom, ver, t, move |s, i| {
+                    s.made_for_you.ready()?.get(i).map(ItemRef::Playlist)
+                })
             }))
             .child_opt(heavy),
         Load::Failed(err) => pages::failed("made-failed", err, t),
@@ -961,13 +1033,16 @@ fn playlists(s: &Lyra, w: f32, t: Theme) -> El {
         },
         _ => pages::loading("lib-loading", t),
     };
-    let body = if s.playlists_filter.text.trim().is_empty() && s.has_playlist_folders() {
-        col()
-            .w_full()
-            .gap(18.0)
-            .child(playlist_folder_browser(s, t))
-            .child(kit::divider(t))
-            .child(body)
+    let body = if s.playlists_filter.text.trim().is_empty() {
+        match playlist_folder_browser(s, t) {
+            Some(browser) => col()
+                .w_full()
+                .gap(18.0)
+                .child(browser)
+                .child(kit::divider(t))
+                .child(body),
+            None => body,
+        }
     } else {
         body
     };
@@ -992,32 +1067,339 @@ fn folder_display_name(folder: &PlaylistFolder) -> String {
     }
 }
 
-fn playlist_folder_browser(s: &Lyra, t: Theme) -> El {
-    let mut list = col()
-        .key("playlist-folders-browser")
-        .w_full()
-        .gap(2.0)
-        .child(
-            kit::label(tr!("folder.title"), theme::SMALL_STRONG, t.text2)
-                .key("playlist-folders-title")
-                .pb(4.0),
-        );
-    if let Some(folders) = s.playlist_folders.ready() {
-        let playlists: HashMap<&str, &lyra_core::Playlist> = s
-            .lib_playlists
-            .ready()
-            .into_iter()
-            .flatten()
-            .map(|playlist| (playlist.id.as_str(), playlist))
-            .collect();
-        let mut rows = Vec::new();
-        let mut seen = HashSet::new();
-        library_folder_rows(s, folders, None, 0, &mut seen, &playlists, t, &mut rows);
-        for row in rows {
-            list = list.child(row);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FolderBrowserRow {
+    Folder {
+        folder_idx: usize,
+        depth: usize,
+        open: bool,
+    },
+    Playlist {
+        folder_idx: usize,
+        playlist_idx: usize,
+        depth: usize,
+    },
+    Empty {
+        folder_idx: usize,
+        depth: usize,
+    },
+}
+
+struct FolderBrowserModel {
+    rows: Arc<[FolderBrowserRow]>,
+    has_folders: bool,
+    generation: u64,
+}
+
+pub(crate) struct FolderBrowserCache {
+    order_revision: u64,
+    count: Option<usize>,
+    lib_gen: u64,
+    folder_revision: u64,
+    pin_revision: u64,
+    pinned: Vec<String>,
+    model: Arc<FolderBrowserModel>,
+}
+
+impl FolderBrowserCache {
+    fn matches(&self, s: &Lyra, lib_gen: u64, folder_revision: u64, pin_revision: u64) -> bool {
+        self.order_revision == s.playlist_order_cache.borrow().revision
+            && self.count == s.lib_playlists.ready().map(Vec::len)
+            && self.lib_gen == lib_gen
+            && self.folder_revision == folder_revision
+            && self.pin_revision == pin_revision
+            && self.pinned.as_slice() == s.pinned_playlists.as_slice()
+    }
+}
+
+fn collect_library_folders<'a>(
+    folders: &'a [PlaylistFolder],
+    by_parent: &HashMap<Option<&'a str>, Vec<usize>>,
+    parent: Option<&'a str>,
+    depth: usize,
+    seen: &mut HashSet<&'a str>,
+    out: &mut Vec<usize>,
+) {
+    if depth >= 64 {
+        return;
+    }
+    let Some(children) = by_parent.get(&parent) else {
+        return;
+    };
+    for &idx in children {
+        let id = folders[idx].id.as_str();
+        if !seen.insert(id) {
+            continue;
+        }
+        out.push(idx);
+        collect_library_folders(folders, by_parent, Some(id), depth + 1, seen, out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flatten_library_folder_rows<'a>(
+    s: &Lyra,
+    folders: &'a [PlaylistFolder],
+    by_parent: &HashMap<Option<&'a str>, Vec<usize>>,
+    by_id: &HashMap<&'a str, usize>,
+    parent: Option<&'a str>,
+    depth: usize,
+    seen: &mut HashSet<&'a str>,
+    out: &mut Vec<FolderBrowserRow>,
+) {
+    if depth >= 64 {
+        return;
+    }
+    let Some(children) = by_parent.get(&parent) else {
+        return;
+    };
+    for &folder_idx in children {
+        let folder = &folders[folder_idx];
+        let id = folder.id.as_str();
+        if !seen.insert(id) {
+            continue;
+        }
+        let open = s.is_playlist_folder_open(id);
+        out.push(FolderBrowserRow::Folder {
+            folder_idx,
+            depth,
+            open,
+        });
+        if !open {
+            continue;
+        }
+        let before = out.len();
+        flatten_library_folder_rows(s, folders, by_parent, by_id, Some(id), depth + 1, seen, out);
+        for playlist_id in &folder.playlists {
+            if let Some(&playlist_idx) = by_id.get(playlist_id.as_str()) {
+                out.push(FolderBrowserRow::Playlist {
+                    folder_idx,
+                    playlist_idx,
+                    depth: depth + 1,
+                });
+            }
+        }
+        if out.len() == before {
+            out.push(FolderBrowserRow::Empty { folder_idx, depth });
         }
     }
-    list
+}
+
+fn library_folder_empty_row(folder: &PlaylistFolder, depth: usize, t: Theme) -> El {
+    text(tr!("folder.empty"))
+        .key(format!("lib-folder-empty-{}", folder.id))
+        .pl(54.0 + depth as f32 * 20.0)
+        .h(28.0)
+        .font(theme::SMALL)
+        .color(t.text3)
+}
+
+fn build_folder_browser_model(s: &Lyra, generation: u64) -> FolderBrowserModel {
+    let mut rows: Vec<FolderBrowserRow> = Vec::new();
+    let mut has_folders = false;
+    if let Some(folders) = s.playlist_folders.ready() {
+        let playlists = s.lib_playlists.ready().map_or(&[][..], Vec::as_slice);
+        let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(playlists.len());
+        for (i, playlist) in playlists.iter().enumerate() {
+            by_id.insert(playlist.id.as_str(), i);
+        }
+        let mut by_parent: HashMap<Option<&str>, Vec<usize>> = HashMap::new();
+        for (i, folder) in folders.iter().enumerate() {
+            if folder.id.trim().is_empty() {
+                continue;
+            }
+            by_parent
+                .entry(folder.parent.as_deref())
+                .or_default()
+                .push(i);
+        }
+        let mut reachable = Vec::new();
+        let mut seen = HashSet::new();
+        collect_library_folders(folders, &by_parent, None, 0, &mut seen, &mut reachable);
+        has_folders = !reachable.is_empty();
+        if has_folders {
+            let mut visible_seen = HashSet::new();
+            flatten_library_folder_rows(
+                s,
+                folders,
+                &by_parent,
+                &by_id,
+                None,
+                0,
+                &mut visible_seen,
+                &mut rows,
+            );
+        }
+    }
+    FolderBrowserModel {
+        rows: rows.into(),
+        has_folders,
+        generation,
+    }
+}
+
+fn folder_browser_model(s: &Lyra) -> Arc<FolderBrowserModel> {
+    let lib_gen = s.lib_view_cache.borrow().generation();
+    let folder_revision = s.playlist_folder_revision();
+    let pin_revision = s.pin_revision;
+    let mut slot = s.folder_browser_cache.borrow_mut();
+    if let Some(cache) = slot.as_ref()
+        && cache.matches(s, lib_gen, folder_revision, pin_revision)
+    {
+        return Arc::clone(&cache.model);
+    }
+    let generation = slot
+        .as_ref()
+        .map_or(0, |cache| cache.model.generation)
+        .wrapping_add(1);
+    let model = Arc::new(build_folder_browser_model(s, generation));
+    *slot = Some(FolderBrowserCache {
+        order_revision: s.playlist_order_cache.borrow().revision,
+        count: s.lib_playlists.ready().map(Vec::len),
+        lib_gen,
+        folder_revision,
+        pin_revision,
+        pinned: s.pinned_playlists.clone(),
+        model: Arc::clone(&model),
+    });
+    model
+}
+
+fn emit_folder_browser_key(
+    s: &Lyra,
+    row: FolderBrowserRow,
+    index: usize,
+    emit: &mut dyn FnMut(&str),
+) {
+    match row {
+        FolderBrowserRow::Folder { folder_idx, .. } => {
+            match s.playlist_folders.ready().and_then(|f| f.get(folder_idx)) {
+                Some(folder) => super::emit_key(&["lib-folder-", folder.id.as_str()], emit),
+                None => emit(&format!("lib-folder-missing-{index}")),
+            }
+        }
+        FolderBrowserRow::Playlist {
+            folder_idx,
+            playlist_idx,
+            ..
+        } => {
+            let folder = s.playlist_folders.ready().and_then(|f| f.get(folder_idx));
+            let playlist = s
+                .lib_playlists
+                .ready()
+                .and_then(|list| list.get(playlist_idx));
+            match (folder, playlist) {
+                (Some(folder), Some(playlist)) => super::emit_key(
+                    &[
+                        "lib-folder-",
+                        folder.id.as_str(),
+                        "-pl-",
+                        playlist.id.as_str(),
+                    ],
+                    emit,
+                ),
+                _ => emit(&format!("lib-folder-missing-{index}")),
+            }
+        }
+        FolderBrowserRow::Empty { folder_idx, .. } => {
+            match s.playlist_folders.ready().and_then(|f| f.get(folder_idx)) {
+                Some(folder) => super::emit_key(&["lib-folder-empty-", folder.id.as_str()], emit),
+                None => emit(&format!("lib-folder-empty-missing-{index}")),
+            }
+        }
+    }
+}
+
+fn build_folder_browser_row(s: &Lyra, row: FolderBrowserRow, t: Theme) -> El {
+    match row {
+        FolderBrowserRow::Folder {
+            folder_idx,
+            depth,
+            open,
+        } => match s.playlist_folders.ready().and_then(|f| f.get(folder_idx)) {
+            Some(folder) => library_folder_row(folder, depth, open, t),
+            None => el(),
+        },
+        FolderBrowserRow::Playlist {
+            folder_idx,
+            playlist_idx,
+            depth,
+        } => {
+            let folder = s.playlist_folders.ready().and_then(|f| f.get(folder_idx));
+            let playlist = s
+                .lib_playlists
+                .ready()
+                .and_then(|list| list.get(playlist_idx));
+            match (folder, playlist) {
+                (Some(folder), Some(playlist)) => {
+                    library_folder_playlist_row(s, folder.id.as_str(), playlist, depth, t)
+                }
+                _ => el(),
+            }
+        }
+        FolderBrowserRow::Empty { folder_idx, depth } => {
+            match s.playlist_folders.ready().and_then(|f| f.get(folder_idx)) {
+                Some(folder) => library_folder_empty_row(folder, depth, t),
+                None => el(),
+            }
+        }
+    }
+}
+
+fn playlist_folder_browser(s: &Lyra, t: Theme) -> Option<El> {
+    let model = folder_browser_model(s);
+    if !model.has_folders {
+        return None;
+    }
+    let count = model.rows.len();
+    let generation = model.generation;
+    let key_rows = Arc::clone(&model.rows);
+    let build_rows = Arc::clone(&model.rows);
+    let height_rows = Arc::clone(&model.rows);
+    let rows = col()
+        .key("playlist-folder-rows")
+        .w_full()
+        .gap(2.0)
+        .growth(GrowthSpec::default())
+        .virtual_rows_key_with(
+            count,
+            36.0,
+            move |s: &Lyra, i, emit| {
+                if let Some(row) = key_rows.get(i) {
+                    emit_folder_browser_key(s, *row, i, emit);
+                } else {
+                    emit(&format!("lib-folder-missing-{i}"));
+                }
+            },
+            move |s: &Lyra, i| {
+                let Some(row) = build_rows.get(i) else {
+                    return el();
+                };
+                build_folder_browser_row(s, *row, t)
+            },
+        )
+        .virtual_row_heights(move |_: &Lyra, i| match height_rows.get(i) {
+            Some(FolderBrowserRow::Folder { .. }) => 36.0,
+            Some(FolderBrowserRow::Playlist { .. }) => 42.0,
+            Some(FolderBrowserRow::Empty { .. }) => 28.0,
+            None => 36.0,
+        })
+        .virtual_row_heights_version((count, generation))
+        .virtual_rows_version((crate::i18n::revision(), generation))
+        .virtual_overscan(1.0, 0.5)
+        .virtual_fill(VirtualFill::Lazy);
+    Some(
+        col()
+            .key("playlist-folders-browser")
+            .w_full()
+            .gap(2.0)
+            .child(
+                kit::label(tr!("folder.title"), theme::SMALL_STRONG, t.text2)
+                    .key("playlist-folders-title")
+                    .pb(4.0),
+            )
+            .child(rows),
+    )
 }
 
 fn library_folder_row(folder: &PlaylistFolder, depth: usize, open: bool, t: Theme) -> El {
@@ -1117,67 +1499,6 @@ fn library_folder_playlist_row(
         );
     }
     row
-}
-
-#[allow(clippy::too_many_arguments)]
-fn library_folder_rows(
-    s: &Lyra,
-    folders: &[PlaylistFolder],
-    parent: Option<&str>,
-    depth: usize,
-    seen: &mut HashSet<String>,
-    playlists: &HashMap<&str, &lyra_core::Playlist>,
-    t: Theme,
-    out: &mut Vec<El>,
-) {
-    if depth >= 64 {
-        return;
-    }
-    for folder in folders {
-        if folder.parent.as_deref() != parent || folder.id.trim().is_empty() {
-            continue;
-        }
-        if !seen.insert(folder.id.clone()) {
-            continue;
-        }
-        let open = s.is_playlist_folder_open(&folder.id);
-        out.push(library_folder_row(folder, depth, open, t));
-        if !open {
-            continue;
-        }
-        let before = out.len();
-        library_folder_rows(
-            s,
-            folders,
-            Some(&folder.id),
-            depth + 1,
-            seen,
-            playlists,
-            t,
-            out,
-        );
-        for id in &folder.playlists {
-            if let Some(playlist) = playlists.get(id.as_str()) {
-                out.push(library_folder_playlist_row(
-                    s,
-                    &folder.id,
-                    playlist,
-                    depth + 1,
-                    t,
-                ));
-            }
-        }
-        if out.len() == before {
-            out.push(
-                text(tr!("folder.empty"))
-                    .key(format!("lib-folder-empty-{}", folder.id))
-                    .pl(54.0 + depth as f32 * 20.0)
-                    .h(28.0)
-                    .font(theme::SMALL)
-                    .color(t.text3),
-            );
-        }
-    }
 }
 
 fn playlists_view_toggle(
@@ -1281,6 +1602,51 @@ fn playlist_view_flights(s: &mut Lyra, shown: &[usize], w: f32, top: f32) {
     s.artwork_flights = Some(ids.collect());
 }
 
+struct CachedPlaylistFirst {
+    indices: Weak<[usize]>,
+    generation: u64,
+    flags: Arc<[bool]>,
+}
+
+thread_local! {
+    static PLAYLIST_FIRST_CACHE: RefCell<Option<CachedPlaylistFirst>> = const { RefCell::new(None) };
+}
+
+/// Per view version: marks the first occurrence of each non-blank playlist ID in `indices`.
+fn cached_playlist_first(
+    all: &[lyra_core::Playlist],
+    indices: &Arc<[usize]>,
+    generation: u64,
+) -> Arc<[bool]> {
+    PLAYLIST_FIRST_CACHE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(cached) = slot.as_ref()
+            && cached.generation == generation
+            && cached
+                .indices
+                .upgrade()
+                .is_some_and(|live| Arc::ptr_eq(&live, indices))
+        {
+            return Arc::clone(&cached.flags);
+        }
+        let mut seen = HashSet::with_capacity(indices.len());
+        let flags: Vec<bool> = indices
+            .iter()
+            .map(|&idx| match all.get(idx) {
+                Some(playlist) if !playlist.id.is_empty() => seen.insert(playlist.id.as_str()),
+                _ => false,
+            })
+            .collect();
+        let flags: Arc<[bool]> = flags.into();
+        *slot = Some(CachedPlaylistFirst {
+            indices: Arc::downgrade(indices),
+            generation,
+            flags: Arc::clone(&flags),
+        });
+        flags
+    })
+}
+
 fn playlists_list(s: &Lyra, all: &[lyra_core::Playlist], indices: Arc<[usize]>, t: Theme) -> El {
     let count = indices.len();
     let generation = s.lib_view_cache.borrow().generation();
@@ -1297,6 +1663,7 @@ fn playlists_list(s: &Lyra, all: &[lyra_core::Playlist], indices: Arc<[usize]>, 
         count,
         s.playlists.len(),
     );
+    let first_flags = cached_playlist_first(all, &indices, generation);
     let key_order = Arc::clone(&indices);
     col()
         .key("lib-playlists-list")
@@ -1322,11 +1689,7 @@ fn playlists_list(s: &Lyra, all: &[lyra_core::Playlist], indices: Arc<[usize]>, 
                 let Some(pl) = indices.get(i).and_then(|&idx| all.get(idx)) else {
                     return el();
                 };
-                let allow_match = !pl.id.is_empty()
-                    && !indices[..i]
-                        .iter()
-                        .filter_map(|&idx| all.get(idx))
-                        .any(|earlier| earlier.id == pl.id);
+                let allow_match = first_flags.get(i).copied().unwrap_or(false);
                 let mut row_el = playlist_list_row(s, pl, i, allow_match, t);
                 if s.flight_stage_fallback_mount() {
                     let seq = s.page_seq();
@@ -3314,6 +3677,79 @@ mod tests {
         assert_eq!(live_pages.len(), 1, "departing playlist must unmount");
         let restored_y = rt.scroll_offset_f64("scroll").expect("restored").1;
         assert!((restored_y - saved_y).abs() < 2.0);
+    }
+    #[test]
+    fn playlist_first_occurrence_flags_are_cached_per_view_generation() {
+        let all = vec![
+            lyra_core::Playlist {
+                id: "dup".into(),
+                title: "First".into(),
+                ..Default::default()
+            },
+            lyra_core::Playlist {
+                id: "dup".into(),
+                title: "Second".into(),
+                ..Default::default()
+            },
+            lyra_core::Playlist {
+                id: String::new(),
+                title: "Blank".into(),
+                ..Default::default()
+            },
+            lyra_core::Playlist {
+                id: "ok".into(),
+                title: "Ok".into(),
+                ..Default::default()
+            },
+        ];
+        let indices: Arc<[usize]> = vec![0, 1, 2, 3].into();
+        let a = cached_playlist_first(&all, &indices, 77);
+        assert_eq!(a.as_ref(), &[true, false, false, true]);
+        let b = cached_playlist_first(&all, &indices, 77);
+        assert!(Arc::ptr_eq(&a, &b), "same view version must reuse flags");
+        let c = cached_playlist_first(&all, &indices, 78);
+        assert!(
+            !Arc::ptr_eq(&a, &c),
+            "clearing lib_view_cache must invalidate flags"
+        );
+        let other: Arc<[usize]> = vec![3, 0, 1].into();
+        let d = cached_playlist_first(&all, &other, 78);
+        assert!(
+            !Arc::ptr_eq(&c, &d),
+            "a new sorted indices Arc must invalidate flags"
+        );
+        assert_eq!(d.as_ref(), &[true, true, false]);
+    }
+
+    #[test]
+    fn artist_selection_index_is_cached_with_artist_entries() {
+        let artists = vec![
+            lyra_core::Artist {
+                id: "ar-0".into(),
+                name: "Alpha".into(),
+                ..Default::default()
+            },
+            lyra_core::Artist {
+                id: "ar-1".into(),
+                name: "Beta".into(),
+                ..Default::default()
+            },
+        ];
+        let mut cache = sort::LibraryViewCache::default();
+        let shown = cache.artists(&artists, ArtistSort::Name, false, "");
+        let generation = cache.generation();
+        let position = |shown: &Arc<[usize]>, generation, id: &str| {
+            cached_artist_selection(&artists, shown, generation, id)
+        };
+        assert_eq!(position(&shown, generation, "ar-1"), Some(3));
+        assert_eq!(position(&shown, generation, "ar-1"), Some(3));
+        assert_eq!(position(&shown, generation, "missing"), None);
+        assert_eq!(position(&shown, generation, "ar-0"), Some(1));
+        cache.clear();
+        let reversed = cache.artists(&artists, ArtistSort::Name, true, "");
+        assert_eq!(position(&reversed, cache.generation(), "ar-0"), Some(3));
+        let filtered = cache.artists(&artists, ArtistSort::Name, true, "Beta");
+        assert_eq!(position(&filtered, cache.generation(), "ar-0"), None);
     }
 }
 

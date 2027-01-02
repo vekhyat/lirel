@@ -271,6 +271,9 @@ impl Lyra {
             if self.favorites_catalog_complete {
                 continue;
             }
+            if self.favorite_hydrate_ids.contains_key(id) {
+                continue;
+            }
             if seen.insert(id.to_string()) {
                 ids.push(id.to_string());
             }
@@ -352,6 +355,9 @@ impl Lyra {
                 FavoriteState::Unknown => {}
             }
         }
+        // Clear any remaining IDs belonging to this finished batch (e.g. omitted by a partial
+        // server answer) so they are not permanently skipped by future hydration requests.
+        self.favorite_hydrate_ids.retain(|_, token| *token != seq);
         changed
     }
 
@@ -577,6 +583,11 @@ impl Lyra {
         };
         if let Some(state) = list_state {
             self.apply_artist_favorite_state(&catalog_id, Some(page_id), state);
+            return;
+        }
+        // The detail catalog request already hydrates this mark with bounded GET retries.
+        // Retrying the same catalog artist here would duplicate those attempts.
+        if self.be.catalog.hydrates_library_artist_favorites() {
             return;
         }
         self.spawn_library_artist_favorite_hydration(page_id.to_string(), catalog_id);
@@ -1453,5 +1464,39 @@ mod tests {
         assert!(app.favorite_pending.is_empty());
         assert!(app.suggest_less_pending.is_empty());
         assert_eq!(app.favorite_state(&song), FavoriteState::Unknown);
+    }
+
+    #[test]
+    fn duplicate_in_flight_song_favorite_hydration_is_deduplicated_and_omitted_ids_recover() {
+        let mut app = app();
+        let first = track("950");
+        let second = track("951");
+        app.be.catalog.set_song_favorite("950", true).unwrap();
+        app.sync = false;
+        app.defer_spawns = true;
+
+        app.hydrate_song_favorites([&first, &second]);
+        assert_eq!(app.deferred_spawns.len(), 1);
+        // Overlapping hydration for already-in-flight IDs must not spawn duplicate requests.
+        app.hydrate_song_favorites([&first, &second]);
+        assert_eq!(app.deferred_spawns.len(), 1);
+
+        // If a partial reply omits an ID, that ID is cleared from `favorite_hydrate_ids`
+        // so a subsequent hydration attempt can retry it.
+        let seq = app.favorite_hydrate_seq;
+        let epoch = app.favorite_hydrate_epoch;
+        let _ = app.deferred_spawns.remove(0);
+        assert!(app.finish_song_favorite_hydration(
+            epoch,
+            seq,
+            Ok(vec![("950".into(), FavoriteState::Favorite)])
+        ));
+        assert_eq!(app.favorite_state(&first), FavoriteState::Favorite);
+        assert!(!app.favorite_hydrate_ids.contains_key("951"));
+
+        app.hydrate_song_favorites(std::iter::once(&second));
+        assert_eq!(app.deferred_spawns.len(), 1);
+        app.deferred_spawns.remove(0)(&mut app);
+        assert_eq!(app.favorite_state(&second), FavoriteState::NotFavorite);
     }
 }

@@ -299,6 +299,7 @@ impl Entry {
 
 #[derive(Default)]
 pub struct ArtCache {
+    revision: u64,
     /// Keyed by `Artwork::url_template` so lookups need zero string formatting or allocation.
     map: HashMap<String, Entry>,
     /// Lazy generation-stamped LRU queue: `(template, stamp)`. Stale stamps are skipped in O(1).
@@ -312,6 +313,11 @@ pub struct ArtCache {
 }
 
 impl ArtCache {
+    /// Changes on completion or eviction, but never on an LRU touch.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Marks `template` at size `px` as wanted. True when the caller should fetch it; a repeat
     /// request for a ready image only refreshes its place in the LRU in O(1).
     pub fn claim(&mut self, template: &str, px: u32) -> bool {
@@ -430,6 +436,7 @@ impl ArtCache {
             self.lru_entries += 1;
         }
         self.lru.push_back((template, stamp));
+        self.revision = self.revision.wrapping_add(1);
         self.evict_if_needed();
         self.maybe_compact_lru();
         true
@@ -451,6 +458,7 @@ impl ArtCache {
         let Some(removed) = self.map.remove(key) else {
             return false;
         };
+        self.revision = self.revision.wrapping_add(1);
         if removed.in_lru {
             self.lru_entries = self.lru_entries.saturating_sub(1);
         }

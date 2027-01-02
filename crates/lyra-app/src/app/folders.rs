@@ -10,6 +10,10 @@ use lyra_core::PlaylistFolder;
 use super::{AccountUi, Load, Lyra};
 
 impl Lyra {
+    fn playlist_folder_hydration_current(&self) -> bool {
+        self.folder_hydration == Some(self.library_hydration_key())
+    }
+
     pub fn hydrate_playlist_folders(&mut self) {
         let signed_in = self.settings.creds.signed_in()
             || (self.be.mock && matches!(self.settings.account, AccountUi::SignedIn { .. }));
@@ -20,10 +24,20 @@ impl Lyra {
         {
             return;
         }
+        // Avoid walking the whole tree again while the current catalog/account epoch already
+        // loaded or is loading it. Refresh, library mutations and account changes advance the
+        // epoch tokens (or reset the slot), forcing a fresh walk only when needed.
+        if !self.startup.force_refresh
+            && self.playlist_folder_hydration_current()
+            && matches!(self.playlist_folders, Load::Ready(_) | Load::Loading)
+        {
+            return;
+        }
         self.playlist_folder_seq = self.playlist_folder_seq.wrapping_add(1);
         let seq = self.playlist_folder_seq;
         let catalog_epoch = self.catalog_gen;
         let account_epoch = self.settings.epoch();
+        self.folder_hydration = Some(self.library_hydration_key());
         if self.playlist_folders.ready().is_none() {
             self.playlist_folders = Load::Loading;
             self.bump_playlist_folder_revision();
@@ -47,6 +61,7 @@ impl Lyra {
         if catalog_epoch != self.catalog_gen
             || seq != self.playlist_folder_seq
             || !account_epoch.current()
+            || !self.playlist_folder_hydration_current()
         {
             return false;
         }
@@ -133,6 +148,7 @@ impl Lyra {
         self.playlist_folders = Load::Idle;
         self.open_playlist_folders.clear();
         self.playlist_folder_seq = self.playlist_folder_seq.wrapping_add(1);
+        self.folder_hydration = None;
         self.bump_playlist_folder_revision();
     }
 }
@@ -170,19 +186,23 @@ mod tests {
     use crate::app::{Load, Lyra, Saved};
     use crate::backend::Backend;
 
-    fn app_with_folders(folders: Vec<PlaylistFolder>, fail: bool) -> Lyra {
-        let mock = MockCatalog::default();
+    fn app_with_mock_folders(folders: Vec<PlaylistFolder>, fail: bool) -> (Lyra, Arc<MockCatalog>) {
+        let mock = Arc::new(MockCatalog::default());
         mock.set_playlist_folders(folders);
         mock.set_playlist_folders_failure(fail);
         let mut be = Backend::mock();
-        be.catalog = Arc::new(mock);
+        be.catalog = mock.clone();
         let mut app = Lyra::new(be, Saved::default());
         app.sync = true;
         app.boot();
         app.settings.account = crate::app::AccountUi::SignedIn {
             storefront: "us".into(),
         };
-        app
+        (app, mock)
+    }
+
+    fn app_with_folders(folders: Vec<PlaylistFolder>, fail: bool) -> Lyra {
+        app_with_mock_folders(folders, fail).0
     }
 
     fn folder(id: &str, name: &str, parent: Option<&str>, playlists: &[&str]) -> PlaylistFolder {
@@ -301,7 +321,9 @@ mod tests {
         app.toggle_playlist_folder("p.rock");
         assert!(app.has_playlist_folders());
         app.defer_spawns = true;
+        app.startup.force_refresh = true;
         app.hydrate_playlist_folders();
+        app.startup.force_refresh = false;
         let stale = app.deferred_spawns.remove(0);
         app.sign_out();
         assert!(matches!(app.playlist_folders, Load::Idle));
@@ -314,5 +336,66 @@ mod tests {
         app.reload_for_account();
         assert!(matches!(app.playlist_folders, Load::Idle));
         assert!(app.open_playlist_folders.is_empty());
+    }
+
+    #[test]
+    fn hydration_guards_skip_loaded_and_loading_and_rewalk_after_invalidation() {
+        let folders = vec![folder("p.base", "Base", None, &["p.1"])];
+        let (mut app, mock) = app_with_mock_folders(folders, false);
+        app.defer_spawns = true;
+        app.hydrate_playlist_folders();
+        assert!(matches!(app.playlist_folders, Load::Loading));
+        assert_eq!(app.deferred_spawns.len(), 1);
+        app.hydrate_playlist_folders();
+        assert_eq!(
+            app.deferred_spawns.len(),
+            1,
+            "a loading folder walk must not be restarted"
+        );
+        app.deferred_spawns.remove(0)(&mut app);
+        assert!(matches!(app.playlist_folders, Load::Ready(_)));
+        app.hydrate_playlist_folders();
+        assert_eq!(
+            app.deferred_spawns.len(),
+            0,
+            "a loaded folder tree must not be rewalked"
+        );
+
+        app.defer_spawns = false;
+        // A library mutation advances the library epoch and invalidates the loaded guard.
+        mock.set_playlist_folders(vec![folder("p.mut", "Mutated", None, &["p.2"])]);
+        app.library_changed();
+        app.hydrate_playlist_folders();
+        let ids: Vec<&str> = app
+            .reachable_playlist_folders()
+            .iter()
+            .map(|(f, _)| f.id.as_str())
+            .collect();
+        assert_eq!(ids, ["p.mut"], "mutation replaces the stale folder tree");
+
+        // A manual refresh invalidates the guard and replaces the tree.
+        mock.set_playlist_folders(vec![folder("p.ref", "Refreshed", None, &["p.3"])]);
+        app.refresh();
+        let ids: Vec<&str> = app
+            .reachable_playlist_folders()
+            .iter()
+            .map(|(f, _)| f.id.as_str())
+            .collect();
+        assert_eq!(ids, ["p.ref"], "refresh replaces the stale folder tree");
+
+        // Account switch resets the guard and can load the next account's tree once.
+        app.sign_out();
+        assert!(matches!(app.playlist_folders, Load::Idle));
+        app.settings.account = crate::app::AccountUi::SignedIn {
+            storefront: "us".into(),
+        };
+        mock.set_playlist_folders(vec![folder("p.acct", "Account", None, &["p.4"])]);
+        app.hydrate_playlist_folders();
+        let ids: Vec<&str> = app
+            .reachable_playlist_folders()
+            .iter()
+            .map(|(f, _)| f.id.as_str())
+            .collect();
+        assert_eq!(ids, ["p.acct"], "account switch reloads playlist folders");
     }
 }

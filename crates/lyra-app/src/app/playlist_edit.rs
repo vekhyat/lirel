@@ -50,14 +50,13 @@ impl Lyra {
                 && matches!(self.settings.account, AccountUi::SignedIn { .. }))
     }
 
-    fn playlist_metadata(&self, id: &str) -> Option<Playlist> {
+    fn playlist_metadata(&self, id: &str) -> Option<&Playlist> {
         if let Some(Load::Ready(playlist)) = self.playlists.get(id) {
-            return Some(playlist.clone());
+            return Some(playlist);
         }
         self.lib_playlists
             .ready()
             .and_then(|list| list.iter().find(|playlist| playlist.id == id))
-            .cloned()
     }
 
     /// Whether this is an Apple library playlist that permits edits.
@@ -67,7 +66,7 @@ impl Lyra {
             && !id.is_empty()
             && !id.starts_with(PENDING_PREFIX)
             && self.playlist_metadata(id).is_some_and(|playlist| {
-                playlist.is_library && playlist.can_edit && !is_favorite_songs(&playlist)
+                playlist.is_library && playlist.can_edit && !is_favorite_songs(playlist)
             })
     }
 
@@ -341,7 +340,7 @@ impl Lyra {
         if id.is_empty() || !self.can_delete_playlist(id) || self.is_playlist_write_pending(id) {
             return;
         }
-        let Some(playlist) = self.playlist_metadata(id) else {
+        let Some(title) = self.playlist_metadata(id).map(|p| p.title.clone()) else {
             return;
         };
         let track_count = self
@@ -352,7 +351,7 @@ impl Lyra {
         self.playlist_menu = None;
         self.delete_playlist_prompt = Some(DeletePlaylistPrompt {
             id: id.to_string(),
-            title: playlist.title,
+            title,
             track_count,
         });
     }

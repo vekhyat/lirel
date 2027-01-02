@@ -350,6 +350,8 @@ pub struct Lyra {
     defer_spawns: bool,
     #[cfg(test)]
     deferred_spawns: Vec<DeferredSpawn>,
+    #[cfg(test)]
+    deferred_spawn_log: Vec<&'static str>,
     /// Set by inline work so `poll` reports the change.
     pub dirty: bool,
     startup: startup::Snapshots,
@@ -460,6 +462,7 @@ pub struct Lyra {
     pub playlist_folders: Load<Vec<lyra_core::PlaylistFolder>>,
     pub open_playlist_folders: HashSet<String>,
     playlist_folder_seq: u64,
+    folder_hydration: Option<(u64, u64, u64)>,
     playlist_folder_revision: u64,
     /// `positionUUID` for each pinned playlist, used to move pins on the account.
     pub(super) playlist_pin_positions: HashMap<String, String>,
@@ -468,6 +471,7 @@ pub struct Lyra {
     playlist_pin_pending: Option<pins::PendingPlaylistPin>,
     playlist_pin_seq: u64,
     pin_hydrate_seq: u64,
+    pin_hydration: Option<(u64, u64, u64)>,
     /// Resolved `i.*` library IDs pinned on the signed-in account.
     pub song_pins: HashSet<String>,
     pub(super) song_pin_pending: HashMap<String, u64>,
@@ -483,6 +487,11 @@ pub struct Lyra {
     /// Only the latest in-flight fetch per playlist can update the page.
     playlist_loads: HashMap<String, PlaylistLoad>,
     playlist_load_seq: u64,
+    /// Albums whose page 1 is already visible while extra track pages (>100 tracks) are loading.
+    album_loading_more: HashSet<String>,
+    /// Latest progressive album request per album; only its summary/details may update state.
+    album_loads: HashMap<String, u64>,
+    album_load_seq: u64,
     /// Explicit delete confirmation sheet, when it is open.
     pub delete_playlist_prompt: Option<DeletePlaylistPrompt>,
     /// The new-playlist sheet, when it is open.
@@ -701,6 +710,9 @@ pub struct Lyra {
     pub(crate) marquee_widths: [f32; 4],
     pub lyric_hand: crate::ui::lyrics::HandScroll,
     pub art: ArtCache,
+    pub(crate) sidebar_art: Cell<Option<crate::ui::SidebarArt>>,
+    pub(crate) folder_browser_cache: RefCell<Option<crate::ui::library::FolderBrowserCache>>,
+    pub(crate) add_menu_cache: RefCell<Option<crate::ui::add_playlist::AddMenuCache>>,
     pub(super) art_loader: ArtLoader,
     /// Covers that finished loading since the last poll.
     pub(super) art_queue: ArtDeliveryQueue,
@@ -871,6 +883,78 @@ pub struct Lyra {
     pub artist_scroll: crate::ui::artist::ArtistScroll,
 }
 
+#[derive(Default)]
+pub(crate) struct CustomFontScan {
+    families: Vec<String>,
+    skipped: usize,
+    had_dir: bool,
+    #[cfg(test)]
+    worker: Option<std::thread::ThreadId>,
+}
+
+pub(crate) enum CustomFontScanJob {
+    Running(std::thread::JoinHandle<CustomFontScan>),
+    Ready(CustomFontScan),
+}
+
+impl CustomFontScanJob {
+    pub(crate) fn finish(self) -> CustomFontScan {
+        match self {
+            Self::Running(handle) => handle.join().unwrap_or_else(|_| {
+                log::warn!("custom font loader panicked");
+                CustomFontScan::default()
+            }),
+            Self::Ready(scan) => scan,
+        }
+    }
+}
+
+fn scan_custom_fonts(dir: Option<std::path::PathBuf>, ensure: bool) -> CustomFontScan {
+    let Some(dir) = dir else {
+        return CustomFontScan::default();
+    };
+    if ensure {
+        let _ = crate::custom_fonts::ensure_fonts_dir(&dir);
+    }
+    let (files, skipped) = crate::custom_fonts::read_custom_font_files(&dir);
+    let mut families: Vec<String> = Vec::new();
+    for (_name, bytes) in files {
+        for family in rune::text::add_font(bytes) {
+            if !families.contains(&family) {
+                families.push(family);
+            }
+        }
+    }
+    CustomFontScan {
+        families,
+        skipped,
+        had_dir: true,
+        #[cfg(test)]
+        worker: Some(std::thread::current().id()),
+    }
+}
+
+/// Starts reading and registering custom font files on a worker. The caller waits for the job
+/// before the first frame so saved font choices paint without a fallback flash.
+pub(crate) fn spawn_custom_font_scan(
+    dir: Option<std::path::PathBuf>,
+    ensure: bool,
+) -> CustomFontScanJob {
+    let Some(worker_dir) = dir.clone() else {
+        return CustomFontScanJob::Ready(CustomFontScan::default());
+    };
+    match std::thread::Builder::new()
+        .name("custom fonts".into())
+        .spawn(move || scan_custom_fonts(Some(worker_dir), ensure))
+    {
+        Ok(handle) => CustomFontScanJob::Running(handle),
+        Err(err) => {
+            log::warn!("could not start custom font loader: {err}");
+            CustomFontScanJob::Ready(scan_custom_fonts(dir, ensure))
+        }
+    }
+}
+
 /// Writes what `file` has queued on a worker. Closing Lyra writes it too, if the worker didn't.
 fn write_queued(name: &'static str, file: StateFile) {
     let spawned = rune::task::spawn(name, move || {
@@ -884,6 +968,15 @@ fn write_queued(name: &'static str, file: StateFile) {
 }
 
 impl Lyra {
+    /// A folder or pin snapshot belongs to one catalog, library and refresh cycle.
+    fn library_hydration_key(&self) -> (u64, u64, u64) {
+        (
+            self.catalog_gen,
+            self.library_epoch,
+            self.favorite_hydrate_epoch,
+        )
+    }
+
     pub fn new(be: Backend, mut saved: Saved) -> Self {
         // Catalog retries sleep. This constructor runs on the UI thread.
         #[cfg(feature = "real")]
@@ -968,6 +1061,8 @@ impl Lyra {
             defer_spawns: false,
             #[cfg(test)]
             deferred_spawns: Vec::new(),
+            #[cfg(test)]
+            deferred_spawn_log: Vec::new(),
             dirty: false,
             downloads: downloads::State::default(),
             media_cache_gib: saved.media_cache_gib,
@@ -1037,12 +1132,14 @@ impl Lyra {
             playlist_folders: Load::Idle,
             open_playlist_folders: HashSet::new(),
             playlist_folder_seq: 0,
+            folder_hydration: None,
             playlist_folder_revision: 0,
             playlist_pin_positions: HashMap::new(),
             catalog_linked_playlists: HashSet::new(),
             playlist_pin_pending: None,
             playlist_pin_seq: 0,
             pin_hydrate_seq: 0,
+            pin_hydration: None,
             song_pins: HashSet::new(),
             song_pin_pending: HashMap::new(),
             song_pin_seq: 0,
@@ -1054,6 +1151,9 @@ impl Lyra {
             playlist_write_seq: 0,
             playlist_loads: HashMap::new(),
             playlist_load_seq: 0,
+            album_loading_more: HashSet::new(),
+            album_loads: HashMap::new(),
+            album_load_seq: 0,
             delete_playlist_prompt: None,
             new_playlist: None,
             add_playlist: None,
@@ -1183,6 +1283,9 @@ impl Lyra {
             marquee_widths: [0.0; 4],
             lyric_hand: crate::ui::lyrics::HandScroll::new(),
             art: ArtCache::default(),
+            sidebar_art: Cell::new(None),
+            folder_browser_cache: RefCell::new(None),
+            add_menu_cache: RefCell::new(None),
             art_loader: ArtLoader::new(saved.offline_mode),
             art_queue: ArtDeliveryQueue::default(),
             status_in_flight: false,
@@ -1459,25 +1562,53 @@ impl Lyra {
     }
 
     /// Loads `.ttf`, `.otf`, and `.ttc` custom font files from `~/.config/lyra/fonts/` into Rune.
-    pub fn load_custom_fonts(&mut self, tx: &mut rune::Tx, notify: bool) {
+    pub fn load_custom_fonts(&mut self, _tx: &mut rune::Tx, notify: bool) {
         self.custom_fonts_loaded = true;
         if !notify && (self.be.mock || rune::is_headless()) {
             return;
         }
-        let Some(dir) = crate::custom_fonts::fonts_dir() else {
+        let dir = crate::custom_fonts::fonts_dir();
+        self.spawn(
+            if notify {
+                "reload custom fonts"
+            } else {
+                "load custom fonts"
+            },
+            move |_be| scan_custom_fonts(dir, notify),
+            move |s, scan| {
+                s.apply_custom_font_load(scan, notify);
+                true
+            },
+        );
+    }
+
+    pub(crate) fn finish_startup_custom_fonts(&mut self, job: CustomFontScanJob) {
+        self.apply_custom_font_load(job.finish(), false);
+    }
+
+    pub(crate) fn apply_custom_font_load(&mut self, scan: CustomFontScan, notify: bool) {
+        self.custom_fonts_loaded = true;
+        if !scan.had_dir {
             if notify {
                 self.show_error_toast(tr!("font.no_dir"));
             }
             return;
-        };
-        if notify {
-            let _ = crate::custom_fonts::ensure_fonts_dir(&dir);
         }
-        let (loaded, skipped) = self.load_custom_fonts_from(&dir, tx);
+        let mut families: Vec<&'static str> = Vec::new();
+        for family in &scan.families {
+            if let Ok(interned) = crate::theme::intern_custom_font_family(family)
+                && !families.contains(&interned)
+            {
+                families.push(interned);
+            }
+        }
+        families.sort_unstable();
+        let loaded = families.len();
+        self.custom_font_families = families;
         if notify {
             if loaded > 0 {
-                let suffix = if skipped > 0 {
-                    tr!("font.skipped", skipped = skipped)
+                let suffix = if scan.skipped > 0 {
+                    tr!("font.skipped", skipped = scan.skipped)
                 } else {
                     String::new()
                 };
@@ -1487,38 +1618,16 @@ impl Lyra {
                     skipped = suffix,
                     folder = settings_folder!("fonts")
                 ));
-            } else if skipped > 0 {
+            } else if scan.skipped > 0 {
                 self.show_info_toast(tr!(
                     "font.none_valid",
-                    skipped = skipped,
+                    skipped = scan.skipped,
                     folder = settings_folder!("fonts")
                 ));
             } else {
                 self.show_info_toast(tr!("font.none_found", folder = settings_folder!("fonts")));
             }
         }
-    }
-
-    pub(crate) fn load_custom_fonts_from(
-        &mut self,
-        dir: &std::path::Path,
-        tx: &mut rune::Tx,
-    ) -> (usize, usize) {
-        let (files, skipped) = crate::custom_fonts::read_custom_font_files(dir);
-        let mut families: Vec<&'static str> = Vec::new();
-        for (_name, bytes) in files {
-            for fam in tx.add_font(bytes) {
-                if let Ok(interned) = crate::theme::intern_custom_font_family(&fam)
-                    && !families.contains(&interned)
-                {
-                    families.push(interned);
-                }
-            }
-        }
-        families.sort_unstable();
-        let count = families.len();
-        self.custom_font_families = families;
-        (count, skipped)
     }
 
     /// Closes the lyrics options and font menus whose page or panel went away, by key or by
@@ -1698,6 +1807,7 @@ impl Lyra {
         install_panic_capture();
         #[cfg(test)]
         if self.defer_spawns {
+            self.deferred_spawn_log.push(name);
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&be)));
             self.deferred_spawns.push(Box::new(move |s: &mut Lyra| {
                 let mut tx = rune::Tx::default();
@@ -1839,6 +1949,8 @@ impl Lyra {
             d.busy = false;
         }
         fail_map(&mut self.albums, msg);
+        self.album_loads.clear();
+        self.album_loading_more.clear();
         fail_map(&mut self.playlists, msg);
         fail_map(&mut self.artists, msg);
         self.artist_load = None;
@@ -4424,5 +4536,46 @@ mod tests {
             app.detail_hero_bottom_for(&Page::Artist("artist-0".into()), false)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn custom_fonts_load_off_thread_before_startup_and_keep_saved_choices() {
+        use crate::theme::{InterfaceFont, LyricsFont};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Sans.ttf"),
+            include_bytes!("../../assets/fonts/Sans.ttf"),
+        )
+        .unwrap();
+        let scan = spawn_custom_font_scan(Some(dir.path().to_path_buf()), false).finish();
+        assert_eq!(
+            scan.worker
+                .map(|worker| worker != std::thread::current().id()),
+            Some(true),
+            "custom font files must be read and registered off the UI thread"
+        );
+        assert!(scan.had_dir);
+        assert!(
+            scan.families.iter().any(|family| family == "Lyra Sans"),
+            "loaded families: {:?}",
+            scan.families
+        );
+
+        let interface = InterfaceFont::custom("Lyra Sans").unwrap();
+        let lyrics = LyricsFont::custom("Lyra Sans").unwrap();
+        let mut app = Lyra::new(
+            Backend::mock(),
+            Saved {
+                interface_font: interface,
+                lyrics_font: lyrics,
+                ..Saved::default()
+            },
+        );
+        app.apply_custom_font_load(scan, false);
+        assert_eq!(app.interface_font, interface);
+        assert_eq!(app.lyrics_font, lyrics);
+        assert!(app.custom_fonts_loaded);
+        assert!(app.custom_font_families.contains(&"Lyra Sans"));
     }
 }

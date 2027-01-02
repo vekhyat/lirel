@@ -302,7 +302,10 @@ impl Lyra {
     fn run_after_load(&mut self) {
         for (target, then) in std::mem::take(&mut self.after_load) {
             let (loading, failed) = match &target {
-                MenuTarget::Album(id) => load_state(self.albums.get(id)),
+                MenuTarget::Album(id) => {
+                    let (loading, failed) = load_state(self.albums.get(id));
+                    (loading || self.album_loading_more.contains(id), failed)
+                }
                 MenuTarget::Playlist(id) => load_state(self.playlists.get(id)),
                 _ => (false, None),
             };
@@ -323,7 +326,15 @@ impl Lyra {
         let ready = match &self.pending_play {
             Some(PendingPlay::Album { id, start }) => match self.albums.get(id) {
                 Some(Load::Loading) => return,
-                Some(Load::Ready(album)) => Ok((album.tracks.clone(), *start)),
+                Some(Load::Ready(album)) => {
+                    if self.album_loading_more.contains(id)
+                        && (matches!(start, Start::Shuffle)
+                            || matches!(start, Start::Track(i) if *i >= album.tracks.len()))
+                    {
+                        return;
+                    }
+                    Ok((album.tracks.clone(), *start))
+                }
                 other => Err(load_state(other).1),
             },
             Some(PendingPlay::Playlist { id, start }) => match self.playlists.get(id) {

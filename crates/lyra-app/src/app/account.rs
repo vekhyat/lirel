@@ -278,6 +278,8 @@ impl Lyra {
         self.export_busy = false;
         self.playlist_write_pending.clear();
         self.playlist_loads.clear();
+        self.album_loads.clear();
+        self.album_loading_more.clear();
         self.playlist_write_seq = self.playlist_write_seq.wrapping_add(1);
         self.delete_playlist_prompt = None;
         self.reset_pin_state_for_account();
@@ -882,17 +884,26 @@ impl Lyra {
     }
 
     pub(super) fn restore_account(&mut self) {
+        self.restore_account_from(|be| {
+            if be.mock {
+                None
+            } else {
+                crate::account::load()
+            }
+        });
+    }
+
+    fn restore_account_from(
+        &mut self,
+        load: impl FnOnce(&crate::backend::Backend) -> Option<Credentials> + Send + 'static,
+    ) {
         let epoch = self.settings.account_epoch;
         let guard = Arc::clone(&self.settings.account_epoch_guard);
         let offline = self.offline_mode;
         self.spawn_with_tx(
             "restore account",
             move |be| {
-                let stored = if be.mock {
-                    None
-                } else {
-                    crate::account::load()
-                };
+                let stored = load(be);
                 let creds = match stored {
                     Some(c) => c,
                     None if offline => Credentials::default(),
@@ -901,18 +912,10 @@ impl Lyra {
                         ..Default::default()
                     },
                 };
-                let applied = crate::account::install_session(
+                let _ = crate::account::install_session(
                     || guard.load(Ordering::Acquire) == epoch,
                     || be.apply_credentials(&creds),
                 );
-                if applied.is_some()
-                    && guard.load(Ordering::Acquire) == epoch
-                    && creds.signed_in()
-                    && !offline
-                {
-                    // The player needs a web token that is still good for its first song.
-                    be.renew_web_token();
-                }
                 creds
             },
             move |s, creds, tx| {
@@ -931,6 +934,21 @@ impl Lyra {
                 if s.offline_mode {
                     s.finish_apple_link_startup(tx);
                     return true;
+                }
+                // Overlap the existing web-token refresh with startup catalog loading. The
+                // player still gets a web token that is good for its first song, and a late
+                // answer after an account change is ignored.
+                if signed_in {
+                    let guard = Arc::clone(&s.settings.account_epoch_guard);
+                    s.spawn(
+                        "renew web token",
+                        move |be| {
+                            if guard.load(Ordering::Acquire) == epoch {
+                                be.renew_web_token();
+                            }
+                        },
+                        |_, _| false,
+                    );
                 }
                 // Signed out still needs the developer token applied before charts load.
                 if s.be.mock {
@@ -982,6 +1000,8 @@ impl Lyra {
         self.heavy_rotation.clear();
         self.recent = Load::Idle;
         self.albums.clear();
+        self.album_loads.clear();
+        self.album_loading_more.clear();
         self.playlists.clear();
         self.artists.clear();
         self.artist_load = None;
@@ -1745,6 +1765,71 @@ mod tests {
         app.reload_for_account();
         assert!(app.current_lyrics().is_some());
         assert!(app.lyric_scroll_pending);
+    }
+
+    #[test]
+    fn restored_session_schedules_token_refresh_without_blocking_restore() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.defer_spawns = true;
+        let creds = Credentials {
+            developer_token: "old-web-token".into(),
+            media_user_token: "mut-account".into(),
+            storefront: "in".into(),
+        };
+        app.restore_account_from(move |_| Some(creds));
+        assert_eq!(app.deferred_spawns.len(), 1);
+        assert_eq!(app.deferred_spawn_log, vec!["restore account"]);
+        // The restore completion has not run and the refresh is not part of its worker.
+        assert!(matches!(app.settings.account, AccountUi::SignedOut));
+
+        let complete = app.deferred_spawns.remove(0);
+        complete(&mut app);
+        assert_eq!(
+            app.settings.account,
+            AccountUi::SignedIn {
+                storefront: "in".into()
+            }
+        );
+        assert_eq!(app.settings.creds.media_user_token, "mut-account");
+        assert_eq!(
+            app.deferred_spawn_log
+                .iter()
+                .filter(|name| **name == "renew web token")
+                .count(),
+            1,
+            "the saved session's web token refresh runs as one separate job"
+        );
+        assert_eq!(
+            app.deferred_spawn_log.get(1),
+            Some(&"renew web token"),
+            "refresh starts alongside catalog loading, not inside account restore"
+        );
+    }
+
+    #[test]
+    fn stale_restore_completion_does_not_show_account_or_refresh_token() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.defer_spawns = true;
+        let creds = Credentials {
+            developer_token: "old-web-token".into(),
+            media_user_token: "mut-account".into(),
+            storefront: "gb".into(),
+        };
+        app.restore_account_from(move |_| Some(creds));
+        let stale = app.deferred_spawns.remove(0);
+        let next = app.settings.account_epoch.wrapping_add(1);
+        app.settings.account_epoch = next;
+        app.settings
+            .account_epoch_guard
+            .store(next, Ordering::Release);
+
+        stale(&mut app);
+        assert!(matches!(app.settings.account, AccountUi::SignedOut));
+        assert!(!app.settings.creds.signed_in());
+        assert!(
+            !app.deferred_spawn_log.contains(&"renew web token"),
+            "a stale restore must not schedule a token refresh"
+        );
     }
 
     #[test]

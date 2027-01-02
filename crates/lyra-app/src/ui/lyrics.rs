@@ -2289,4 +2289,71 @@ mod tests {
             "fs-lyric-scroll must fade inline without a linear mask layer"
         );
     }
+
+    #[test]
+    fn long_lyrics_keep_every_line_mounted_and_clickable() {
+        use std::collections::HashSet;
+
+        use crate::app::{Load, Panel, Saved};
+        use crate::backend::Backend;
+        use rune::{Env, Runtime};
+
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        s.fullscreen = true;
+        s.fs_panel = Panel::Lyrics;
+        s.play_tracks(
+            vec![lyra_core::Track {
+                id: "t1".into(),
+                title: "Long Song".into(),
+                duration_ms: 400_000,
+                ..Default::default()
+            }],
+            Start::Track(0),
+        );
+        let lines: Vec<LyricLine> = (0..80)
+            .map(|i| LyricLine {
+                start_ms: i * 4_000,
+                end_ms: i * 4_000 + 3_500,
+                text: format!("Lyric line {i} stays mounted"),
+                ..Default::default()
+            })
+            .collect();
+        s.lyrics.insert(
+            "t1".into(),
+            Load::Ready(Lyrics {
+                synced: true,
+                lines,
+                ..Default::default()
+            }),
+        );
+        let mut rt = Runtime::new(s, crate::ui::view, (1280.0, 800.0), Env::default());
+        rt.frame(0.0);
+        for _ in 0..120 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+
+        // Every line (including offscreen ones) stays mounted so keyboard focus, text
+        // selection and scroll anchoring keep seeing the full lyric column.
+        let keys: HashSet<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.key)
+            .collect();
+        for i in 0..80 {
+            let key = format!("L{i}");
+            assert!(keys.contains(&key), "line {i} must stay mounted");
+        }
+
+        // Hit-testing a visible line still seeks to its start time.
+        rt.click("L1");
+        assert_eq!(
+            rt.state.status.position,
+            std::time::Duration::from_millis(4_000),
+            "clicking L1 seeks to its lyric start"
+        );
+    }
 }

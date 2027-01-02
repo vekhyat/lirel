@@ -3,7 +3,7 @@
 use std::f32::consts::PI;
 use std::sync::Arc;
 
-use lyra_core::{AudioTraits, Track};
+use lyra_core::Track;
 use rune::{
     Color, Cursor, El, GrowthSpec, ScrollSpec, Tx, VirtualFill, col, el, row, text, text_input,
 };
@@ -41,14 +41,13 @@ pub fn page(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
         }));
     };
 
-    let evaluated = s.evaluate_smart_playlist(sp);
+    let (evaluated, matched_count, total_ms, traits, eval_revision) =
+        s.evaluate_smart_playlist_snapshot(sp);
     let ready = s.lib_songs.ready().is_some();
-    let total_ms: u64 = evaluated.iter().map(|tr| tr.duration_ms).sum();
-    let traits = summarize_traits(&evaluated);
 
     let hero = smart_hero(
         sp,
-        evaluated.len(),
+        matched_count,
         total_ms,
         traits,
         ready,
@@ -60,7 +59,7 @@ pub fn page(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
     let body = match &s.lib_songs {
         Load::Failed(msg) => pages::failed("sp-failed", msg, t),
         Load::Idle | Load::Loading => pages::loading("sp-loading", t),
-        Load::Ready(_) if evaluated.is_empty() => {
+        Load::Ready(_) if matched_count == 0 => {
             let edit_id = sp.id.clone();
             kit::empty_state(
                 "sp-empty",
@@ -84,7 +83,16 @@ pub fn page(s: &Lyra, id: &str, w: f32, t: Theme) -> El {
                 ),
             )
         }
-        Load::Ready(_) => track_list(s, sp, evaluated, w, t),
+        Load::Ready(_) => track_list(
+            s,
+            sp,
+            evaluated,
+            matched_count,
+            total_ms,
+            eval_revision,
+            w,
+            t,
+        ),
     };
 
     col()
@@ -100,7 +108,7 @@ fn smart_hero(
     sp: &SmartPlaylist,
     count: usize,
     total_ms: u64,
-    traits: AudioTraits,
+    traits: lyra_core::AudioTraits,
     ready: bool,
     export_busy: bool,
     w: f32,
@@ -320,23 +328,31 @@ fn smart_hero(
         .child(info)
 }
 
-fn track_list(s: &Lyra, sp: &SmartPlaylist, tracks: Vec<Track>, w: f32, t: Theme) -> El {
+#[allow(clippy::too_many_arguments)]
+fn track_list(
+    s: &Lyra,
+    sp: &SmartPlaylist,
+    tracks: Arc<[Track]>,
+    count: usize,
+    total_ms: u64,
+    eval_revision: u64,
+    w: f32,
+    t: Theme,
+) -> El {
     let album_w = pages::album_col_width(w);
-    let count = tracks.len();
-    let total_ms: u64 = tracks.iter().map(|tr| tr.duration_ms).sum();
     let version = (
-        sp.clone(),
+        sp,
+        eval_revision,
         count,
         album_w.map(f32::to_bits),
-        tracks.first().map(|tr| tr.id.clone()),
-        tracks.last().map(|tr| tr.id.clone()),
-        s.now.as_ref().map(|tr| tr.id.clone()),
+        tracks.first().map(|tr| tr.id.as_str()),
+        tracks.last().map(|tr| tr.id.as_str()),
+        s.now.as_ref().map(|tr| tr.id.as_str()),
         s.is_playing(),
         s.favorites.len(),
     );
-    let tracks_arc = Arc::new(tracks);
-    let key_tracks = Arc::clone(&tracks_arc);
-    let row_tracks = Arc::clone(&tracks_arc);
+    let key_tracks = Arc::clone(&tracks);
+    let row_tracks = Arc::clone(&tracks);
     let play_id = sp.id.clone();
 
     let head = row()
@@ -425,25 +441,6 @@ fn track_list(s: &Lyra, sp: &SmartPlaylist, tracks: Vec<Track>, w: f32, t: Theme
         .child(footer)
 }
 
-fn summarize_traits(tracks: &[Track]) -> AudioTraits {
-    let mut lossless = !tracks.is_empty();
-    let mut hi_res = lossless;
-    let mut atmos = lossless;
-    let mut dolby_audio = lossless;
-    for tr in tracks {
-        lossless &= tr.traits.lossless;
-        hi_res &= tr.traits.hi_res_lossless;
-        atmos &= tr.traits.atmos;
-        dolby_audio &= tr.traits.dolby_audio;
-    }
-    AudioTraits {
-        lossless,
-        hi_res_lossless: hi_res,
-        atmos,
-        dolby_audio,
-    }
-}
-
 // ── Rule-Builder Modal Sheet ─────────────────────────────────────────────────
 
 fn dismiss_editor_or_picker(s: &mut Lyra) {
@@ -466,11 +463,11 @@ pub fn editor_sheet(s: &Lyra, ed: &SmartPlaylistEditor, win_w: f32, win_h: f32, 
         tr!("action.new_smart_playlist")
     };
 
-    let preview_sp = ed.to_smart_playlist("preview".into());
-    let matched_count = s.evaluate_smart_playlist(&preview_sp).len();
     let preview_text = if s.lib_songs.ready().is_none() {
         tr!("smart.loading").to_string()
     } else {
+        let preview_sp = ed.to_smart_playlist("preview".into());
+        let matched_count = s.smart_playlist_match_count(&preview_sp);
         tr_count!("smart.matches", matched_count)
     };
 
@@ -1496,6 +1493,97 @@ mod tests {
         assert!(
             (rm_pill[0] - all_r[0]).abs() < 1.0,
             "Reduce Motion must skip Match indicator glide: rm={rm_pill:?}, all={all_r:?}"
+        );
+    }
+
+    #[test]
+    fn smart_playlist_refreshes_same_id_metadata_with_generation_without_blank_or_scroll_jump() {
+        use crate::app::{Load, Lyra, Page, Saved};
+        use crate::backend::Backend;
+        use crate::smart_playlist::{MatchMode, RuleField, RuleOp, SmartPlaylist, SmartRule};
+        use lyra_core::{AudioTraits, Track};
+
+        let tracks: Vec<Track> = (0..80u32)
+            .map(|i| Track {
+                id: format!("sp-refresh-{i}"),
+                title: format!("Original Track {i}"),
+                artist: "Bench Artist".into(),
+                duration_ms: 180_000,
+                traits: AudioTraits {
+                    atmos: true,
+                    ..AudioTraits::default()
+                },
+                ..Track::default()
+            })
+            .collect();
+        let sp = SmartPlaylist {
+            id: "sp-refresh".into(),
+            name: "Atmos".into(),
+            description: String::new(),
+            match_mode: MatchMode::All,
+            rules: vec![SmartRule::new(RuleField::DolbyAtmos, RuleOp::IsTrue, "")],
+            limit: None,
+        };
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.lib_songs = Load::Ready(tracks);
+        app.smart_playlists = vec![sp];
+        app.page = Page::SmartPlaylist("sp-refresh".into());
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1200.0, 760.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.2);
+        assert!(rt.find("sp-hero").is_some());
+        assert!(rt.find("sp-tracks").is_some());
+        assert!(rt.elements().iter().any(|e| {
+            !e.exiting
+                && e.text
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("Original Track"))
+        }));
+
+        rt.wheel_event(
+            rune::WheelEvent::new(0.0, -350.0)
+                .at(600.0, 400.0)
+                .precise(true),
+        );
+        rt.frame(0.02);
+        let y_before = rt.scroll_offset_f64("scroll").expect("scroll").1;
+        assert!(y_before > 50.0);
+
+        // Same IDs, same slice length/end ids: metadata replacement plus an updated generation.
+        rt.update(|s, _| {
+            if let Load::Ready(songs) = &mut s.lib_songs {
+                for song in songs {
+                    if let Some(rest) = song.title.strip_prefix("Original Track") {
+                        song.title = format!("Updated Track{rest}");
+                    }
+                }
+            }
+            s.lib_view_cache.get_mut().clear();
+        });
+        rt.frame(0.05);
+        let y_after = rt.scroll_offset_f64("scroll").expect("scroll").1;
+        assert!(
+            (y_after - y_before).abs() < 2.0,
+            "smart playlist scroll must stay anchored: before={y_before} after={y_after}"
+        );
+        assert!(rt.find("sp-hero").is_some());
+        assert!(rt.find("sp-tracks").is_some());
+        assert!(
+            rt.elements().iter().any(|e| !e.exiting
+                && e.text
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("Updated Track"))),
+            "same-ID metadata changes must refresh cached virtual rows"
+        );
+        assert!(
+            !rt.elements().iter().any(|e| !e.exiting
+                && e.text
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("Original Track"))),
+            "stale cached metadata must be replaced"
         );
     }
 }

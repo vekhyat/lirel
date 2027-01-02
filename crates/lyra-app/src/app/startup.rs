@@ -47,14 +47,21 @@ impl Snapshots {
         }
     }
 
-    pub fn read<T: DeserializeOwned>(&self, name: &str) -> Load<T> {
-        self.directory
-            .as_ref()
-            .and_then(|dir| {
-                let bytes = fs::read(dir.join(format!("{name}.json"))).ok()?;
-                serde_json::from_slice(&bytes).ok().map(Load::Ready)
-            })
+    fn read_bytes(&self, name: &str) -> Option<Vec<u8>> {
+        let dir = self.directory.as_ref()?;
+        fs::read(dir.join(format!("{name}.json"))).ok()
+    }
+
+    fn decode<T: DeserializeOwned>(bytes: Option<Vec<u8>>) -> Load<T> {
+        bytes
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .map(Load::Ready)
             .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn read<T: DeserializeOwned>(&self, name: &str) -> Load<T> {
+        Self::decode(self.read_bytes(name))
     }
 
     /// Reads all startup snapshots in parallel when the cache directory exists.
@@ -62,28 +69,36 @@ impl Snapshots {
         if !self.directory.as_ref().is_some_and(|dir| dir.is_dir()) {
             return Loaded::default();
         }
-        std::thread::scope(|s| {
-            let (songs, albums) = (
-                s.spawn(|| self.read("songs")),
-                s.spawn(|| self.read("albums")),
-            );
-            let (playlists, artists) = (
-                s.spawn(|| self.read("playlists")),
-                s.spawn(|| self.read("artists")),
-            );
+        self.load_all_with(|name| self.read_bytes(name))
+    }
+
+    fn load_all_with<F>(&self, read: F) -> Loaded
+    where
+        F: Fn(&str) -> Option<Vec<u8>> + Sync,
+    {
+        std::thread::scope(|scope| {
+            let home = scope.spawn(|| Self::decode::<Vec<Shelf>>(read("home")));
+            let albums = scope.spawn(|| Self::decode::<Vec<Album>>(read("albums")));
+            let songs = scope.spawn(|| Self::decode::<Vec<Track>>(read("songs")));
+            let playlists = scope.spawn(|| Self::decode::<Vec<Playlist>>(read("playlists")));
+            let artists = scope.spawn(|| Self::decode::<Vec<Artist>>(read("artists")));
+            let made_for_you = scope.spawn(|| Self::decode::<Vec<Playlist>>(read("made-for-you")));
+            let heavy_rotation = scope.spawn(|| Self::decode::<Vec<Item>>(read("heavy-rotation")));
+            let recent = scope.spawn(|| Self::decode::<Vec<Item>>(read("recent")));
             Loaded {
-                home: self.read("home"),
-                made_for_you: self.read("made-for-you"),
-                heavy_rotation: self
-                    .read::<Vec<Item>>("heavy-rotation")
-                    .ready()
-                    .cloned()
-                    .unwrap_or_default(),
-                recent: self.read("recent"),
+                home: home.join().unwrap_or_default(),
                 albums: albums.join().unwrap_or_default(),
                 songs: songs.join().unwrap_or_default(),
                 playlists: playlists.join().unwrap_or_default(),
                 artists: artists.join().unwrap_or_default(),
+                made_for_you: made_for_you.join().unwrap_or_default(),
+                heavy_rotation: heavy_rotation
+                    .join()
+                    .unwrap_or_default()
+                    .ready()
+                    .cloned()
+                    .unwrap_or_default(),
+                recent: recent.join().unwrap_or_default(),
             }
         })
     }
@@ -197,6 +212,9 @@ impl Lyra {
         reset_loading(&mut self.lib_artists);
         reset_loading(&mut self.results);
         reset_loading_map(&mut self.albums);
+        // Album details from the previous catalog generation must not merge later.
+        self.album_loads.clear();
+        self.album_loading_more.clear();
         reset_loading_map(&mut self.playlists);
         // Never merge a previous storefront's summary with the new catalog.
         self.artists.retain(|_, load| {
@@ -323,6 +341,76 @@ mod tests {
         cache.clear();
         expired.write(&vec!["obsolete account"]).unwrap();
         assert!(reopened.read::<Vec<String>>("songs").is_idle());
+    }
+
+    #[test]
+    fn load_all_reads_every_snapshot_in_parallel() {
+        use std::{
+            sync::{
+                Mutex,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let cache = Snapshots {
+            directory: Some(temp.path().to_owned()),
+            ..Snapshots::default()
+        };
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let names = Mutex::new(Vec::new());
+        let started = Instant::now();
+        let loaded = cache.load_all_with(|name| {
+            names.lock().unwrap().push(name.to_string());
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(40));
+            active.fetch_sub(1, Ordering::SeqCst);
+            Some(b"[]".to_vec())
+        });
+        let elapsed = started.elapsed();
+        let mut names = names.into_inner().unwrap();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "albums",
+                "artists",
+                "heavy-rotation",
+                "home",
+                "made-for-you",
+                "playlists",
+                "recent",
+                "songs",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            8,
+            "every snapshot read must overlap (elapsed {elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "snapshot reads did not overlap: {elapsed:?}"
+        );
+        assert!(loaded.home.ready().is_some());
+        assert!(loaded.albums.ready().is_some());
+        assert!(loaded.songs.ready().is_some());
+        assert!(loaded.playlists.ready().is_some());
+        assert!(loaded.artists.ready().is_some());
+        assert!(loaded.made_for_you.ready().is_some());
+        assert!(loaded.recent.ready().is_some());
+        assert!(loaded.heavy_rotation.is_empty());
+        println!(
+            "startup snapshots: 8 reads, peak concurrency {}, wall {:.1} ms",
+            peak.load(Ordering::SeqCst),
+            elapsed.as_secs_f64() * 1000.0
+        );
     }
 
     #[test]

@@ -15,7 +15,7 @@ pub mod first_run;
 pub mod font_menu;
 mod info;
 mod kit;
-mod library;
+pub(crate) mod library;
 pub mod lyrics;
 pub mod lyrics_options;
 pub(crate) mod marquee;
@@ -413,6 +413,49 @@ fn with_caption(root: El, caption: Option<El>) -> El {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SidebarArt {
+    library: (u64, u64),
+    artwork: u64,
+    count: usize,
+    signature: u64,
+}
+
+fn sidebar_playlist_signature(s: &Lyra) -> Option<u64> {
+    let list = s.lib_playlists.ready()?;
+    let library = (
+        s.lib_view_cache.borrow().generation(),
+        s.playlist_order_cache.borrow().revision,
+    );
+    let artwork = s.art.revision();
+    if let Some(last) = s.sidebar_art.get()
+        && last.library == library
+        && last.artwork == artwork
+        && last.count == list.len()
+    {
+        return Some(last.signature);
+    }
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    for p in list {
+        (
+            &p.id,
+            &p.title,
+            p.is_library,
+            p.artwork.as_ref().map(|a| (&a.url_template, &a.bg_color)),
+            s.art.get(p.artwork.as_ref()).map(|a| a.px.size()),
+        )
+            .hash(&mut hash);
+    }
+    let signature = hash.finish();
+    s.sidebar_art.set(Some(SidebarArt {
+        library,
+        artwork,
+        count: list.len(),
+        signature,
+    }));
+    Some(signature)
+}
+
 fn sidebar_version(
     s: &Lyra,
     leading: f32,
@@ -457,16 +500,30 @@ fn sidebar_version(
     )
         .hash(&mut h);
     let inline_ghost = s.inline_completion_suffix();
+    // Detail pages have no selected sidebar row. Moving between them preserves the same menu.
+    match &s.page {
+        Page::Album(_) | Page::Artist(_) | Page::Genre(_) => None,
+        page => Some(std::mem::discriminant(page)),
+    }
+    .hash(&mut h);
+    match &s.page {
+        Page::Library(tab) => std::mem::discriminant(tab).hash(&mut h),
+        Page::Playlist(id) | Page::SmartPlaylist(id) => id.hash(&mut h),
+        _ => {}
+    }
     (
-        s.page.key(),
-        &s.query,
-        s.search_focused,
-        inline_ghost.as_deref(),
         &s.smart_playlists,
         &s.pinned_playlists,
         s.pin_revision,
         s.playlist_folder_revision(),
         &s.playlist_order,
+        sidebar_playlist_signature(s),
+    )
+        .hash(&mut h);
+    (
+        &s.query,
+        s.search_focused,
+        inline_ghost.as_deref(),
         s.playlist_menu.as_ref().map(|m| (&m.id, &m.anchor)),
         s.playlist_drag
             .as_ref()
@@ -474,24 +531,22 @@ fn sidebar_version(
             .map(|d| (&d.id, d.origin, d.applied, d.dy.to_bits())),
     )
         .hash(&mut h);
-    if let Some(list) = s.lib_playlists.ready() {
-        (true, list.len()).hash(&mut h);
-        for p in list {
-            (
-                &p.id,
-                &p.title,
-                p.is_library,
-                p.artwork
-                    .as_ref()
-                    .map(|a| (a.url_template.as_str(), a.bg_color.as_deref())),
-                s.art.get(p.artwork.as_ref()).map(|a| a.px.size()),
-            )
-                .hash(&mut h);
-        }
-    } else {
-        false.hash(&mut h);
-    }
     h.finish()
+}
+
+/// Writes `parts` joined into a stack buffer so virtual row keys avoid per-row heap work.
+pub(super) fn emit_key(parts: &[&str], emit: &mut dyn FnMut(&str)) {
+    let mut bytes = [0u8; 128];
+    let mut len = 0;
+    for part in parts {
+        if part.len() > bytes.len() - len {
+            emit(&parts.concat());
+            return;
+        }
+        bytes[len..len + part.len()].copy_from_slice(part.as_bytes());
+        len += part.len();
+    }
+    emit(std::str::from_utf8(&bytes[..len]).expect("concatenated UTF-8 strings"));
 }
 
 fn search_overlay(s: &Lyra, win_w: f32, sidebar_docked: bool, t: Theme) -> Option<El> {

@@ -1,10 +1,11 @@
 use std::rc::Rc;
+use std::sync::Arc;
 
 use lyra_core::{
     PlayerState, Track,
-    downloads::{Collection, Kind},
+    downloads::{Collection, Kind, Pin},
 };
-use rune::{Color, El, col, el, row, text};
+use rune::{Color, El, GrowthSpec, VirtualFill, col, el, row, text};
 
 use super::{
     kit::{self, ChildOpt, ic, secondary_btn},
@@ -20,6 +21,71 @@ use crate::{
     queue::Start,
     theme::{self, Theme, fmt_time},
 };
+
+const VIRTUAL_COLLECTION_H: f32 = 44.0;
+const VIRTUAL_TRACK_H: f32 = 48.0;
+const VIRTUAL_COLLECTION_TRACKS_GAP: f32 = 8.0;
+const VIRTUAL_COLLECTION_GAP: f32 = 16.0;
+const DOWNLOADS_VIRTUAL_COLLECTION_THRESHOLD: usize = 4;
+const DOWNLOADS_VIRTUAL_ROW_THRESHOLD: usize = 16;
+
+#[derive(Clone, Copy)]
+enum DownloadListRow {
+    Collection(usize),
+    Track { collection: usize, track: usize },
+}
+
+fn pin_kind_tag(kind: &Kind) -> u8 {
+    match kind {
+        Kind::Song => 0,
+        Kind::Album => 1,
+        Kind::Playlist => 2,
+    }
+}
+
+fn download_list_rows(items: &[Collection], selected: Option<&Pin>) -> Vec<DownloadListRow> {
+    let mut rows = Vec::new();
+    for (collection_idx, collection) in items.iter().enumerate() {
+        rows.push(DownloadListRow::Collection(collection_idx));
+        if selected == Some(&collection.pin) {
+            rows.extend(
+                (0..collection.tracks.len()).map(|track| DownloadListRow::Track {
+                    collection: collection_idx,
+                    track,
+                }),
+            );
+        }
+    }
+    rows
+}
+
+fn download_row_height(rows: &[DownloadListRow], index: usize) -> f32 {
+    match rows.get(index).copied() {
+        Some(DownloadListRow::Collection(_)) => {
+            let next_is_track = matches!(rows.get(index + 1), Some(DownloadListRow::Track { .. }));
+            let has_more = index + 1 < rows.len();
+            VIRTUAL_COLLECTION_H
+                + if next_is_track {
+                    VIRTUAL_COLLECTION_TRACKS_GAP
+                } else if has_more {
+                    VIRTUAL_COLLECTION_GAP
+                } else {
+                    0.0
+                }
+        }
+        Some(DownloadListRow::Track { .. }) => {
+            let last_track = !matches!(rows.get(index + 1), Some(DownloadListRow::Track { .. }));
+            let has_more = index + 1 < rows.len();
+            VIRTUAL_TRACK_H
+                + if last_track && has_more {
+                    VIRTUAL_COLLECTION_GAP
+                } else {
+                    0.0
+                }
+        }
+        None => VIRTUAL_COLLECTION_H,
+    }
+}
 
 pub fn page(s: &Lyra, _width: f32, t: Theme) -> El {
     let mut body = col()
@@ -109,6 +175,16 @@ pub fn page(s: &Lyra, _width: f32, t: Theme) -> El {
             t,
         ));
     }
+    let selected = s.downloads.selected.as_ref();
+    let selected_collection =
+        selected.and_then(|pin| items.iter().find(|collection| &collection.pin == pin));
+    let selected_tracks = selected_collection.map_or(0, |collection| collection.tracks.len());
+    let total_rows = items.len() + selected_tracks;
+    if items.len() > DOWNLOADS_VIRTUAL_COLLECTION_THRESHOLD
+        || total_rows > DOWNLOADS_VIRTUAL_ROW_THRESHOLD
+    {
+        return body.child(downloads_virtual_list(s, items, selected, t));
+    }
     for (i, collection) in items.iter().enumerate() {
         let mut group = col()
             .key(format!(
@@ -119,7 +195,7 @@ pub fn page(s: &Lyra, _width: f32, t: Theme) -> El {
             .gap(8.0)
             .motion(theme::SNAP)
             .child(collection_row(s, collection, i, t));
-        if s.downloads.selected.as_ref() == Some(&collection.pin) {
+        if selected == Some(&collection.pin) {
             let pin = Rc::new(collection.pin.clone());
             let mut songs = col().key("downloaded-songs").w_full().gap(0.0);
             for (track_idx, track) in collection.tracks.iter().enumerate() {
@@ -133,6 +209,140 @@ pub fn page(s: &Lyra, _width: f32, t: Theme) -> El {
         body = body.child(group);
     }
     body
+}
+
+fn downloads_virtual_list(s: &Lyra, items: &[Collection], selected: Option<&Pin>, t: Theme) -> El {
+    let rows: Arc<[DownloadListRow]> = download_list_rows(items, selected).into();
+    let count = rows.len();
+    let key_rows = Arc::clone(&rows);
+    let build_rows = Arc::clone(&rows);
+    let height_rows = Arc::clone(&rows);
+    let selected_collection =
+        selected.and_then(|pin| items.iter().find(|collection| &collection.pin == pin));
+    let heights_version = (
+        crate::i18n::revision(),
+        items.len(),
+        selected.map(|pin| (pin_kind_tag(&pin.kind), pin.id.as_str())),
+        selected_collection.map(|collection| collection.tracks.len()),
+    );
+    let version = (
+        heights_version,
+        s.downloads.status_generation,
+        s.now.as_ref().map(|track| track.id.as_str()),
+        s.is_playing(),
+        s.downloads.busy(),
+    );
+    col()
+        .key("downloads-virtual-list")
+        .w_full()
+        .gap(0.0)
+        .growth(GrowthSpec::default())
+        .motion(theme::SNAP)
+        .virtual_rows_key_with(
+            count,
+            VIRTUAL_COLLECTION_H + VIRTUAL_COLLECTION_GAP,
+            move |s: &Lyra, i, emit| {
+                let Some(row) = key_rows.get(i).copied() else {
+                    emit(&format!("download-row-missing-{i}"));
+                    return;
+                };
+                match row {
+                    DownloadListRow::Collection(collection_idx) => {
+                        let pin = s
+                            .downloads
+                            .collections
+                            .ready()
+                            .and_then(|items| items.get(collection_idx))
+                            .map(|collection| &collection.pin);
+                        match pin {
+                            Some(pin) => {
+                                let prefix = format!("download-row-c-{}-", pin_kind_tag(&pin.kind));
+                                kit::emit_indexed_key(&prefix, &pin.id, i, emit);
+                            }
+                            None => emit(&format!("download-row-missing-{i}")),
+                        }
+                    }
+                    DownloadListRow::Track { collection, track } => {
+                        let id = s
+                            .downloads
+                            .collections
+                            .ready()
+                            .and_then(|items| items.get(collection))
+                            .and_then(|collection| collection.tracks.get(track))
+                            .map_or("", |track| track.id.as_str());
+                        let prefix = format!("download-row-t-{collection}-{track}-");
+                        kit::emit_indexed_key(&prefix, id, i, emit);
+                    }
+                }
+            },
+            move |s: &Lyra, i| {
+                let Some(row) = build_rows.get(i).copied() else {
+                    return el();
+                };
+                let Some(items) = s.downloads.collections.ready() else {
+                    return el();
+                };
+                match row {
+                    DownloadListRow::Collection(collection_idx) => {
+                        let Some(collection) = items.get(collection_idx) else {
+                            return el();
+                        };
+                        let next_is_track =
+                            matches!(build_rows.get(i + 1), Some(DownloadListRow::Track { .. }));
+                        let padding = if next_is_track {
+                            VIRTUAL_COLLECTION_TRACKS_GAP
+                        } else if i + 1 < build_rows.len() {
+                            VIRTUAL_COLLECTION_GAP
+                        } else {
+                            0.0
+                        };
+                        col().w_full().pb(padding).motion(theme::SNAP).child(
+                            col()
+                                .key(format!(
+                                    "download-item-{:?}-{}",
+                                    collection.pin.kind, collection.pin.id
+                                ))
+                                .w_full()
+                                .child(collection_row(s, collection, collection_idx, t)),
+                        )
+                    }
+                    DownloadListRow::Track { collection, track } => {
+                        let Some(collection) = items.get(collection) else {
+                            return el();
+                        };
+                        let Some(song) = collection.tracks.get(track) else {
+                            return el();
+                        };
+                        let last_track =
+                            !matches!(build_rows.get(i + 1), Some(DownloadListRow::Track { .. }));
+                        let padding = if last_track && i + 1 < build_rows.len() {
+                            VIRTUAL_COLLECTION_GAP
+                        } else {
+                            0.0
+                        };
+                        let pin = Rc::new(collection.pin.clone());
+                        let row = downloaded_track_row(s, song, track, t, move |s| {
+                            s.play_download(&pin, Start::Track(track))
+                        });
+                        let revealed = if track == 0 {
+                            detail_reveal(col().key("downloaded-songs").w_full().child(row))
+                        } else {
+                            detail_reveal(col().w_full().child(row))
+                        };
+                        col()
+                            .w_full()
+                            .pb(padding)
+                            .motion(theme::SNAP)
+                            .child(revealed)
+                    }
+                }
+            },
+        )
+        .virtual_row_heights(move |_: &Lyra, i| download_row_height(&height_rows, i))
+        .virtual_row_heights_version(heights_version)
+        .virtual_rows_version(version)
+        .virtual_overscan(1.0, 0.5)
+        .virtual_fill(VirtualFill::Lazy)
 }
 
 fn offline_mode_bar(s: &Lyra, t: Theme) -> El {
@@ -305,6 +515,7 @@ fn collection_row(s: &Lyra, collection: &Collection, index: usize, t: Theme) -> 
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(4.0)
+                .key(format!("download-select-{index}"))
                 .focusable(true)
                 .role("button")
                 .label(tr!("downloads.show_songs", title = collection.title))
@@ -759,5 +970,155 @@ mod tests {
             (rm_fill - track_w).abs() < 1.0,
             "Reduce Motion must land progress bar immediately: fill={rm_fill}, track={track_w}"
         );
+    }
+
+    #[test]
+    fn large_downloads_page_virtualizes_rows_and_preserves_selection_scroll_and_focus_on_refresh() {
+        use crate::app::{LibTab, Page};
+        use lyra_core::downloads::Pin;
+
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.page = Page::Library(LibTab::Downloaded);
+        let mut collections = Vec::new();
+        for ci in 0..80u32 {
+            let count = if ci == 0 { 80 } else { 3 };
+            let tracks: Vec<Track> = (0..count)
+                .map(|ti| Track {
+                    id: format!("dl-{ci}-{ti}"),
+                    title: format!("Song {ti}"),
+                    artist: "Bench Artist".into(),
+                    duration_ms: 180_000,
+                    ..Default::default()
+                })
+                .collect();
+            for track in &tracks {
+                app.downloads
+                    .statuses
+                    .insert(track.id.clone(), TrackOfflineStatus::Ready);
+            }
+            collections.push(Collection {
+                pin: Pin {
+                    kind: Kind::Album,
+                    id: format!("alb-{ci}"),
+                },
+                title: format!("Album {ci}"),
+                artwork: None,
+                expected: count,
+                tracks,
+            });
+        }
+        let pin0 = collections[0].pin.clone();
+        app.downloads.collections = Load::Ready(collections);
+        app.downloads.selected = Some(pin0.clone());
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1100.0, 700.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.2);
+        assert!(rt.find("downloads-virtual-list").is_some());
+        let elements = rt.elements();
+        let collection_rows = elements
+            .iter()
+            .filter(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("download-group-"))
+            })
+            .count();
+        let track_rows = elements
+            .iter()
+            .filter(|e| {
+                !e.exiting
+                    && e.key.as_deref().is_some_and(|key| {
+                        key.starts_with("download-track-")
+                            && !key.starts_with("download-track-status-")
+                    })
+            })
+            .count();
+        assert!(collection_rows > 0 && collection_rows < 80);
+        assert!(track_rows > 0 && track_rows < 80);
+        assert!(rt.find("download-group-79").is_none());
+        assert!(rt.find("download-track-dl-0-79").is_none());
+
+        // Focus a collection row, then refresh statuses with a same-length replacement.
+        rt.update(|_, tx| tx.focus("download-select-0", true));
+        rt.frame(0.02);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.key.as_deref() == Some("download-select-0") && e.focused)
+        );
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some("download-collection-status-0"))
+                .and_then(|e| e.label.clone())
+                .as_deref(),
+            Some("Available offline")
+        );
+        rt.update(|s, _| {
+            s.downloads
+                .statuses
+                .insert("dl-0-0".into(), TrackOfflineStatus::NeedsOnlineKey);
+            s.downloads.invalidate_collection_status_cache();
+        });
+        rt.frame(0.05);
+        assert_eq!(rt.state.downloads.selected.as_ref(), Some(&pin0));
+        assert!(rt.find("downloaded-page").is_some());
+        assert!(rt.find("downloads-virtual-list").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.key.as_deref() == Some("download-select-0") && e.focused),
+            "focused collection row keeps focus across status-cache invalidation"
+        );
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some("download-collection-status-0"))
+                .and_then(|e| e.label.clone())
+                .as_deref(),
+            Some("79/80 available offline")
+        );
+
+        // Scrolling through the expanded virtualized tracks stays anchored after another refresh.
+        rt.wheel_event(
+            rune::WheelEvent::new(0.0, -500.0)
+                .at(600.0, 400.0)
+                .precise(true),
+        );
+        rt.frame(0.02);
+        let y_before = rt.scroll_offset_f64("scroll").expect("scroll").1;
+        assert!(
+            y_before > 100.0,
+            "expected scrollable expanded track rows: {y_before}"
+        );
+        rt.update(|s, _| {
+            s.downloads
+                .statuses
+                .insert("dl-0-40".into(), TrackOfflineStatus::NeedsOnlineKey);
+            s.downloads.invalidate_collection_status_cache();
+        });
+        rt.frame(0.05);
+        let y_after = rt.scroll_offset_f64("scroll").expect("scroll").1;
+        assert!(
+            (y_after - y_before).abs() < 2.0,
+            "scroll position must stay anchored across refresh: before={y_before} after={y_after}"
+        );
+        assert_eq!(rt.state.downloads.selected.as_ref(), Some(&pin0));
+        assert!(rt.find("downloaded-page").is_some());
+        let track_rows_after = rt
+            .elements()
+            .iter()
+            .filter(|e| {
+                !e.exiting
+                    && e.key.as_deref().is_some_and(|key| {
+                        key.starts_with("download-track-")
+                            && !key.starts_with("download-track-status-")
+                    })
+            })
+            .count();
+        assert!(track_rows_after > 0 && track_rows_after < 80);
     }
 }

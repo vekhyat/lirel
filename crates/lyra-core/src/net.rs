@@ -5,7 +5,9 @@
 //! waits for an answer that never comes. They all die together, so once one is found dead or the
 //! network link went down, every client opens new connections instead of trying its old ones.
 //!
-//! [`ask`] sends a request that way. It needs an agent built with [`connector`].
+//! [`ask`] sends a request that way, and [`ask_catalog`] does the same for catalog requests
+//! that may take a little longer to answer on a recently used connection. Both need an agent
+//! built with [`connector`].
 
 use std::cell::Cell;
 use std::sync::{Mutex, MutexGuard};
@@ -18,23 +20,64 @@ use ureq::unversioned::transport::{
 /// How long a request on a kept connection may go unanswered before it is sent again on a new one.
 pub const FIRST_ANSWER: Duration = Duration::from_secs(2);
 
+/// How long a recently used kept connection may leave an idempotent catalog request unanswered.
+/// A healthy warm catalog response can take slightly more than [`FIRST_ANSWER`].
+const CATALOG_FIRST_ANSWER: Duration = Duration::from_secs(6);
+
+/// A kept connection is only given [`CATALOG_FIRST_ANSWER`] when it was used this recently.
+/// Older connections are replaced instead of risking a long wait on a stale socket.
+const CATALOG_RECENT: Duration = Duration::from_secs(2);
+
 static STATE: Mutex<State> = Mutex::new(State {
     last_dead: None,
     links: None,
+    links_at: None,
 });
+
+/// Reading every adapter's `/sys` counter on each request is unnecessary; checking at most
+/// once per second bounds the work during bursts of requests.
+const LINK_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 struct State {
     last_dead: Option<Instant>,
     /// [`link_changes`] when a request last asked.
     links: Option<u64>,
+    /// When `links` was last read from `/sys`.
+    links_at: Option<Instant>,
 }
 
 impl State {
+    #[cfg(test)]
     fn usable_idle_age(&mut self, most: Duration, links: u64) -> Duration {
+        self.apply_links(most, links, Instant::now())
+    }
+
+    fn apply_links(&mut self, most: Duration, links: u64, now: Instant) -> Duration {
         if self.links.replace(links).is_some_and(|seen| seen != links) {
-            self.last_dead = Some(Instant::now());
+            self.last_dead = Some(now);
         }
-        self.last_dead.map_or(most, |at| at.elapsed().min(most))
+        self.last_dead
+            .map_or(most, |at| now.saturating_duration_since(at).min(most))
+    }
+
+    /// Reads the link counter through `read_links` at most once per [`LINK_CHECK_INTERVAL`].
+    fn link_usable_idle_age(
+        &mut self,
+        most: Duration,
+        now: Instant,
+        mut read_links: impl FnMut() -> u64,
+    ) -> Duration {
+        let due = self
+            .links_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= LINK_CHECK_INTERVAL);
+        let links = if due {
+            let links = read_links();
+            self.links_at = Some(now);
+            links
+        } else {
+            self.links.unwrap_or(0)
+        };
+        self.apply_links(most, links, now)
     }
 }
 
@@ -64,8 +107,8 @@ pub fn found_dead() {
 /// How long ago a kept connection may last have been used: up to `most`, but only since the
 /// network last failed.
 fn usable_idle_age(most: Duration) -> Duration {
-    let links = link_changes();
-    state().usable_idle_age(most, links)
+    let mut state = state();
+    state.link_usable_idle_age(most, Instant::now(), link_changes)
 }
 
 thread_local! {
@@ -110,6 +153,29 @@ pub fn ask<T>(
     send: impl FnMut() -> Result<T, ureq::Error>,
 ) -> Result<T, ureq::Error> {
     ask_within(FIRST_ANSWER, most_idle, send)
+}
+
+/// Sends an idempotent catalog request that may wait longer for a slow answer, but only on a
+/// connection used within the last [`CATALOG_RECENT`]. Older kept connections are replaced
+/// instead of being given the longer wait. Like [`ask`], a dead kept connection is retried once
+/// on a new connection; a new connection keeps the agent's own time limits.
+///
+/// A connection that died silently but was reused within the recent window cannot be told apart
+/// from a slow healthy response, so it may take up to [`CATALOG_FIRST_ANSWER`] to notice.
+pub fn ask_catalog<T>(
+    most_idle: Duration,
+    send: impl FnMut() -> Result<T, ureq::Error>,
+) -> Result<T, ureq::Error> {
+    ask_catalog_within(CATALOG_FIRST_ANSWER, CATALOG_RECENT, most_idle, send)
+}
+
+fn ask_catalog_within<T>(
+    answer_within: Duration,
+    recent: Duration,
+    most_idle: Duration,
+    send: impl FnMut() -> Result<T, ureq::Error>,
+) -> Result<T, ureq::Error> {
+    ask_within(answer_within, most_idle.min(recent), send)
 }
 
 fn ask_within<T>(
@@ -240,8 +306,10 @@ impl<T: Transport> Transport for Watched<T> {
             return got;
         }
         let got = self.step(timeout, |inner, timeout| inner.await_input(timeout))?;
-        // Closed while it was idle. That happens on a working network too.
+        // Closed while it was idle. That happens on a working network too, but the other kept
+        // connections are likely old enough to be dead as well.
         if !got && self.kept.is_some() && ASKING.get().is_some() {
+            found_dead();
             return Err(dead());
         }
         self.kept = None;
@@ -252,6 +320,7 @@ impl<T: Transport> Transport for Watched<T> {
     /// ureq asks this when a response is finished, before it keeps the connection, and again
     /// before it uses the connection for another request.
     fn is_open(&mut self) -> bool {
+        let reused = self.kept.is_some();
         self.asked = None;
         if let Some(since) = self.kept {
             let most = ASKING.get().map_or(Duration::MAX, |a| a.most_idle);
@@ -261,7 +330,11 @@ impl<T: Transport> Transport for Watched<T> {
         } else {
             self.kept = Some(Instant::now());
         }
-        self.inner.is_open()
+        let open = self.inner.is_open();
+        if !open && reused {
+            found_dead();
+        }
+        open
     }
 
     fn is_tls(&self) -> bool {
@@ -278,6 +351,8 @@ mod tests {
 
     /// Short enough for a test, long enough for a busy machine.
     const LIMIT: Duration = Duration::from_millis(300);
+    const BENCH_MAX_IDLE: Duration = Duration::from_secs(60);
+    const BENCH_WARM_DELAY: Duration = Duration::from_millis(2300);
 
     fn read_request(socket: &TcpStream) -> bool {
         let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
@@ -320,10 +395,36 @@ mod tests {
         ALONE.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Forget pooled connections from a previous measurement.
+    fn reset_shared_state() {
+        let mut state = state();
+        *state = State {
+            last_dead: None,
+            links: None,
+            links_at: None,
+        };
+    }
+
     /// The body, and how many times the request was sent.
     fn get(agent: &ureq::Agent, url: &str) -> (Result<String, ureq::Error>, usize) {
         let mut sent = 0;
         let body = ask_within(LIMIT, MOST, || {
+            sent += 1;
+            agent.get(url).call()
+        })
+        .and_then(|mut response| response.body_mut().read_to_string());
+        (body, sent)
+    }
+
+    /// The body, and how many times a catalog request was sent.
+    fn get_catalog_within(
+        agent: &ureq::Agent,
+        url: &str,
+        answer_within: Duration,
+        recent: Duration,
+    ) -> (Result<String, ureq::Error>, usize) {
+        let mut sent = 0;
+        let body = ask_catalog_within(answer_within, recent, MOST, || {
             sent += 1;
             agent.get(url).call()
         })
@@ -382,6 +483,132 @@ mod tests {
         assert_eq!(get(&agent, &url).0.unwrap(), "ok");
         let (body, sent) = get(&agent, &url);
         assert_eq!((body.unwrap().as_str(), sent), ("ok", 2));
+    }
+
+    #[test]
+    fn a_slow_catalog_answer_on_a_recent_kept_connection_is_not_repeated() {
+        let _alone = alone();
+        let recent = Duration::from_millis(300);
+        let answer_within = Duration::from_millis(1200);
+        let delay = Duration::from_millis(600);
+        let url = server(move |listener| {
+            let (socket, _) = listener.accept().unwrap();
+            read_request(&socket);
+            answer(&socket);
+            read_request(&socket);
+            std::thread::sleep(delay);
+            answer(&socket);
+        });
+        let agent = agent();
+        assert_eq!(
+            get_catalog_within(&agent, &url, answer_within, recent)
+                .0
+                .unwrap(),
+            "ok"
+        );
+        let began = Instant::now();
+        let (body, sent) = get_catalog_within(&agent, &url, answer_within, recent);
+        let took = began.elapsed();
+        assert_eq!((body.unwrap().as_str(), sent), ("ok", 1));
+        assert!(took >= delay && took < answer_within, "waited {took:?}");
+    }
+
+    #[test]
+    fn a_stale_catalog_connection_is_replaced_before_it_can_stall() {
+        let _alone = alone();
+        let recent = Duration::from_millis(300);
+        let answer_within = Duration::from_millis(1200);
+        let (seen, connections) = mpsc::channel();
+        let url = server(move |listener| {
+            while let Ok((socket, _)) = listener.accept() {
+                let _ = seen.send(());
+                std::thread::spawn(move || {
+                    if !read_request(&socket) {
+                        return;
+                    }
+                    answer(&socket);
+                    if read_request(&socket) {
+                        std::thread::sleep(Duration::from_secs(5));
+                    }
+                });
+            }
+        });
+        let agent = agent();
+        assert_eq!(
+            get_catalog_within(&agent, &url, answer_within, recent)
+                .0
+                .unwrap(),
+            "ok"
+        );
+        std::thread::sleep(recent + Duration::from_millis(100));
+        let began = Instant::now();
+        let (body, sent) = get_catalog_within(&agent, &url, answer_within, recent);
+        let took = began.elapsed();
+        assert_eq!((body.unwrap().as_str(), sent), ("ok", 1));
+        assert!(took < LIMIT, "waited {took:?} on a stale connection");
+        assert_eq!(connections.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn a_closed_kept_connection_is_replaced_without_waiting() {
+        let _alone = alone();
+        let (seen, connections) = mpsc::channel();
+        let url = server(move |listener| {
+            while let Ok((socket, _)) = listener.accept() {
+                let _ = seen.send(());
+                read_request(&socket);
+                answer(&socket);
+            }
+        });
+        let agent = agent();
+        assert_eq!(get(&agent, &url).0.unwrap(), "ok");
+        std::thread::sleep(Duration::from_millis(50));
+        let began = Instant::now();
+        let (body, sent) = get(&agent, &url);
+        let took = began.elapsed();
+        assert_eq!(body.unwrap(), "ok");
+        assert!(sent <= 2);
+        assert!(took < LIMIT, "waited {took:?} on a closed connection");
+        assert_eq!(connections.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn a_dead_recent_catalog_connection_is_retried_once() {
+        let _alone = alone();
+        let recent = Duration::from_millis(300);
+        let answer_within = Duration::from_millis(900);
+        let url = server(move |listener| {
+            let (first, _) = listener.accept().unwrap();
+            std::thread::spawn(move || {
+                if !read_request(&first) {
+                    return;
+                }
+                answer(&first);
+                if read_request(&first) {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            });
+            if let Ok((second, _)) = listener.accept()
+                && read_request(&second)
+            {
+                answer(&second);
+            }
+        });
+        let agent = agent();
+        assert_eq!(
+            get_catalog_within(&agent, &url, answer_within, recent)
+                .0
+                .unwrap(),
+            "ok"
+        );
+        let began = Instant::now();
+        let (body, sent) = get_catalog_within(&agent, &url, answer_within, recent);
+        let took = began.elapsed();
+        assert_eq!((body.unwrap().as_str(), sent), ("ok", 2));
+        assert!(
+            took >= answer_within && took < answer_within * 4,
+            "waited {took:?}"
+        );
     }
 
     #[test]
@@ -455,6 +682,154 @@ mod tests {
         assert_eq!(requests.try_iter().count(), 2);
     }
 
+    #[test]
+    #[ignore = "real-time loopback measurement of stale recovery and slow warm catalog responses"]
+    fn bench_stale_recovery_and_warm_catalog_response() {
+        let _alone = alone();
+
+        fn bench_agent() -> ureq::Agent {
+            // Match the app's 12 s response timeout so the 6 s catalog limit can fire first.
+            ureq::Agent::with_parts(
+                ureq::Agent::config_builder()
+                    .timeout_recv_response(Some(Duration::from_secs(12)))
+                    .max_idle_age(BENCH_MAX_IDLE)
+                    .build(),
+                connector(),
+                ureq::unversioned::resolver::DefaultResolver::default(),
+            )
+        }
+
+        fn stale_server(seen: mpsc::Sender<()>) -> String {
+            server(move |listener| {
+                while let Ok((socket, _)) = listener.accept() {
+                    let _ = seen.send(());
+                    std::thread::spawn(move || {
+                        if !read_request(&socket) {
+                            return;
+                        }
+                        answer(&socket);
+                        if read_request(&socket) {
+                            // Keep the stale connection open without answering.
+                            std::thread::sleep(Duration::from_secs(30));
+                        }
+                    });
+                }
+            })
+        }
+
+        fn get(agent: &ureq::Agent, url: &str) -> Result<String, ureq::Error> {
+            agent
+                .get(url)
+                .call()
+                .and_then(|mut response| response.body_mut().read_to_string())
+        }
+
+        reset_shared_state();
+        let (old_seen, old_connections) = mpsc::channel();
+        let old_url = stale_server(old_seen);
+        let old_agent = bench_agent();
+        assert_eq!(get(&old_agent, &old_url).unwrap(), "ok");
+
+        let (trial_seen, trial_connections) = mpsc::channel();
+        let trial_url = stale_server(trial_seen);
+        let trial_agent = bench_agent();
+        assert_eq!(get(&trial_agent, &trial_url).unwrap(), "ok");
+
+        let (final_seen, final_connections) = mpsc::channel();
+        let final_url = stale_server(final_seen);
+        let final_agent = bench_agent();
+        assert_eq!(get(&final_agent, &final_url).unwrap(), "ok");
+
+        // Warm connections now sit idle past the catalog recency window.
+        std::thread::sleep(CATALOG_RECENT + Duration::from_millis(100));
+        println!(
+            "\n=== STALE / WARM BENCH (FIRST_ANSWER={}ms CATALOG_FIRST_ANSWER={}ms CATALOG_RECENT={}ms) ===",
+            FIRST_ANSWER.as_millis(),
+            CATALOG_FIRST_ANSWER.as_millis(),
+            CATALOG_RECENT.as_millis()
+        );
+
+        reset_shared_state();
+        let mut old_attempts = 0;
+        let began = Instant::now();
+        let body = ask(BENCH_MAX_IDLE, || {
+            old_attempts += 1;
+            get(&old_agent, &old_url)
+        });
+        let old_took = began.elapsed();
+        assert_eq!(body.unwrap(), "ok");
+        println!(
+            "stale_silent_old_2s:   elapsed={:>5}ms attempts={} connections={}",
+            old_took.as_millis(),
+            old_attempts,
+            old_connections.try_iter().count()
+        );
+        assert!(old_took >= FIRST_ANSWER && old_attempts == 2);
+
+        reset_shared_state();
+        let mut trial_attempts = 0;
+        let began = Instant::now();
+        let body = ask_within(CATALOG_FIRST_ANSWER, BENCH_MAX_IDLE, || {
+            trial_attempts += 1;
+            get(&trial_agent, &trial_url)
+        });
+        let trial_took = began.elapsed();
+        assert_eq!(body.unwrap(), "ok");
+        println!(
+            "stale_silent_trial_6s: elapsed={:>5}ms attempts={} connections={}",
+            trial_took.as_millis(),
+            trial_attempts,
+            trial_connections.try_iter().count()
+        );
+        assert!(trial_took >= CATALOG_FIRST_ANSWER && trial_attempts == 2);
+
+        reset_shared_state();
+        let mut final_attempts = 0;
+        let began = Instant::now();
+        let body = ask_catalog(BENCH_MAX_IDLE, || {
+            final_attempts += 1;
+            get(&final_agent, &final_url)
+        });
+        let final_took = began.elapsed();
+        assert_eq!(body.unwrap(), "ok");
+        println!(
+            "stale_silent_final:    elapsed={:>5}ms attempts={} connections={}",
+            final_took.as_millis(),
+            final_attempts,
+            final_connections.try_iter().count()
+        );
+        assert!(final_took < FIRST_ANSWER && final_attempts == 1);
+
+        reset_shared_state();
+        let healthy_url = server(move |listener| {
+            let (socket, _) = listener.accept().unwrap();
+            if read_request(&socket) {
+                answer(&socket);
+            }
+            if read_request(&socket) {
+                std::thread::sleep(BENCH_WARM_DELAY);
+                answer(&socket);
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        });
+        let healthy_agent = bench_agent();
+        assert_eq!(get(&healthy_agent, &healthy_url).unwrap(), "ok");
+        let mut healthy_attempts = 0;
+        let began = Instant::now();
+        let body = ask_catalog(BENCH_MAX_IDLE, || {
+            healthy_attempts += 1;
+            get(&healthy_agent, &healthy_url)
+        });
+        let healthy_took = began.elapsed();
+        assert_eq!(body.unwrap(), "ok");
+        println!(
+            "warm_healthy_2300ms:  elapsed={:>5}ms attempts={}",
+            healthy_took.as_millis(),
+            healthy_attempts
+        );
+        assert!(healthy_took >= BENCH_WARM_DELAY && healthy_attempts == 1);
+    }
+
     const MOST: Duration = Duration::from_secs(90);
 
     #[test]
@@ -462,6 +837,7 @@ mod tests {
         let mut state = State {
             last_dead: None,
             links: None,
+            links_at: None,
         };
         assert_eq!(state.usable_idle_age(MOST, 6), MOST);
         state.last_dead = Some(Instant::now());
@@ -479,9 +855,38 @@ mod tests {
         let mut state = State {
             last_dead: None,
             links: None,
+            links_at: None,
         };
         assert_eq!(state.usable_idle_age(MOST, 6), MOST, "nothing to compare");
         assert_eq!(state.usable_idle_age(MOST, 6), MOST);
         assert!(state.usable_idle_age(MOST, 8) < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn link_changes_are_read_at_most_once_per_second() {
+        let mut state = State {
+            last_dead: None,
+            links: None,
+            links_at: None,
+        };
+        let start = Instant::now();
+        let reads = std::cell::Cell::new(0);
+        let mut sample = |millis, links| {
+            state.link_usable_idle_age(MOST, start + Duration::from_millis(millis), || {
+                reads.set(reads.get() + 1);
+                links
+            })
+        };
+        assert_eq!(sample(0, 6), MOST);
+        assert_eq!(sample(500, 8), MOST);
+        assert_eq!(sample(999, 8), MOST);
+        assert_eq!(reads.get(), 1);
+
+        // Changed counters are observed on the first request after each interval.
+        assert_eq!(sample(1000, 8), Duration::ZERO);
+        assert_eq!(sample(1400, 12), Duration::from_millis(400));
+        assert_eq!(reads.get(), 2);
+        assert_eq!(sample(2000, 12), Duration::ZERO);
+        assert_eq!(reads.get(), 3);
     }
 }

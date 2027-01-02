@@ -249,16 +249,23 @@ fn ready(s: &Lyra, artist: &Artist, header: Header<'_>, w: f32, t: Theme) -> El 
     }
 
     let shelf_prefix = format!("artist-{}", artist.id);
-    let albums = studio_albums(artist);
-    if !albums.is_empty() {
+    let albums_idx = studio_album_indices(artist);
+    if !albums_idx.is_empty() {
         let key = format!("{shelf_prefix}-albums");
+        let artist_id: Rc<str> = Rc::from(artist.id.as_str());
+        let order: Rc<[usize]> = Rc::from(albums_idx);
         push(
             &mut sections,
-            pages::shelf_row(
+            pages::shelf_row_at(
                 s,
                 &key,
                 tr!("label.albums"),
-                albums.into_iter().map(ItemRef::Album),
+                order.len(),
+                move |s: &Lyra, idx| {
+                    let artist = s.artists.get(artist_id.as_ref()).and_then(Load::ready)?;
+                    let album = artist.albums.get(*order.get(idx)?)?;
+                    Some(ItemRef::Album(album))
+                },
                 168.0,
                 w,
                 0,
@@ -277,13 +284,29 @@ fn ready(s: &Lyra, artist: &Artist, header: Header<'_>, w: f32, t: Theme) -> El 
     ] {
         if !list.is_empty() {
             let key = format!("{shelf_prefix}-{suffix}");
+            let artist_id: Rc<str> = Rc::from(artist.id.as_str());
+            let list_kind = match suffix {
+                "singles" => 0u8,
+                "compilations" => 1,
+                _ => 2,
+            };
+            let count = list.len();
             push(
                 &mut sections,
-                pages::shelf_row(
+                pages::shelf_row_at(
                     s,
                     &key,
                     title,
-                    list.iter().map(ItemRef::Album),
+                    count,
+                    move |s: &Lyra, idx| {
+                        let artist = s.artists.get(artist_id.as_ref()).and_then(Load::ready)?;
+                        let list = match list_kind {
+                            0 => &artist.singles,
+                            1 => &artist.compilations,
+                            _ => &artist.appears_on,
+                        };
+                        list.get(idx).map(ItemRef::Album)
+                    },
                     168.0,
                     w,
                     0,
@@ -294,13 +317,19 @@ fn ready(s: &Lyra, artist: &Artist, header: Header<'_>, w: f32, t: Theme) -> El 
     }
     if !artist.playlists.is_empty() {
         let key = format!("{shelf_prefix}-playlists");
+        let artist_id: Rc<str> = Rc::from(artist.id.as_str());
+        let count = artist.playlists.len();
         push(
             &mut sections,
-            pages::shelf_row(
+            pages::shelf_row_at(
                 s,
                 &key,
                 tr!("artist.artist_playlists"),
-                artist.playlists.iter().map(ItemRef::Playlist),
+                count,
+                move |s: &Lyra, idx| {
+                    let artist = s.artists.get(artist_id.as_ref()).and_then(Load::ready)?;
+                    artist.playlists.get(idx).map(ItemRef::Playlist)
+                },
                 168.0,
                 w,
                 0,
@@ -313,13 +342,19 @@ fn ready(s: &Lyra, artist: &Artist, header: Header<'_>, w: f32, t: Theme) -> El 
     }
     if !artist.similar_artists.is_empty() {
         let key = format!("{shelf_prefix}-similar");
+        let artist_id: Rc<str> = Rc::from(artist.id.as_str());
+        let count = artist.similar_artists.len();
         push(
             &mut sections,
-            pages::shelf_row(
+            pages::shelf_row_at(
                 s,
                 &key,
                 tr!("artist.similar"),
-                artist.similar_artists.iter().map(ItemRef::Artist),
+                count,
+                move |s: &Lyra, idx| {
+                    let artist = s.artists.get(artist_id.as_ref()).and_then(Load::ready)?;
+                    artist.similar_artists.get(idx).map(ItemRef::Artist)
+                },
                 132.0,
                 w,
                 0,
@@ -1149,7 +1184,7 @@ fn release_line(album: &Album) -> String {
     }
 }
 
-fn studio_albums(artist: &Artist) -> Vec<&Album> {
+fn studio_album_indices(artist: &Artist) -> Vec<usize> {
     let skip: HashSet<&str> = artist
         .singles
         .iter()
@@ -1160,7 +1195,17 @@ fn studio_albums(artist: &Artist) -> Vec<&Album> {
     artist
         .albums
         .iter()
-        .filter(|album| !album.title.is_empty() && !skip.contains(album.id.as_str()))
+        .enumerate()
+        .filter(|(_, album)| !album.title.is_empty() && !skip.contains(album.id.as_str()))
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+#[cfg(test)]
+fn studio_albums(artist: &Artist) -> Vec<&Album> {
+    studio_album_indices(artist)
+        .into_iter()
+        .filter_map(|idx| artist.albums.get(idx))
         .collect()
 }
 
