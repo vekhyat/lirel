@@ -1239,6 +1239,11 @@ impl Controls {
         dur
     }
 
+    /// Sample rate the active output segment is rendered at, following handoffs and transitions.
+    fn render_sample_rate(&self) -> u32 {
+        self.rate.load(Ordering::Acquire)
+    }
+
     fn volume(&self) -> f32 {
         f32::from_bits(self.volume.load(Ordering::Relaxed))
     }
@@ -1694,6 +1699,13 @@ impl Player {
         self.controls.active_duration()
     }
 
+    /// Sample rate the active output stream is rendered at. Unlike [`Player::format`], this
+    /// follows rate changes from handoffs and transitions, including incoming tracks converted
+    /// to the active output rate.
+    pub fn render_sample_rate(&self) -> u32 {
+        self.controls.render_sample_rate()
+    }
+
     /// Number of audible seamless track transitions completed on this player.
     pub fn track_transitions(&self) -> u64 {
         self.controls.transition_seq()
@@ -1860,5 +1872,59 @@ impl Drop for Player {
     fn drop(&mut self) {
         self.stop();
         let _ = self.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_sample_rate_follows_output_segments_and_rate_matched_transitions() {
+        let format = Format {
+            codec: "alac",
+            rate: 44_100,
+            channels: 2,
+        };
+        let controls = Arc::new(Controls::new(&Output::default(), format, None, None));
+        let player = Player {
+            format,
+            controls: Arc::clone(&controls),
+            worker: None,
+        };
+        assert_eq!(player.render_sample_rate(), 44_100);
+
+        // A rate-matched incoming track stays inside the active output segment at its rate,
+        // even though its source format reports another rate.
+        controls.push_boundary(TrackBoundary {
+            at_frame: 0,
+            b_offset: Duration::ZERO,
+            track_id: "incoming".into(),
+            format,
+            duration: None,
+            loudness: None,
+            loudness_match: None,
+        });
+        assert!(controls.advance_boundaries(0));
+        assert_eq!(player.render_sample_rate(), 44_100);
+
+        // A quality handoff that reopens the output changes the rendered rate.
+        controls.next_segment(96_000, 2);
+        assert_eq!(player.render_sample_rate(), 96_000);
+
+        // A gapless track transition at another rate reopens at that track's rate.
+        controls.flip_to_next_segment(
+            "next".into(),
+            Format {
+                codec: "aac",
+                rate: 48_000,
+                channels: 2,
+            },
+            None,
+            Duration::ZERO,
+            None,
+            None,
+        );
+        assert_eq!(player.render_sample_rate(), 48_000);
     }
 }

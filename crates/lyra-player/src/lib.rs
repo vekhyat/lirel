@@ -659,6 +659,7 @@ impl Opening {
             duration: self.duration,
             disconnected_output: None,
             output: None,
+            render_sample_rate: None,
             quality: Some(self.quality.clone()),
             track_id: Some(self.id.clone()),
             transition_seq,
@@ -738,6 +739,7 @@ impl PlaybackState {
                         .then(|| c.player.disconnected_output())
                         .flatten(),
                     output: None,
+                    render_sample_rate: Some(c.player.render_sample_rate()),
                     quality: Some(lock(&c.live).quality.clone()),
                     track_id: Some(c.id.clone()),
                     transition_seq: seq,
@@ -3809,6 +3811,7 @@ mod tests {
         assert_eq!(st.position, Duration::from_secs(42));
         assert_eq!(st.duration, Duration::from_secs(120));
         assert_eq!(st.quality.as_ref().unwrap().sample_rate, Some(96_000));
+        assert_eq!(st.render_sample_rate, None);
         state.set_paused(true);
         assert!(matches!(&state, PlaybackState::Opening(o) if o.paused));
         state.set_paused(false);

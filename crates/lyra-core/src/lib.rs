@@ -1506,6 +1506,10 @@ pub struct PlayerStatus {
     pub position: Duration,
     pub duration: Duration,
     pub quality: Option<StreamQuality>,
+    /// Sample rate the active stream is actually rendered at. This can differ from
+    /// `quality.sample_rate`, which keeps describing the source stream, when a mixed-rate
+    /// transition converts incoming playback to the active output rate.
+    pub render_sample_rate: Option<u32>,
     /// Track ID currently playing in the backend (updates on seamless transitions).
     pub track_id: Option<String>,
     /// Monotonic counter incremented on every seamless engine track transition (handles `A -> A`
