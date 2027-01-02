@@ -71,7 +71,7 @@ pub use prefs::{
 };
 pub use scrobble::{LastFmState, LastFmStatus};
 pub use smart_playlists::{RulePicker, SmartPlaylistEditor, SmartRuleDraft};
-pub use sound::TrackInfoSheet;
+pub use sound::{NamedEqPreset, TrackInfoSheet};
 pub use updates::UpdateUi;
 #[cfg(test)]
 pub(crate) use zoom::window_min_size;
@@ -608,6 +608,10 @@ pub struct Lyra {
     pub eq_param_selected: usize,
     /// Inline status of the last profile import: `(message, is_error)`.
     pub eq_profile_notice: Option<(String, bool)>,
+    /// Name typed in the parametric equalizer's named-preset field.
+    pub eq_preset_name: String,
+    /// User-saved named parametric equalizer presets.
+    pub eq_named_presets: Vec<NamedEqPreset>,
     pub equalizer: EqualizerSettings,
     pub transition_mode: TransitionMode,
     pub bit_perfect: bool,
@@ -1118,6 +1122,8 @@ impl Lyra {
             eq_drag: None,
             eq_param_selected: 0,
             eq_profile_notice: None,
+            eq_preset_name: String::new(),
+            eq_named_presets: sound::sanitize_named_eq_presets(saved.eq_named_presets.clone()),
             equalizer: saved.equalizer.clone(),
             transition_mode,
             bit_perfect: saved.bit_perfect,

@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::sort::LibrarySort;
 use crate::ui::mini::MiniStyle;
 
+use super::sound::{NamedEqPreset, sanitize_named_eq_presets};
 use super::{DEFAULT_ZOOM_PERCENT, Lyra, Page, clamp_zoom_percent};
 
 const PREFS_ID: &str = "lyra";
@@ -217,6 +218,9 @@ pub struct Saved {
     pub bit_perfect: bool,
     /// 10-band graphic equalizer state and preset.
     pub equalizer: EqualizerSettings,
+    /// User-saved named parametric equalizer presets, bounded in count and name length.
+    #[serde(default, deserialize_with = "deserialize_named_eq_presets")]
+    pub eq_named_presets: Vec<NamedEqPreset>,
     /// Track transition mode (gapless, crossfade, or AutoMix).
     pub transition_mode: TransitionMode,
     /// Sound Check / EBU R128 loudness normalisation settings.
@@ -245,6 +249,14 @@ pub struct Saved {
 
 fn default_zoom_percent() -> u16 {
     DEFAULT_ZOOM_PERCENT
+}
+
+fn deserialize_named_eq_presets<'de, D>(deserializer: D) -> Result<Vec<NamedEqPreset>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let presets = Vec::<NamedEqPreset>::deserialize(deserializer)?;
+    Ok(sanitize_named_eq_presets(presets))
 }
 
 impl Default for Saved {
@@ -294,6 +306,7 @@ impl Default for Saved {
             last_version: None,
             support_asked: 0,
             equalizer: EqualizerSettings::default(),
+            eq_named_presets: Vec::new(),
             transition_mode: TransitionMode::Gapless,
             loudness_norm: LoudnessSettings::default(),
             sing_along: SingAlongSettings::default(),
@@ -376,6 +389,7 @@ impl Lyra {
             last_version: self.version_to_save(),
             support_asked: self.support_asked_at(),
             equalizer: self.equalizer.clone(),
+            eq_named_presets: self.eq_named_presets.clone(),
             transition_mode: self.transition_mode,
             loudness_norm: self.loudness_norm,
             sing_along: self.sing_along,
@@ -527,6 +541,7 @@ pub fn saved_from_value(value: &serde_json::Value) -> Saved {
         },
         support_asked: field!(support_asked),
         equalizer: field!(equalizer),
+        eq_named_presets: sanitize_named_eq_presets(field!(eq_named_presets)),
         transition_mode: field!(transition_mode).normalized(),
         loudness_norm: field!(loudness_norm).normalized(),
         sing_along: field!(sing_along).normalized(),
@@ -1186,5 +1201,238 @@ mod tests {
                 .lyrics_font,
             LyricsFont::Sans
         );
+    }
+
+    #[test]
+    fn legacy_graphic_equalizer_prefs_migrate_without_losing_bands() {
+        use lyra_core::{EqualizerMode, EqualizerPreset};
+
+        let legacy = serde_json::json!({
+            "volume": 0.42,
+            "equalizer": {
+                "enabled": true,
+                "preset": "Rock",
+                "auto_preamp": false,
+                "preamp": -3.5,
+                "bands": [4.0, 3.0, 2.0, 1.0, 0.0, -1.0, -2.0, -3.0, 2.0, 4.0]
+            }
+        });
+        for saved in [
+            saved_from_value(&legacy),
+            serde_json::from_value::<Saved>(legacy.clone()).unwrap(),
+        ] {
+            assert_eq!(saved.volume, 0.42);
+            assert_eq!(saved.equalizer.mode, EqualizerMode::Graphic);
+            assert_eq!(saved.equalizer.preset, EqualizerPreset::Rock);
+            assert!(saved.equalizer.enabled);
+            assert!(!saved.equalizer.auto_preamp);
+            assert_eq!(saved.equalizer.preamp, -3.5);
+            assert_eq!(
+                saved.equalizer.bands,
+                [4.0, 3.0, 2.0, 1.0, 0.0, -1.0, -2.0, -3.0, 2.0, 4.0]
+            );
+            assert!(saved.equalizer.parametric.is_empty());
+            assert!(saved.eq_named_presets.is_empty());
+        }
+    }
+
+    #[test]
+    fn current_parametric_settings_and_named_presets_round_trip() {
+        use lyra_core::{EqualizerMode, ParamFilterKind};
+
+        let current = serde_json::json!({
+            "equalizer": {
+                "enabled": true,
+                "preset": "Custom",
+                "auto_preamp": false,
+                "preamp": -4.5,
+                "bands": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0],
+                "mode": "parametric",
+                "parametric": [
+                    {
+                        "enabled": true,
+                        "kind": "low_shelf",
+                        "frequency": 105.0,
+                        "gain": 5.5,
+                        "q": 0.7
+                    },
+                    {
+                        "enabled": false,
+                        "kind": "notch",
+                        "frequency": 2000.0,
+                        "gain": 0.0,
+                        "q": 4.0
+                    }
+                ]
+            },
+            "eq_named_presets": [
+                {
+                    "name": "  Studio  ",
+                    "auto_preamp": true,
+                    "preamp": -2.0,
+                    "parametric": [
+                        {
+                            "enabled": true,
+                            "kind": "peak",
+                            "frequency": 1200.0,
+                            "gain": 3.0,
+                            "q": 1.2
+                        }
+                    ]
+                }
+            ]
+        });
+        let saved = saved_from_value(&current);
+        assert_eq!(saved.equalizer.mode, EqualizerMode::Parametric);
+        assert_eq!(
+            saved.equalizer.bands,
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+        );
+        assert_eq!(saved.equalizer.parametric.len(), 2);
+        assert_eq!(
+            saved.equalizer.parametric.get(0).unwrap().kind,
+            ParamFilterKind::LowShelf
+        );
+        assert!(!saved.equalizer.parametric.get(1).unwrap().enabled);
+        assert_eq!(saved.eq_named_presets.len(), 1);
+        let preset = &saved.eq_named_presets[0];
+        assert_eq!(preset.name, "Studio");
+        assert!(preset.auto_preamp);
+        assert_eq!(preset.preamp, -2.0);
+        assert_eq!(preset.parametric.len(), 1);
+        assert_eq!(preset.parametric.get(0).unwrap().frequency, 1200.0);
+
+        let serialized = serde_json::to_string(&saved).unwrap();
+        let direct: Saved = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(direct, saved);
+        let from_value = saved_from_value(&serde_json::to_value(&saved).unwrap());
+        assert_eq!(from_value, saved);
+    }
+
+    #[test]
+    fn named_equalizer_presets_are_bounded_and_sanitized_when_loaded() {
+        use super::super::sound::{EQ_NAMED_PRESET_MAX, EQ_NAMED_PRESET_NAME_MAX};
+        use lyra_core::{EQ_PREAMP_MAX_DB, EQ_PREAMP_MIN_DB};
+
+        let long_name = "x".repeat(EQ_NAMED_PRESET_NAME_MAX + 10);
+        let mut raw_presets = vec![
+            serde_json::json!({
+                "name": "   ",
+                "parametric": [],
+                "preamp": 0.0,
+                "auto_preamp": true
+            }),
+            serde_json::json!({
+                "name": "  First  ",
+                "parametric": [{
+                    "enabled": true,
+                    "kind": "peak",
+                    "frequency": 1000.0,
+                    "gain": 2.0,
+                    "q": 1.0
+                }],
+                "preamp": 99.0,
+                "auto_preamp": false
+            }),
+            serde_json::json!({
+                "name": "first",
+                "parametric": [{
+                    "enabled": true,
+                    "kind": "peak",
+                    "frequency": 2000.0,
+                    "gain": 4.0,
+                    "q": 1.0
+                }],
+                "preamp": -99.0,
+                "auto_preamp": true
+            }),
+            serde_json::json!({
+                "name": long_name,
+                "parametric": [],
+                "preamp": 0.0,
+                "auto_preamp": true
+            }),
+        ];
+        for index in 0..(EQ_NAMED_PRESET_MAX + 5) {
+            raw_presets.push(serde_json::json!({
+                "name": format!("Preset {index}"),
+                "parametric": [],
+                "preamp": 0.0,
+                "auto_preamp": true
+            }));
+        }
+        let raw = serde_json::json!({ "eq_named_presets": raw_presets });
+        let saved = saved_from_value(&raw);
+        assert_eq!(saved.eq_named_presets.len(), EQ_NAMED_PRESET_MAX);
+        assert!(
+            !saved
+                .eq_named_presets
+                .iter()
+                .any(|preset| preset.name.is_empty())
+        );
+        let first = saved
+            .eq_named_presets
+            .iter()
+            .position(|preset| preset.name.eq_ignore_ascii_case("first"))
+            .expect("duplicate kept once");
+        assert_eq!(
+            saved.eq_named_presets[first]
+                .parametric
+                .get(0)
+                .unwrap()
+                .frequency,
+            2000.0
+        );
+        assert!(saved.eq_named_presets[first].auto_preamp);
+        assert_eq!(saved.eq_named_presets[first].preamp, EQ_PREAMP_MIN_DB);
+        assert_eq!(
+            saved
+                .eq_named_presets
+                .iter()
+                .filter(|preset| preset.name.eq_ignore_ascii_case("first"))
+                .count(),
+            1
+        );
+        let bounded_name = saved
+            .eq_named_presets
+            .iter()
+            .find(|preset| preset.name.chars().count() == EQ_NAMED_PRESET_NAME_MAX)
+            .expect("long name truncated");
+        assert_eq!(bounded_name.name, "x".repeat(EQ_NAMED_PRESET_NAME_MAX));
+        assert!(saved.eq_named_presets.iter().all(|preset| {
+            preset.preamp >= EQ_PREAMP_MIN_DB && preset.preamp <= EQ_PREAMP_MAX_DB
+        }));
+
+        let direct: Saved = serde_json::from_value(raw).unwrap();
+        assert_eq!(direct.eq_named_presets.len(), EQ_NAMED_PRESET_MAX);
+        assert_eq!(direct.eq_named_presets, saved.eq_named_presets);
+    }
+
+    #[test]
+    fn named_equalizer_presets_survive_snapshot_and_restore() {
+        use lyra_core::{EqualizerMode, ParamFilterKind};
+
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Saved::default());
+        app.sync = true;
+        app.open_equalizer();
+        app.set_equalizer_mode(EqualizerMode::Parametric);
+        assert!(app.add_equalizer_filter());
+        app.set_equalizer_filter_kind(0, ParamFilterKind::HighShelf);
+        app.preview_parametric_point(0, 8000.0, 4.0);
+        app.commit_equalizer_filter();
+        app.eq_preset_name = "  Bright  ".into();
+        assert!(app.save_named_eq_preset());
+
+        let value = serde_json::to_value(app.snapshot_saved()).unwrap();
+        let restored = saved_from_value(&value);
+        assert_eq!(restored.eq_named_presets.len(), 1);
+        assert_eq!(restored.eq_named_presets[0].name, "Bright");
+        assert_eq!(
+            restored.eq_named_presets[0].parametric.get(0).unwrap().kind,
+            ParamFilterKind::HighShelf
+        );
+        let next = Lyra::new(crate::backend::Backend::mock(), restored);
+        assert_eq!(next.eq_named_presets.len(), 1);
+        assert_eq!(next.eq_named_presets[0].name, "Bright");
     }
 }

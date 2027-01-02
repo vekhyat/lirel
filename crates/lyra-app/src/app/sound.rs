@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use lyra_core::{
     DEFAULT_VOCAL_LEVEL, EQ_BAND_Q, EQ_BANDS_HZ, EQ_PREAMP_MAX_DB, EQ_PREAMP_MIN_DB, EqProfile,
-    EqualizerMode, EqualizerPreset, LoudnessSettings, ParamFilter, ParamFilterKind, QualityPref,
-    SingAlongSettings, SpatialMode, Track, TransitionMode,
+    EqualizerMode, EqualizerPreset, LoudnessSettings, ParamEq, ParamFilter, ParamFilterKind,
+    QualityPref, SingAlongSettings, SpatialMode, Track, TransitionMode,
 };
+use serde::{Deserialize, Serialize};
 
 use super::{Load, Lyra};
 
@@ -18,6 +19,101 @@ pub struct TrackInfoSheet {
     pub loading: bool,
     pub album_tracks: Option<usize>,
     pub album_copyright: Option<String>,
+}
+
+/// Longest name kept for a user-saved equalizer preset, in characters.
+pub const EQ_NAMED_PRESET_NAME_MAX: usize = 48;
+/// Most user-saved equalizer presets kept.
+pub const EQ_NAMED_PRESET_MAX: usize = 32;
+
+/// A named, user-saved parametric equalizer curve with its preamp mode.
+///
+/// The graphic 10-band curve is stored separately in [`lyra_core::EqualizerSettings`] and is
+/// left untouched when a named preset is loaded.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "RawNamedEqPreset")]
+pub struct NamedEqPreset {
+    pub name: String,
+    pub parametric: ParamEq,
+    /// Manual preamp in dB, used while `auto_preamp` is off.
+    pub preamp: f32,
+    /// Lower the level automatically to make room for boosts.
+    pub auto_preamp: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawNamedEqPreset {
+    name: String,
+    parametric: ParamEq,
+    preamp: f32,
+    auto_preamp: bool,
+}
+
+impl From<RawNamedEqPreset> for NamedEqPreset {
+    fn from(raw: RawNamedEqPreset) -> Self {
+        let mut preset = Self {
+            name: raw.name,
+            parametric: raw.parametric,
+            preamp: raw.preamp,
+            auto_preamp: raw.auto_preamp,
+        };
+        preset.sanitize();
+        preset
+    }
+}
+
+impl NamedEqPreset {
+    fn sanitize(&mut self) {
+        self.name = bounded_eq_preset_name(&self.name);
+        self.preamp = clamp_eq_preamp(self.preamp);
+        let filters = self.parametric;
+        self.parametric = ParamEq::default();
+        let _ = self.parametric.replace_from(filters.as_slice());
+    }
+}
+
+fn bounded_eq_preset_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= EQ_NAMED_PRESET_NAME_MAX {
+        trimmed.to_owned()
+    } else {
+        trimmed
+            .chars()
+            .take(EQ_NAMED_PRESET_NAME_MAX)
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    }
+}
+
+fn clamp_eq_preamp(db: f32) -> f32 {
+    if db.is_finite() {
+        db.clamp(EQ_PREAMP_MIN_DB, EQ_PREAMP_MAX_DB)
+    } else {
+        0.0
+    }
+}
+
+/// Trims names, drops blank entries, keeps the newest of duplicate names, clamps values and
+/// bounds the list to [`EQ_NAMED_PRESET_MAX`].
+pub(crate) fn sanitize_named_eq_presets(presets: Vec<NamedEqPreset>) -> Vec<NamedEqPreset> {
+    let mut clean: Vec<NamedEqPreset> = Vec::new();
+    for mut preset in presets {
+        preset.sanitize();
+        if preset.name.is_empty() {
+            continue;
+        }
+        if let Some(index) = clean
+            .iter()
+            .position(|p| p.name.eq_ignore_ascii_case(&preset.name))
+        {
+            clean[index] = preset;
+        } else if clean.len() < EQ_NAMED_PRESET_MAX {
+            clean.push(preset);
+        }
+    }
+    clean
 }
 
 /// Held while the output changes: one change at a time.
@@ -608,6 +704,22 @@ impl Lyra {
         self.eq_param_selected = index;
     }
 
+    /// Updates a parametric point's frequency and gain together during a pointer drag and sends
+    /// the curve to live audio. Call [`Self::commit_equalizer_filter`] on release.
+    pub fn preview_parametric_point(&mut self, index: usize, frequency: f32, gain: f32) {
+        let Some(filter) = self.equalizer.parametric.get_mut(index) else {
+            return;
+        };
+        let mut updated = *filter;
+        updated.frequency = frequency;
+        updated.gain = gain;
+        *filter = updated.sane();
+        self.equalizer.mode = EqualizerMode::Parametric;
+        self.equalizer.enabled = true;
+        self.eq_param_selected = index;
+        self.send_equalizer_live();
+    }
+
     /// Commits the filter edited by a pointer drag or keyboard step.
     pub fn commit_equalizer_filter(&mut self) {
         self.equalizer.mode = EqualizerMode::Parametric;
@@ -680,15 +792,106 @@ impl Lyra {
         self.commit_equalizer();
     }
 
-    /// Sample rate of the active playback stream, or `None` when no stream is active.
-    fn active_sample_rate(&self) -> Option<u32> {
+    /// Saves the current parametric curve and preamp mode under the trimmed
+    /// [`Self::eq_preset_name`]. A duplicate name (case-insensitive after trimming) replaces
+    /// the existing preset in place. Returns false for a blank name or when the bounded list
+    /// already holds [`EQ_NAMED_PRESET_MAX`] presets.
+    pub fn save_named_eq_preset(&mut self) -> bool {
+        let name = bounded_eq_preset_name(&self.eq_preset_name);
+        if name.is_empty() {
+            return false;
+        }
+        let mut preset = NamedEqPreset {
+            name: name.clone(),
+            parametric: self.equalizer.parametric,
+            preamp: clamp_eq_preamp(self.equalizer.preamp),
+            auto_preamp: self.equalizer.auto_preamp,
+        };
+        preset.sanitize();
+        let at = self
+            .eq_named_presets
+            .iter()
+            .position(|p| p.name.eq_ignore_ascii_case(&preset.name));
+        if let Some(index) = at {
+            self.eq_named_presets[index] = preset;
+        } else if self.eq_named_presets.len() < EQ_NAMED_PRESET_MAX {
+            self.eq_named_presets.push(preset);
+        } else {
+            return false;
+        }
+        self.eq_preset_name = name;
+        self.save_soon();
+        true
+    }
+
+    /// Applies a saved named parametric preset while leaving the graphic 10-band curve intact.
+    pub fn load_named_eq_preset(&mut self, index: usize) {
+        let Some(mut preset) = self.eq_named_presets.get(index).cloned() else {
+            return;
+        };
+        preset.sanitize();
+        if preset.name.is_empty() {
+            return;
+        }
+        self.equalizer.mode = EqualizerMode::Parametric;
+        self.equalizer.enabled = true;
+        self.equalizer.auto_preamp = preset.auto_preamp;
+        self.equalizer.preamp = preset.preamp;
+        self.equalizer.parametric = preset.parametric;
+        self.eq_param_selected = self
+            .eq_param_selected
+            .min(self.equalizer.parametric.len().saturating_sub(1));
+        self.eq_preset_menu_open = false;
+        self.eq_profile_notice = None;
+        self.commit_equalizer();
+    }
+
+    /// Removes a saved named preset, if `index` is in range.
+    pub fn delete_named_eq_preset(&mut self, index: usize) {
+        if index < self.eq_named_presets.len() {
+            self.eq_named_presets.remove(index);
+            self.save_soon();
+        }
+    }
+
+    /// Exports the parametric curve as an Equalizer APO profile with the effective preamp.
+    pub fn export_equalizer_profile(&self) -> String {
+        EqProfile {
+            preamp_db: self.equalizer_preamp_db(),
+            filters: self.equalizer.parametric,
+            skipped: 0,
+        }
+        .write()
+    }
+
+    /// Sample rate the active playback stream is rendered at, for the equalizer preamp. A
+    /// mixed-rate transition can render incoming playback at the active output rate while the
+    /// source quality metadata keeps reporting its own rate, so prefer the live render rate and
+    /// fall back to the reported stream quality and then the selected quality. `None` when no
+    /// stream is active.
+    pub fn active_sample_rate(&self) -> Option<u32> {
         if !matches!(
             self.status.state,
             lyra_core::PlayerState::Playing | lyra_core::PlayerState::Paused
         ) {
             return None;
         }
-        self.quality.as_ref().and_then(|q| q.sample_rate)
+        self.status
+            .render_sample_rate
+            .filter(|rate| *rate > 0)
+            .or_else(|| {
+                self.status
+                    .quality
+                    .as_ref()
+                    .and_then(|q| q.sample_rate)
+                    .filter(|rate| *rate > 0)
+            })
+            .or_else(|| {
+                self.quality
+                    .as_ref()
+                    .and_then(|q| q.sample_rate)
+                    .filter(|rate| *rate > 0)
+            })
     }
 
     pub fn equalizer_preamp_db(&self) -> f32 {
@@ -726,8 +929,7 @@ impl Lyra {
         self.commit_equalizer();
     }
 
-    pub fn commit_equalizer(&mut self) {
-        self.save_soon();
+    fn send_equalizer_live(&mut self) {
         let eq = self.equalizer.clone();
         self.spawn(
             "set equalizer",
@@ -739,6 +941,11 @@ impl Lyra {
                 false
             },
         );
+    }
+
+    pub fn commit_equalizer(&mut self) {
+        self.save_soon();
+        self.send_equalizer_live();
     }
 
     /// Opens the Get Info sheet for `track`, immediately displaying everything Lyra already
@@ -1356,5 +1563,278 @@ mod tests {
         s.set_equalizer_mode(EqualizerMode::Parametric);
         assert_eq!(s.equalizer.parametric.len(), 10);
         assert_eq!(s.equalizer.parametric.get(0).unwrap().gain, 5.0);
+    }
+
+    #[test]
+    fn named_equalizer_presets_save_load_delete_and_keep_graphic_bands() {
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        s.open_equalizer();
+        s.set_equalizer_mode(EqualizerMode::Parametric);
+        assert!(s.add_equalizer_filter());
+        s.set_equalizer_filter_kind(0, ParamFilterKind::LowShelf);
+        s.preview_parametric_point(0, 105.0, 5.5);
+        s.set_equalizer_filter_q_preview(0, 0.7);
+        s.commit_equalizer_filter();
+        s.set_equalizer_preamp_preview(-4.5);
+        s.commit_equalizer();
+
+        s.eq_preset_name = "  Headphones  ".into();
+        assert!(s.save_named_eq_preset());
+        assert_eq!(s.eq_preset_name, "Headphones");
+        assert_eq!(s.eq_named_presets.len(), 1);
+        let preset = &s.eq_named_presets[0];
+        assert_eq!(preset.name, "Headphones");
+        assert!(!preset.auto_preamp);
+        assert_eq!(preset.preamp, -4.5);
+        assert_eq!(preset.parametric.len(), 1);
+        assert_eq!(preset.parametric.get(0).unwrap().frequency, 105.0);
+        assert_eq!(preset.parametric.get(0).unwrap().gain, 5.5);
+
+        // Shape the graphic curve; named parametric presets must never alter it.
+        s.set_equalizer_mode(EqualizerMode::Graphic);
+        s.select_equalizer_preset(EqualizerPreset::Jazz);
+        s.set_equalizer_band_preview(2, 6.0);
+        let graphic_bands = s.equalizer.bands;
+        let graphic_preset = s.equalizer.preset;
+        assert_eq!(graphic_preset, EqualizerPreset::Custom);
+
+        // Same trimmed/case-insensitive name replaces in place instead of duplicating.
+        s.set_equalizer_mode(EqualizerMode::Parametric);
+        s.set_equalizer_filter_gain_preview(0, -3.0);
+        s.set_equalizer_filter_frequency_preview(0, 200.0);
+        s.commit_equalizer_filter();
+        s.set_equalizer_auto_preamp(true);
+        s.eq_preset_name = "headphones".into();
+        assert!(s.save_named_eq_preset());
+        assert_eq!(s.eq_named_presets.len(), 1);
+        let preset = &s.eq_named_presets[0];
+        assert_eq!(preset.name, "headphones");
+        assert!(preset.auto_preamp);
+        assert_eq!(preset.preamp, -4.5);
+        assert_eq!(preset.parametric.get(0).unwrap().frequency, 200.0);
+        assert_eq!(preset.parametric.get(0).unwrap().gain, -3.0);
+        assert_eq!(s.equalizer.bands, graphic_bands);
+        assert_eq!(s.equalizer.preset, graphic_preset);
+
+        // Blank names are rejected.
+        s.eq_preset_name = " \t ".into();
+        assert!(!s.save_named_eq_preset());
+        assert_eq!(s.eq_named_presets.len(), 1);
+
+        // Save a second preset with a manual preamp.
+        s.set_equalizer_auto_preamp(false);
+        s.set_equalizer_preamp_preview(-2.5);
+        s.commit_equalizer();
+        s.eq_preset_name = " Manual ".into();
+        assert!(s.save_named_eq_preset());
+        assert_eq!(s.eq_named_presets.len(), 2);
+        assert_eq!(s.eq_named_presets[1].name, "Manual");
+        assert!(!s.eq_named_presets[1].auto_preamp);
+        assert_eq!(s.eq_named_presets[1].preamp, -2.5);
+
+        // Load restores curve + preamp/auto mode while keeping graphic bands intact.
+        s.set_equalizer_mode(EqualizerMode::Graphic);
+        s.select_equalizer_preset(EqualizerPreset::Rock);
+        s.set_equalizer_band_preview(0, 10.0);
+        let graphic_bands = s.equalizer.bands;
+        let graphic_preset = s.equalizer.preset;
+        s.equalizer.parametric = lyra_core::ParamEq::default();
+        s.equalizer.enabled = false;
+        s.equalizer.auto_preamp = false;
+        s.equalizer.preamp = 0.0;
+
+        s.load_named_eq_preset(0);
+        assert_eq!(s.equalizer.mode, EqualizerMode::Parametric);
+        assert!(s.equalizer.enabled);
+        assert!(s.equalizer.auto_preamp);
+        assert_eq!(s.equalizer.preamp, -4.5);
+        assert_eq!(s.equalizer.parametric.len(), 1);
+        assert_eq!(s.equalizer.parametric.get(0).unwrap().frequency, 200.0);
+        assert_eq!(s.equalizer.parametric.get(0).unwrap().gain, -3.0);
+        assert_eq!(s.equalizer.bands, graphic_bands);
+        assert_eq!(s.equalizer.preset, graphic_preset);
+        assert!(!s.eq_preset_menu_open);
+        assert!(s.eq_profile_notice.is_none());
+
+        s.load_named_eq_preset(1);
+        assert!(!s.equalizer.auto_preamp);
+        assert_eq!(s.equalizer.preamp, -2.5);
+        assert_eq!(s.equalizer.bands, graphic_bands);
+        assert_eq!(s.equalizer.preset, graphic_preset);
+
+        // Out of range operations do nothing.
+        s.load_named_eq_preset(99);
+        assert_eq!(s.equalizer.parametric.get(0).unwrap().frequency, 200.0);
+        s.delete_named_eq_preset(99);
+        assert_eq!(s.eq_named_presets.len(), 2);
+
+        // The list is bounded; saving beyond the limit fails without changing the list.
+        s.eq_named_presets.clear();
+        for index in 0..EQ_NAMED_PRESET_MAX {
+            s.eq_preset_name = format!("Preset {index}");
+            assert!(s.save_named_eq_preset());
+        }
+        assert_eq!(s.eq_named_presets.len(), EQ_NAMED_PRESET_MAX);
+        s.eq_preset_name = "One too many".into();
+        assert!(!s.save_named_eq_preset());
+        assert_eq!(s.eq_named_presets.len(), EQ_NAMED_PRESET_MAX);
+
+        // Names are trimmed and bounded.
+        s.delete_named_eq_preset(0);
+        assert_eq!(s.eq_named_presets.len(), EQ_NAMED_PRESET_MAX - 1);
+        s.eq_preset_name = format!("  {}  ", "n".repeat(EQ_NAMED_PRESET_NAME_MAX + 20));
+        assert!(s.save_named_eq_preset());
+        assert_eq!(s.eq_preset_name.chars().count(), EQ_NAMED_PRESET_NAME_MAX);
+        assert_eq!(
+            s.eq_named_presets.last().unwrap().name,
+            "n".repeat(EQ_NAMED_PRESET_NAME_MAX)
+        );
+
+        // Delete removes the requested preset and ignores stale indices.
+        let before = s.eq_named_presets.len();
+        s.delete_named_eq_preset(1);
+        assert_eq!(s.eq_named_presets.len(), before - 1);
+        s.delete_named_eq_preset(before);
+        assert_eq!(s.eq_named_presets.len(), before - 1);
+    }
+
+    #[test]
+    fn preview_parametric_point_updates_frequency_and_gain_with_live_audio() {
+        let mock_pb = std::sync::Arc::new(lyra_core::mock::MockPlayback::default());
+        let mut s = Lyra::new(Backend::with_playback(mock_pb), Saved::default());
+        s.sync = true;
+        s.open_equalizer();
+        s.set_equalizer_mode(EqualizerMode::Parametric);
+        assert!(s.add_equalizer_filter());
+        s.set_equalizer_filter_q_preview(0, 2.0);
+        s.commit_equalizer_filter();
+
+        s.sync = false;
+        s.prefs_save_at = None;
+        s.defer_spawns = true;
+        let spawned_before = s.deferred_spawns.len();
+        s.preview_parametric_point(0, 250.0, -7.5);
+        let filter = *s.equalizer.parametric.get(0).unwrap();
+        assert_eq!(filter.frequency, 250.0);
+        assert_eq!(filter.gain, -7.5);
+        assert_eq!(s.equalizer.mode, EqualizerMode::Parametric);
+        assert!(s.equalizer.enabled);
+        assert_eq!(s.eq_param_selected, 0);
+        assert_eq!(
+            s.deferred_spawns.len(),
+            spawned_before + 1,
+            "live audio updates during the drag"
+        );
+        assert!(
+            s.prefs_save_at.is_none(),
+            "preview does not schedule a save"
+        );
+        s.defer_spawns = false;
+        s.deferred_spawns.clear();
+
+        // Out of range index and non-finite values stay bounded without panicking.
+        s.preview_parametric_point(99, 100.0, 1.0);
+        s.preview_parametric_point(0, f32::NAN, f32::INFINITY);
+        let filter = *s.equalizer.parametric.get(0).unwrap();
+        assert_eq!(filter.frequency, 1_000.0);
+        assert_eq!(filter.gain, 0.0);
+        assert!(s.prefs_save_at.is_none());
+
+        // Releasing commits through the existing commit method.
+        s.preview_parametric_point(0, 300.0, 2.0);
+        assert!(s.prefs_save_at.is_none());
+        s.commit_equalizer_filter();
+        let filter = *s.equalizer.parametric.get(0).unwrap();
+        assert_eq!(filter.frequency, 300.0);
+        assert_eq!(filter.gain, 2.0);
+        assert!(s.prefs_save_at.is_some());
+    }
+
+    #[test]
+    fn export_profile_uses_effective_preamp_and_active_sample_rate() {
+        let mock_pb = std::sync::Arc::new(lyra_core::mock::MockPlayback::default());
+        let mut s = Lyra::new(Backend::with_playback(mock_pb), Saved::default());
+        s.sync = true;
+        s.open_equalizer();
+        s.set_equalizer_mode(EqualizerMode::Parametric);
+        assert!(s.add_equalizer_filter());
+        s.preview_parametric_point(0, 1_000.0, 6.0);
+        s.commit_equalizer_filter();
+        s.set_equalizer_preamp_preview(-4.5);
+        s.commit_equalizer();
+
+        assert_eq!(s.active_sample_rate(), None);
+        let exported = s.export_equalizer_profile();
+        assert!(exported.starts_with("Preamp: -4.5 dB\n"), "{exported}");
+        let parsed = EqProfile::parse(&exported).expect("exported profile");
+        assert_eq!(parsed.preamp_db, -4.5);
+        assert_eq!(parsed.filters.len(), 1);
+        assert_eq!(parsed.filters.get(0).unwrap().frequency, 1_000.0);
+        assert_eq!(parsed.filters.get(0).unwrap().gain, 6.0);
+
+        // Automatic preamp follows the rendered output rate, not the source metadata rate when
+        // a mixed-rate transition keeps incoming playback at the active output rate.
+        s.set_equalizer_auto_preamp(true);
+        s.status.state = lyra_core::PlayerState::Playing;
+        s.quality = Some(lyra_core::StreamQuality {
+            codec: "alac".into(),
+            bit_depth: Some(24),
+            sample_rate: Some(48_000),
+            bitrate_kbps: None,
+            channels: Some(2),
+            spatial: false,
+        });
+        let source_quality = lyra_core::StreamQuality {
+            codec: "alac".into(),
+            bit_depth: Some(24),
+            sample_rate: Some(32_000),
+            bitrate_kbps: None,
+            channels: Some(2),
+            spatial: false,
+        };
+        s.status.quality = Some(source_quality.clone());
+        s.status.render_sample_rate = Some(192_000);
+        s.equalizer.mode = EqualizerMode::Graphic;
+        s.equalizer.bands = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, -12.0];
+        assert_eq!(s.active_sample_rate(), Some(192_000));
+        assert_eq!(s.status.quality, Some(source_quality));
+        assert_eq!(
+            s.status.quality.as_ref().unwrap().label(),
+            "24-bit/32 kHz ALAC",
+            "source quality metadata and label stay intact"
+        );
+        let effective = s.equalizer.preamp_db_for_rate(192_000);
+        assert_ne!(
+            effective,
+            s.equalizer.preamp_db_for_rate(32_000),
+            "the render rate changes automatic preamp headroom"
+        );
+        assert_eq!(s.equalizer_preamp_db(), effective);
+        let exported = s.export_equalizer_profile();
+        assert!(
+            exported.starts_with(&format!("Preamp: {:.1} dB", effective)),
+            "{exported}"
+        );
+        let parsed = EqProfile::parse(&exported).expect("exported profile");
+        assert!((parsed.preamp_db - effective).abs() < 0.06);
+
+        // Missing or zero render rate falls back to live source quality, then the selected one.
+        s.status.render_sample_rate = Some(0);
+        assert_eq!(s.active_sample_rate(), Some(32_000));
+        s.status.render_sample_rate = None;
+        assert_eq!(s.active_sample_rate(), Some(32_000));
+        s.status.quality = None;
+        assert_eq!(s.active_sample_rate(), Some(48_000));
+
+        // No active playback state means no active rate even with render rate and quality.
+        s.status.render_sample_rate = Some(192_000);
+        s.status.state = lyra_core::PlayerState::Idle;
+        assert_eq!(s.active_sample_rate(), None);
+        assert_eq!(s.equalizer_preamp_db(), s.equalizer.preamp_db());
+
+        // Paused still counts as an active stream.
+        s.status.state = lyra_core::PlayerState::Paused;
+        assert_eq!(s.active_sample_rate(), Some(192_000));
     }
 }
