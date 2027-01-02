@@ -2676,7 +2676,7 @@ mod frame_tests {
     use rune::{ChromeInsets, Env, Runtime, WindowActions, WindowManagerState};
 
     use super::{INSET, TOP};
-    use crate::app::{Lyra, Page, Panel, Saved};
+    use crate::app::{Lyra, Panel, Saved};
     use crate::backend::Backend;
 
     const W: f32 = 1280.0;
@@ -2805,7 +2805,7 @@ mod frame_tests {
         let settings = |kde, asked, trailing| {
             let mut s = lyra(kde, Panel::None);
             s.frame_launch.own_frame = asked;
-            s.go(Page::Settings);
+            s.go(crate::app::Page::Settings);
             let rt = framed(s, trailing, WindowActions::default());
             rect(&rt, "own-frame-switch").is_some()
         };
