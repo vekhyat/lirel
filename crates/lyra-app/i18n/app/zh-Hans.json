@@ -944,7 +944,7 @@
   "sound.eq_profile_read_failed": "无法读取该配置文件。",
   "sound.eq_profile_too_large": "该配置文件超过 64 KiB。",
   "sound.eq_q": "Q",
-  "sound.eq_ranges": "前置放大 −24 至 +12 dB · 频段 −12 至 +12 dB",
+  "sound.eq_ranges": "前置放大 −48 至 +12 dB · 频段 −12 至 +12 dB",
   "sound.eq_remove_filter": "移除",
   "sound.equalizer": "均衡器",
   "sound.equalizer_open": "均衡器…",

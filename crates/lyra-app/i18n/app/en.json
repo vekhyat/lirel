@@ -968,7 +968,7 @@
   "sound.eq_profile_read_failed": "Couldn't read that profile file.",
   "sound.eq_profile_too_large": "That profile is larger than 64 KiB.",
   "sound.eq_q": "Q",
-  "sound.eq_ranges": "Preamp −24 to +12 dB · Bands −12 to +12 dB",
+  "sound.eq_ranges": "Preamp −48 to +12 dB · Bands −12 to +12 dB",
   "sound.eq_remove_filter": "Remove",
   "sound.equalizer": "Equalizer",
   "sound.equalizer_open": "Equalizer…",
