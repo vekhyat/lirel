@@ -3617,7 +3617,9 @@ mod tests {
             .create_library_playlist(title, None, &tracks)
             .unwrap();
         let id = made.id;
+        app.startup.force_refresh = true;
         app.load_library_playlists();
+        app.startup.force_refresh = false;
         app.page = Page::Playlist(id.clone());
         (app, id)
     }
