@@ -626,9 +626,7 @@ fn crossfade_slider(secs: f32, t: Theme) -> El {
                 .flex_wrap()
                 .shrink()
                 .min_w(0.0)
-                .child(
-                    kit::label("1 s", theme::NUM_TINY, t.text3).key("crossfade-min-label"),
-                )
+                .child(kit::label("1 s", theme::NUM_TINY, t.text3).key("crossfade-min-label"))
                 .child(
                     el().key("crossfade-length-slider")
                         .size(w, 22.0)
@@ -684,19 +682,10 @@ fn crossfade_slider(secs: f32, t: Theme) -> El {
                                 .a11y_hidden(),
                         ),
                 )
-                .child(
-                    kit::label("12 s", theme::NUM_TINY, t.text3).key("crossfade-max-label"),
-                )
-                .child(
-                    el().w(38.0)
-                        .shrink()
-                        .min_w(38.0)
-                        .items_end()
-                        .child(
-                            kit::label(value_lbl, theme::NUM, t.text2)
-                                .key("crossfade-value-label"),
-                        ),
-                ),
+                .child(kit::label("12 s", theme::NUM_TINY, t.text3).key("crossfade-max-label"))
+                .child(el().w(38.0).shrink().min_w(38.0).items_end().child(
+                    kit::label(value_lbl, theme::NUM, t.text2).key("crossfade-value-label"),
+                )),
         )
 }
 
