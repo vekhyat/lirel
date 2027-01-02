@@ -1327,6 +1327,44 @@ mod tests {
     }
 
     #[test]
+    fn a_same_mix_handoff_reports_the_replacement_loudness_metadata() {
+        const RATE: u32 = 48_000;
+        let pcm = sine_pcm(RATE, RATE as usize);
+        let old = Loudness {
+            integrated_lufs: -18.0,
+            peak: None,
+        };
+        let new = Loudness {
+            integrated_lufs: -10.0,
+            peak: None,
+        };
+        let old_match = LoudnessMatch { gain_db: 3.0 };
+        let new_match = LoudnessMatch { gain_db: -3.0 };
+        let mut decoder = wav_decoder(RATE, &pcm)
+            .with_loudness(Some(old))
+            .with_loudness_match(Some(old_match));
+        let handoff = decoder.handoff();
+        let (first_mix, first_layout) = {
+            let first = decoder.next_pcm().unwrap().unwrap();
+            assert_eq!(first.mix, Mix::Stereo);
+            assert_eq!(first.layout, ChannelLayout::Stereo);
+            assert_eq!(first.loudness, Some(old));
+            assert_eq!(first.loudness_match, Some(old_match));
+            (first.mix, first.layout)
+        };
+        let replacement = wav_decoder(RATE, &pcm)
+            .with_loudness(Some(new))
+            .with_loudness_match(Some(new_match));
+        handoff.offer(replacement, Elapsed::ZERO);
+        let block = decoder.next_pcm().unwrap().unwrap();
+        assert_eq!(block.mix, first_mix);
+        assert_eq!(block.layout, first_layout);
+        assert_eq!(block.loudness, Some(new));
+        assert_eq!(block.loudness_match, Some(new_match));
+        assert_eq!(handoff.switches(), 1);
+    }
+
+    #[test]
     fn stream_errors_do_not_turn_into_silence() {
         struct FailingStream;
 

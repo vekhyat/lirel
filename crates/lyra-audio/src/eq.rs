@@ -77,7 +77,7 @@ impl Equalizer {
         } else {
             self.parametric.is_flat()
         };
-        (self.auto_preamp || db(self.preamp_db) == 0.0) && curve_flat
+        (self.auto_preamp || lyra_core::clamp_eq_preamp_db(self.preamp_db) == 0.0) && curve_flat
     }
 
     /// The active editor mode, matching the player's mapping of [`EqualizerSettings`].
@@ -278,9 +278,9 @@ impl PreparedEqualizer {
             lyra_core::auto_preamp_db_for_rate(&eq.bands_db, rate)
         };
         let target_preamp_db = if eq.auto_preamp {
-            f64::from(auto_preamp_db)
+            f64::from(lyra_core::clamp_eq_preamp_db(auto_preamp_db))
         } else {
-            db(eq.preamp_db)
+            f64::from(lyra_core::clamp_eq_preamp_db(eq.preamp_db))
         };
         Self {
             eq,
@@ -822,10 +822,23 @@ impl EqFilter {
                 self.bypassed = false;
                 return;
             }
-            if self.param.matches_prepared(&prepared.param)
-                && self.preamp_desired_db == prepared.target_preamp_db
-            {
+            if self.param.matches_prepared(&prepared.param) {
+                if self.preamp_desired_db == prepared.target_preamp_db {
+                    self.pending_target = None;
+                    return;
+                }
+                // Only the preamp moved: keep the settled cascade and ramp the linear preamp
+                // instead of crossfading two identical biquad chains. Starting that fade would
+                // also make the active curve look like it is still gliding, holding an upward
+                // automatic preamp target until the redundant fade finished.
                 self.pending_target = None;
+                self.aim_preamp(
+                    prepared.target_preamp_db,
+                    prepared.eq.auto_preamp,
+                    prepared.auto_preamp_db,
+                );
+                self.gliding = !self.preamp_db.settled() || self.curves_gliding();
+                self.bypassed = false;
                 return;
             }
             self.pending_target = None;
@@ -1630,6 +1643,56 @@ mod tests {
     }
 
     #[test]
+    fn stacked_boost_headroom_survives_manual_takeover_below_manual_minimum() {
+        let curve = param_eq(
+            &[
+                param_filter(ParamFilterKind::Peak, 1_000.0, 24.0, 1.0),
+                param_filter(ParamFilterKind::Peak, 1_000.0, 24.0, 1.0),
+                param_filter(ParamFilterKind::Peak, 1_000.0, 24.0, 1.0),
+            ],
+            true,
+        );
+        let prepared = PreparedEqualizer::prepare(48_000, Some(&curve));
+        let automatic = prepared.target_preamp_db;
+        assert!(
+            automatic < f64::from(lyra_core::EQ_PREAMP_MIN_DB),
+            "stacked boosts need stronger attenuation than the manual minimum: {automatic}"
+        );
+        let manual = Equalizer {
+            preamp_db: automatic as f32,
+            auto_preamp: false,
+            ..curve
+        };
+        let prepared_manual = PreparedEqualizer::prepare(48_000, Some(&manual));
+        assert_eq!(
+            prepared_manual.target_preamp_db,
+            f64::from(manual.preamp_db),
+            "manual takeover lost automatic headroom"
+        );
+
+        for preamp_db in [-48.0f32, automatic as f32] {
+            let eq = Equalizer {
+                preamp_db,
+                auto_preamp: false,
+                bands_db: [0.0; 10],
+                parametric: Default::default(),
+            };
+            let mut filter = EqFilter::with_settings(48_000, Some(&eq));
+            assert!(!filter.is_bypassed());
+            let input = 1 << 30;
+            let mut samples = [input; 400];
+            filter.process(&mut samples);
+            let expected = round_i32(f64::from(input) * db_to_linear(f64::from(preamp_db)));
+            let tail = &samples[200..];
+            assert!(
+                tail.iter().all(|&sample| (sample - expected).abs() <= 2),
+                "{preamp_db} dB manual preamp clamped on playback: {:?} vs {expected}",
+                &tail[..4]
+            );
+        }
+    }
+
+    #[test]
     fn manual_overdrive_clamps_without_limiting_subsequent_audio() {
         let rate = 48_000;
         let manual = Equalizer {
@@ -1977,6 +2040,171 @@ mod tests {
         let mut samples = [1 << 30; 200];
         filter.process(&mut samples);
         assert!(samples.iter().all(|s| (s - (1 << 29)).abs() < 1000));
+    }
+
+    #[test]
+    fn parametric_preamp_only_edits_ramp_without_redundant_crossfade() {
+        let rate = 48_000u32;
+        let filters = [param_filter(ParamFilterKind::Peak, 1_000.0, 12.0, 1.0)];
+        let automatic = param_eq(&filters, true);
+        let prepared_auto = PreparedEqualizer::prepare(rate, Some(&automatic));
+        let auto_preamp = prepared_auto.target_preamp_db;
+        let auto_needed = prepared_auto.auto_preamp_db;
+        assert!(
+            auto_preamp < -6.0,
+            "expected meaningful automatic attenuation: {auto_preamp}"
+        );
+
+        // Manual preamp below the automatic target: switching automatic on raises the preamp.
+        let manual_low = Equalizer {
+            preamp_db: (auto_preamp - 6.0) as f32,
+            auto_preamp: false,
+            ..automatic
+        };
+        let prepared_low = PreparedEqualizer::prepare(rate, Some(&manual_low));
+        assert!(prepared_low.target_preamp_db < auto_preamp);
+        assert!(prepared_low.param == prepared_auto.param);
+        let mut filter = EqFilter::with_settings(rate, Some(&manual_low));
+        assert!(filter.param_on);
+        assert!(filter.param_mix >= 1.0);
+        assert_eq!(filter.preamp_db.now, prepared_low.target_preamp_db);
+
+        filter.set(Some(&automatic));
+        assert_eq!(
+            filter.param_mix, 1.0,
+            "preamp-only edit started a cascade crossfade"
+        );
+        assert!(
+            filter.param_next.is_identity(),
+            "preamp-only edit filled the next cascade"
+        );
+        assert!(filter.pending_target.is_none());
+        assert_eq!(filter.preamp_db.target, auto_preamp);
+        assert_eq!(filter.preamp_desired_db, auto_preamp);
+        assert!(
+            filter.preamp_two_pole,
+            "automatic upward preamp must use the two-pole smoother"
+        );
+        assert_eq!(filter.preamp_speed, filter.preamp_up_speed);
+        assert!(filter.gliding);
+        assert!(!filter.bypassed);
+        assert_eq!(filter.preamp_db.now, prepared_low.target_preamp_db);
+
+        // The upward ramp starts during the first frames instead of waiting out a 50 ms fade.
+        let mut ramp = tone(rate, 1_000.0, 0.1, 480, 2);
+        filter.process(&mut ramp);
+        assert!(
+            filter.preamp_db.now > prepared_low.target_preamp_db,
+            "upward automatic preamp stayed frozen at {} toward {auto_preamp}",
+            filter.preamp_db.now
+        );
+        assert!(
+            filter.preamp_db.now < auto_preamp,
+            "preamp jumped to its target"
+        );
+        let mut settle = vec![0i32; rate as usize * 2];
+        filter.process(&mut settle);
+        assert_eq!(filter.preamp_db.now, auto_preamp);
+        assert!(filter.param.matches_prepared(&prepared_auto.param));
+        assert!(!filter.gliding);
+
+        // Manual preamp above the automatic target: automatic on tightens headroom downward at
+        // the parametric downward time constant, also without a redundant crossfade.
+        let manual_high = Equalizer {
+            preamp_db: (auto_preamp + 3.0) as f32,
+            auto_preamp: false,
+            ..automatic
+        };
+        let prepared_high = PreparedEqualizer::prepare(rate, Some(&manual_high));
+        assert!(prepared_high.target_preamp_db > auto_preamp);
+        let mut filter = EqFilter::with_settings(rate, Some(&manual_high));
+        filter.set(Some(&automatic));
+        assert_eq!(
+            filter.param_mix, 1.0,
+            "downward preamp-only edit started a crossfade"
+        );
+        assert!(filter.param_next.is_identity());
+        assert_eq!(filter.preamp_db.target, auto_preamp);
+        assert!(!filter.preamp_two_pole);
+        assert_eq!(filter.preamp_speed, filter.param_down_speed);
+        assert!(filter.gliding);
+        assert!(!filter.bypassed);
+        let mut tighten = tone(rate, 1_000.0, 0.1, 480, 2);
+        filter.process(&mut tighten);
+        assert!(filter.preamp_db.now < prepared_high.target_preamp_db);
+        assert!(filter.preamp_db.now > auto_preamp);
+        let mut settle = vec![0i32; rate as usize * 2];
+        filter.process(&mut settle);
+        assert_eq!(filter.preamp_db.now, auto_preamp);
+        assert!(!filter.gliding);
+
+        // Manual preamp above the curve's headroom requirement keeps its ordinary single-pole
+        // ramp: skipping the crossfade must not turn manual overdrive into automatic smoothing.
+        let manual_over = Equalizer {
+            preamp_db: (auto_preamp + 3.0) as f32,
+            auto_preamp: false,
+            ..automatic
+        };
+        let mut filter = EqFilter::with_settings(rate, Some(&automatic));
+        assert!(auto_needed < f64::from(manual_over.preamp_db));
+        filter.set(Some(&manual_over));
+        assert_eq!(filter.param_mix, 1.0);
+        assert!(filter.param_next.is_identity());
+        assert_eq!(filter.preamp_db.target, f64::from(manual_over.preamp_db));
+        assert!(!filter.preamp_two_pole);
+        assert_eq!(filter.preamp_speed, filter.speed);
+        assert!(filter.gliding);
+        let mut over = tone(rate, 1_000.0, 0.1, 480, 2);
+        filter.process(&mut over);
+        assert!(filter.preamp_db.now > auto_preamp);
+        assert!(filter.preamp_db.now < f64::from(manual_over.preamp_db));
+    }
+
+    #[test]
+    fn parametric_preamp_only_edit_during_crossfade_preserves_fade_and_pending_target() {
+        let rate = 48_000u32;
+        let first = param_eq(
+            &[param_filter(ParamFilterKind::Peak, 1_000.0, 6.0, 1.0)],
+            false,
+        );
+        let second = param_eq(
+            &[param_filter(ParamFilterKind::Peak, 2_000.0, -3.0, 1.5)],
+            false,
+        );
+        let first_with_preamp = Equalizer {
+            preamp_db: -6.0,
+            ..first
+        };
+        let prep_second = PreparedEqualizer::prepare(rate, Some(&second));
+        let prep_first_with_preamp = PreparedEqualizer::prepare(rate, Some(&first_with_preamp));
+        let mut filter = EqFilter::with_settings(rate, Some(&first));
+        filter.set(Some(&second));
+        let mut lead_in = tone(rate, 1_000.0, 0.1, 480, 2);
+        filter.process(&mut lead_in);
+        assert!(filter.param_mix > 0.0 && filter.param_mix < 1.0);
+        assert!(filter.param_next.matches_prepared(&prep_second.param));
+        let mix_before = filter.param_mix;
+
+        // The edit matches the outgoing cascade (`self.param`), but the real fade to the second
+        // curve is still running: it must keep running, with the edit queued as pending.
+        filter.set(Some(&first_with_preamp));
+        assert_eq!(
+            filter.param_mix, mix_before,
+            "active crossfade was restarted"
+        );
+        assert!(filter.param_next.matches_prepared(&prep_second.param));
+        assert_eq!(filter.pending_target, Some(prep_first_with_preamp));
+        assert_eq!(filter.preamp_db.target, -6.0);
+        assert!(filter.gliding);
+        assert!(!filter.bypassed);
+
+        let mut tail = tone(rate, 1_000.0, 0.1, rate as usize, 2);
+        filter.process(&mut tail);
+        assert!(filter.pending_target.is_none());
+        assert!(filter.param_mix >= 1.0);
+        assert!(filter.param.matches_prepared(&prep_first_with_preamp.param));
+        assert_eq!(filter.preamp_db.now, -6.0);
+        assert!(!filter.gliding);
     }
 
     #[test]

@@ -617,6 +617,9 @@ pub struct Lyra {
     /// User-saved named parametric equalizer presets.
     pub eq_named_presets: Vec<NamedEqPreset>,
     pub equalizer: EqualizerSettings,
+    /// Serializes and sequences live equalizer updates so delayed workers cannot overwrite newer
+    /// ones.
+    eq_dispatch: std::sync::Arc<sound::EqDispatch>,
     pub transition_mode: TransitionMode,
     pub bit_perfect: bool,
     pub loudness_norm: LoudnessSettings,
@@ -1134,6 +1137,7 @@ impl Lyra {
             eq_numeric_draft: None,
             eq_named_presets: sound::sanitize_named_eq_presets(saved.eq_named_presets.clone()),
             equalizer: saved.equalizer.clone(),
+            eq_dispatch: Default::default(),
             transition_mode,
             bit_perfect: saved.bit_perfect,
             loudness_norm,

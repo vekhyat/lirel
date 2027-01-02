@@ -837,7 +837,8 @@ impl Controls {
         self.loudness_version.fetch_add(1, Ordering::Release);
     }
 
-    /// Queues a switch to the song's other mix or render layout.
+    /// Queues a switch to the song's other mix or render layout, or to another rendition's
+    /// level metadata in the same mix and layout.
     pub(crate) fn push_mix_change(
         &self,
         at_frame: u64,
@@ -852,6 +853,7 @@ impl Controls {
     }
 
     /// Goes on with the level of the song's other mix, known or as measured since the switch.
+    /// A same-mix, same-layout rendition change keeps a measurement that still describes it.
     pub(crate) fn change_mix(
         &self,
         loudness: Option<Loudness>,
@@ -1060,7 +1062,12 @@ impl Controls {
     ) {
         *lock(&self.measured) = measured;
         *lock(&self.loudness) = loudness;
-        *lock(&self.loudness_match) = loudness_match;
+        // Bit-perfect output never applies a fixed match, even if a rendition carries one.
+        *lock(&self.loudness_match) = if self.bit_perfect {
+            None
+        } else {
+            loudness_match
+        };
         let adaptive = if loudness.is_some() {
             0.0
         } else if let Some(m) = measured {
@@ -1520,6 +1527,11 @@ impl Controls {
         });
     }
 
+    /// The latest online measurement for the currently audible track, if any.
+    pub(crate) fn measurement(&self) -> Option<LiveMeasurement> {
+        *lock(&self.measured)
+    }
+
     pub(crate) fn take_completed_measurements(&self) -> Vec<CompletedMeasurement> {
         std::mem::take(&mut *lock(&self.completed_measurements))
     }
@@ -1811,7 +1823,7 @@ impl Player {
     /// The online EBU R128 measurement of the active track, once at least one gated 400 ms block
     /// has been measured.
     pub fn measurement(&self) -> Option<LiveMeasurement> {
-        *lock(&self.controls.measured)
+        self.controls.measurement()
     }
 
     /// Drains any finalized measurements from tracks that finished via seamless transitions.

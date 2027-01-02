@@ -1999,11 +1999,10 @@ fn handle_numeric_key(s: &mut Lyra, index: usize, field: ParamField, e: &rune::K
             true
         }
         rune::Key::Escape => {
-            if numeric_draft_exists(s, index, field) {
-                if let Some(draft) = numeric_draft_take(s, index, field) {
-                    field.preview(s, index, draft.original);
-                    s.commit_equalizer_filter();
-                }
+            if let Some(draft) = numeric_draft_take(s, index, field) {
+                // Typing only previews the model and never reaches live audio. Restore the
+                // value without committing, which would enable a disabled equalizer.
+                field.preview(s, index, draft.original);
                 true
             } else {
                 false
@@ -2559,12 +2558,75 @@ fn eq_param_slider(
         .child(slider)
 }
 
+/// Breakpoint that keeps the former manual range detailed after extending down to -48 dB.
+const EQ_PREAMP_NORMAL_MIN_DB: f32 = -24.0;
+/// Share of a preamp slider's travel kept for the normal -24..+12 dB range.
+const EQ_PREAMP_NORMAL_SHARE: f32 = 0.85;
+
+fn preamp_slider_fraction(db: f32) -> f32 {
+    let min = EQ_PREAMP_MIN_DB;
+    let max = EQ_PREAMP_MAX_DB;
+    let break_db = EQ_PREAMP_NORMAL_MIN_DB;
+    let detail = EQ_PREAMP_NORMAL_SHARE;
+    let db = db.clamp(min, max);
+    if break_db <= min {
+        ((db - min) / (max - min)).clamp(0.0, 1.0)
+    } else if db <= break_db {
+        (1.0 - detail) * ((db - min) / (break_db - min))
+    } else {
+        (1.0 - detail) + detail * ((db - break_db) / (max - break_db))
+    }
+}
+
+fn preamp_db_from_slider_fraction(fraction: f32, min: f32) -> f32 {
+    let max = EQ_PREAMP_MAX_DB;
+    let break_db = EQ_PREAMP_NORMAL_MIN_DB;
+    let detail = EQ_PREAMP_NORMAL_SHARE;
+    let fraction = fraction.clamp(0.0, 1.0);
+    if break_db <= min {
+        min + fraction * (max - min)
+    } else if fraction <= 1.0 - detail {
+        min + (fraction / (1.0 - detail)) * (break_db - min)
+    } else {
+        break_db + ((fraction - (1.0 - detail)) / detail) * (max - break_db)
+    }
+}
+
+fn preamp_lower_fraction(db: f32) -> f32 {
+    let min = EQ_PREAMP_MIN_DB;
+    let break_db = EQ_PREAMP_NORMAL_MIN_DB;
+    let detail = EQ_PREAMP_NORMAL_SHARE;
+    let db = db.clamp(min, 0.0);
+    if break_db <= min {
+        (-db / -min).clamp(0.0, 1.0)
+    } else {
+        let lower = -db;
+        let normal = -break_db;
+        if lower <= normal {
+            detail * (lower / normal)
+        } else {
+            detail + (1.0 - detail) * ((lower - normal) / (-(min - break_db)))
+        }
+    }
+}
+
+fn preamp_db_from_lower_fraction(fraction: f32) -> f32 {
+    let min = EQ_PREAMP_MIN_DB;
+    let break_db = EQ_PREAMP_NORMAL_MIN_DB;
+    let detail = EQ_PREAMP_NORMAL_SHARE;
+    let fraction = fraction.clamp(0.0, 1.0);
+    if break_db <= min {
+        min * fraction
+    } else if fraction <= detail {
+        break_db * (fraction / detail)
+    } else {
+        break_db + (min - break_db) * ((fraction - detail) / (1.0 - detail))
+    }
+}
+
 fn eq_param_preamp_slider(s: &Lyra, width: f32, t: Theme) -> El {
-    let value = s
-        .equalizer_preamp_db()
-        .clamp(EQ_PREAMP_MIN_DB, EQ_PREAMP_MAX_DB);
-    let fraction =
-        ((value - EQ_PREAMP_MIN_DB) / (EQ_PREAMP_MAX_DB - EQ_PREAMP_MIN_DB)).clamp(0.0, 1.0);
+    let value = s.equalizer_preamp_db();
+    let fraction = preamp_slider_fraction(value);
     let thumb = 12.0;
     let thumb_x = ((width - thumb) * fraction).clamp(0.0, (width - thumb).max(0.0));
     let fill_color = if s.equalizer.enabled {
@@ -2580,13 +2642,12 @@ fn eq_param_preamp_slider(s: &Lyra, width: f32, t: Theme) -> El {
         .label(tr!("sound.preamp"))
         .range_value(
             f64::from(value),
-            f64::from(EQ_PREAMP_MIN_DB),
+            f64::from(value.min(EQ_PREAMP_MIN_DB)),
             f64::from(EQ_PREAMP_MAX_DB),
         )
         .focusable(true)
         .on_step(|s: &mut Lyra, delta: i32, _tx: &mut Tx| {
-            let next = (s.equalizer_preamp_db() + delta as f32 * 0.5)
-                .clamp(EQ_PREAMP_MIN_DB, EQ_PREAMP_MAX_DB);
+            let next = s.equalizer_preamp_db() + delta as f32 * 0.5;
             s.set_equalizer_preamp_preview(next);
             s.equalizer.enabled = true;
             s.commit_equalizer();
@@ -2595,15 +2656,20 @@ fn eq_param_preamp_slider(s: &Lyra, width: f32, t: Theme) -> El {
             let next = if max_end {
                 EQ_PREAMP_MAX_DB
             } else {
-                EQ_PREAMP_MIN_DB
+                s.equalizer_preamp_db().min(EQ_PREAMP_MIN_DB)
             };
             s.set_equalizer_preamp_preview(next);
             s.equalizer.enabled = true;
             s.commit_equalizer();
         })
-        .on_drag(|s: &mut Lyra, d: &mut Drag, tx: &mut Tx| {
-            let fraction = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
-            let db = EQ_PREAMP_MIN_DB + fraction * (EQ_PREAMP_MAX_DB - EQ_PREAMP_MIN_DB);
+        .on_drag(move |s: &mut Lyra, d: &mut Drag, tx: &mut Tx| {
+            // Keep the starting floor for the entire gesture. Touching a thumb at
+            // -72 dB must not jump to the ordinary -48 dB floor on the first pixel.
+            if d.phase == Phase::Down {
+                d.data = s.equalizer_preamp_db().min(EQ_PREAMP_MIN_DB);
+            }
+            let fraction = ((d.x - thumb / 2.0) / (d.w - thumb).max(1.0)).clamp(0.0, 1.0);
+            let db = preamp_db_from_slider_fraction(fraction, d.data.min(EQ_PREAMP_MIN_DB));
             s.set_equalizer_preamp_preview(db);
             if d.phase == Phase::Up {
                 s.equalizer.enabled = true;
@@ -2655,9 +2721,7 @@ fn eq_preamp_section(
     active_rate: Option<u32>,
     t: Theme,
 ) -> El {
-    let value = s
-        .equalizer_preamp_db()
-        .clamp(EQ_PREAMP_MIN_DB, EQ_PREAMP_MAX_DB);
+    let value = s.equalizer_preamp_db();
     let value_text = format_db_signed(value);
     let auto_on = s.equalizer.auto_preamp;
     let suggestion_text = preamp_suggestion_text(suggestion, active_rate);
@@ -3084,13 +3148,17 @@ impl EqTarget {
         }
     }
 
-    // Both faders align at 0 dB; the preamp has extra room below zero.
+    // Both faders align at 0 dB; the preamp has extra room below zero, with the normal
+    // attenuation range given most of the lower travel so the deeper range stays coarse.
     fn position(self, db: f32) -> f32 {
-        let db = db.clamp(self.min_db(), 12.0);
+        let min_db = self.min_db();
+        let db = db.clamp(min_db, 12.0);
         if db >= 0.0 {
             0.5 * (1.0 - db / 12.0)
+        } else if min_db < EQ_PREAMP_NORMAL_MIN_DB {
+            0.5 + 0.5 * preamp_lower_fraction(db)
         } else {
-            0.5 * (1.0 + db / self.min_db())
+            0.5 * (1.0 + db / min_db)
         }
     }
 
@@ -3098,6 +3166,8 @@ impl EqTarget {
         let fraction = fraction.clamp(0.0, 1.0);
         if fraction <= 0.5 {
             12.0 * (1.0 - 2.0 * fraction)
+        } else if self.min_db() < EQ_PREAMP_NORMAL_MIN_DB {
+            preamp_db_from_lower_fraction(2.0 * fraction - 1.0)
         } else {
             self.min_db() * (2.0 * fraction - 1.0)
         }
@@ -3269,9 +3339,9 @@ fn eq_fader(
 #[cfg(test)]
 mod tests {
     use super::EqTarget;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
-    use lyra_core::{EqualizerMode, ParamFilterKind};
+    use lyra_core::{EqualizerMode, ParamFilterKind, Playback};
 
     use lyra_core::mock::MockPlayback;
     use rune::{Env, Runtime};
@@ -4141,6 +4211,98 @@ mod tests {
     }
 
     #[test]
+    fn stacked_boost_preamp_readout_and_takeover_stay_below_manual_minimum() {
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.open_equalizer();
+        app.set_equalizer_mode(EqualizerMode::Parametric);
+        for _ in 0..3 {
+            assert!(app.add_equalizer_filter());
+        }
+        for index in 0..3 {
+            app.set_equalizer_filter_kind(index, ParamFilterKind::Peak);
+            app.set_equalizer_filter_frequency_preview(index, 1_000.0);
+            app.set_equalizer_filter_gain_preview(index, 24.0);
+            app.set_equalizer_filter_q_preview(index, 1.0);
+        }
+        app.commit_equalizer_filter();
+        app.set_equalizer_auto_preamp(true);
+        let automatic = app.equalizer_preamp_db();
+        assert!(
+            automatic < lyra_core::EQ_PREAMP_MIN_DB,
+            "stacked boosts need stronger attenuation than the manual minimum: {automatic}"
+        );
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 2600.0), Env::default());
+        rt.on_key = Some(crate::keys::on_key);
+        rt.frame(0.0);
+        rt.frame(0.5);
+        let readout = |rt: &Runtime<Lyra>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("eq-preamp-value"))
+                .and_then(|e| e.text)
+                .expect("preamp readout")
+        };
+        assert_eq!(readout(&rt), super::format_db_signed(automatic));
+
+        rt.click("eq-auto-preamp");
+        rt.frame(0.1);
+        assert!(!rt.state.equalizer.auto_preamp);
+        assert_eq!(rt.state.equalizer.preamp, automatic);
+        assert_eq!(readout(&rt), super::format_db_signed(automatic));
+
+        rt.update(|_, tx| tx.focus("eq-param-preamp", true));
+        rt.frame(0.05);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Right,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.05);
+        assert!(
+            rt.state.equalizer.preamp > automatic
+                && rt.state.equalizer.preamp < lyra_core::EQ_PREAMP_MIN_DB,
+            "stepping an inherited strong preamp jumped to {} from {automatic}",
+            rt.state.equalizer.preamp
+        );
+        assert_eq!(
+            readout(&rt),
+            super::format_db_signed(rt.state.equalizer.preamp)
+        );
+
+        for db in [
+            lyra_core::EQ_PREAMP_MAX_DB,
+            0.0,
+            -12.0,
+            -24.0,
+            -36.0,
+            lyra_core::EQ_PREAMP_MIN_DB,
+        ] {
+            let fraction = super::preamp_slider_fraction(db);
+            assert!(
+                (super::preamp_db_from_slider_fraction(fraction, lyra_core::EQ_PREAMP_MIN_DB) - db)
+                    .abs()
+                    < 1e-4,
+                "parametric slider mapping lost {db} dB"
+            );
+        }
+        for db in [0.0, -12.0, -24.0, -36.0, lyra_core::EQ_PREAMP_MIN_DB] {
+            let fraction = super::preamp_lower_fraction(db);
+            assert!(
+                (super::preamp_db_from_lower_fraction(fraction) - db).abs() < 1e-4,
+                "graphic fader mapping lost {db} dB"
+            );
+        }
+        assert_eq!(super::preamp_db_from_slider_fraction(0.0, -72.0), -72.0);
+        assert!(super::preamp_db_from_slider_fraction(0.001, -72.0) < -71.0);
+        // The extended lower range takes only a small share of travel; normal attenuation
+        // keeps nearly all of its former precision.
+        assert!(super::preamp_slider_fraction(-24.0) < 0.2);
+        assert!(super::EqTarget::Preamp.position(-12.0) > 0.7);
+    }
+
+    #[test]
     fn parametric_preamp_only_is_visible_and_editable_without_filters() {
         let mut app = Lyra::new(Backend::mock(), Saved::default());
         app.sync = true;
@@ -4875,5 +5037,144 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingPlayback {
+        inner: MockPlayback,
+        applied: Mutex<Vec<lyra_core::EqualizerSettings>>,
+    }
+
+    impl RecordingPlayback {
+        fn applied(&self) -> Vec<lyra_core::EqualizerSettings> {
+            self.applied.lock().unwrap().clone()
+        }
+    }
+
+    impl Playback for RecordingPlayback {
+        fn play(
+            &self,
+            track: &lyra_core::Track,
+            pref: lyra_core::PlaybackPref,
+            start_ms: u64,
+        ) -> lyra_core::Result<lyra_core::StreamQuality> {
+            self.inner.play(track, pref, start_ms)
+        }
+
+        fn pause(&self) -> lyra_core::Result<()> {
+            self.inner.pause()
+        }
+
+        fn resume(&self) -> lyra_core::Result<()> {
+            self.inner.resume()
+        }
+
+        fn stop(&self) -> lyra_core::Result<()> {
+            self.inner.stop()
+        }
+
+        fn seek(&self, position_ms: u64) -> lyra_core::Result<()> {
+            self.inner.seek(position_ms)
+        }
+
+        fn set_volume(&self, volume: u8) -> lyra_core::Result<()> {
+            self.inner.set_volume(volume)
+        }
+
+        fn status(&self) -> lyra_core::Result<lyra_core::PlayerStatus> {
+            self.inner.status()
+        }
+
+        fn prefetch(
+            &self,
+            upcoming: &[lyra_core::Track],
+            pref: lyra_core::PlaybackPref,
+        ) -> lyra_core::Result<()> {
+            self.inner.prefetch(upcoming, pref)
+        }
+
+        fn lossless_status(&self) -> lyra_core::Result<lyra_core::LosslessStatus> {
+            self.inner.lossless_status()
+        }
+
+        fn drm_sign_in(
+            &self,
+            apple_id: &str,
+            password: &str,
+        ) -> lyra_core::Result<lyra_core::DrmAuthStep> {
+            self.inner.drm_sign_in(apple_id, password)
+        }
+
+        fn drm_submit_code(&self, code: &str) -> lyra_core::Result<lyra_core::DrmAuthStep> {
+            self.inner.drm_submit_code(code)
+        }
+
+        fn drm_sign_out(&self) -> lyra_core::Result<()> {
+            self.inner.drm_sign_out()
+        }
+
+        fn set_credentials(&self, creds: &lyra_core::Credentials) -> lyra_core::Result<()> {
+            self.inner.set_credentials(creds)
+        }
+
+        fn set_equalizer(&self, eq: &lyra_core::EqualizerSettings) -> lyra_core::Result<()> {
+            self.applied.lock().unwrap().push(eq.clone());
+            self.inner.set_equalizer(eq)
+        }
+    }
+
+    #[test]
+    fn numeric_escape_restores_disabled_equalizer_without_live_send() {
+        let playback = Arc::new(RecordingPlayback::default());
+        let mut app = Lyra::new(Backend::with_playback(playback.clone()), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.open_equalizer();
+        app.set_equalizer_mode(EqualizerMode::Parametric);
+        assert!(app.add_equalizer_filter());
+        app.set_equalizer_filter_frequency_preview(0, 250.0);
+        app.set_equalizer_filter_gain_preview(0, -3.5);
+        app.commit_equalizer_filter();
+        app.set_equalizer_enabled(false);
+        let original = app.equalizer.clone();
+        let mut rt = Runtime::new(app, crate::ui::view, (1060.0, 2600.0), Env::default());
+        rt.on_key = Some(crate::keys::on_key);
+        rt.frame(0.0);
+        rt.frame(0.5);
+        assert!(!rt.state.equalizer.enabled);
+        let sent_before_edit = playback.applied().len();
+        assert_eq!(playback.applied().last(), Some(&original));
+
+        rt.update(|_, tx| tx.focus("eq-param-row-0-frequency", true));
+        rt.frame(0.05);
+        type_text(&mut rt, "9999");
+        assert_eq!(
+            rt.state
+                .eq_numeric_draft
+                .as_ref()
+                .map(|draft| draft.text.as_str()),
+            Some("9999")
+        );
+        assert_ne!(
+            rt.state.equalizer.parametric.get(0).unwrap().frequency,
+            original.parametric.get(0).unwrap().frequency
+        );
+        assert!(!rt.state.equalizer.enabled);
+        assert_eq!(
+            playback.applied().len(),
+            sent_before_edit,
+            "typing only previews the model"
+        );
+
+        press_key(&mut rt, rune::Key::Escape);
+        assert!(rt.state.eq_numeric_draft.is_none());
+        assert!(!rt.state.equalizer.enabled);
+        assert_eq!(rt.state.equalizer, original);
+        assert_eq!(
+            playback.applied().len(),
+            sent_before_edit,
+            "Escape must not send a redundant live update"
+        );
+        assert_eq!(playback.applied().last(), Some(&original));
     }
 }

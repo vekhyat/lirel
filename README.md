@@ -188,7 +188,9 @@ packages, downloads or restarts. Windows uses Media Foundation.
 - **Plan the queue.** Choose **Play Next** or **Play Last**, then drag tracks into
   order. When the queue ends, AutoPlay can continue with Apple Music's picks.
 - **Organize playlists.** Filter and sort tracks, switch between grid and list views,
-  or use Duplicate Finder (Beta) to spot repeated songs.
+  or use Duplicate Finder (Beta) to spot repeated songs. When reordering or removing
+  songs, edit the playlist on one device at a time. Lirel checks the latest order
+  before saving, but a simultaneous edit on another device can still be overwritten.
 - **Smart Playlists (Beta).** Pick rules such as genre, play count or date added.
   Lirel adds songs as they match. For example, collect lossless tracks added this month.
 - **Last.fm (Beta).** Turn on scrobbling in Settings. Lirel queues listens while

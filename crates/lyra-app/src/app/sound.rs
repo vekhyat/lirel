@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use lyra_core::{
     DEFAULT_VOCAL_LEVEL, EQ_BAND_Q, EQ_BANDS_HZ, EQ_PREAMP_MAX_DB, EQ_PREAMP_MIN_DB, EqProfile,
-    EqualizerMode, EqualizerPreset, LoudnessSettings, ParamEq, ParamFilter, ParamFilterKind,
-    QualityPref, SingAlongSettings, SpatialMode, Track, TransitionMode,
+    EqualizerMode, EqualizerPreset, EqualizerSettings, LoudnessSettings, ParamEq, ParamFilter,
+    ParamFilterKind, Playback, QualityPref, SingAlongSettings, SpatialMode, Track, TransitionMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -105,11 +105,7 @@ fn bounded_eq_preset_name(raw: &str) -> String {
 }
 
 fn clamp_eq_preamp(db: f32) -> f32 {
-    if db.is_finite() {
-        db.clamp(EQ_PREAMP_MIN_DB, EQ_PREAMP_MAX_DB)
-    } else {
-        0.0
-    }
+    lyra_core::clamp_eq_preamp_db(db)
 }
 
 /// Trims names, drops blank entries, keeps the newest of duplicate names, clamps values and
@@ -135,6 +131,52 @@ pub(crate) fn sanitize_named_eq_presets(presets: Vec<NamedEqPreset>) -> Vec<Name
 
 /// Held while the output changes: one change at a time.
 static SWITCHING: Mutex<()> = Mutex::new(());
+
+/// Serializes live equalizer updates and folds delayed workers onto the newest curve.
+///
+/// A preview drag can spawn many workers and `rune::task` may run them in any order. Each worker
+/// applies only the latest published curve while holding the apply lock, so an older preview or
+/// startup restore can neither interleave with nor replace a newer preview or release commit.
+#[derive(Default)]
+pub(super) struct EqDispatch {
+    latest: Mutex<EqDispatchState>,
+    /// Sequence last applied to the backend. Held across the call so updates serialize.
+    applied: Mutex<u64>,
+}
+
+#[derive(Default)]
+struct EqDispatchState {
+    next_seq: u64,
+    latest: Option<(u64, EqualizerSettings)>,
+}
+
+impl EqDispatch {
+    fn publish(&self, eq: EqualizerSettings) {
+        let mut state = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        state.next_seq += 1;
+        state.latest = Some((state.next_seq, eq));
+    }
+
+    /// Applies the newest published curve unless a worker already applied it.
+    fn apply_latest(&self, playback: &dyn Playback) -> lyra_core::Result<()> {
+        let mut applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
+        let latest = {
+            let state = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+            state.latest.clone()
+        };
+        let Some((seq, eq)) = latest else {
+            return Ok(());
+        };
+        if seq <= *applied {
+            return Ok(());
+        }
+        let result = playback.set_equalizer(&eq);
+        if result.is_ok() {
+            *applied = seq;
+        }
+        result
+    }
+}
 
 fn eq_profile_error(err: crate::eq_profile::EqProfileError) -> String {
     match err {
@@ -247,6 +289,11 @@ impl Lyra {
         let sing_along = self.sing_along;
         self.choose_volume();
         let choice = Arc::clone(&self.output_choice);
+        let eq_dispatch = Arc::clone(&self.eq_dispatch);
+        let restore_eq = eq.enabled;
+        if restore_eq {
+            eq_dispatch.publish(eq);
+        }
         self.spawn(
             "restore audio",
             move |be| {
@@ -261,8 +308,8 @@ impl Lyra {
                         let _ = be.playback.set_output_device(id);
                     }
                 }
-                if eq.enabled {
-                    let _ = be.playback.set_equalizer(&eq);
+                if restore_eq {
+                    let _ = eq_dispatch.apply_latest(&*be.playback);
                 }
             },
             |_, _| false,
@@ -771,7 +818,7 @@ impl Lyra {
         self.equalizer.mode = EqualizerMode::Parametric;
         self.equalizer.enabled = true;
         self.equalizer.auto_preamp = false;
-        self.equalizer.preamp = profile.preamp_db.clamp(EQ_PREAMP_MIN_DB, EQ_PREAMP_MAX_DB);
+        self.equalizer.preamp = clamp_eq_preamp(profile.preamp_db);
         self.equalizer.parametric = profile.filters;
         self.eq_numeric_draft = None;
         self.eq_param_selected = 0;
@@ -948,8 +995,18 @@ impl Lyra {
     }
 
     pub fn set_equalizer_preamp_preview(&mut self, db: f32) {
+        let inherited = db < EQ_PREAMP_MIN_DB && self.equalizer_preamp_db() < EQ_PREAMP_MIN_DB;
         self.equalizer.auto_preamp = false;
-        self.equalizer.preamp = (db.clamp(EQ_PREAMP_MIN_DB, EQ_PREAMP_MAX_DB) * 2.0).round() / 2.0;
+        // A manual takeover can inherit stronger attenuation than the sliders offer. Keep
+        // trimming that inherited level relative until it re-enters the slider range, rather
+        // than jumping up to the manual minimum on the first step or drag.
+        let floor = if inherited {
+            lyra_core::EQ_PREAMP_FLOOR_DB
+        } else {
+            EQ_PREAMP_MIN_DB
+        };
+        let next = clamp_eq_preamp(db).clamp(floor, EQ_PREAMP_MAX_DB);
+        self.equalizer.preamp = (next * 2.0).round() / 2.0;
     }
 
     pub fn set_equalizer_band_preview(&mut self, band: usize, db: f32) {
@@ -971,10 +1028,11 @@ impl Lyra {
     }
 
     fn send_equalizer_live(&mut self) {
-        let eq = self.equalizer.clone();
+        let dispatch = Arc::clone(&self.eq_dispatch);
+        dispatch.publish(self.equalizer.clone());
         self.spawn(
             "set equalizer",
-            move |be| be.playback.set_equalizer(&eq),
+            move |be| dispatch.apply_latest(&*be.playback),
             |_, res| {
                 if let Err(e) = res {
                     log::warn!("equalizer update failed: {e}");
@@ -1076,11 +1134,250 @@ impl Lyra {
 
 #[cfg(test)]
 mod tests {
-    use lyra_core::{EqualizerMode, EqualizerPreset, ParamFilterKind, Track};
+    use lyra_core::{
+        EqualizerMode, EqualizerPreset, ParamFilterKind, Playback, PlayerStatus, StreamQuality,
+        Track,
+    };
 
     use super::*;
     use crate::app::Saved;
     use crate::backend::Backend;
+
+    #[derive(Default)]
+    struct EqSpyPlayback {
+        inner: lyra_core::mock::MockPlayback,
+        applied: Mutex<Vec<EqualizerSettings>>,
+        /// One-shot gate that holds the first equalizer call between entry and completion.
+        gate: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    }
+
+    impl EqSpyPlayback {
+        fn applied(&self) -> Vec<EqualizerSettings> {
+            self.applied.lock().unwrap().clone()
+        }
+    }
+
+    impl Playback for EqSpyPlayback {
+        fn play(
+            &self,
+            track: &Track,
+            pref: lyra_core::PlaybackPref,
+            start_ms: u64,
+        ) -> lyra_core::Result<StreamQuality> {
+            self.inner.play(track, pref, start_ms)
+        }
+
+        fn pause(&self) -> lyra_core::Result<()> {
+            self.inner.pause()
+        }
+
+        fn resume(&self) -> lyra_core::Result<()> {
+            self.inner.resume()
+        }
+
+        fn stop(&self) -> lyra_core::Result<()> {
+            self.inner.stop()
+        }
+
+        fn seek(&self, position_ms: u64) -> lyra_core::Result<()> {
+            self.inner.seek(position_ms)
+        }
+
+        fn set_volume(&self, volume: u8) -> lyra_core::Result<()> {
+            self.inner.set_volume(volume)
+        }
+
+        fn status(&self) -> lyra_core::Result<PlayerStatus> {
+            self.inner.status()
+        }
+
+        fn prefetch(
+            &self,
+            upcoming: &[Track],
+            pref: lyra_core::PlaybackPref,
+        ) -> lyra_core::Result<()> {
+            self.inner.prefetch(upcoming, pref)
+        }
+
+        fn lossless_status(&self) -> lyra_core::Result<lyra_core::LosslessStatus> {
+            self.inner.lossless_status()
+        }
+
+        fn drm_sign_in(
+            &self,
+            apple_id: &str,
+            password: &str,
+        ) -> lyra_core::Result<lyra_core::DrmAuthStep> {
+            self.inner.drm_sign_in(apple_id, password)
+        }
+
+        fn drm_submit_code(&self, code: &str) -> lyra_core::Result<lyra_core::DrmAuthStep> {
+            self.inner.drm_submit_code(code)
+        }
+
+        fn drm_sign_out(&self) -> lyra_core::Result<()> {
+            self.inner.drm_sign_out()
+        }
+
+        fn set_credentials(&self, creds: &lyra_core::Credentials) -> lyra_core::Result<()> {
+            self.inner.set_credentials(creds)
+        }
+
+        fn set_equalizer(&self, eq: &EqualizerSettings) -> lyra_core::Result<()> {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            self.applied.lock().unwrap().push(eq.clone());
+            self.inner.set_equalizer(eq)
+        }
+    }
+
+    fn equalizer_with_first_band(gain: f32) -> EqualizerSettings {
+        let mut eq = EqualizerSettings {
+            enabled: true,
+            preset: EqualizerPreset::Custom,
+            ..Default::default()
+        };
+        eq.bands[0] = gain;
+        eq
+    }
+
+    #[test]
+    fn delayed_equalizer_preview_workers_apply_only_the_latest_curve() {
+        let spy = std::sync::Arc::new(EqSpyPlayback::default());
+        let dispatch = EqDispatch::default();
+        let earlier = equalizer_with_first_band(3.0);
+        let later = equalizer_with_first_band(-4.0);
+
+        // Two previews are sent while the drag continues. The newer worker runs first and the
+        // delayed older worker wakes afterwards; it must fold onto the newest curve.
+        dispatch.publish(earlier);
+        dispatch.publish(later.clone());
+        dispatch.apply_latest(&*spy).unwrap();
+        dispatch.apply_latest(&*spy).unwrap();
+
+        assert_eq!(spy.applied(), vec![later]);
+    }
+
+    #[test]
+    fn delayed_equalizer_preview_does_not_overwrite_release_commit() {
+        let spy = std::sync::Arc::new(EqSpyPlayback::default());
+        let dispatch = EqDispatch::default();
+        let preview = equalizer_with_first_band(2.0);
+        let commit = equalizer_with_first_band(-6.0);
+
+        // Releasing previews and commits one curve; the commit worker runs before the delayed
+        // preview worker for the drag.
+        dispatch.publish(preview);
+        dispatch.publish(commit.clone());
+        dispatch.apply_latest(&*spy).unwrap();
+        dispatch.apply_latest(&*spy).unwrap();
+
+        assert_eq!(spy.applied(), vec![commit]);
+    }
+
+    #[test]
+    fn equalizer_dispatch_serializes_an_in_flight_preview_before_a_later_commit() {
+        use std::sync::mpsc;
+
+        let spy = std::sync::Arc::new(EqSpyPlayback::default());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *spy.gate.lock().unwrap() = Some((entered_tx, release_rx));
+
+        let dispatch = std::sync::Arc::new(EqDispatch::default());
+        let preview = equalizer_with_first_band(4.0);
+        let commit = equalizer_with_first_band(-5.0);
+        dispatch.publish(preview.clone());
+
+        let old_dispatch = std::sync::Arc::clone(&dispatch);
+        let old_spy = std::sync::Arc::clone(&spy);
+        let old = std::thread::spawn(move || old_dispatch.apply_latest(&*old_spy));
+        entered_rx
+            .recv()
+            .expect("preview worker reached the backend");
+
+        dispatch.publish(commit.clone());
+        let new_dispatch = std::sync::Arc::clone(&dispatch);
+        let new_spy = std::sync::Arc::clone(&spy);
+        let new = std::thread::spawn(move || new_dispatch.apply_latest(&*new_spy));
+
+        // The old call still owns the apply lock across the backend call, so the newer worker
+        // cannot write first and then be overwritten when the old call resumes.
+        assert!(dispatch.applied.try_lock().is_err());
+        release_tx.send(()).unwrap();
+        old.join().unwrap().unwrap();
+        new.join().unwrap().unwrap();
+
+        assert_eq!(spy.applied(), vec![preview, commit]);
+    }
+
+    #[test]
+    fn startup_restore_and_live_equalizer_updates_share_the_ordered_dispatch() {
+        let spy = std::sync::Arc::new(EqSpyPlayback::default());
+        let saved = Saved {
+            equalizer: equalizer_with_first_band(5.0),
+            ..Saved::default()
+        };
+        let mut s = Lyra::new(Backend::with_playback(spy.clone()), saved);
+        // Publish the saved curve but leave its worker delayed.
+        s.restore_audio_prefs();
+        let delayed_restore = std::sync::Arc::clone(&s.eq_dispatch);
+        assert!(spy.applied().is_empty());
+
+        // A later release commit runs first.
+        s.sync = true;
+        s.open_equalizer();
+        s.set_equalizer_band_preview(0, -2.0);
+        s.commit_equalizer();
+        let commit = s.equalizer.clone();
+        assert_eq!(spy.applied(), vec![commit.clone()]);
+        assert_eq!(
+            delayed_restore
+                .latest
+                .lock()
+                .unwrap()
+                .latest
+                .as_ref()
+                .map(|(_, eq)| eq),
+            Some(&commit),
+            "the live commit replaced the startup curve in the shared dispatch"
+        );
+
+        // When the delayed startup worker finally wakes, it sees the commit already applied.
+        delayed_restore.apply_latest(&*spy).unwrap();
+        assert_eq!(spy.applied(), vec![commit]);
+    }
+
+    #[test]
+    fn app_equalizer_preview_and_release_commit_use_latest_wins_dispatch() {
+        let spy = std::sync::Arc::new(EqSpyPlayback::default());
+        let mut s = Lyra::new(Backend::with_playback(spy.clone()), Saved::default());
+        s.sync = true;
+        s.open_equalizer();
+        s.set_equalizer_mode(EqualizerMode::Parametric);
+        assert!(s.add_equalizer_filter());
+        s.preview_parametric_point(0, 120.0, 2.0);
+        s.preview_parametric_point(0, 260.0, -4.5);
+        s.commit_equalizer_filter();
+        let commit = s.equalizer.clone();
+        assert_eq!(
+            s.eq_dispatch
+                .latest
+                .lock()
+                .unwrap()
+                .latest
+                .as_ref()
+                .map(|(_, eq)| eq),
+            Some(&commit)
+        );
+
+        // A delayed older preview worker shares the same dispatch and cannot undo the commit.
+        s.eq_dispatch.apply_latest(&*spy).unwrap();
+        assert_eq!(spy.applied().last(), Some(&commit));
+    }
 
     #[test]
     fn a_quality_chosen_while_paused_applies_when_the_song_goes_on() {
@@ -1878,6 +2175,67 @@ mod tests {
         // Paused still counts as an active stream.
         s.status.state = lyra_core::PlayerState::Paused;
         assert_eq!(s.active_sample_rate(), Some(192_000));
+    }
+
+    #[test]
+    fn stacked_boost_headroom_survives_apo_round_trip_takeover_and_named_presets() {
+        let mut s = Lyra::new(Backend::mock(), Saved::default());
+        s.sync = true;
+        s.open_equalizer();
+        s.set_equalizer_mode(EqualizerMode::Parametric);
+        for _ in 0..3 {
+            assert!(s.add_equalizer_filter());
+        }
+        for index in 0..3 {
+            s.set_equalizer_filter_kind(index, ParamFilterKind::Peak);
+            s.set_equalizer_filter_frequency_preview(index, 1_000.0);
+            s.set_equalizer_filter_gain_preview(index, 24.0);
+            s.set_equalizer_filter_q_preview(index, 1.0);
+        }
+        s.commit_equalizer_filter();
+        s.set_equalizer_auto_preamp(true);
+        let automatic = s.equalizer_preamp_db();
+        assert!(
+            automatic < EQ_PREAMP_MIN_DB,
+            "stacked boosts need stronger attenuation than the manual minimum: {automatic}"
+        );
+
+        let exported = s.export_equalizer_profile();
+        let parsed = EqProfile::parse(&exported).expect("round trip");
+        assert!(
+            (parsed.preamp_db - automatic).abs() < 0.051,
+            "APO round trip lost headroom: {automatic} -> {} ({exported})",
+            parsed.preamp_db
+        );
+        s.paste_equalizer_profile(&exported);
+        assert!(!s.equalizer.auto_preamp);
+        assert_eq!(s.equalizer.preamp, parsed.preamp_db);
+        assert_eq!(s.equalizer.mode, EqualizerMode::Parametric);
+
+        s.set_equalizer_auto_preamp(true);
+        let automatic = s.equalizer_preamp_db();
+        s.set_equalizer_auto_preamp(false);
+        assert_eq!(s.equalizer.preamp, automatic);
+        s.set_equalizer_preamp_preview(automatic + 0.5);
+        assert!(
+            s.equalizer.preamp > automatic && s.equalizer.preamp < EQ_PREAMP_MIN_DB,
+            "trimming an inherited strong preamp jumped to {} from {automatic}",
+            s.equalizer.preamp
+        );
+
+        s.eq_preset_name = "Stacked".into();
+        assert!(s.save_named_eq_preset());
+        let stored = s.equalizer.preamp;
+        assert_eq!(s.eq_named_presets[0].preamp, stored);
+        let saved = Saved {
+            equalizer: s.equalizer.clone(),
+            eq_named_presets: s.eq_named_presets.clone(),
+            ..Saved::default()
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: Saved = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.equalizer.preamp, stored);
+        assert_eq!(back.eq_named_presets[0].preamp, stored);
     }
 
     #[test]

@@ -390,6 +390,9 @@ impl Lyra {
             self.show_info_toast(tr!("toast.library_offline"));
             return;
         }
+        if !self.can_mutate_library_playlists() {
+            return;
+        }
         let mut fresh = Vec::new();
         if self.library_added.insert(library_mark(kind, id)) {
             fresh.push((kind, id.to_string()));
@@ -559,6 +562,9 @@ impl Lyra {
     /// arrive. Those that were still loading start over.
     pub(super) fn library_changed(&mut self) {
         self.outdate_library_lists();
+        // An older fetch that already ran cannot save its stale list over the startup snapshot.
+        let _ = self.startup.ticket("playlists");
+        let _ = self.startup.ticket("recent");
         self.ensure_library_page();
     }
 
@@ -605,7 +611,9 @@ impl Lyra {
         match self.page.clone() {
             Page::Album(id) => drop(self.albums.remove(&id)),
             Page::Playlist(id) => {
-                if !self.defer_playlist_reload_if_writing(&id) {
+                if !super::playlist_edit::is_pending_playlist(&id)
+                    && !self.defer_playlist_reload_if_writing(&id)
+                {
                     drop(self.playlists.remove(&id));
                 }
             }
@@ -1988,7 +1996,6 @@ impl Lyra {
             },
             |s| {
                 s.lib_view_cache.get_mut().clear();
-                s.hydrate_library_artists_favorites();
                 s.open_first_library_artist();
             },
         );
@@ -2399,7 +2406,7 @@ impl Lyra {
 
 #[cfg(test)]
 mod tests {
-    use lyra_core::{Album, Catalog, FavoriteState, Lyrics, Shelf, Track};
+    use lyra_core::{Album, Catalog, Credentials, FavoriteState, Lyrics, Shelf, Track};
 
     use super::*;
     use crate::app::{AccountUi, Saved};
@@ -2556,6 +2563,59 @@ mod tests {
         };
         lyra.add_track_to_library(&video);
         assert!(!lyra.track_in_library(&video));
+    }
+
+    #[test]
+    fn add_to_library_requires_a_settled_signed_in_session_except_in_mock() {
+        let mut lyra = player();
+        lyra.defer_spawns = true;
+        lyra.be.mock = false;
+        lyra.settings.account = AccountUi::SignedOut;
+        lyra.settings.creds = Credentials::default();
+        let track = Track {
+            id: "9001".into(),
+            title: "Clip".into(),
+            ..Track::default()
+        };
+        lyra.add_track_to_library(&track);
+        lyra.add_album_to_library("album-3");
+        lyra.add_playlist_to_library("pl-new");
+        assert!(!lyra.track_in_library(&track));
+        assert!(!lyra.album_id_in_library("album-3"));
+        assert!(!lyra.playlist_id_in_library("pl-new"));
+        assert!(lyra.library_added.is_empty());
+        assert!(
+            lyra.deferred_spawns.is_empty(),
+            "a signed-out session must not send a library write"
+        );
+
+        // Old credentials while relinking are not a settled session either.
+        lyra.settings.creds = Credentials {
+            developer_token: "dev".into(),
+            media_user_token: "old".into(),
+            storefront: "us".into(),
+        };
+        lyra.settings.account = AccountUi::Linking;
+        lyra.add_track_to_library(&track);
+        lyra.add_album_to_library("album-3");
+        lyra.add_playlist_to_library("pl-new");
+        assert!(!lyra.track_in_library(&track));
+        assert!(!lyra.album_id_in_library("album-3"));
+        assert!(!lyra.playlist_id_in_library("pl-new"));
+        assert!(lyra.library_added.is_empty());
+        assert!(
+            lyra.deferred_spawns.is_empty(),
+            "a relink must not send a library write"
+        );
+
+        // Mock catalogs keep working without credentials for demos and tests.
+        lyra.be.mock = true;
+        lyra.settings.account = AccountUi::SignedOut;
+        lyra.settings.creds = Credentials::default();
+        lyra.defer_spawns = false;
+        lyra.add_track_to_library(&track);
+        assert!(lyra.track_in_library(&track));
+        assert!(lyra.recent.ready().is_some());
     }
 
     #[test]

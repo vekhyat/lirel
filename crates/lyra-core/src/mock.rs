@@ -1406,11 +1406,12 @@ impl Catalog for MockCatalog {
         Ok(())
     }
 
-    fn edit_library_playlist_tracks(
+    fn edit_library_playlist_tracks_guarded(
         &self,
         id: &str,
         expected: &[PlaylistTrackRef],
         desired: &[PlaylistTrackRef],
+        guard: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         let id = id.trim();
         let (playlist, current) = self.playlist_for_update(id)?;
@@ -1432,6 +1433,7 @@ impl Catalog for MockCatalog {
         if current != expected || !crate::playlist_rewrite_preserves_contents(expected, desired) {
             return Err(Error::Conflict);
         }
+        guard()?;
         self.replace_library_playlist_tracks(id, desired)
     }
 
@@ -2841,6 +2843,72 @@ mod tests {
             Err(Error::Conflict)
         ));
         assert_eq!(cat.playlist(&made.id).unwrap().tracks.len(), 2);
+    }
+
+    #[test]
+    fn mock_guarded_rewrite_honors_guard_without_bypassing_conflict() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cat = MockCatalog::default();
+        let tracks = [
+            Track {
+                id: "a".into(),
+                ..Track::default()
+            },
+            Track {
+                id: "b".into(),
+                ..Track::default()
+            },
+        ];
+        let made = cat
+            .create_library_playlist("Guarded", None, &tracks)
+            .unwrap();
+        let (_, refs) = cat.playlist_for_update(&made.id).unwrap();
+        let reordered = [refs[1].clone(), refs[0].clone()];
+        let calls = AtomicUsize::new(0);
+        cat.edit_library_playlist_tracks_guarded(&made.id, &refs, &reordered, &|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<(), Error>(())
+        })
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cat.playlist_for_update(&made.id).unwrap().1, reordered);
+
+        // A cancelled guard after the fresh GET/compare must not replace the server list.
+        let (_, current) = cat.playlist_for_update(&made.id).unwrap();
+        let back = [current[1].clone(), current[0].clone()];
+        assert!(matches!(
+            cat.edit_library_playlist_tracks_guarded(&made.id, &current, &back, &|| {
+                Err(Error::Unauthorized)
+            }),
+            Err(Error::Unauthorized)
+        ));
+        assert_eq!(cat.playlist_for_update(&made.id).unwrap().1, current);
+
+        // FAIL_PLAYLIST_CONFLICT still models a competing server change and never calls the guard.
+        let conflict = cat
+            .create_library_playlist(FAIL_PLAYLIST_CONFLICT, None, &tracks)
+            .unwrap();
+        let (_, refs) = cat.playlist_for_update(&conflict.id).unwrap();
+        let calls = AtomicUsize::new(0);
+        assert!(matches!(
+            cat.edit_library_playlist_tracks_guarded(
+                &conflict.id,
+                &refs,
+                &[refs[1].clone(), refs[0].clone()],
+                &|| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok::<(), Error>(())
+                }
+            ),
+            Err(Error::Conflict)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let after = cat.playlist(&conflict.id).unwrap().tracks;
+        assert_eq!(
+            after.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["b", "a"]
+        );
     }
 
     #[test]

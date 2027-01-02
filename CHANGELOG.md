@@ -48,7 +48,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Artist pages show Top Songs and the latest release as soon as they arrive. The rest of the page and the albums follow without moving the songs already on screen.
 - If the rest of an artist page fails to load, a Try Again button reloads it without hiding the songs.
 - Search results no longer wait for slow suggestions from earlier in your typing. Picking a suggestion lets a search that has not shown results yet finish. A new set of song results for the same query replaces the old rows.
-- Saving playlist edits checks Apple Music's current order first. If a playlist changed on another device, only some songs were added, an edit left it empty, or Apple's reply to creating a playlist was lost, Lirel reloads the server state without making a duplicate playlist or keeping unconfirmed songs.
+- Lirel checks the playlist order and signed-in account before saving a reorder or removal. Avoid simultaneous edits on other devices because Apple Music offers no documented way to make the check and save atomic.
+- Large playlist additions are sent in batches of up to 100 songs. Lirel checks which songs arrived before adding the rest and refreshes the library after a lost or timed-out create response.
+- Opening Library Artists no longer requests favorite status for every artist. Lirel checks the selected artist when you open their page.
+- Rapid EQ edits keep the last setting. Strong boosts retain their preamp attenuation when you turn off Auto or import an exported preset.
 - Song and artist favourites stay tied to the signed-in account and clear on sign-out. A failed or incomplete lookup no longer shows a song as not favourite, and a delayed answer can't overwrite a newer change.
 - Sound Check measures Apple's binaural mix separately from stereo and locally rendered Atmos, and a quality upgrade keeps an active binaural mix playing.
 - Lirel redraws less of the screen when you open or close Now Playing and as synced lyrics move.

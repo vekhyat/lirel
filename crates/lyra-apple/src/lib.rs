@@ -357,7 +357,8 @@ pub(crate) enum SendFailure {
     /// The request definitely did not apply: it failed before sending or Apple replied with a
     /// definitive non-2xx status.
     Definitive(lyra_core::Error),
-    /// The request was sent, but no trustworthy response was received, so its outcome is unknown.
+    /// The request was sent, but no trustworthy response was received (including a gateway
+    /// timeout), so its outcome is unknown.
     Ambiguous(lyra_core::Error),
 }
 
@@ -1074,12 +1075,12 @@ impl AppleMusic {
             )));
         }
         let mut auth = self.auth_headers(true).map_err(SendFailure::Definitive)?;
-        let mut answer = self.send_with(&method, &auth, &target, body)?;
+        let mut answer = self.send_with(&method, &auth, &target, body, true)?;
         if answer.status == 401
             && let Some(renewed) = self.after_refusal(&auth).map_err(SendFailure::Definitive)?
         {
             auth = renewed;
-            answer = self.send_with(&method, &auth, &target, body)?;
+            answer = self.send_with(&method, &auth, &target, body, true)?;
         }
         let SendAnswer {
             status,
@@ -1087,12 +1088,49 @@ impl AppleMusic {
             body,
         } = answer;
         if let Err(err) = self.check_status(&auth, status, retry_after) {
-            return Err(SendFailure::Definitive(err));
+            // A gateway timeout can arrive after the origin applied the mutation. Keep the
+            // write ambiguous so callers reconcile instead of replaying it.
+            return Err(if status == 504 {
+                SendFailure::Ambiguous(err)
+            } else {
+                SendFailure::Definitive(err)
+            });
         }
         match body {
             Ok(bytes) => Ok(bytes),
             Err(err) => Err(SendFailure::Ambiguous(err)),
         }
+    }
+
+    /// Sends one guarded full-list playlist replacement PUT exactly once, after checking
+    /// `guard` immediately before the request leaves the process.
+    ///
+    /// Apple's library API documents no conditional write for this route, so the guard can
+    /// narrow but not close the race with another device's edit. A rewrite must never be
+    /// replayed: a replay after a 401 token refusal or an ambiguous outcome could overwrite a
+    /// concurrent change. Even pre-send retries are disabled so the single attempt stays
+    /// directly after the guard.
+    pub(crate) fn put_api_guarded(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+        guard: &dyn Fn() -> lyra_core::Result<()>,
+    ) -> lyra_core::Result<Vec<u8>> {
+        let target = self.absolute_url(url);
+        if !self.url_allowed(&target) {
+            return Err(lyra_core::Error::Other("refused request url".into()));
+        }
+        let auth = self.auth_headers(true)?;
+        guard()?;
+        let SendAnswer {
+            status,
+            retry_after,
+            body: answer_body,
+        } = self
+            .send_with(&ureq::http::Method::PUT, &auth, &target, Some(body), false)
+            .map_err(SendFailure::into_error)?;
+        self.check_status(&auth, status, retry_after)?;
+        answer_body
     }
 
     /// Authenticated POST helper preserving the original API for existing callers.
@@ -1120,6 +1158,7 @@ impl AppleMusic {
         auth: &AuthHeaders,
         target: &str,
         body: Option<&serde_json::Value>,
+        retry_presend: bool,
     ) -> std::result::Result<SendAnswer, SendFailure> {
         let mut_token = auth.media_user_token.as_deref().unwrap_or("");
         macro_rules! with_headers {
@@ -1165,7 +1204,10 @@ impl AppleMusic {
             match result {
                 Ok(resp) => break resp,
                 Err(err)
-                    if !retries_blocked() && is_presend_timeout(&err) && attempt < MAX_ATTEMPTS =>
+                    if retry_presend
+                        && !retries_blocked()
+                        && is_presend_timeout(&err)
+                        && attempt < MAX_ATTEMPTS =>
                 {
                     std::thread::sleep(retry_delay(attempt, 0, None));
                     attempt += 1;
@@ -2192,15 +2234,13 @@ impl Catalog for AppleMusic {
 
     fn library_artists(&self) -> lyra_core::Result<Vec<Artist>> {
         self.require_user()?;
-        let mut artists = self.collect_typed(
+        // List rows do not show favourite stars; artist detail hydration fetches the
+        // account mark on demand instead of issuing a per-artist catalog request storm.
+        self.collect_typed(
             "/v1/me/library/artists",
             &[("limit", "100"), ("include", "catalog")],
             library_artists::into_artist,
-        )?;
-        for artist in &mut artists {
-            self.hydrate_library_artist_favorite(artist)?;
-        }
-        Ok(artists)
+        )
     }
 
     fn library_artist(&self, id: &str) -> lyra_core::Result<Artist> {
@@ -2413,6 +2453,16 @@ impl Catalog for AppleMusic {
         id: &str,
     ) -> lyra_core::Result<(Playlist, Vec<lyra_core::PlaylistTrackRef>)> {
         playlists::library_playlist_for_update(self, id)
+    }
+
+    fn edit_library_playlist_tracks_guarded(
+        &self,
+        id: &str,
+        expected: &[lyra_core::PlaylistTrackRef],
+        desired: &[lyra_core::PlaylistTrackRef],
+        guard: &dyn Fn() -> lyra_core::Result<()>,
+    ) -> lyra_core::Result<()> {
+        playlists::edit_library_playlist_tracks_guarded(self, id, expected, desired, guard)
     }
 
     fn replace_library_playlist_tracks(
@@ -4326,6 +4376,98 @@ mod network_and_cache_tests {
     }
 
     #[test]
+    fn playlist_snapshot_rejects_omitted_tracks_relationship_but_accepts_confirmed_empty() {
+        let no_relationships = serde_json::json!({
+            "data": [{
+                "id": "p.mine",
+                "type": "library-playlists",
+                "attributes": {"name": "Mine", "canEdit": true}
+            }]
+        })
+        .to_string();
+        let no_tracks = serde_json::json!({
+            "data": [{
+                "id": "p.mine",
+                "type": "library-playlists",
+                "attributes": {"name": "Mine", "canEdit": true},
+                "relationships": {"catalog": {"data": []}}
+            }]
+        })
+        .to_string();
+        let incomplete = |tracks: serde_json::Value| {
+            serde_json::json!({
+                "data": [{"id":"p.mine","type":"library-playlists",
+                          "relationships":{"tracks":tracks}}]
+            })
+            .to_string()
+        };
+        for body in [
+            no_relationships,
+            no_tracks,
+            incomplete(serde_json::json!({"href":"/tracks"})),
+            incomplete(serde_json::json!({"data":null})),
+            incomplete(serde_json::json!({"data":[null]})),
+        ] {
+            let server = FakeAmp::start(move |method, _, _| {
+                if method == "GET" {
+                    Some((200, body.clone()))
+                } else {
+                    Some((202, String::new()))
+                }
+            });
+            let client = test_client(&server.base, "us");
+            assert!(matches!(
+                client.playlist_for_update("p.mine"),
+                Err(lyra_core::Error::Incomplete)
+            ));
+            assert!(matches!(
+                client.edit_library_playlist_tracks("p.mine", &[], &[]),
+                Err(lyra_core::Error::Incomplete)
+            ));
+            assert_eq!(server.count_method("PUT"), 0);
+            assert_eq!(server.count_method("GET"), 2);
+        }
+
+        let confirmed_empty = serde_json::json!({
+            "data": [{
+                "id": "p.mine",
+                "type": "library-playlists",
+                "attributes": {"name": "Mine", "canEdit": true},
+                "relationships": {"tracks": {"data": []}}
+            }]
+        })
+        .to_string();
+        let server = FakeAmp::start(move |method, _, _| {
+            if method == "GET" {
+                Some((200, confirmed_empty.clone()))
+            } else if method == "PUT" {
+                Some((202, String::new()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let (playlist, refs) = client.playlist_for_update("p.mine").unwrap();
+        assert_eq!(playlist.id, "p.mine");
+        assert!(playlist.tracks.is_empty());
+        assert!(refs.is_empty());
+        client
+            .edit_library_playlist_tracks("p.mine", &[], &[])
+            .unwrap();
+        let paths = server.paths.lock().unwrap().clone();
+        assert_eq!(
+            paths
+                .iter()
+                .map(|(method, _)| method.as_str())
+                .collect::<Vec<_>>(),
+            ["GET", "GET", "PUT"]
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(&server.bodies.lock().unwrap()[2]).unwrap();
+        assert_eq!(body, serde_json::json!({"data": []}));
+    }
+
+    #[test]
     fn playlist_rewrite_rejects_stale_readonly_incomplete_and_duplicate_changes_without_put() {
         let page_with = |tracks: serde_json::Value, can_edit: bool| {
             serde_json::json!({
@@ -4511,6 +4653,219 @@ mod network_and_cache_tests {
             Err(lyra_core::Error::Conflict)
         ));
         assert_eq!(conflict.count_method("PUT"), 1);
+    }
+
+    #[test]
+    fn guarded_playlist_rewrite_runs_guard_after_get_and_before_single_put() {
+        let page = serde_json::json!({
+            "data": [{
+                "id": "p.mine", "type": "library-playlists",
+                "attributes": {"name": "Mine", "canEdit": true},
+                "relationships": {"tracks": {"data": [
+                    {"id":"101","type":"songs","attributes":{"name":"A","playParams":{"id":"101","kind":"song"}}},
+                    {"id":"102","type":"songs","attributes":{"name":"B","playParams":{"id":"102","kind":"song"}}}
+                ]}}
+            }]
+        })
+        .to_string();
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server_events = Arc::clone(&events);
+        let server = FakeAmp::start(move |method, path, _| {
+            if method == "GET" && path.starts_with("/v1/me/library/playlists/p.mine?") {
+                server_events.lock().unwrap().push("GET".into());
+                Some((200, page.clone()))
+            } else if method == "PUT" && path == "/v1/me/library/playlists/p.mine/tracks" {
+                server_events.lock().unwrap().push("PUT".into());
+                Some((202, String::new()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let (_, refs) = client.playlist_for_update("p.mine").unwrap();
+        let desired = vec![refs[1].clone(), refs[0].clone()];
+        events.lock().unwrap().clear();
+        server.clear_requests();
+        let guard_events = Arc::clone(&events);
+        let guard = move || {
+            guard_events.lock().unwrap().push("GUARD".into());
+            Ok::<(), lyra_core::Error>(())
+        };
+        client
+            .edit_library_playlist_tracks_guarded("p.mine", &refs, &desired, &guard)
+            .unwrap();
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["GET", "GUARD", "PUT"]
+        );
+        assert_eq!(server.count_method("GET"), 1);
+        assert_eq!(server.count_method("PUT"), 1);
+        let bodies = server.request_bodies();
+        let body: serde_json::Value = serde_json::from_str(bodies.last().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "data": [
+                    {"id": "102", "type": "songs"},
+                    {"id": "101", "type": "songs"}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn guarded_playlist_rewrite_cancellation_after_get_skips_put() {
+        let page = serde_json::json!({
+            "data": [{
+                "id": "p.mine", "type": "library-playlists",
+                "attributes": {"name": "Mine", "canEdit": true},
+                "relationships": {"tracks": {"data": [
+                    {"id":"101","type":"songs","attributes":{"name":"A","playParams":{"id":"101","kind":"song"}}},
+                    {"id":"102","type":"songs","attributes":{"name":"B","playParams":{"id":"102","kind":"song"}}}
+                ]}}
+            }]
+        })
+        .to_string();
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server_events = Arc::clone(&events);
+        let server = FakeAmp::start(move |method, path, _| {
+            if method == "GET" && path.starts_with("/v1/me/library/playlists/p.mine?") {
+                server_events.lock().unwrap().push("GET".into());
+                Some((200, page.clone()))
+            } else if method == "PUT" {
+                server_events.lock().unwrap().push("PUT".into());
+                Some((202, String::new()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let refs = vec![
+            lyra_core::PlaylistTrackRef {
+                id: "101".into(),
+                kind: lyra_core::PlaylistTrackKind::Song,
+            },
+            lyra_core::PlaylistTrackRef {
+                id: "102".into(),
+                kind: lyra_core::PlaylistTrackKind::Song,
+            },
+        ];
+        let desired = vec![refs[1].clone(), refs[0].clone()];
+        let guard_events = Arc::clone(&events);
+        let guard = move || {
+            guard_events.lock().unwrap().push("GUARD".into());
+            Err(lyra_core::Error::Unauthorized)
+        };
+        assert!(matches!(
+            client.edit_library_playlist_tracks_guarded("p.mine", &refs, &desired, &guard),
+            Err(lyra_core::Error::Unauthorized)
+        ));
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["GET", "GUARD"]
+        );
+        assert_eq!(server.count_method("PUT"), 0);
+        assert!(!client.session_ended());
+    }
+
+    #[test]
+    fn guarded_playlist_rewrite_rejects_a_list_changed_between_pages_without_put() {
+        let first = serde_json::json!({
+            "data": [{
+                "id": "p.mine", "type": "library-playlists",
+                "attributes": {"name": "Mine", "canEdit": true},
+                "relationships": {"tracks": {
+                    "data": [
+                        {"id":"101","type":"songs","attributes":{"name":"A","playParams":{"id":"101","kind":"song"}}}
+                    ],
+                    "next": "/v1/me/library/playlists/p.mine/tracks?offset=3"
+                }}
+            }]
+        })
+        .to_string();
+        let second = serde_json::json!({
+            "data": [
+                {"id":"102","type":"songs","attributes":{"name":"B","playParams":{"id":"102","kind":"song"}}}
+            ]
+        })
+        .to_string();
+        let server = FakeAmp::start(move |method, path, _| {
+            if method == "GET" && path.starts_with("/v1/me/library/playlists/p.mine?") {
+                Some((200, first.clone()))
+            } else if method == "GET" && path == "/v1/me/library/playlists/p.mine/tracks?offset=3" {
+                Some((200, second.clone()))
+            } else if method == "PUT" {
+                Some((202, String::new()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let expected = vec![lyra_core::PlaylistTrackRef {
+            id: "101".into(),
+            kind: lyra_core::PlaylistTrackKind::Song,
+        }];
+        let guard_called = Arc::new(AtomicBool::new(false));
+        let called = Arc::clone(&guard_called);
+        let guard = move || {
+            called.store(true, Ordering::SeqCst);
+            Ok::<(), lyra_core::Error>(())
+        };
+        assert!(matches!(
+            client.edit_library_playlist_tracks_guarded("p.mine", &expected, &expected, &guard,),
+            Err(lyra_core::Error::Conflict)
+        ));
+        assert!(!guard_called.load(Ordering::SeqCst));
+        assert_eq!(server.count_method("GET"), 2);
+        assert_eq!(server.count_method("PUT"), 0);
+    }
+
+    #[test]
+    fn guarded_playlist_rewrite_never_replays_put_after_401() {
+        let page = serde_json::json!({
+            "data": [{
+                "id": "p.mine", "type": "library-playlists",
+                "attributes": {"name": "Mine", "canEdit": true},
+                "relationships": {"tracks": {"data": [
+                    {"id":"101","type":"songs","attributes":{"name":"A","playParams":{"id":"101","kind":"song"}}},
+                    {"id":"102","type":"songs","attributes":{"name":"B","playParams":{"id":"102","kind":"song"}}}
+                ]}}
+            }]
+        })
+        .to_string();
+        let server = FakeAmp::start(move |method, _, _| {
+            if method == "GET" {
+                Some((200, page.clone()))
+            } else if method == "PUT" {
+                Some((401, "{}".into()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let (_, refs) = client.playlist_for_update("p.mine").unwrap();
+        let desired = vec![refs[1].clone(), refs[0].clone()];
+        let allow = || -> lyra_core::Result<()> { Ok(()) };
+        assert!(matches!(
+            client.edit_library_playlist_tracks_guarded("p.mine", &refs, &desired, &allow),
+            Err(lyra_core::Error::SessionExpired)
+        ));
+        assert_eq!(
+            server.count_method("PUT"),
+            1,
+            "401 must not replay a rewrite"
+        );
+        assert!(client.session_ended());
     }
 
     #[test]
@@ -4842,6 +5197,39 @@ mod network_and_cache_tests {
         assert_eq!(server.count_matching("/v1/me/library/playlists"), 1);
         assert_eq!(server.count_matching("/catalog"), 0);
         assert_eq!(server.count_matching("/tracks"), 0);
+    }
+
+    #[test]
+    fn create_playlist_gateway_timeout_is_ambiguous_and_never_replayed() {
+        let track = Track {
+            id: "101".into(),
+            title: "Halo".into(),
+            ..Track::default()
+        };
+        for tracks in [vec![track.clone()], Vec::new()] {
+            let server = FakeAmp::start(|method, path, _| {
+                if method == "POST" && path == "/v1/me/library/playlists" {
+                    Some((504, "{}".into()))
+                } else {
+                    Some((404, "{}".into()))
+                }
+            });
+            let client = test_client(&server.base, "us");
+            let outcome = client
+                .create_library_playlist_outcome("Mix", None, &tracks)
+                .unwrap();
+            let CreatePlaylistOutcome::ResponseUnreadable(err) = outcome else {
+                panic!("504 must stay uncertain for reconciliation");
+            };
+            assert!(
+                matches!(err, lyra_core::Error::Network(ref message) if message == "HTTP 504"),
+                "{err}"
+            );
+            assert_eq!(server.count_method("POST"), 1);
+            assert_eq!(server.count_matching("/v1/me/library/playlists"), 1);
+            assert_eq!(server.count_matching("/catalog"), 0);
+            assert_eq!(server.count_matching("/tracks"), 0);
+        }
     }
 
     #[test]
@@ -5942,21 +6330,41 @@ mod network_and_cache_tests {
     }
 
     #[test]
-    fn library_artist_rows_hydrate_account_favorites_via_catalog_artist_flow() {
-        let lib_row = r#"{"id":"r.noart","type":"library-artists","attributes":{"name":"The Beatles"},"relationships":{"catalog":{"data":[{"id":"136975","type":"artists","attributes":{"name":"The Beatles"}}]}}}"#;
-        let list = format!(r#"{{"data":[{lib_row}]}}"#);
-        let single = format!(r#"{{"data":[{lib_row}]}}"#);
-        let catalog = r#"{"data":[{"id":"136975","type":"artists","attributes":{"name":"The Beatles","inFavorites":true}}]}"#.to_string();
+    fn library_artist_list_skips_catalog_favorite_requests_and_detail_hydrates() {
+        const ARTIST_COUNT: usize = 25;
+        let rows = (0..ARTIST_COUNT)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("r.artist.{i}"),
+                    "type": "library-artists",
+                    "attributes": {"name": format!("Artist {i}")},
+                    "relationships": {"catalog": {"data": [{
+                        "id": format!("c.artist.{i}"),
+                        "type": "artists",
+                        "attributes": {"name": format!("Artist {i}")}
+                    }]}}
+                })
+            })
+            .collect::<Vec<_>>();
+        let single = serde_json::json!({"data": [rows[0].clone()]}).to_string();
+        let list = serde_json::json!({"data": rows}).to_string();
+        let catalog = serde_json::json!({"data": [{
+            "id": "c.artist.0",
+            "type": "artists",
+            "attributes": {"name": "Artist 0", "inFavorites": true}
+        }]})
+        .to_string();
         let server = FakeAmp::start(move |_, path, _| {
             if path.starts_with("/v1/storefronts/") {
                 Some((200, fixture("storefront.json")))
-            } else if path.starts_with("/v1/me/library/artists/r.noart/albums") {
+            } else if path.starts_with("/v1/me/library/artists/r.artist.0/albums") {
                 Some((200, r#"{"data":[]}"#.into()))
-            } else if path.starts_with("/v1/me/library/artists/r.noart") {
+            } else if path.starts_with("/v1/me/library/artists/r.artist.0") {
                 Some((200, single.clone()))
             } else if path.starts_with("/v1/me/library/artists") {
                 Some((200, list.clone()))
-            } else if path.contains("/v1/catalog/us/artists/136975") && path.contains("inFavorites")
+            } else if path.contains("/v1/catalog/us/artists/c.artist.0")
+                && path.contains("inFavorites")
             {
                 Some((200, catalog.clone()))
             } else {
@@ -5968,34 +6376,29 @@ mod network_and_cache_tests {
         server.clear_requests();
 
         let artists = Catalog::library_artists(&client).unwrap();
-        assert_eq!(artists[0].id, "r.noart");
-        assert_eq!(artists[0].favorite, FavoriteState::Favorite);
+        assert_eq!(artists.len(), ARTIST_COUNT);
         assert!(
-            server
-                .paths
-                .lock()
-                .unwrap()
+            artists
                 .iter()
-                .any(|(_, path)| path.contains("/v1/catalog/us/artists/136975")
-                    && path.contains("inFavorites"))
+                .all(|artist| artist.favorite == FavoriteState::Unknown)
         );
+        assert_eq!(artists[0].id, "r.artist.0");
+        assert_eq!(artists[ARTIST_COUNT - 1].id, "r.artist.24");
+        assert_eq!(server.total_requests(), 1);
+        assert_eq!(server.count_matching("/v1/catalog/"), 0);
+        assert_eq!(server.count_matching("/artists/c."), 0);
 
         server.clear_requests();
-        let detail = Catalog::library_artist(&client, "r.noart").unwrap();
+        let detail = Catalog::library_artist(&client, "r.artist.0").unwrap();
         assert_eq!(detail.favorite, FavoriteState::Favorite);
-        assert!(
-            server
-                .paths
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(_, path)| path.contains("/v1/catalog/us/artists/136975")
-                    && path.contains("inFavorites"))
-        );
+        assert_eq!(server.count_matching("/artists/c.artist.0"), 1);
+        assert!(server.paths.lock().unwrap().iter().any(|(_, path)| {
+            path.contains("/v1/catalog/us/artists/c.artist.0") && path.contains("inFavorites")
+        }));
     }
 
     #[test]
-    fn library_artist_favorite_hydration_failure_keeps_artist_unknown() {
+    fn library_artist_detail_favorite_hydration_failure_keeps_artist_unknown() {
         let lib_row = r#"{"id":"r.noart","type":"library-artists","attributes":{"name":"The Beatles"},"relationships":{"catalog":{"data":[{"id":"136975","type":"artists","attributes":{"name":"The Beatles"}}]}}}"#;
         let list = format!(r#"{{"data":[{lib_row}]}}"#);
         let single = format!(r#"{{"data":[{lib_row}]}}"#);
@@ -6020,8 +6423,17 @@ mod network_and_cache_tests {
 
         let artists = Catalog::library_artists(&client).unwrap();
         assert_eq!(artists[0].favorite, FavoriteState::Unknown);
+        assert_eq!(server.total_requests(), 1);
+        assert_eq!(server.count_matching("/v1/catalog/"), 0);
+
+        server.clear_requests();
         let detail = Catalog::library_artist(&client, "r.noart").unwrap();
         assert_eq!(detail.favorite, FavoriteState::Unknown);
+        assert_eq!(
+            server.count_matching("/artists/136975"),
+            MAX_ATTEMPTS as usize,
+            "detail hydration should hit the catalog once per bounded GET attempt"
+        );
     }
 
     #[test]

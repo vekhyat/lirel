@@ -2,19 +2,32 @@
 //!
 //! Every write to an existing library playlist carries the account epoch, uses a per-playlist
 //! in-flight token, and checks that fresh server occurrences still match the displayed
-//! snapshot before replacing the complete list. Rejections reload server truth where possible.
+//! snapshot before replacing the complete list. The epoch is checked again immediately before
+//! the single replacement PUT, and rejections reload server truth where possible.
 
 use std::collections::HashSet;
 
-use lyra_core::{CreatePlaylistOutcome, Playlist, PlaylistTrackRef, Track};
+use lyra_core::{Playlist, PlaylistTrackRef, Track};
 use rune::TextEdit;
 
-use super::{AccountUi, Load, Lyra, Page, PlaylistWrite, playlists::is_favorite_songs};
+use super::{
+    AccountUi, Load, Lyra, Page, PlaylistWrite, playlist_save, playlists::is_favorite_songs,
+};
 use crate::ui::add_playlist::AddPlaylistMenu;
 use crate::ui::new_playlist::NewPlaylistEditor;
 
 const PENDING_PREFIX: &str = "pending-playlist-";
 const CREATE_FAILED: rune_i18n::Key = msg!("playlist.create_failed");
+/// Apple Music accepts at most 100 playlist track items per request.
+const PLAYLIST_TRACK_BATCH: usize = 100;
+
+fn ensure_epoch_current(epoch: &super::account::AccountEpoch) -> lyra_core::Result<()> {
+    if epoch.current() {
+        Ok(())
+    } else {
+        Err(lyra_core::Error::Unauthorized)
+    }
+}
 
 /// Explicit confirmation for deleting an editable Apple playlist.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -229,9 +242,10 @@ impl Lyra {
             "edit playlist",
             failed,
             move |be, epoch| {
+                let guard = || ensure_epoch_current(epoch);
                 epoch.request(|| {
                     be.catalog
-                        .edit_library_playlist_tracks(&target, &expected, &desired)
+                        .edit_library_playlist_tracks_guarded(&target, &expected, &desired, &guard)
                 })
             },
             move |s, ()| {
@@ -428,6 +442,8 @@ impl Lyra {
         self.row_drag = None;
         self.row_drag_settle = None;
         self.if_same_delete_prompt(id);
+        // A list refresh from before the delete must not bring the playlist back.
+        self.library_changed();
         self.remove_history_pages(|page| is_playlist_page(page, id));
         self.save_soon();
     }
@@ -517,13 +533,7 @@ impl Lyra {
             "create playlist",
             crate::i18n::text(CREATE_FAILED),
             move |be, epoch| {
-                epoch.request(|| {
-                    be.catalog.create_library_playlist_outcome(
-                        &name,
-                        desc_for_call.as_deref(),
-                        &tracks,
-                    )
-                })
+                playlist_save::create(be, epoch, &name, desc_for_call.as_deref(), &tracks)
             },
             move |s, outcome| s.finish_new_playlist(&made, &title_for_done, outcome),
             move |s, _| s.revert_created(&pending),
@@ -582,7 +592,10 @@ impl Lyra {
             "add to playlist",
             tr!("playlist.add_failed"),
             move |be, epoch| {
-                epoch.request(|| be.catalog.add_playlist_tracks(&target, &tracks_sent))
+                for batch in tracks_sent.chunks(PLAYLIST_TRACK_BATCH) {
+                    epoch.request(|| be.catalog.add_playlist_tracks(&target, batch))?;
+                }
+                Ok(())
             },
             move |s, ()| {
                 let Some(reload_after) = s.end_playlist_write(&id_done, token) else {
@@ -602,7 +615,10 @@ impl Lyra {
                 };
                 let epoch = s.settings.epoch();
                 s.note_session_error(err);
-                let keep_reload = reload_after && epoch.current();
+                // An earlier batch may already be on the server. Reconcile it instead
+                // of leaving the optimistic rollback visible and inviting a duplicate retry.
+                let keep_reload =
+                    (reload_after || tracks.len() > PLAYLIST_TRACK_BATCH) && epoch.current();
                 s.revert_added(&id_undo, &tracks, before);
                 if keep_reload {
                     s.reload_playlist_from_server(&id_undo);
@@ -635,37 +651,22 @@ impl Lyra {
         self.save_soon();
     }
 
-    fn finish_new_playlist(&mut self, pending: &str, title: &str, outcome: CreatePlaylistOutcome) {
+    fn finish_new_playlist(
+        &mut self,
+        pending: &str,
+        title: &str,
+        outcome: playlist_save::SaveOutcome,
+    ) {
         match outcome {
-            CreatePlaylistOutcome::Complete(created) => {
-                self.reconcile_created(pending, created, true);
-            }
-            CreatePlaylistOutcome::TracksIncomplete { playlist, error } => {
-                if playlist.id.trim().is_empty() {
-                    self.finish_playlist_create_uncertain(pending, title, &error);
-                    return;
+            playlist_save::SaveOutcome::Created(playlist, missing) => {
+                self.reconcile_created(pending, *playlist, missing.is_none());
+                // Preserve both the confirmed prefix and the unconfirmed suffix from
+                // the request. A refresh can remove the optimistic entry at any time.
+                if let Some((list, error)) = missing {
+                    self.offer_rest(list, &error);
                 }
-                let optimistic_tracks = self
-                    .playlists
-                    .get(pending)
-                    .and_then(Load::ready)
-                    .map(|playlist| playlist.tracks.clone())
-                    .unwrap_or_default();
-                let created_id = playlist.id.clone();
-                let created_title = if playlist.title.trim().is_empty() {
-                    title.to_string()
-                } else {
-                    playlist.title.clone()
-                };
-                self.reconcile_created(pending, playlist, false);
-                let list = super::playlist_save::Unfinished::created_incomplete(
-                    created_id,
-                    created_title,
-                    optimistic_tracks,
-                );
-                self.offer_rest(list, &error);
             }
-            CreatePlaylistOutcome::ResponseUnreadable(error) => {
+            playlist_save::SaveOutcome::ResponseUncertain(error) => {
                 self.finish_playlist_create_uncertain(pending, title, &error);
             }
         }
@@ -843,6 +844,10 @@ impl Lyra {
         }
         self.clear_local_playlist_order(id);
     }
+}
+
+pub(super) fn is_pending_playlist(id: &str) -> bool {
+    id.starts_with(PENDING_PREFIX)
 }
 
 fn pending_playlists(s: &Lyra) -> Vec<Playlist> {
@@ -1025,6 +1030,63 @@ mod tests {
             lyra.toast
                 .as_ref()
                 .is_some_and(|toast| toast.text.contains("Added the rest"))
+        );
+    }
+
+    #[test]
+    fn refresh_during_pending_create_keeps_requested_tracks_for_add_rest() {
+        let mut lyra = Lyra::new(Backend::mock(), Saved::default());
+        lyra.sync = true;
+        lyra.boot();
+        lyra.defer_spawns = true;
+        lyra.open_new_playlist(vec![song("42"), song("43")]);
+        lyra.new_playlist.as_mut().unwrap().name =
+            TextEdit::new(lyra_core::mock::CREATE_TRACKS_INCOMPLETE);
+        lyra.submit_new_playlist();
+        let create = lyra.deferred_spawns.remove(0);
+        let Page::Playlist(pending) = &lyra.page else {
+            panic!("expected the pending playlist, got {:?}", lyra.page);
+        };
+        assert!(pending.starts_with(PENDING_PREFIX));
+        let pending = pending.clone();
+
+        lyra.refresh();
+        assert!(
+            lyra.playlists
+                .get(&pending)
+                .and_then(Load::ready)
+                .is_some_and(|playlist| playlist.tracks.len() == 2),
+            "Refresh must keep the pending create's requested songs"
+        );
+        lyra.deferred_spawns.clear();
+
+        lyra.defer_spawns = false;
+        create(&mut lyra);
+        let Page::Playlist(id) = &lyra.page else {
+            panic!("expected the created playlist, got {:?}", lyra.page);
+        };
+        assert!(!id.starts_with(PENDING_PREFIX));
+        let id = id.clone();
+        assert!(lyra.can_add_rest(&id));
+        lyra.add_rest_of_playlist(&id);
+        assert!(!lyra.can_add_rest(&id));
+        let server_tracks = lyra.be.catalog.playlist(&id).unwrap().tracks;
+        assert_eq!(
+            server_tracks
+                .iter()
+                .map(|track| track.id.as_str())
+                .collect::<Vec<_>>(),
+            ["42", "43"]
+        );
+        assert_eq!(
+            lyra.playlists[&id]
+                .ready()
+                .unwrap()
+                .tracks
+                .iter()
+                .map(|track| track.id.as_str())
+                .collect::<Vec<_>>(),
+            ["42", "43"]
         );
     }
 
@@ -1236,6 +1298,146 @@ mod tests {
     }
 
     #[test]
+    fn failed_second_append_batch_reloads_the_accepted_prefix() {
+        let (mut lyra, id) = app_with_playlist("Partial", vec![song("first")]);
+        let mut tracks: Vec<_> = (0..150).map(|i| song(&format!("new-{i}"))).collect();
+        tracks[120] = song("fail-track");
+        lyra.add_tracks_to_playlist(&id, tracks);
+        let saved = server_ids(&lyra, &id);
+        assert_eq!(saved.len(), 101);
+        assert_eq!(saved.last().unwrap(), "new-99");
+        assert_eq!(ids(&lyra, &id), saved);
+    }
+
+    #[test]
+    fn large_playlist_create_and_append_batch_in_chunks_of_100() {
+        use lyra_core::{
+            Album, Artist, Catalog, Item, LibraryAdd, Lyrics, Playlist, SearchResults, Shelf,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct BatchSpyCatalog {
+            inner: lyra_core::mock::MockCatalog,
+            create_sizes: Mutex<Vec<usize>>,
+            append_sizes: Mutex<Vec<usize>>,
+        }
+
+        impl Catalog for BatchSpyCatalog {
+            fn home(&self) -> lyra_core::Result<Vec<Shelf>> {
+                self.inner.home()
+            }
+            fn search(&self, q: &str) -> lyra_core::Result<SearchResults> {
+                self.inner.search(q)
+            }
+            fn suggestions(&self, q: &str) -> lyra_core::Result<Vec<String>> {
+                self.inner.suggestions(q)
+            }
+            fn album(&self, id: &str) -> lyra_core::Result<Album> {
+                self.inner.album(id)
+            }
+            fn playlist(&self, id: &str) -> lyra_core::Result<Playlist> {
+                self.inner.playlist(id)
+            }
+            fn artist(&self, id: &str) -> lyra_core::Result<Artist> {
+                self.inner.artist(id)
+            }
+            fn lyrics(&self, id: &str) -> lyra_core::Result<Lyrics> {
+                self.inner.lyrics(id)
+            }
+            fn library_playlists(&self) -> lyra_core::Result<Vec<Playlist>> {
+                self.inner.library_playlists()
+            }
+            fn library_albums(&self) -> lyra_core::Result<Vec<Album>> {
+                self.inner.library_albums()
+            }
+            fn library_songs(&self, offset: usize) -> lyra_core::Result<Vec<Track>> {
+                self.inner.library_songs(offset)
+            }
+            fn recently_played(&self) -> lyra_core::Result<Vec<Item>> {
+                self.inner.recently_played()
+            }
+            fn recently_added(&self) -> lyra_core::Result<Vec<Item>> {
+                self.inner.recently_added()
+            }
+            fn add_to_library(&self, kind: LibraryAdd, id: &str) -> lyra_core::Result<()> {
+                self.inner.add_to_library(kind, id)
+            }
+            fn library_artists(&self) -> lyra_core::Result<Vec<Artist>> {
+                self.inner.library_artists()
+            }
+            fn library_artist(&self, id: &str) -> lyra_core::Result<Artist> {
+                self.inner.library_artist(id)
+            }
+            fn made_for_you(&self) -> lyra_core::Result<Vec<Playlist>> {
+                self.inner.made_for_you()
+            }
+            fn image(&self, url: &str) -> lyra_core::Result<Vec<u8>> {
+                self.inner.image(url)
+            }
+            fn create_library_playlist(
+                &self,
+                name: &str,
+                desc: Option<&str>,
+                tracks: &[Track],
+            ) -> lyra_core::Result<Playlist> {
+                self.create_sizes.lock().unwrap().push(tracks.len());
+                self.inner.create_library_playlist(name, desc, tracks)
+            }
+            fn add_playlist_tracks(&self, id: &str, tracks: &[Track]) -> lyra_core::Result<()> {
+                self.append_sizes.lock().unwrap().push(tracks.len());
+                self.inner.add_playlist_tracks(id, tracks)
+            }
+        }
+
+        fn spy_backend() -> (Backend, Arc<BatchSpyCatalog>) {
+            let spy = Arc::new(BatchSpyCatalog {
+                inner: lyra_core::mock::MockCatalog::default(),
+                create_sizes: Mutex::new(Vec::new()),
+                append_sizes: Mutex::new(Vec::new()),
+            });
+            let mut be = Backend::mock();
+            be.catalog = spy.clone();
+            (be, spy)
+        }
+
+        // Creating with 150 tracks sends the first 100 with the create and appends [50].
+        let (be, spy) = spy_backend();
+        let mut lyra = Lyra::new(be, Saved::default());
+        lyra.sync = true;
+        lyra.boot();
+        let created_tracks: Vec<Track> = (0..150).map(|i| song(&format!("new-{i}"))).collect();
+        let created_ids: Vec<String> = created_tracks.iter().map(|t| t.id.clone()).collect();
+        lyra.open_new_playlist(created_tracks);
+        lyra.new_playlist.as_mut().unwrap().name = TextEdit::new("Long Mix");
+        lyra.submit_new_playlist();
+        assert_eq!(spy.create_sizes.lock().unwrap().as_slice(), &[100]);
+        assert_eq!(spy.append_sizes.lock().unwrap().as_slice(), &[50]);
+        let Page::Playlist(id) = &lyra.page else {
+            panic!("expected the created playlist, got {:?}", lyra.page);
+        };
+        let id = id.clone();
+        assert_eq!(ids(&lyra, &id), created_ids);
+        assert_eq!(server_ids(&lyra, &id), created_ids);
+
+        // Appending 150 tracks sends ordered chunks [100, 50].
+        let (be, spy) = spy_backend();
+        let mut lyra = Lyra::new(be, Saved::default());
+        lyra.sync = true;
+        lyra.boot();
+        lyra.load_playlist("pl-0");
+        let mut expected_server = server_ids(&lyra, "pl-0");
+        let mut expected_local = ids(&lyra, "pl-0");
+        let added: Vec<Track> = (0..150).map(|i| song(&format!("add-{i}"))).collect();
+        let added_ids: Vec<String> = added.iter().map(|t| t.id.clone()).collect();
+        expected_server.extend(added_ids.iter().cloned());
+        expected_local.extend(added_ids);
+        lyra.add_tracks_to_playlist("pl-0", added);
+        assert_eq!(spy.append_sizes.lock().unwrap().as_slice(), &[100, 50]);
+        assert_eq!(server_ids(&lyra, "pl-0"), expected_server);
+        assert_eq!(ids(&lyra, "pl-0"), expected_local);
+    }
+
+    #[test]
     fn reorder_and_remove_rewrite_server_list_and_preserve_duplicate_copies() {
         let tracks = vec![song("1"), song("2"), song("1"), song("3")];
         let (mut lyra, id) = app_with_playlist("Editable", tracks);
@@ -1319,6 +1521,31 @@ mod tests {
     }
 
     #[test]
+    fn epoch_guard_cancels_rewrite_after_get_without_replacing_server_tracks() {
+        let (mut lyra, id) = app_with_playlist("Guarded", vec![song("a"), song("b")]);
+        let old_epoch = lyra.settings.epoch();
+        let (_, expected) = lyra.be.catalog.playlist_for_update(&id).unwrap();
+        let desired = vec![expected[1].clone(), expected[0].clone()];
+
+        lyra.sign_out();
+        assert!(!old_epoch.current(), "sign-out advances the account epoch");
+
+        assert!(matches!(
+            lyra.be
+                .catalog
+                .edit_library_playlist_tracks_guarded(&id, &expected, &desired, &|| {
+                    ensure_epoch_current(&old_epoch)
+                }),
+            Err(lyra_core::Error::Unauthorized)
+        ));
+        assert_eq!(server_ids(&lyra, &id), ["a", "b"]);
+        assert_eq!(
+            lyra.be.catalog.playlist_for_update(&id).unwrap().1,
+            expected
+        );
+    }
+
+    #[test]
     fn delete_requires_confirmation_prunes_state_and_keeps_rows_on_failure() {
         let (mut lyra, id) = app_with_playlist("Delete me", vec![song("a"), song("b")]);
         lyra.toggle_playlist_pin(&id);
@@ -1389,6 +1616,56 @@ mod tests {
         lyra.offline_mode = true;
         lyra.open_delete_playlist(&keep);
         assert!(lyra.delete_playlist_prompt.is_none());
+    }
+
+    #[test]
+    fn delete_completion_invalidates_a_delayed_library_list_refresh() {
+        let (mut lyra, id) = app_with_playlist("Delete during refresh", vec![song("a")]);
+        lyra.startup.force_refresh = true;
+        lyra.load_library_playlists();
+        lyra.startup.force_refresh = false;
+        assert!(
+            lyra.lib_playlists
+                .ready()
+                .unwrap()
+                .iter()
+                .any(|playlist| playlist.id == id)
+        );
+
+        // Simulate a startup snapshot refresh already in flight when the delete finishes.
+        lyra.defer_spawns = true;
+        lyra.startup.force_refresh = true;
+        lyra.load_library_playlists();
+        lyra.startup.force_refresh = false;
+        let stale_list_refresh = lyra.deferred_spawns.remove(0);
+        lyra.deferred_spawns.clear();
+
+        lyra.open_delete_playlist(&id);
+        lyra.confirm_delete_playlist();
+        let delete_completion = lyra.deferred_spawns.remove(0);
+        lyra.defer_spawns = false;
+        delete_completion(&mut lyra);
+        assert!(!lyra.playlists.contains_key(&id));
+        assert!(
+            !lyra
+                .lib_playlists
+                .ready()
+                .unwrap()
+                .iter()
+                .any(|playlist| playlist.id == id)
+        );
+
+        stale_list_refresh(&mut lyra);
+        assert!(!lyra.playlists.contains_key(&id));
+        assert!(
+            !lyra
+                .lib_playlists
+                .ready()
+                .unwrap()
+                .iter()
+                .any(|playlist| playlist.id == id),
+            "a library list refresh started before the delete must not restore the playlist"
+        );
     }
 
     #[test]

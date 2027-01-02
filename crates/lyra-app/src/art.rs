@@ -1017,13 +1017,16 @@ fn fetch_http_inner(
                     .ok()?;
                 return (bytes.len() as u64 == length).then_some(bytes);
             }
+            if status != 200 {
+                return None;
+            }
             let bytes = response
                 .body_mut()
                 .with_config()
-                .limit(end.saturating_add(1))
+                .limit(limit)
                 .read_to_vec()
                 .ok()?;
-            if bytes.len() as u64 != end {
+            if (bytes.len() as u64) < end {
                 return None;
             }
             return Some(bytes[start as usize..end as usize].to_vec());
@@ -2599,24 +2602,71 @@ mod tests {
         }
     }
 
-    fn loopback_test_loader(
-        max_workers: usize,
-        max_queued: usize,
-        offline_mode: bool,
-    ) -> super::ArtLoader {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+    fn loopback_agent(max_idle_per_host: usize) -> ureq::Agent {
+        ureq::Agent::config_builder()
             .https_only(false)
             .proxy(None)
             .http_status_as_error(false)
             .max_redirects(0)
             .max_idle_connections(16)
-            .max_idle_connections_per_host(max_workers)
+            .max_idle_connections_per_host(max_idle_per_host)
             .max_idle_age(Duration::from_secs(30))
             .timeout_connect(Some(Duration::from_secs(5)))
             .timeout_recv_response(Some(Duration::from_secs(10)))
             .timeout_global(Some(Duration::from_secs(15)))
             .build()
-            .into();
+            .into()
+    }
+
+    #[cfg(feature = "real")]
+    fn serve_http_status(
+        status_line: &'static str,
+        body: Vec<u8>,
+        requests: usize,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..requests {
+                let (mut stream, _) = listener.accept().expect("accept request");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).expect("read request");
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let header = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if stream.write_all(header.as_bytes()).is_err()
+                    || stream.write_all(&body).is_err()
+                    || stream.flush().is_err()
+                {
+                    continue;
+                }
+            }
+        });
+        (format!("http://{addr}/asset.bin"), handle)
+    }
+
+    #[cfg(feature = "real")]
+    fn serve_http_200(body: Vec<u8>, requests: usize) -> (String, std::thread::JoinHandle<()>) {
+        serve_http_status("200 OK", body, requests)
+    }
+
+    fn loopback_test_loader(
+        max_workers: usize,
+        max_queued: usize,
+        offline_mode: bool,
+    ) -> super::ArtLoader {
+        let agent = loopback_agent(max_workers);
         super::ArtLoader::with_runner(
             max_workers,
             max_queued,
@@ -3083,6 +3133,59 @@ mod tests {
         assert_eq!(server.total_requests(), 3);
         let order = server.request_order();
         assert_eq!(order, ["/blocker-evict", "/s-5-large", "/s-4"]);
+    }
+
+    #[cfg(feature = "real")]
+    #[test]
+    fn fetch_http_range_accepts_200_fallback_within_max_end_and_extracts_requested_slice() {
+        let body: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let (url, server) = serve_http_200(body.clone(), 2);
+        let agent = loopback_agent(2);
+        let allow = |u: &str| u.starts_with("http://127.0.0.1:");
+
+        let first = super::fetch_http_range(&agent, &url, 0, 512, 8192, allow)
+            .expect("200 fallback should return the requested prefix slice");
+        assert_eq!(first.as_slice(), &body[..512]);
+
+        let second = super::fetch_http_range(&agent, &url, 512, 512, 8192, allow)
+            .expect("200 fallback should return the requested interior slice");
+        assert_eq!(second.as_slice(), &body[512..1024]);
+
+        server.join().unwrap();
+    }
+
+    #[cfg(feature = "real")]
+    #[test]
+    fn fetch_http_range_rejects_200_fallback_exceeding_max_end() {
+        let body = vec![0xAB; 4096];
+        let (url, server) = serve_http_200(body, 1);
+        let agent = loopback_agent(1);
+
+        let result = super::fetch_http_range(&agent, &url, 0, 512, 1024, |u| {
+            u.starts_with("http://127.0.0.1:")
+        });
+        assert!(
+            result.is_none(),
+            "a 200 response larger than max_end must be rejected"
+        );
+        server.join().unwrap();
+    }
+
+    #[cfg(feature = "real")]
+    #[test]
+    fn fetch_http_range_rejects_non_200_or_206_statuses() {
+        let agent = loopback_agent(2);
+        let allow = |u: &str| u.starts_with("http://127.0.0.1:");
+
+        for status_line in ["204 No Content", "416 Range Not Satisfiable"] {
+            let (url, server) = serve_http_status(status_line, Vec::new(), 1);
+            let result = super::fetch_http_range(&agent, &url, 0, 512, 4096, allow);
+            assert!(
+                result.is_none(),
+                "a {status_line} response must be rejected"
+            );
+            server.join().unwrap();
+        }
     }
 
     #[test]

@@ -450,7 +450,7 @@ fn curve_fills(points: &[[f32; 2]], zero_y: f32) -> Vec<(bool, Vec<[f32; 2]>)> {
         let last = *run.last().unwrap();
         let starts_off = (first[1] - zero_y).abs() > 0.05;
         let ends_off = (last[1] - zero_y).abs() > 0.05;
-        if !starts_off && !ends_off {
+        if run.iter().all(|p| (p[1] - zero_y).abs() <= 0.05) {
             continue;
         }
         let mut polygon = Vec::with_capacity(run.len() + 2);
@@ -595,6 +595,7 @@ fn handle_drag(s: &mut Lyra, layout: GraphLayout, index: usize, d: &mut Drag, tx
                 0.0,
                 if already_selected { 1.0 } else { 0.0 },
             ]);
+            d.data = if s.equalizer.enabled { 0.0 } else { 1.0 };
             if !already_selected {
                 s.eq_param_selected = index;
                 tx.instant();
@@ -619,7 +620,15 @@ fn handle_drag(s: &mut Lyra, layout: GraphLayout, index: usize, d: &mut Drag, tx
             let data = d.data_rect();
             if d.cancelled() {
                 if data[2] >= 0.5 {
-                    s.preview_parametric_point(index, data[0], data[1]);
+                    // Restore the model without live-sending an enabled curve first. A drag
+                    // that started disabled only needs one final disabled live update.
+                    s.set_equalizer_filter_frequency_preview(index, data[0]);
+                    s.set_equalizer_filter_gain_preview(index, data[1]);
+                    if d.data >= 0.5 {
+                        s.set_equalizer_enabled(false);
+                    } else {
+                        s.commit_equalizer_filter();
+                    }
                     tx.instant();
                 }
                 return;
@@ -1153,5 +1162,122 @@ mod tests {
         assert_eq!(rt.state.eq_param_selected, 2);
         click_at(&mut rt, x, y);
         assert_eq!(rt.state.eq_param_selected, 0);
+    }
+
+    #[test]
+    fn curve_fills_shades_peaking_filter_with_near_zero_endpoints() {
+        let layout = GraphLayout::new(TEST_WIDTH);
+        let filter = ParamFilter {
+            kind: ParamFilterKind::Peak,
+            frequency: 1_000.0,
+            gain: 6.0,
+            q: 1.41,
+            ..ParamFilter::default()
+        };
+        let mut curve = lyra_core::ParamEq::default();
+        assert!(curve.push(filter));
+        let mut frequencies = Vec::with_capacity(CURVE_SAMPLE_MAX);
+        for index in 0..CURVE_SAMPLE_MAX {
+            let fraction = index as f32 / (CURVE_SAMPLE_MAX - 1) as f32;
+            frequencies
+                .push(EQ_PARAM_FREQ_MIN * (EQ_PARAM_FREQ_MAX / EQ_PARAM_FREQ_MIN).powf(fraction));
+        }
+        frequencies.push(filter.frequency);
+        frequencies.sort_unstable_by(f32::total_cmp);
+        frequencies.dedup();
+        let mut gains = vec![0.0_f32; frequencies.len()];
+        lyra_core::parametric_response_db(&curve, 48_000, &frequencies, &mut gains);
+        let points: Vec<[f32; 2]> = frequencies
+            .iter()
+            .zip(gains.iter())
+            .map(|(frequency, gain)| [freq_to_x(&layout, *frequency), db_to_y(&layout, *gain)])
+            .collect();
+        let zero_y = db_to_y(&layout, 0.0);
+        let fills = curve_fills(&points, zero_y);
+        assert!(
+            fills
+                .iter()
+                .any(|(above, polygon)| *above && polygon.len() >= 3),
+            "peaking filter with near-zero endpoints should shade its boost lobe"
+        );
+        let peak_y = db_to_y(&layout, 6.0);
+        assert!(
+            fills
+                .iter()
+                .any(|(above, polygon)| *above && polygon.iter().any(|p| p[1] <= peak_y + 2.0)),
+            "boost fill should reach near the +6 dB peak"
+        );
+    }
+
+    #[test]
+    fn curve_fills_shades_interior_lobes_between_zero_crossings() {
+        let zero_y = 100.0;
+        let points = [
+            [0.0, zero_y],
+            [10.0, zero_y - 30.0],
+            [20.0, zero_y + 20.0],
+            [30.0, zero_y - 30.0],
+            [40.0, zero_y],
+        ];
+        let fills = curve_fills(&points, zero_y);
+        assert_eq!(
+            fills.iter().filter(|(above, _)| *above).count(),
+            2,
+            "two boost lobes should get fills"
+        );
+        assert_eq!(
+            fills.iter().filter(|(above, _)| !*above).count(),
+            1,
+            "the interior cut lobe should get a fill"
+        );
+        assert!(
+            fills.iter().all(|(_, polygon)| polygon.len() >= 3),
+            "every shaded lobe needs a closed polygon"
+        );
+    }
+
+    #[test]
+    fn drag_cancel_preserves_disabled_equalizer() {
+        let mut app = app_with_filters(&[ParamFilter {
+            kind: ParamFilterKind::Peak,
+            frequency: 1_000.0,
+            gain: 6.0,
+            q: 1.0,
+            ..ParamFilter::default()
+        }]);
+        app.equalizer.enabled = false;
+        let mut rt = Runtime::new(app, test_view, (480.0, 300.0), Env::default());
+        rt.frame(0.0);
+        rt.frame(0.2);
+        assert!(!rt.state.equalizer.enabled);
+
+        let graph_rect = rt.presented("eq-param-graph").expect("graph").0;
+        let layout = GraphLayout::new(TEST_WIDTH);
+        let (start_x, start_y) = handle_center_in_window(&rt, 0);
+        let target = (
+            graph_rect[0] + freq_to_x(&layout, 2_000.0),
+            graph_rect[1] + db_to_y(&layout, -6.0),
+        );
+        rt.pointer_down(start_x, start_y);
+        rt.pointer_move(target.0, target.1);
+        rt.frame(0.016);
+        assert!(
+            rt.state.equalizer.enabled,
+            "dragging previews the curve with the EQ enabled"
+        );
+
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::NONE,
+        });
+        rt.frame(0.08);
+        rt.frame(0.08);
+        assert!(
+            !rt.state.equalizer.enabled,
+            "cancelling a drag should restore the EQ's disabled state"
+        );
+        let filter = *rt.state.equalizer.parametric.get(0).unwrap();
+        assert!((filter.frequency - 1_000.0).abs() < 1e-3);
+        assert!((filter.gain - 6.0).abs() < 1e-3);
     }
 }

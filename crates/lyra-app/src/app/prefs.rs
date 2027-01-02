@@ -1312,7 +1312,7 @@ mod tests {
     #[test]
     fn named_equalizer_presets_are_bounded_and_sanitized_when_loaded() {
         use super::super::sound::{EQ_NAMED_PRESET_MAX, EQ_NAMED_PRESET_NAME_MAX};
-        use lyra_core::{EQ_PREAMP_MAX_DB, EQ_PREAMP_MIN_DB};
+        use lyra_core::{EQ_PREAMP_FLOOR_DB, EQ_PREAMP_MAX_DB, EQ_PREAMP_MIN_DB};
 
         let long_name = "x".repeat(EQ_NAMED_PRESET_NAME_MAX + 10);
         let mut raw_presets = vec![
@@ -1352,6 +1352,12 @@ mod tests {
                 "preamp": 0.0,
                 "auto_preamp": true
             }),
+            serde_json::json!({
+                "name": "Very Deep",
+                "parametric": [],
+                "preamp": -99999.0,
+                "auto_preamp": false
+            }),
         ];
         for index in 0..(EQ_NAMED_PRESET_MAX + 5) {
             raw_presets.push(serde_json::json!({
@@ -1384,7 +1390,8 @@ mod tests {
             2000.0
         );
         assert!(saved.eq_named_presets[first].auto_preamp);
-        assert_eq!(saved.eq_named_presets[first].preamp, EQ_PREAMP_MIN_DB);
+        assert_eq!(saved.eq_named_presets[first].preamp, -99.0);
+        assert!(saved.eq_named_presets[first].preamp < EQ_PREAMP_MIN_DB);
         assert_eq!(
             saved
                 .eq_named_presets
@@ -1399,13 +1406,43 @@ mod tests {
             .find(|preset| preset.name.chars().count() == EQ_NAMED_PRESET_NAME_MAX)
             .expect("long name truncated");
         assert_eq!(bounded_name.name, "x".repeat(EQ_NAMED_PRESET_NAME_MAX));
+        let very_deep = saved
+            .eq_named_presets
+            .iter()
+            .find(|preset| preset.name == "Very Deep")
+            .expect("very deep preset");
+        assert_eq!(very_deep.preamp, EQ_PREAMP_FLOOR_DB);
         assert!(saved.eq_named_presets.iter().all(|preset| {
-            preset.preamp >= EQ_PREAMP_MIN_DB && preset.preamp <= EQ_PREAMP_MAX_DB
+            preset.preamp >= EQ_PREAMP_FLOOR_DB && preset.preamp <= EQ_PREAMP_MAX_DB
         }));
 
         let direct: Saved = serde_json::from_value(raw).unwrap();
         assert_eq!(direct.eq_named_presets.len(), EQ_NAMED_PRESET_MAX);
         assert_eq!(direct.eq_named_presets, saved.eq_named_presets);
+    }
+
+    #[test]
+    fn strong_stacked_boost_preamp_survives_prefs_round_trip() {
+        let raw = serde_json::json!({
+            "equalizer": {
+                "enabled": true,
+                "preset": "Custom",
+                "auto_preamp": false,
+                "preamp": -72.5,
+                "mode": "parametric"
+            }
+        });
+        for saved in [
+            saved_from_value(&raw),
+            serde_json::from_value::<Saved>(raw.clone()).unwrap(),
+        ] {
+            assert_eq!(saved.equalizer.preamp, -72.5);
+            let serialized = serde_json::to_string(&saved).unwrap();
+            let back: Saved = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(back.equalizer.preamp, -72.5);
+            let from_value = saved_from_value(&serde_json::to_value(&saved).unwrap());
+            assert_eq!(from_value.equalizer.preamp, -72.5);
+        }
     }
 
     #[test]

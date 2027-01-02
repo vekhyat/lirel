@@ -547,33 +547,8 @@ impl Lyra {
 
     // ── Artist favourites ───────────────────────────────────────────────────
 
-    /// Uses only a verified catalog relationship ID from the library artist, never an inferred
-    /// or library-scoped ID.
-    pub(super) fn hydrate_library_artists_favorites(&mut self) {
-        if self.offline_mode || !self.can_spawn() || !self.rating_account_available() {
-            return;
-        }
-        let Some(list) = self.lib_artists.ready() else {
-            return;
-        };
-        let mut targets = Vec::new();
-        let mut seen = HashSet::new();
-        for artist in list {
-            if artist.favorite.is_known() {
-                continue;
-            }
-            let Some(catalog_id) = library_artist_catalog_id(artist) else {
-                continue;
-            };
-            if seen.insert(catalog_id.clone()) {
-                targets.push((artist.id.clone(), catalog_id));
-            }
-        }
-        if !targets.is_empty() {
-            self.spawn_library_artist_favorite_hydration(targets);
-        }
-    }
-
+    /// Hydrates the open library artist detail from a verified catalog relationship ID, never
+    /// from an inferred or library-scoped ID.
     pub(super) fn hydrate_library_artist_detail_favorite(&mut self, page_id: &str) {
         if self.offline_mode || !self.can_spawn() || !self.rating_account_available() {
             return;
@@ -604,54 +579,48 @@ impl Lyra {
             self.apply_artist_favorite_state(&catalog_id, Some(page_id), state);
             return;
         }
-        self.spawn_library_artist_favorite_hydration(vec![(page_id.to_string(), catalog_id)]);
+        self.spawn_library_artist_favorite_hydration(page_id.to_string(), catalog_id);
     }
 
-    fn spawn_library_artist_favorite_hydration(&mut self, targets: Vec<(String, String)>) {
+    fn spawn_library_artist_favorite_hydration(&mut self, page_id: String, catalog_id: String) {
         let epoch = self.settings.epoch();
         let worker_epoch = epoch.clone();
         let generation = self.catalog_gen;
         self.spawn(
             "library artist favorites",
             move |be| {
-                let mut out = Vec::new();
-                for (page_id, catalog_id) in targets {
-                    if !worker_epoch.current() {
-                        break;
+                if !worker_epoch.current() {
+                    return None;
+                }
+                match worker_epoch.request(|| be.catalog.artist_summary(&catalog_id)) {
+                    Ok(Some(artist)) if artist.favorite.is_known() => {
+                        Some((page_id, catalog_id, artist.favorite))
                     }
-                    match worker_epoch.request(|| be.catalog.artist_summary(&catalog_id)) {
-                        Ok(Some(artist)) if artist.favorite.is_known() => {
-                            out.push((page_id, catalog_id, artist.favorite));
-                        }
-                        Ok(_) => {}
-                        Err(lyra_core::Error::Unauthorized) => break,
-                        Err(err) => {
-                            log::debug!(
-                                "library artist favorite unavailable for {catalog_id}: {err}"
-                            );
-                        }
+                    Ok(_) => None,
+                    Err(lyra_core::Error::Unauthorized) => None,
+                    Err(err) => {
+                        log::debug!("library artist favorite unavailable for {catalog_id}: {err}");
+                        None
                     }
                 }
-                out
             },
-            move |s, entries| {
+            move |s, entry| {
                 if generation != s.catalog_gen || !epoch.current() {
                     return false;
                 }
-                let mut changed = false;
-                for (page_id, catalog_id, state) in entries {
-                    if !state.is_known() || s.artist_favorite_pending.contains_key(&catalog_id) {
-                        continue;
-                    }
-                    if let Some((_, at)) = s.artist_favorite_overrides.get(&catalog_id).copied()
-                        && s.clock - at < FAVORITE_SYNC_SECS
-                    {
-                        continue;
-                    }
-                    s.apply_artist_favorite_state(&catalog_id, Some(&page_id), state);
-                    changed = true;
+                let Some((page_id, catalog_id, state)) = entry else {
+                    return false;
+                };
+                if !state.is_known() || s.artist_favorite_pending.contains_key(&catalog_id) {
+                    return false;
                 }
-                changed
+                if let Some((_, at)) = s.artist_favorite_overrides.get(&catalog_id).copied()
+                    && s.clock - at < FAVORITE_SYNC_SECS
+                {
+                    return false;
+                }
+                s.apply_artist_favorite_state(&catalog_id, Some(&page_id), state);
+                true
             },
         );
     }
@@ -1402,19 +1371,6 @@ mod tests {
             FavoriteState::NotFavorite
         );
         assert!(detail_app.artist_favorite_available("r.lib"));
-
-        let mut list_app = app();
-        list_app.lib_artists = Load::Ready(vec![artist(
-            "r.list",
-            Some("artist-2"),
-            FavoriteState::Unknown,
-        )]);
-        list_app.hydrate_library_artists_favorites();
-        assert_eq!(
-            list_app.lib_artists.ready().unwrap()[0].favorite,
-            FavoriteState::NotFavorite
-        );
-        assert!(list_app.artist_favorite_available("r.list"));
 
         let mut offline = app();
         offline.lib_artists = Load::Ready(vec![artist(

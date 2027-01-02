@@ -8,7 +8,7 @@
 use serde::{Serialize, Serializer};
 use std::fmt;
 
-use super::{EQ_PREAMP_MAX_DB, EQ_PREAMP_MIN_DB, preamp_for_peak_db};
+use super::{EQ_PREAMP_FLOOR_DB, EQ_PREAMP_MAX_DB, preamp_for_peak_db};
 
 /// Most parametric filters kept on one curve.
 pub const EQ_PARAM_MAX_FILTERS: usize = 24;
@@ -267,7 +267,8 @@ impl ParamEq {
 /// A parsed Equalizer APO / AutoEq profile.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EqProfile {
-    /// Preamp in dB, already clamped to the player's manual range.
+    /// Preamp in dB, already clamped to the storable range (including deeper automatic
+    /// attenuation than the manual controls offer).
     pub preamp_db: f32,
     pub filters: ParamEq,
     /// Lines that were malformed, unsupported, or did not fit the 24-filter capacity.
@@ -325,7 +326,7 @@ impl EqProfile {
             return None;
         }
         let preamp_db = if preamp.is_finite() {
-            preamp.clamp(f64::from(EQ_PREAMP_MIN_DB), f64::from(EQ_PREAMP_MAX_DB)) as f32
+            preamp.clamp(f64::from(EQ_PREAMP_FLOOR_DB), f64::from(EQ_PREAMP_MAX_DB)) as f32
         } else {
             0.0
         };
@@ -929,8 +930,10 @@ mod tests {
             (point.frequency, point.gain, point.q),
             (EQ_PARAM_FREQ_MAX, EQ_PARAM_GAIN_MAX_DB, EQ_PARAM_Q_MIN)
         );
-        let capped_preamp = EqProfile::parse("Preamp: -80 dB").unwrap();
-        assert_eq!(capped_preamp.preamp_db, EQ_PREAMP_MIN_DB);
+        let strong_preamp = EqProfile::parse("Preamp: -80 dB").unwrap();
+        assert_eq!(strong_preamp.preamp_db, -80.0);
+        let floored_preamp = EqProfile::parse("Preamp: -5000 dB").unwrap();
+        assert_eq!(floored_preamp.preamp_db, EQ_PREAMP_FLOOR_DB);
         let boosted_preamp = EqProfile::parse("Preamp: 80 dB").unwrap();
         assert_eq!(boosted_preamp.preamp_db, EQ_PREAMP_MAX_DB);
 
@@ -1145,6 +1148,38 @@ mod tests {
             ..ParamFilter::default()
         }));
         assert_eq!(parametric_auto_preamp_db_for_rate(&cuts, 48_000), 0.0);
+    }
+
+    #[test]
+    fn profile_round_trip_preserves_stacked_boost_headroom_below_manual_range() {
+        let mut curve = ParamEq::default();
+        for _ in 0..3 {
+            assert!(curve.push(ParamFilter {
+                kind: ParamFilterKind::Peak,
+                frequency: 1_000.0,
+                gain: 24.0,
+                q: 1.0,
+                ..ParamFilter::default()
+            }));
+        }
+        let automatic = parametric_auto_preamp_db(&curve);
+        assert!(
+            automatic < crate::EQ_PREAMP_MIN_DB,
+            "stacked boosts need stronger attenuation than the manual minimum: {automatic}"
+        );
+        let profile = EqProfile {
+            preamp_db: automatic,
+            filters: curve,
+            skipped: 0,
+        };
+        let written = profile.write();
+        let parsed = EqProfile::parse(&written).expect("round trip");
+        assert!(
+            (parsed.preamp_db - automatic).abs() < 0.051,
+            "APO round trip lost headroom: {automatic} -> {} ({written})",
+            parsed.preamp_db
+        );
+        assert_eq!(parsed.filters, curve);
     }
 
     #[test]

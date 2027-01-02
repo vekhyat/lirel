@@ -1918,27 +1918,44 @@ pub trait Catalog: Send + Sync {
     }
 
     /// Reorders or removes existing occurrences with a fresh snapshot comparison before PUT.
+    ///
+    /// Apple's library API documents no conditional write for this full-list replacement, so
+    /// the GET/compare/PUT sequence cannot be made atomic by the server. Implementations must
+    /// prepare the request before `guard`, then call `guard` immediately before sending the
+    /// single PUT and never replay that PUT. `guard` lets callers cancel when the account epoch
+    /// changed after the fresh GET; returning an error must prevent the PUT.
+    fn edit_library_playlist_tracks_guarded(
+        &self,
+        id: &str,
+        expected: &[PlaylistTrackRef],
+        desired: &[PlaylistTrackRef],
+        guard: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let preserves = playlist_rewrite_preserves_contents(expected, desired);
+        let (playlist, current) = self.playlist_for_update(id)?;
+        if !playlist.is_library || !playlist.can_edit || playlist.is_favorite_songs() {
+            return Err(Error::ReadOnly);
+        }
+        if current != expected || !preserves {
+            return Err(Error::Conflict);
+        }
+        guard()?;
+        self.replace_library_playlist_tracks(id, desired)
+    }
+
+    /// Unconditional wrapper for callers without an account epoch guard.
     fn edit_library_playlist_tracks(
         &self,
         id: &str,
         expected: &[PlaylistTrackRef],
         desired: &[PlaylistTrackRef],
     ) -> Result<()> {
-        let (playlist, current) = self.playlist_for_update(id)?;
-        if !playlist.is_library || !playlist.can_edit || playlist.is_favorite_songs() {
-            return Err(Error::ReadOnly);
-        }
-        if current != expected {
-            return Err(Error::Conflict);
-        }
-        if !playlist_rewrite_preserves_contents(expected, desired) {
-            return Err(Error::Conflict);
-        }
-        self.replace_library_playlist_tracks(id, desired)
+        self.edit_library_playlist_tracks_guarded(id, expected, desired, &|| Ok::<(), Error>(()))
     }
 
     /// Full ordered replacement of a library playlist's tracks.
-    /// Callers normally use [`Catalog::edit_library_playlist_tracks`], which checks freshness.
+    /// Callers normally use [`Catalog::edit_library_playlist_tracks_guarded`], which checks
+    /// freshness and the caller's session immediately before the destructive replacement.
     fn replace_library_playlist_tracks(
         &self,
         _id: &str,
@@ -2021,12 +2038,25 @@ pub const EQ_BAND_LABELS: [&str; 10] = [
 pub const EQ_BANDS_HZ: [f64; 10] = [
     31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
 ];
-/// Lowest manual preamp. Each band response grows monotonically with its gain, so
-/// all ten at +12 dB bounds the automatic headroom for every valid slider setting.
-/// That curve needs less than 24 dB, leaving room for manual takeover.
-pub const EQ_PREAMP_MIN_DB: f32 = -24.0;
-/// Highest manual preamp, in dB.
+/// Lowest preamp offered by the manual controls. Stacked parametric boosts can need more
+/// attenuation than the 10-band curve's all-bands-at-+12 dB curve, which needs about 24 dB.
+pub const EQ_PREAMP_MIN_DB: f32 = -48.0;
+/// Highest preamp, in dB.
 pub const EQ_PREAMP_MAX_DB: f32 = 12.0;
+/// Hard lower bound for stored, imported, and automatically inherited preamp values. Automatic
+/// attenuation for 24 stacked boosts can exceed the manual slider range, and those values keep
+/// their headroom through profile round trips, preferences, manual takeover, and playback.
+pub const EQ_PREAMP_FLOOR_DB: f32 = -1200.0;
+
+/// Clamps a preamp value to the storable and playable range; non-finite values become 0 dB.
+pub fn clamp_eq_preamp_db(db: f32) -> f32 {
+    if db.is_finite() {
+        db.clamp(EQ_PREAMP_FLOOR_DB, EQ_PREAMP_MAX_DB)
+    } else {
+        0.0
+    }
+}
+
 /// Q of every equalizer band: one octave wide at the -3 dB points of the boost.
 pub const EQ_BAND_Q: f64 = std::f64::consts::SQRT_2;
 
@@ -2147,7 +2177,8 @@ pub struct EqualizerSettings {
     pub preset: EqualizerPreset,
     /// Lower the level to make room for the boosts, in place of `preamp`.
     pub auto_preamp: bool,
-    /// Preamp in dB (`[-24.0, +12.0]`) while `auto_preamp` is off.
+    /// Preamp in dB (`[-48.0, +12.0]` manually; takeover may inherit stronger attenuation) while
+    /// `auto_preamp` is off.
     pub preamp: f32,
     /// 10 band gains in dB (`[-12.0, +12.0]`).
     pub bands: [f32; 10],
@@ -2192,7 +2223,7 @@ impl From<SavedEqualizer> for EqualizerSettings {
             preset: saved.preset,
             // A preamp that someone set by hand stays as it is.
             auto_preamp: saved.auto_preamp.unwrap_or(saved.preamp == 0.0),
-            preamp: saved.preamp,
+            preamp: clamp_eq_preamp_db(saved.preamp),
             bands: saved.bands,
             mode: saved.mode,
             parametric: saved.parametric,
@@ -2240,7 +2271,7 @@ impl EqualizerSettings {
                 Some(rate) => self.preamp_db_for_rate(rate),
                 None => self.preamp_db(),
             };
-            self.preamp = current.clamp(EQ_PREAMP_MIN_DB, EQ_PREAMP_MAX_DB);
+            self.preamp = clamp_eq_preamp_db(current);
         }
         self.auto_preamp = auto;
     }
@@ -2270,10 +2301,13 @@ pub(crate) fn preamp_for_peak_db(peak: f64) -> f32 {
     }
     let tenths = (peak * 10.0 - 1e-9).ceil().max(0.0);
     if tenths == 0.0 {
-        0.0
-    } else {
-        -(tenths / 10.0) as f32
+        return 0.0;
     }
+    let db = -(tenths / 10.0);
+    if !db.is_finite() {
+        return EQ_PREAMP_FLOOR_DB;
+    }
+    db.clamp(f64::from(EQ_PREAMP_FLOOR_DB), 0.0) as f32
 }
 
 /// The preamp, in dB, that brings the highest point of the curve of `bands` at `rate` Hz down to
@@ -2619,6 +2653,58 @@ mod tests {
         let restored: EqualizerSettings =
             serde_json::from_str(&serde_json::to_string(&eq).unwrap()).unwrap();
         assert_eq!(restored.preamp_db(), automatic);
+    }
+
+    #[test]
+    fn stacked_parametric_boosts_keep_headroom_below_manual_minimum() {
+        assert_eq!(EQ_PREAMP_MIN_DB, -48.0);
+        let mut eq = EqualizerSettings {
+            mode: EqualizerMode::Parametric,
+            ..EqualizerSettings::default()
+        };
+        for _ in 0..3 {
+            assert!(eq.parametric.push(ParamFilter {
+                kind: ParamFilterKind::Peak,
+                frequency: 1_000.0,
+                gain: 24.0,
+                q: 1.0,
+                ..ParamFilter::default()
+            }));
+        }
+        let automatic = eq.preamp_db();
+        assert!(
+            automatic < EQ_PREAMP_MIN_DB,
+            "stacked boosts need stronger attenuation than the manual minimum: {automatic}"
+        );
+        let exported = EqProfile {
+            preamp_db: automatic,
+            filters: eq.parametric,
+            skipped: 0,
+        }
+        .write();
+        let imported = EqProfile::parse(&exported).expect("round trip");
+        assert!(
+            (imported.preamp_db - automatic).abs() < 0.051,
+            "APO round trip lost headroom: {automatic} -> {}",
+            imported.preamp_db
+        );
+
+        eq.set_auto_preamp(false);
+        assert_eq!(eq.preamp, automatic);
+        assert_eq!(eq.preamp_db(), automatic);
+        let saved: EqualizerSettings =
+            serde_json::from_str(&serde_json::to_string(&eq).unwrap()).unwrap();
+        assert_eq!(saved.preamp, automatic);
+        assert_eq!(saved.preamp_db(), automatic);
+
+        let mut manual = EqualizerSettings {
+            auto_preamp: false,
+            preamp: -48.0,
+            ..EqualizerSettings::default()
+        };
+        assert_eq!(manual.preamp_db(), -48.0);
+        manual.preamp = -1e9;
+        assert_eq!(clamp_eq_preamp_db(manual.preamp), EQ_PREAMP_FLOOR_DB);
     }
 
     #[test]
