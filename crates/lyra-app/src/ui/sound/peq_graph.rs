@@ -759,19 +759,17 @@ pub(super) fn graph(s: &Lyra, width: f32, t: Theme) -> El {
     };
 
     let grid_version = (layout.width.to_bits(), layout.height.to_bits(), t.dark);
-    let grid = memo("eq-param-graph-grid-memo", grid_version, || {
+    let grid = memo("eq-param-graph-grid", grid_version, || {
         let shape = build_grid_shape(&layout, t.dark);
         canvas(shape)
-            .key("eq-param-graph-grid")
             .absolute(0.0, 0.0)
             .size(layout.width, layout.height)
             .a11y_hidden()
     });
     let curve_ver = curve_version(s, &layout, t);
-    let curve = memo("eq-param-graph-curve-memo", curve_ver, || {
+    let curve = memo("eq-param-graph-curve", curve_ver, || {
         let shape = build_curve_shape(s, &layout, t);
         canvas(shape)
-            .key("eq-param-graph-curve")
             .absolute(0.0, 0.0)
             .size(layout.width, layout.height)
             .a11y_hidden()
