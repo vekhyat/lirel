@@ -436,6 +436,17 @@ impl Lyra {
         self.session_playlists.retain(|playlist| playlist.id != id);
         self.unfinished_playlists
             .retain(|playlist| playlist.playlist_id() != id);
+        if let Load::Ready(recent) = &mut self.recent {
+            recent.retain(
+                |item| !matches!(item, lyra_core::Item::Playlist(playlist) if playlist.id == id),
+            );
+        }
+        self.startup
+            .update::<Vec<lyra_core::Item>>("recent", |snapshot| {
+                snapshot.retain(|item| {
+                !matches!(item, lyra_core::Item::Playlist(playlist) if playlist.id == id)
+            });
+            });
         self.lib_view_cache.get_mut().clear();
         self.playlist_menu = None;
         self.row_drag = None;

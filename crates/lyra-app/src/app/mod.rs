@@ -988,6 +988,28 @@ impl Lyra {
         }
         let startup = startup::Snapshots::new(!be.mock);
         let mut loaded = startup.load_all();
+        if let (Load::Ready(playlists), Load::Ready(recent)) =
+            (&loaded.playlists, &mut loaded.recent)
+        {
+            let ids: HashSet<&str> = playlists
+                .iter()
+                .map(|playlist| playlist.id.as_str())
+                .collect();
+            let before = recent.len();
+            recent.retain(|item| {
+                !matches!(item, Item::Playlist(playlist) if !ids.contains(playlist.id.as_str()))
+            });
+            if recent.len() != before {
+                startup.update::<Vec<Item>>("recent", |snapshot| {
+                    snapshot.retain(|item| {
+                        !matches!(
+                            item,
+                            Item::Playlist(playlist) if !ids.contains(playlist.id.as_str())
+                        )
+                    });
+                });
+            }
+        }
         let mut hidden_duplicates = if be.mock || rune::is_headless() {
             crate::duplicates::HiddenDuplicates::in_memory()
         } else {

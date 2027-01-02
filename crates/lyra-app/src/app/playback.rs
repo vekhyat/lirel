@@ -237,7 +237,8 @@ impl Lyra {
             return;
         }
         self.queue_seq += 1;
-        if let Some(a) = self.albums.get(id).and_then(Load::ready) {
+        let complete = self.album_tracks_complete(id);
+        if complete && let Some(a) = self.albums.get(id).and_then(Load::ready) {
             let tracks = a.tracks.clone();
             self.play_tracks(tracks, start);
             return;
@@ -283,6 +284,26 @@ impl Lyra {
         }
     }
 
+    /// Drops play and menu actions waiting on an album whose remaining track pages failed.
+    pub(super) fn fail_incomplete_album_waiters(&mut self, id: &str, err: &lyra_core::Error) {
+        let message = crate::i18n::error(err);
+        let mut shown = false;
+        if matches!(
+            &self.pending_play,
+            Some(PendingPlay::Album { id: pending, .. }) if pending == id
+        ) {
+            self.pending_play = None;
+            self.show_error_toast(message.clone());
+            shown = true;
+        }
+        let before = self.after_load.len();
+        self.after_load
+            .retain(|(target, _)| !matches!(target, MenuTarget::Album(album) if album == id));
+        if self.after_load.len() != before && !shown {
+            self.show_error_toast(message);
+        }
+    }
+
     /// Runs `then` once the target's album or playlist is loaded. A card or row stands for one
     /// that may never have been opened.
     pub fn once_loaded(
@@ -304,7 +325,16 @@ impl Lyra {
             let (loading, failed) = match &target {
                 MenuTarget::Album(id) => {
                     let (loading, failed) = load_state(self.albums.get(id));
-                    (loading || self.album_loading_more.contains(id), failed)
+                    let complete = self.album_tracks_complete(id);
+                    let waiting = loading
+                        || (!complete
+                            && (self.album_loads.contains_key(id)
+                                || self.album_loading_more.contains(id)));
+                    if !waiting && !complete {
+                        (false, Some(tr!("toast.album_unavailable").to_string()))
+                    } else {
+                        (waiting, failed)
+                    }
                 }
                 MenuTarget::Playlist(id) => load_state(self.playlists.get(id)),
                 _ => (false, None),
@@ -327,10 +357,7 @@ impl Lyra {
             Some(PendingPlay::Album { id, start }) => match self.albums.get(id) {
                 Some(Load::Loading) => return,
                 Some(Load::Ready(album)) => {
-                    if self.album_loading_more.contains(id)
-                        && (matches!(start, Start::Shuffle)
-                            || matches!(start, Start::Track(i) if *i >= album.tracks.len()))
-                    {
+                    if !self.album_tracks_complete(id) {
                         return;
                     }
                     Ok((album.tracks.clone(), *start))

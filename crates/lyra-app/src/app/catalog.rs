@@ -228,11 +228,56 @@ impl Lyra {
         self.album_loads.retain(|key, _| albums.contains_key(key));
         self.album_loading_more
             .retain(|key| albums.contains_key(key));
+        self.startup
+            .pending_album_details
+            .retain(|key, _| albums.contains_key(key));
     }
 
     fn invalidate_album_load(&mut self, id: &str) {
         self.album_loads.remove(id);
         self.album_loading_more.remove(id);
+        self.startup.pending_album_details.remove(id);
+    }
+
+    /// Whether every track of a split-loaded album has arrived. Details for shelves or
+    /// popularity alone do not hold back playback of an already complete track list.
+    pub(super) fn album_tracks_complete(&self, id: &str) -> bool {
+        !self.album_loading_more.contains(id)
+            && !self
+                .startup
+                .pending_album_details
+                .get(id)
+                .is_some_and(|core| core.extra_tracks_next.is_some())
+    }
+
+    /// Requests the secondary details of a cached album whose earlier details request was
+    /// interrupted, failed, or never started. Returns whether a fresh request started.
+    fn reissue_album_details(&mut self, id: &str) -> bool {
+        if self.offline_mode || !self.can_spawn() || self.album_loads.contains_key(id) {
+            return false;
+        }
+        let Some(details_core) = self.startup.pending_album_details.get(id).cloned() else {
+            return false;
+        };
+        self.album_load_seq = self.album_load_seq.wrapping_add(1);
+        let token = self.album_load_seq;
+        self.album_loads.insert(id.to_string(), token);
+        if details_core.extra_tracks_next.is_some() {
+            self.album_loading_more.insert(id.to_string());
+        } else {
+            self.album_loading_more.remove(id);
+        }
+        let key = id.to_string();
+        let epoch = self.catalog_gen;
+        self.spawn(
+            "album details",
+            move |be| {
+                let res = be.catalog.album_details(&key, &details_core);
+                (key, res)
+            },
+            move |s, (id, res)| s.finish_album_details(epoch, id, token, res),
+        );
+        true
     }
 
     fn playlist_slot(s: &mut Self) -> PageSlot<'_, Playlist> {
@@ -583,8 +628,37 @@ impl Lyra {
     pub(super) fn library_changed(&mut self) {
         self.outdate_library_lists();
         // An older fetch that already ran cannot save its stale list over the startup snapshot.
-        let _ = self.startup.ticket("playlists");
-        let _ = self.startup.ticket("recent");
+        // Prune or remove what it did save too, so a deleted playlist cannot return next launch.
+        let keep: Option<HashSet<String>> = self
+            .lib_playlists
+            .ready()
+            .map(|list| list.iter().map(|playlist| playlist.id.clone()).collect());
+        match keep {
+            Some(ids) => {
+                self.startup
+                    .update::<Vec<Playlist>>("playlists", |snapshot| {
+                        snapshot.retain(|playlist| ids.contains(&playlist.id));
+                    });
+                let mut keep_recent = ids;
+                for playlist in &self.session_playlists {
+                    keep_recent.insert(playlist.id.clone());
+                }
+                if let Load::Ready(recent) = &mut self.recent {
+                    recent.retain(
+                        |item| !matches!(item, Item::Playlist(p) if !keep_recent.contains(&p.id)),
+                    );
+                }
+                self.startup.update::<Vec<Item>>("recent", |snapshot| {
+                    snapshot.retain(
+                        |item| !matches!(item, Item::Playlist(p) if !keep_recent.contains(&p.id)),
+                    );
+                });
+            }
+            None => {
+                self.startup.invalidate("playlists");
+                let _ = self.startup.ticket("recent");
+            }
+        }
         self.ensure_library_page();
     }
 
@@ -674,12 +748,14 @@ impl Lyra {
             self.favorites_stale.extend(open);
         }
         self.be.forget_catalog_cache();
+        let play = self.pending_play.take();
+        self.refresh_startup_catalog();
+        // Mock pins/folders must be hydrated under the new catalog generation, or their
+        // completions would be discarded. Signed-in catalogs hydrate in load_library_playlists.
         if !self.settings.creds.signed_in() {
             self.hydrate_library_pins();
             self.hydrate_playlist_folders();
         }
-        let play = self.pending_play.take();
-        self.refresh_startup_catalog();
         // The load that a Play button waited for starts over with it.
         match play {
             Some(PendingPlay::Album { id, start }) => self.play_album(&id, start),
@@ -949,6 +1025,9 @@ impl Lyra {
         }
         self.touch_album_page(id);
         if self.albums.get(id).is_some_and(load_kept) {
+            if matches!(self.albums.get(id), Some(Load::Ready(_))) {
+                self.reissue_album_details(id);
+            }
             return;
         }
         self.invalidate_album_load(id);
@@ -1009,6 +1088,13 @@ impl Lyra {
                     catalog_id: core.catalog_id.clone(),
                     needs_details: true,
                 });
+                if let Some(core) = &details_core {
+                    self.startup
+                        .pending_album_details
+                        .insert(id.clone(), core.clone());
+                } else {
+                    self.startup.pending_album_details.remove(&id);
+                }
                 self.on_album_ready_inner(&id, &mut core.album, needs_details);
                 self.albums.insert(id.clone(), Load::Ready(core.album));
                 self.touch_album_page(&id);
@@ -1061,6 +1147,12 @@ impl Lyra {
         {
             return false;
         }
+        let tracks_incomplete = self.album_loading_more.contains(&id)
+            || self
+                .startup
+                .pending_album_details
+                .get(&id)
+                .is_some_and(|core| core.extra_tracks_next.is_some());
         self.album_loads.remove(&id);
         self.album_loading_more.remove(&id);
         let details = match res {
@@ -1068,10 +1160,18 @@ impl Lyra {
             Err(err) => {
                 self.note_session_error(&err);
                 log::debug!("album details unavailable for {id}: {err}");
+                if tracks_incomplete {
+                    self.fail_incomplete_album_waiters(&id, &err);
+                }
                 self.resume_pending_play();
                 return false;
             }
         };
+        if details.incomplete {
+            log::debug!("album enrichment incomplete for {id}; keeping details pending");
+        } else {
+            self.startup.pending_album_details.remove(&id);
+        }
         if !details.top_songs.is_empty() {
             self.record_popular_tracks(&details.top_songs);
         }

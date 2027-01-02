@@ -362,6 +362,9 @@ pub struct AlbumDetails {
     pub other_versions: Vec<Album>,
     /// Artist's top songs used to mark popular tracks on the album.
     pub top_songs: Vec<Track>,
+    /// True when some enrichment failed transiently while the rest succeeded; keep the
+    /// album's enrichment pending so reopening can retry.
+    pub incomplete: bool,
 }
 
 impl Album {

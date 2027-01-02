@@ -158,6 +158,21 @@ where
     })
 }
 
+/// Spawns an owned worker thread that inherits the caller's retry-blocking policy.
+fn spawn_owned_inheriting<F, T>(f: F) -> std::thread::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let blocked = retries_blocked();
+    std::thread::spawn(move || {
+        if blocked {
+            forbid_retries_on_this_thread();
+        }
+        f()
+    })
+}
+
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -551,7 +566,7 @@ impl AppleMusic {
         let tag =
             locale::language_from_storefront(locale::system_language_tag(), fallback, Some(sf));
         if !tag.is_empty() {
-            if self.locale_cache_allowed() {
+            if self.locale_cache_allowed() && Self::storefront_has_language_metadata(sf) {
                 locale::remember_storefront_language(&encoded, &tag);
             }
             *lock(&self.inner.locale) = Some(locale::Cache {
@@ -560,6 +575,14 @@ impl AppleMusic {
             });
         }
         Ok(code)
+    }
+
+    fn storefront_has_language_metadata(sf: &RawStorefront) -> bool {
+        sf.attributes
+            .default_language_tag
+            .as_deref()
+            .is_some_and(|tag| !tag.trim().is_empty())
+            || !sf.attributes.supported_language_tags.is_empty()
     }
 
     fn require_user(&self) -> lyra_core::Result<()> {
@@ -694,8 +717,8 @@ impl AppleMusic {
             });
             return Ok(tag);
         }
-        let tag = self.lookup_language(&storefront);
-        if self.locale_cache_allowed() {
+        let (tag, confirmed) = self.lookup_language(&storefront);
+        if confirmed && self.locale_cache_allowed() {
             locale::remember_storefront_language(&storefront, &tag);
         }
         *lock(&self.inner.locale) = Some(locale::Cache {
@@ -705,17 +728,24 @@ impl AppleMusic {
         Ok(tag)
     }
 
-    fn lookup_language(&self, storefront: &str) -> String {
+    fn lookup_language(&self, storefront: &str) -> (String, bool) {
         let system = locale::system_language_tag();
         let fallback = locale::fallback_language(storefront);
         match self.get_query_typed::<ApiPage<RawStorefront>>(
             &format!("/v1/storefronts/{storefront}"),
             &[],
         ) {
-            Ok(page) => locale::language_from_storefront(system, fallback, page.data.first()),
+            Ok(page) => {
+                let sf = page.data.first();
+                let confirmed = sf.is_some_and(Self::storefront_has_language_metadata);
+                (
+                    locale::language_from_storefront(system, fallback, sf),
+                    confirmed,
+                )
+            }
             Err(err) => {
                 log::warn!("storefront language unavailable: {err}");
-                locale::pick_language(system, fallback, &[])
+                (locale::pick_language(system, fallback, &[]), false)
             }
         }
     }
@@ -950,6 +980,14 @@ impl AppleMusic {
 
     // ── HTTP transport & typed/streaming pagination ──────────────────────────
 
+    fn refused_session_error(&self, auth: &AuthHeaders) -> lyra_core::Error {
+        if self.drop_user_session(auth) {
+            lyra_core::Error::SessionExpired
+        } else {
+            lyra_core::Error::Other("Your account changed. Try again.".into())
+        }
+    }
+
     fn check_status(
         &self,
         auth: &AuthHeaders,
@@ -957,11 +995,7 @@ impl AppleMusic {
         retry_after: Option<Duration>,
     ) -> lyra_core::Result<()> {
         if status == 401 {
-            return Err(if self.drop_user_session(auth) {
-                lyra_core::Error::SessionExpired
-            } else {
-                lyra_core::Error::Other("Your account changed. Try again.".into())
-            });
+            return Err(self.refused_session_error(auth));
         }
         if let Some(err) = map_http_status(status, retry_after) {
             return Err(err);
@@ -970,15 +1004,48 @@ impl AppleMusic {
     }
 
     fn fetch_bytes(&self, url: &str, query: &[(&str, &str)]) -> lyra_core::Result<Vec<u8>> {
-        let mut auth = self.auth_headers(false)?;
-        let mut fetched = self.fetch_with(&auth, url, query)?;
-        if fetched.status == 401
-            && let Some(renewed) = self.after_refusal(&auth)?
-        {
-            auth = renewed;
-            fetched = self.fetch_with(&auth, url, query)?;
+        self.fetch_bytes_deferred(url, query)
+            .map_err(|err| self.resolve_deferred(err))
+    }
+
+    fn resolve_deferred(&self, err: DeferredFetchError) -> lyra_core::Error {
+        match err {
+            DeferredFetchError::Failed(err) => err,
+            DeferredFetchError::Refused(auth) => self.refused_session_error(&auth),
         }
-        self.check_status(&auth, fetched.status, fetched.retry_after)?;
+    }
+
+    fn fetch_bytes_deferred(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Vec<u8>, DeferredFetchError> {
+        let mut auth = self
+            .auth_headers(false)
+            .map_err(DeferredFetchError::Failed)?;
+        let mut fetched = self
+            .fetch_with(&auth, url, query)
+            .map_err(DeferredFetchError::Failed)?;
+        if fetched.status == 401 {
+            match self
+                .after_refusal(&auth)
+                .map_err(DeferredFetchError::Failed)?
+            {
+                Some(renewed) => {
+                    auth = renewed;
+                    fetched = self
+                        .fetch_with(&auth, url, query)
+                        .map_err(DeferredFetchError::Failed)?;
+                }
+                None => return Err(DeferredFetchError::Refused(auth)),
+            }
+        }
+        if fetched.status == 401 {
+            return Err(DeferredFetchError::Refused(auth));
+        }
+        if let Some(err) = map_http_status(fetched.status, fetched.retry_after) {
+            return Err(DeferredFetchError::Failed(err));
+        }
         Ok(fetched.body)
     }
 
@@ -1025,6 +1092,17 @@ impl AppleMusic {
             .map_err(|_| lyra_core::Error::Other("invalid JSON response".into()))
     }
 
+    fn fetch_typed_deferred<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T, DeferredFetchError> {
+        let body = self.fetch_bytes_deferred(url, query)?;
+        serde_json::from_slice(&body).map_err(|_| {
+            DeferredFetchError::Failed(lyra_core::Error::Other("invalid JSON response".into()))
+        })
+    }
+
     pub(crate) fn get_api_typed<T: DeserializeOwned>(
         &self,
         url_or_path: &str,
@@ -1048,6 +1126,16 @@ impl AppleMusic {
         let tag = self.locale_tag()?;
         let pairs = locale::catalog_pairs(&tag, query);
         self.get_query_typed(path, &pairs)
+    }
+
+    fn get_catalog_typed_deferred<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T, DeferredFetchError> {
+        let tag = self.locale_tag().map_err(DeferredFetchError::Failed)?;
+        let pairs = locale::catalog_pairs(&tag, query);
+        self.fetch_typed_deferred(&self.absolute_url(path), &pairs)
     }
 
     fn get_api(&self, url_or_path: &str) -> lyra_core::Result<serde_json::Value> {
@@ -1347,7 +1435,7 @@ impl AppleMusic {
         on_page: &mut dyn FnMut(Vec<U>) -> bool,
     ) -> lyra_core::Result<()>
     where
-        T: DeserializeOwned + Send,
+        T: DeserializeOwned + Send + 'static,
     {
         let first: ApiPage<T> = self.get_query_typed(path, query)?;
         let start_offset = query
@@ -1360,9 +1448,18 @@ impl AppleMusic {
             .find(|(key, _)| *key == "limit")
             .and_then(|(_, value)| value.parse::<usize>().ok());
         let first_url = format!("{path}?offset={start_offset}");
-        let fetch = |url: &str| -> lyra_core::Result<paging::Page<T>> {
-            let extra = missing_page_query(url, query);
-            let page: ApiPage<T> = self.fetch_typed(url, &extra)?;
+        let client = self.clone();
+        let query: Vec<(String, String)> = query
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect();
+        let fetch = move |url: &str| -> Result<paging::Page<T>, DeferredFetchError> {
+            let pairs: Vec<(&str, &str)> = query
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            let extra = missing_page_query(url, &pairs);
+            let page: ApiPage<T> = client.fetch_typed_deferred(url, &extra)?;
             Ok(paging::Page {
                 items: page.data,
                 next: page.next,
@@ -1385,6 +1482,7 @@ impl AppleMusic {
             |url| self.url_allowed(url),
             on_page,
         )
+        .map_err(|err| self.resolve_deferred(err))
     }
 
     /// Collects every page before returning so callers only ever see a complete list.
@@ -1396,7 +1494,7 @@ impl AppleMusic {
         map: impl FnMut(T) -> Option<U>,
     ) -> lyra_core::Result<Vec<U>>
     where
-        T: DeserializeOwned + Send,
+        T: DeserializeOwned + Send + 'static,
     {
         let mut out = Vec::new();
         self.collect_typed_streaming(path, query, max_pages, map, &mut |page| {
@@ -1540,9 +1638,12 @@ impl AppleMusic {
         previous_len: usize,
         limit_hint: Option<usize>,
     ) -> lyra_core::Result<Vec<serde_json::Value>> {
-        let fetch = |url: &str| -> lyra_core::Result<paging::Page<serde_json::Value>> {
-            Ok(value_page_from(self.get_api(url)?))
-        };
+        let client = self.clone();
+        let fetch =
+            move |url: &str| -> Result<paging::Page<serde_json::Value>, DeferredFetchError> {
+                let value: serde_json::Value = client.fetch_typed_deferred(url, &[])?;
+                Ok(value_page_from(value))
+            };
         let mut more = Vec::new();
         let result = paging::stream_pages(
             paging::PageStart::After {
@@ -1564,10 +1665,15 @@ impl AppleMusic {
         );
         match result {
             Ok(()) => Ok(more),
-            Err(lyra_core::Error::SessionExpired) => Err(lyra_core::Error::SessionExpired),
             Err(err) => {
-                log::warn!("pagination stopped early for /v1/me/recommendations: {err}");
-                Ok(more)
+                let err = self.resolve_deferred(err);
+                match err {
+                    lyra_core::Error::SessionExpired => Err(lyra_core::Error::SessionExpired),
+                    err => {
+                        log::warn!("pagination stopped early for /v1/me/recommendations: {err}");
+                        Ok(more)
+                    }
+                }
             }
         }
     }
@@ -1759,7 +1865,7 @@ impl AppleMusic {
         sf: &str,
         artist_id: &str,
         album_id: &str,
-    ) -> (Vec<Album>, Arc<[Track]>) {
+    ) -> lyra_core::Result<(Vec<Album>, Arc<[Track]>)> {
         let filter_slice = |albums: &[Album]| -> Vec<Album> {
             albums
                 .iter()
@@ -1770,28 +1876,26 @@ impl AppleMusic {
         };
         let generation = lock(&self.inner.cache).generation;
         if let Some(cached) = self.cached_artist_context(sf, artist_id) {
-            return (filter_slice(&cached.albums), Arc::clone(&cached.top_songs));
+            return Ok((filter_slice(&cached.albums), Arc::clone(&cached.top_songs)));
         }
         let Ok(id) = path_id(artist_id) else {
-            return (Vec::new(), Arc::from([]));
+            return Ok((Vec::new(), Arc::from([])));
         };
-        let Ok(page) = self.get_query_typed::<ApiPage<RawResource>>(
+        let page = self.get_query_typed::<ApiPage<RawResource>>(
             &format!("/v1/catalog/{sf}/artists/{id}"),
             &[
                 ("include", "albums"),
                 ("limit[albums]", "25"),
                 ("views", "full-albums,top-songs"),
             ],
-        ) else {
-            return (Vec::new(), Arc::from([]));
-        };
+        )?;
         let Some((albums, top_songs)) = page
             .data
             .into_iter()
             .next()
             .and_then(map::into_artist_albums_and_top_songs)
         else {
-            return (Vec::new(), Arc::from([]));
+            return Ok((Vec::new(), Arc::from([])));
         };
         let top_songs: Arc<[Track]> = top_songs.into();
         if !albums.is_empty() || !top_songs.is_empty() {
@@ -1801,14 +1905,14 @@ impl AppleMusic {
                 top_songs: Arc::clone(&top_songs),
             });
             self.cache_artist_context(generation, sf, artist_id, ctx);
-            return (more_by, top_songs);
+            return Ok((more_by, top_songs));
         }
         let more_by = albums
             .into_iter()
             .filter(|a| a.id != album_id && !a.title.is_empty())
             .take(24)
             .collect();
-        (more_by, top_songs)
+        Ok((more_by, top_songs))
     }
 
     fn extend_tracks(&self, next: Option<&str>, tracks: &mut Vec<Track>) -> lyra_core::Result<()> {
@@ -1820,6 +1924,50 @@ impl AppleMusic {
                 tracks.push(track);
             }
         })
+    }
+
+    /// Fetches every remaining playlist track page with bounded ordered parallel offset batches
+    /// and only appends the complete result to `tracks`.
+    fn extend_playlist_tracks(
+        &self,
+        first_url: &str,
+        first_page_len: usize,
+        next: Option<&str>,
+        tracks: &mut Vec<Track>,
+    ) -> lyra_core::Result<()> {
+        let Some(next) = next.filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let client = self.clone();
+        let fetch = move |url: &str| -> Result<paging::Page<RawResource>, DeferredFetchError> {
+            let page: ApiPage<RawResource> = client.fetch_typed_deferred(url, &[])?;
+            Ok(paging::Page {
+                items: page.data,
+                next: page.next,
+            })
+        };
+        let mut more = Vec::new();
+        paging::stream_pages(
+            paging::PageStart::After {
+                previous_len: first_page_len,
+                url: first_url.to_string(),
+                offset: Some(0),
+                next: next.to_string(),
+            },
+            None,
+            MAX_PAGES,
+            fetch,
+            map::into_track,
+            |url| self.absolute_url(url),
+            |url| self.url_allowed(url),
+            &mut |page| {
+                more.extend(page);
+                true
+            },
+        )
+        .map_err(|err| self.resolve_deferred(err))?;
+        tracks.extend(more);
+        Ok(())
     }
 
     fn catalog_album(&self, id: &str) -> lyra_core::Result<Album> {
@@ -1848,26 +1996,37 @@ impl AppleMusic {
         match (tracks_next.as_deref(), album.artist_id.as_deref()) {
             (Some(next), Some(artist_id)) => {
                 let album_id = &album.id;
-                let (tracks_res, (more_by, artist_top)) = std::thread::scope(|s| {
+                let (tracks_res, ctx_res) = std::thread::scope(|s| {
                     let ctx_h =
                         spawn_inheriting(s, || self.artist_context(&sf, artist_id, album_id));
                     let mut extra = Vec::new();
                     let tracks_res = self.extend_tracks(Some(next), &mut extra).map(|()| extra);
                     (
                         tracks_res,
-                        ctx_h.join().unwrap_or_else(|_| (Vec::new(), Arc::from([]))),
+                        ctx_h.join().unwrap_or_else(|_| {
+                            Err(lyra_core::Error::Other(
+                                "artist context worker panicked".into(),
+                            ))
+                        }),
                     )
                 });
                 album.tracks.extend(tracks_res?);
-                album.more_by = more_by;
-                top_songs = artist_top;
+                match ctx_res {
+                    Ok((more_by, artist_top)) => {
+                        album.more_by = more_by;
+                        top_songs = artist_top;
+                    }
+                    Err(err) => log::debug!("artist context unavailable for {album_id}: {err}"),
+                }
             }
             (Some(next), None) => self.extend_tracks(Some(next), &mut album.tracks)?,
-            (None, Some(artist_id)) => {
-                let (more_by, artist_top) = self.artist_context(&sf, artist_id, &album.id);
-                album.more_by = more_by;
-                top_songs = artist_top;
-            }
+            (None, Some(artist_id)) => match self.artist_context(&sf, artist_id, &album.id) {
+                Ok((more_by, artist_top)) => {
+                    album.more_by = more_by;
+                    top_songs = artist_top;
+                }
+                Err(err) => log::debug!("artist context unavailable for {}: {err}", album.id),
+            },
             (None, None) => {}
         }
         map::inherit_album(
@@ -1883,9 +2042,7 @@ impl AppleMusic {
         Ok(album)
     }
 
-    fn catalog_album_core(&self, id: &str) -> lyra_core::Result<AlbumCore> {
-        let sf = self.storefront()?;
-        let id = path_id(id)?;
+    fn catalog_album_core_album(&self, sf: &str, id: &str) -> lyra_core::Result<Album> {
         let page: ApiPage<RawResource> = self.get_catalog_typed(
             &format!("/v1/catalog/{sf}/albums/{id}"),
             &[
@@ -1918,8 +2075,12 @@ impl AppleMusic {
             album.genre.as_deref(),
             album.release_date.as_deref(),
         );
+        Ok(album)
+    }
+
+    fn apply_cached_artist_context(&self, sf: &str, album: &mut Album) {
         if let Some(artist_id) = album.artist_id.as_deref()
-            && let Some(cached) = self.cached_artist_context(&sf, artist_id)
+            && let Some(cached) = self.cached_artist_context(sf, artist_id)
         {
             album.more_by = cached
                 .albums
@@ -1928,8 +2089,15 @@ impl AppleMusic {
                 .take(24)
                 .cloned()
                 .collect();
-            map::mark_popular_tracks(&mut album, &cached.top_songs);
+            map::mark_popular_tracks(album, &cached.top_songs);
         }
+    }
+
+    fn catalog_album_core(&self, id: &str) -> lyra_core::Result<AlbumCore> {
+        let sf = self.storefront()?;
+        let id = path_id(id)?;
+        let mut album = self.catalog_album_core_album(&sf, &id)?;
+        self.apply_cached_artist_context(&sf, &mut album);
         Ok(AlbumCore {
             album,
             extra_tracks_next: None,
@@ -1938,44 +2106,126 @@ impl AppleMusic {
         })
     }
 
-    fn fetch_album_views(&self, sf: &str, id: &str) -> (Vec<Album>, Vec<Album>) {
-        let Ok(encoded) = path_id(id) else {
-            return (Vec::new(), Vec::new());
-        };
-        let Ok(page) = self.get_catalog_typed::<ApiPage<RawResource>>(
+    fn library_album_summary(&self, id: &str) -> lyra_core::Result<AlbumCore> {
+        self.require_user()?;
+        let encoded = path_id(id)?;
+        let page: ApiPage<RawResource> = self.get_query_typed(
+            &format!("/v1/me/library/albums/{encoded}"),
+            &[("include", "tracks,catalog")],
+        )?;
+        let mut resource = page
+            .data
+            .into_iter()
+            .next()
+            .ok_or(lyra_core::Error::NotFound)?;
+        let catalog_id = resource
+            .relationships
+            .as_deref()
+            .and_then(|r| r.catalog.data.first())
+            .and_then(|c| c.id.as_deref())
+            .filter(|id| !id.starts_with("l."))
+            .map(str::to_string);
+        if let Some(catalog_id) = catalog_id {
+            match self.storefront().and_then(|sf| {
+                self.catalog_album_core_album(&sf, &catalog_id)
+                    .map(|album| (sf, album))
+            }) {
+                Ok((sf, mut album)) => {
+                    album.in_library = true;
+                    if album.date_added.is_none() {
+                        album.date_added = resource
+                            .attributes
+                            .as_deref()
+                            .and_then(|a| a.date_added.clone());
+                    }
+                    self.apply_cached_artist_context(&sf, &mut album);
+                    return Ok(AlbumCore {
+                        album,
+                        extra_tracks_next: None,
+                        catalog_id: Some(catalog_id),
+                        needs_details: true,
+                    });
+                }
+                Err(lyra_core::Error::SessionExpired) => {
+                    return Err(lyra_core::Error::SessionExpired);
+                }
+                Err(err) => {
+                    log::warn!("library album catalog lookup failed for {catalog_id}: {err}")
+                }
+            }
+        }
+        let tracks_next = resource
+            .relationships
+            .as_mut()
+            .and_then(|r| r.tracks.next.take());
+        let mut album = map::into_album(resource, true).ok_or(lyra_core::Error::NotFound)?;
+        album.in_library = true;
+        self.extend_tracks(tracks_next.as_deref(), &mut album.tracks)?;
+        map::inherit_album(
+            &mut album.tracks,
+            &album.id,
+            &album.title,
+            &album.artist,
+            album.artist_id.as_deref(),
+            album.genre.as_deref(),
+            album.release_date.as_deref(),
+        );
+        if let Some(artist_id) = album
+            .artist_id
+            .as_deref()
+            .filter(|id| !id.starts_with("r."))
+            && let Ok(sf) = self.storefront()
+            && let Some(cached) = self.cached_artist_context(&sf, artist_id)
+        {
+            map::mark_popular_tracks(&mut album, &cached.top_songs);
+        }
+        Ok(AlbumCore {
+            album,
+            extra_tracks_next: None,
+            catalog_id: None,
+            needs_details: false,
+        })
+    }
+
+    fn fetch_album_views(&self, sf: &str, id: &str) -> lyra_core::Result<(Vec<Album>, Vec<Album>)> {
+        let encoded = path_id(id)?;
+        let page = self.get_catalog_typed::<ApiPage<RawResource>>(
             &format!("/v1/catalog/{sf}/albums/{encoded}"),
             &[("views", album_views::VIEWS)],
-        ) else {
-            return (Vec::new(), Vec::new());
-        };
+        )?;
         let Some(views) = page.data.into_iter().next().and_then(|r| r.views) else {
-            return (Vec::new(), Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         };
         let mut scratch = Album {
             id: id.to_string(),
             ..Album::default()
         };
         album_views::apply(&mut scratch, *views);
-        (scratch.related, scratch.other_versions)
+        Ok((scratch.related, scratch.other_versions))
     }
 
-    fn fetch_playlist_first_page(&self, id: &str) -> lyra_core::Result<(Playlist, Option<String>)> {
+    fn fetch_playlist_first_page(
+        &self,
+        id: &str,
+    ) -> lyra_core::Result<(Playlist, Option<String>, usize, String)> {
         let encoded = path_id(id)?;
-        let page: ApiPage<RawResource> = if id.starts_with("p.") {
+        let (path, page): (String, ApiPage<RawResource>) = if id.starts_with("p.") {
             self.require_user()?;
-            self.get_query_typed(
-                &format!("/v1/me/library/playlists/{encoded}"),
-                &[("include", "tracks,catalog"), PLAYLIST_TAGS],
-            )?
+            let path = format!("/v1/me/library/playlists/{encoded}");
+            let page =
+                self.get_query_typed(&path, &[("include", "tracks,catalog"), PLAYLIST_TAGS])?;
+            (path, page)
         } else {
             let sf = self.storefront()?;
-            self.get_catalog_typed(
-                &format!("/v1/catalog/{sf}/playlists/{encoded}"),
+            let path = format!("/v1/catalog/{sf}/playlists/{encoded}");
+            let page = self.get_catalog_typed(
+                &path,
                 &[
                     ("include", PLAYLIST_INCLUDE),
                     ("include[songs]", PLAYLIST_SONG_INCLUDE),
                 ],
-            )?
+            )?;
+            (path, page)
         };
         let mut resource = page
             .data
@@ -1986,6 +2236,10 @@ impl AppleMusic {
             .relationships
             .as_mut()
             .and_then(|r| r.tracks.next.take());
+        let first_page_len = resource
+            .relationships
+            .as_ref()
+            .map_or(0, |rels| rels.tracks.data.len());
         let mut playlist =
             map::into_playlist(resource, Vec::new()).ok_or(lyra_core::Error::NotFound)?;
         if id.starts_with("p.") {
@@ -1995,7 +2249,7 @@ impl AppleMusic {
         for track in &mut playlist.tracks {
             track.source = Some(lyra_core::PlaySource::Playlist(pid.clone()));
         }
-        Ok((playlist, tracks_next))
+        Ok((playlist, tracks_next, first_page_len, path))
     }
 
     fn library_album(&self, id: &str) -> lyra_core::Result<Album> {
@@ -2135,35 +2389,79 @@ impl Catalog for AppleMusic {
 
     fn album_summary(&self, id: &str) -> lyra_core::Result<AlbumCore> {
         if id.starts_with("l.") {
-            // Library albums use the existing full resolution: catalog enrichment replaces the
-            // library track list, so nothing may be shown or played until that choice is final.
-            return Ok(AlbumCore {
-                album: self.library_album(id)?,
-                extra_tracks_next: None,
-                catalog_id: None,
-                needs_details: false,
-            });
+            return self.library_album_summary(id);
         }
         self.catalog_album_core(id)
     }
 
     fn album_details(&self, id: &str, core: &AlbumCore) -> lyra_core::Result<AlbumDetails> {
-        if id.starts_with("l.") {
+        if id.starts_with("l.") && core.catalog_id.is_none() {
             return Ok(AlbumDetails::default());
         }
-        let sf = self.storefront()?;
-        let album_id = &core.album.id;
+        let album_id = core.catalog_id.as_deref().unwrap_or(core.album.id.as_str());
         let artist_id = core.album.artist_id.as_deref();
-        let ((related, other_versions), (more_by, top_songs)) = std::thread::scope(|s| {
+        let sf = self.storefront()?;
+        let (views_res, ctx_res) = std::thread::scope(|s| {
             let views_h = spawn_inheriting(s, || self.fetch_album_views(&sf, album_id));
             let ctx_h = artist_id
                 .map(|aid| spawn_inheriting(s, || self.artist_context(&sf, aid, album_id)));
-            let views = views_h.join().unwrap_or_default();
-            let ctx = ctx_h
-                .and_then(|h| h.join().ok())
-                .unwrap_or_else(|| (Vec::new(), Arc::from([])));
+            let views = views_h.join().unwrap_or_else(|_| {
+                Err(lyra_core::Error::Other(
+                    "album views worker panicked".into(),
+                ))
+            });
+            let ctx = match ctx_h {
+                Some(handle) => handle.join().unwrap_or_else(|_| {
+                    Err(lyra_core::Error::Other(
+                        "artist context worker panicked".into(),
+                    ))
+                }),
+                None => Ok((Vec::new(), Arc::from([]))),
+            };
             (views, ctx)
         });
+        let mut incomplete = false;
+        let mut retryable_error = None;
+        let mut succeeded = false;
+        let (related, other_versions) = match views_res {
+            Ok(views) => {
+                succeeded = true;
+                views
+            }
+            Err(err @ (lyra_core::Error::SessionExpired | lyra_core::Error::Unauthorized)) => {
+                return Err(err);
+            }
+            Err(lyra_core::Error::NotFound) => (Vec::new(), Vec::new()),
+            Err(err) => {
+                log::debug!("album views unavailable for {album_id}: {err}");
+                incomplete = true;
+                retryable_error = Some(err);
+                (Vec::new(), Vec::new())
+            }
+        };
+        let (more_by, top_songs) = match ctx_res {
+            Ok(ctx) => {
+                succeeded = true;
+                ctx
+            }
+            Err(err @ (lyra_core::Error::SessionExpired | lyra_core::Error::Unauthorized)) => {
+                return Err(err);
+            }
+            Err(lyra_core::Error::NotFound) => (Vec::new(), Arc::from([])),
+            Err(err) => {
+                log::debug!("artist context unavailable for {album_id}: {err}");
+                incomplete = true;
+                if retryable_error.is_none() {
+                    retryable_error = Some(err);
+                }
+                (Vec::new(), Arc::from([]))
+            }
+        };
+        if incomplete && !succeeded {
+            return Err(retryable_error.unwrap_or_else(|| {
+                lyra_core::Error::Other("album enrichment unavailable".into())
+            }));
+        }
         Ok(AlbumDetails {
             catalog_album: None,
             extra_tracks: Vec::new(),
@@ -2171,13 +2469,20 @@ impl Catalog for AppleMusic {
             related,
             other_versions,
             top_songs: top_songs.to_vec(),
+            incomplete,
         })
     }
 
     fn playlist(&self, id: &str) -> lyra_core::Result<Playlist> {
-        let (mut playlist, tracks_next) = self.fetch_playlist_first_page(id)?;
+        let (mut playlist, tracks_next, first_page_len, tracks_path) =
+            self.fetch_playlist_first_page(id)?;
         let initial_len = playlist.tracks.len();
-        self.extend_tracks(tracks_next.as_deref(), &mut playlist.tracks)?;
+        self.extend_playlist_tracks(
+            &format!("{tracks_path}?offset=0"),
+            first_page_len,
+            tracks_next.as_deref(),
+            &mut playlist.tracks,
+        )?;
         let pid = playlist.id.clone();
         for track in &mut playlist.tracks[initial_len..] {
             track.source = Some(lyra_core::PlaySource::Playlist(pid.clone()));
@@ -2220,8 +2525,9 @@ impl Catalog for AppleMusic {
         {
             let first_items = std::mem::take(&mut rels.albums.data);
             let mut all_albums = Vec::new();
-            let fetch = |url: &str| -> lyra_core::Result<paging::Page<RawResource>> {
-                let page: ApiPage<RawResource> = self.fetch_typed(url, &[])?;
+            let client = self.clone();
+            let fetch = move |url: &str| -> Result<paging::Page<RawResource>, DeferredFetchError> {
+                let page: ApiPage<RawResource> = client.fetch_typed_deferred(url, &[])?;
                 Ok(paging::Page {
                     items: page.data,
                     next: page.next,
@@ -2246,7 +2552,8 @@ impl Catalog for AppleMusic {
                     all_albums.extend(page);
                     true
                 },
-            )?;
+            )
+            .map_err(|err| self.resolve_deferred(err))?;
             rels.albums.data = all_albums;
         }
         let mut artist = map::into_artist(resource).ok_or(lyra_core::Error::NotFound)?;
@@ -2420,16 +2727,39 @@ impl Catalog for AppleMusic {
         }
         let tag = self.locale_tag()?;
         let script = locale::language_script(&tag);
-        let fetched = fetch_lyrics(|kind| {
-            self.get_catalog_typed(
-                &format!("/v1/catalog/{sf}/songs/{id}/{kind}"),
-                &[
+        let syllable_client = self.clone();
+        let line_client = self.clone();
+        let syllable_sf = sf.clone();
+        let syllable_id = id.clone();
+        let line_sf = sf.clone();
+        let line_id = id.clone();
+        let syllable_tag = tag.clone();
+        let syllable_script = script.clone();
+        let fetched = fetch_lyrics(
+            move || {
+                let query = [
+                    ("extend", "ttmlLocalizations"),
+                    ("l[lyrics]", syllable_tag.as_str()),
+                    ("l[script]", syllable_script.as_str()),
+                ];
+                syllable_client.get_catalog_typed::<ApiPage<RawLyricsItem>>(
+                    &format!("/v1/catalog/{syllable_sf}/songs/{syllable_id}/syllable-lyrics"),
+                    &query,
+                )
+            },
+            move || {
+                let query = [
                     ("extend", "ttmlLocalizations"),
                     ("l[lyrics]", tag.as_str()),
                     ("l[script]", script.as_str()),
-                ],
-            )
-        });
+                ];
+                line_client.get_catalog_typed_deferred::<ApiPage<RawLyricsItem>>(
+                    &format!("/v1/catalog/{line_sf}/songs/{line_id}/lyrics"),
+                    &query,
+                )
+            },
+            |auth| self.refused_session_error(&auth),
+        );
         match &fetched {
             Ok(parsed) => self.cache_lyrics(&sf, &id, Some(Arc::new(parsed.clone()))),
             Err(lyra_core::Error::NotFound) => self.cache_lyrics(&sf, &id, None),
@@ -2843,32 +3173,45 @@ fn parse_lyrics_page(page: ApiPage<RawLyricsItem>) -> lyra_core::Result<Lyrics> 
 /// Fetches syllable and line lyrics in parallel, preferring syllables while retaining the
 /// sequential fallback's error rules (rate limits/offline keep the syllable error).
 /// `NotFound` means that Apple has neither.
-fn fetch_lyrics(
-    get: impl Fn(&str) -> lyra_core::Result<ApiPage<RawLyricsItem>> + Sync,
-) -> lyra_core::Result<Lyrics> {
-    let (syllable, line) = std::thread::scope(|scope| {
-        let syllable = spawn_inheriting(scope, || get("syllable-lyrics"));
-        let line = spawn_inheriting(scope, || get("lyrics"));
-        let syllable = syllable
-            .join()
-            .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
-        let line = line
-            .join()
-            .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
-        (syllable, line)
-    });
-    let syllable = syllable.and_then(parse_lyrics_page);
-    let line = line.and_then(parse_lyrics_page);
+///
+/// A successful syllable result returns without waiting for the speculative line request. A
+/// deferred 401 from that request only ends the session when the line fallback is needed.
+fn fetch_lyrics<S, L, R>(
+    get_syllable: S,
+    get_line: L,
+    refused_session: R,
+) -> lyra_core::Result<Lyrics>
+where
+    S: FnOnce() -> lyra_core::Result<ApiPage<RawLyricsItem>> + Send + 'static,
+    L: FnOnce() -> Result<ApiPage<RawLyricsItem>, DeferredFetchError> + Send + 'static,
+    R: FnOnce(AuthHeaders) -> lyra_core::Error,
+{
+    let line = spawn_owned_inheriting(get_line);
+    let syllable = spawn_owned_inheriting(get_syllable);
+    let syllable = join_lyrics_worker(syllable).and_then(parse_lyrics_page);
     match syllable {
         Ok(lyrics) => Ok(lyrics),
         Err(err) if lyric_failure_blocks_fallback(&err) => Err(err),
-        // That there are no line lyrics says nothing about the request that failed.
-        Err(first) => match line {
-            Ok(lyrics) => Ok(lyrics),
-            Err(lyra_core::Error::NotFound) => Err(first),
-            Err(other) => Err(other),
-        },
+        Err(first) => {
+            let line = match join_lyrics_worker(line) {
+                Ok(page) => parse_lyrics_page(page),
+                Err(DeferredFetchError::Failed(err)) => Err(err),
+                Err(DeferredFetchError::Refused(auth)) => Err(refused_session(auth)),
+            };
+            // That there are no line lyrics says nothing about the request that failed.
+            match line {
+                Ok(lyrics) => Ok(lyrics),
+                Err(lyra_core::Error::NotFound) => Err(first),
+                Err(other) => Err(other),
+            }
+        }
     }
+}
+
+fn join_lyrics_worker<T>(handle: std::thread::JoinHandle<T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
 }
 
 fn lyric_failure_blocks_fallback(err: &lyra_core::Error) -> bool {
@@ -2964,6 +3307,18 @@ fn is_ambiguous_send_error(err: &ureq::Error) -> bool {
                 | std::io::ErrorKind::Interrupted
         ),
         _ => false,
+    }
+}
+
+/// A GET outcome that can defer ending the user's session after a 401.
+pub(crate) enum DeferredFetchError {
+    Failed(lyra_core::Error),
+    Refused(AuthHeaders),
+}
+
+impl From<lyra_core::Error> for DeferredFetchError {
+    fn from(err: lyra_core::Error) -> Self {
+        Self::Failed(err)
     }
 }
 
@@ -3217,7 +3572,28 @@ fn get_once(
         let mut response = if retries_blocked() {
             request().call()
         } else if catalog {
-            net::ask_catalog(MAX_IDLE, || request().call())
+            let agent = agent.clone();
+            let url_owned = url.to_string();
+            let headers: Vec<(String, String)> = headers
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect();
+            let query: Vec<(String, String)> = query
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect();
+            net::ask_catalog(MAX_IDLE, move || {
+                let mut request = agent.get(&url_owned);
+                for (key, value) in &headers {
+                    request = request.header(key.as_str(), value.as_str());
+                }
+                if send_query {
+                    for (key, value) in &query {
+                        request = request.query(key.as_str(), value.as_str());
+                    }
+                }
+                request.call()
+            })
         } else {
             net::ask(MAX_IDLE, || request().call())
         }
@@ -4268,106 +4644,189 @@ mod tests {
 #[cfg(test)]
 mod lyric_fetch_tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     fn page(json: &str) -> ApiPage<RawLyricsItem> {
         serde_json::from_str(json).unwrap()
     }
 
-    fn requested(calls: std::sync::Mutex<Vec<String>>) -> Vec<String> {
-        let mut calls = calls.into_inner().unwrap();
+    fn requested(calls: Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        let mut calls = calls.lock().unwrap().clone();
         calls.sort();
         calls
+    }
+
+    fn wait_for_calls(calls: &Arc<Mutex<Vec<String>>>, expected: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while calls.lock().unwrap().len() < expected && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn failed(err: lyra_core::Error) -> Result<ApiPage<RawLyricsItem>, DeferredFetchError> {
+        Err(DeferredFetchError::Failed(err))
+    }
+
+    fn unexpected_refusal(_: AuthHeaders) -> lyra_core::Error {
+        lyra_core::Error::Other("unexpected lyric refusal".into())
     }
 
     #[test]
     fn prefers_syllables_and_falls_back_on_empty_resources() {
         for has_syllables in [true, false] {
-            let calls = std::sync::Mutex::new(Vec::new());
-            let got = fetch_lyrics(|kind| {
-                calls.lock().unwrap().push(kind.to_string());
-                if kind == "syllable-lyrics" && !has_syllables {
-                    return Ok(page(r#"{"data":[]}"#));
-                }
-                let json = if kind == "syllable-lyrics" {
-                    r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Syllable</p>"}}]}"#
-                } else {
-                    r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Line</p>"}}]}"#
-                };
-                Ok(page(json))
-            })
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let syllable_calls = Arc::clone(&calls);
+            let line_calls = Arc::clone(&calls);
+            let got = fetch_lyrics(
+                move || -> lyra_core::Result<ApiPage<RawLyricsItem>> {
+                    syllable_calls
+                        .lock()
+                        .unwrap()
+                        .push("syllable-lyrics".into());
+                    if !has_syllables {
+                        return Ok(page(r#"{"data":[]}"#));
+                    }
+                    Ok(page(
+                        r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Syllable</p>"}}]}"#,
+                    ))
+                },
+                move || -> Result<ApiPage<RawLyricsItem>, DeferredFetchError> {
+                    line_calls.lock().unwrap().push("lyrics".into());
+                    Ok(page(
+                        r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Line</p>"}}]}"#,
+                    ))
+                },
+                unexpected_refusal,
+            )
             .unwrap();
             assert_eq!(
                 got.lines[0].text,
                 if has_syllables { "Syllable" } else { "Line" }
             );
+            wait_for_calls(&calls, 2);
             assert_eq!(requested(calls), ["lyrics", "syllable-lyrics"]);
         }
     }
 
     #[test]
     fn a_syllable_server_error_still_tries_line_lyrics() {
-        let calls = std::sync::Mutex::new(Vec::new());
-        let got = fetch_lyrics(|kind| {
-            calls.lock().unwrap().push(kind.to_string());
-            if kind == "syllable-lyrics" {
-                return Err(lyra_core::Error::Network("HTTP 500".into()));
-            }
-            Ok(page(
-                r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Hello</p>"}}]}"#,
-            ))
-        })
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let syllable_calls = Arc::clone(&calls);
+        let line_calls = Arc::clone(&calls);
+        let got = fetch_lyrics(
+            move || -> lyra_core::Result<ApiPage<RawLyricsItem>> {
+                syllable_calls
+                    .lock()
+                    .unwrap()
+                    .push("syllable-lyrics".into());
+                Err(lyra_core::Error::Network("HTTP 500".into()))
+            },
+            move || -> Result<ApiPage<RawLyricsItem>, DeferredFetchError> {
+                line_calls.lock().unwrap().push("lyrics".into());
+                Ok(page(
+                    r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Hello</p>"}}]}"#,
+                ))
+            },
+            unexpected_refusal,
+        )
         .unwrap();
         assert_eq!(got.lines[0].text, "Hello");
+        wait_for_calls(&calls, 2);
         assert_eq!(requested(calls), ["lyrics", "syllable-lyrics"]);
 
         for err_msg in ["HTTP 429; retry after 30s", "connection reset"] {
-            let calls = std::sync::Mutex::new(Vec::new());
-            let result = fetch_lyrics(|kind| {
-                calls.lock().unwrap().push(kind.to_string());
-                if kind == "syllable-lyrics" {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let syllable_calls = Arc::clone(&calls);
+            let line_calls = Arc::clone(&calls);
+            let result = fetch_lyrics(
+                move || -> lyra_core::Result<ApiPage<RawLyricsItem>> {
+                    syllable_calls
+                        .lock()
+                        .unwrap()
+                        .push("syllable-lyrics".into());
                     Err(lyra_core::Error::Network(err_msg.into()))
-                } else {
+                },
+                move || -> Result<ApiPage<RawLyricsItem>, DeferredFetchError> {
+                    line_calls.lock().unwrap().push("lyrics".into());
                     Ok(page(
                         r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Line</p>"}}]}"#,
                     ))
-                }
-            });
+                },
+                unexpected_refusal,
+            );
             assert!(
                 matches!(&result, Err(lyra_core::Error::Network(msg)) if msg.as_str() == err_msg),
                 "rate limits/offline keep the syllable error even when line lyrics succeed"
             );
+            wait_for_calls(&calls, 2);
             assert_eq!(requested(calls), ["lyrics", "syllable-lyrics"]);
         }
     }
 
     #[test]
     fn line_lyric_failure_preserves_the_previous_fallback_error() {
-        let result = fetch_lyrics(|kind| {
-            if kind == "syllable-lyrics" {
+        let result = fetch_lyrics(
+            || -> lyra_core::Result<ApiPage<RawLyricsItem>> {
                 Err(lyra_core::Error::Network("HTTP 500".into()))
-            } else {
-                Err(lyra_core::Error::NotFound)
-            }
-        });
+            },
+            || -> Result<ApiPage<RawLyricsItem>, DeferredFetchError> {
+                failed(lyra_core::Error::NotFound)
+            },
+            unexpected_refusal,
+        );
         assert!(matches!(
             result,
             Err(lyra_core::Error::Network(ref msg)) if msg.as_str() == "HTTP 500"
         ));
 
-        let result = fetch_lyrics(|kind| {
-            if kind == "syllable-lyrics" {
-                Err(lyra_core::Error::NotFound)
-            } else {
-                Err(lyra_core::Error::Network("HTTP 500".into()))
-            }
-        });
+        let result = fetch_lyrics(
+            || -> lyra_core::Result<ApiPage<RawLyricsItem>> { Err(lyra_core::Error::NotFound) },
+            || -> Result<ApiPage<RawLyricsItem>, DeferredFetchError> {
+                failed(lyra_core::Error::Network("HTTP 500".into()))
+            },
+            unexpected_refusal,
+        );
         assert!(matches!(
             result,
             Err(lyra_core::Error::Network(ref msg)) if msg.as_str() == "HTTP 500"
         ));
 
-        let result = fetch_lyrics(|_| Err(lyra_core::Error::NotFound));
+        let result = fetch_lyrics(
+            || -> lyra_core::Result<ApiPage<RawLyricsItem>> { Err(lyra_core::Error::NotFound) },
+            || -> Result<ApiPage<RawLyricsItem>, DeferredFetchError> {
+                failed(lyra_core::Error::NotFound)
+            },
+            unexpected_refusal,
+        );
         assert!(matches!(result, Err(lyra_core::Error::NotFound)));
+    }
+
+    #[test]
+    fn deferred_line_refusal_only_resolves_when_fallback_is_needed() {
+        fn refused() -> Result<ApiPage<RawLyricsItem>, DeferredFetchError> {
+            Err(DeferredFetchError::Refused(AuthHeaders {
+                authorization: Arc::from("Bearer test"),
+                media_user_token: None,
+            }))
+        }
+        let got = fetch_lyrics(
+            || -> lyra_core::Result<ApiPage<RawLyricsItem>> {
+                Ok(page(
+                    r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Syllable</p>"}}]}"#,
+                ))
+            },
+            refused,
+            unexpected_refusal,
+        )
+        .unwrap();
+        assert_eq!(got.lines[0].text, "Syllable");
+
+        let result = fetch_lyrics(
+            || -> lyra_core::Result<ApiPage<RawLyricsItem>> { Err(lyra_core::Error::NotFound) },
+            refused,
+            |_| lyra_core::Error::SessionExpired,
+        );
+        assert!(matches!(result, Err(lyra_core::Error::SessionExpired)));
     }
 }
 
@@ -4621,6 +5080,18 @@ mod network_and_cache_tests {
         )
     }
 
+    fn wait_for_request_count(server: &FakeAmp, expected: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while server.total_requests() < expected && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            server.total_requests(),
+            expected,
+            "timed out waiting for {expected} requests"
+        );
+    }
+
     #[test]
     fn favorite_playlist_follows_every_page_in_server_order() {
         // Synthetic library IDs in a deliberately non-alphabetical sequence. A repeat
@@ -4665,7 +5136,15 @@ mod network_and_cache_tests {
         assert!(!found.is_favorites, "no mark from Apple");
         let ids: Vec<_> = found.tracks.iter().map(|track| track.id.as_str()).collect();
         assert_eq!(ids, ["103", "101", "102", "101", "104"]);
-        assert_eq!(server.count_matching("/tracks?offset="), 2);
+        let paths = server.paths.lock().unwrap();
+        let track_requests = paths
+            .iter()
+            .filter(|(_, path)| path.contains("/tracks?offset="))
+            .count();
+        assert!(
+            (2..=4).contains(&track_requests),
+            "required pages plus at most one speculative batch: {track_requests}"
+        );
     }
 
     #[test]
@@ -6426,6 +6905,84 @@ mod network_and_cache_tests {
     }
 
     #[test]
+    fn unconfirmed_storefront_language_is_not_persisted_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storefront-languages.json");
+        let _cache = crate::locale::use_test_cache_file(path.clone());
+        let sf_json = fixture("storefront.json");
+        let sf_for_server = sf_json.clone();
+        let failing = Arc::new(AtomicBool::new(true));
+        let metadata_missing = Arc::new(AtomicBool::new(false));
+        let failing_bg = Arc::clone(&failing);
+        let metadata_missing_bg = Arc::clone(&metadata_missing);
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                if failing_bg.load(Ordering::SeqCst) {
+                    Some((500, "{}".into()))
+                } else if metadata_missing_bg.load(Ordering::SeqCst) {
+                    Some((200, r#"{"data":[{"id":"us","attributes":{}}]}"#.into()))
+                } else {
+                    Some((200, sf_for_server.clone()))
+                }
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        forbid_retries_on_this_thread();
+
+        let failed = test_client(&server.base, "us");
+        failed.use_persisted_locale_cache();
+        let _ = failed.locale_tag().unwrap();
+        assert_eq!(server.count_matching("/v1/storefronts/us"), 1);
+        assert_eq!(
+            crate::locale::cached_storefront_language("us"),
+            None,
+            "a transient storefront failure must not be persisted"
+        );
+
+        crate::locale::clear_memory();
+        server.clear_requests();
+        failing.store(false, Ordering::SeqCst);
+        metadata_missing.store(true, Ordering::SeqCst);
+        let bare = test_client(&server.base, "us");
+        bare.use_persisted_locale_cache();
+        let _ = bare.locale_tag().unwrap();
+        assert_eq!(server.count_matching("/v1/storefronts/us"), 1);
+        assert_eq!(
+            crate::locale::cached_storefront_language("us"),
+            None,
+            "a response without language metadata must not be persisted"
+        );
+
+        crate::locale::clear_memory();
+        server.clear_requests();
+        metadata_missing.store(false, Ordering::SeqCst);
+        let resolved = test_client(&server.base, "us");
+        resolved.use_persisted_locale_cache();
+        let tag = resolved.locale_tag().unwrap();
+        assert_eq!(server.count_matching("/v1/storefronts/us"), 1);
+        let page: ApiPage<RawStorefront> = serde_json::from_str(&sf_json).unwrap();
+        let expected = locale::language_from_storefront(
+            locale::system_language_tag(),
+            locale::fallback_language("us"),
+            page.data.first(),
+        );
+        assert_eq!(tag, expected);
+        assert_eq!(
+            crate::locale::cached_storefront_language("us").as_deref(),
+            Some(tag.as_str())
+        );
+
+        // The confirmed language is persisted, so the next restart skips the lookup.
+        crate::locale::clear_memory();
+        server.clear_requests();
+        let restarted = test_client(&server.base, "us");
+        restarted.use_persisted_locale_cache();
+        assert_eq!(restarted.locale_tag().unwrap(), tag);
+        assert_eq!(server.count_matching("/v1/storefronts/"), 0);
+    }
+
+    #[test]
     fn account_storefront_caches_language_and_skips_second_storefront_request() {
         let (sf_json, genres_json) = (fixture("storefront.json"), fixture("genres.json"));
         let server = FakeAmp::start(move |_, path, _| {
@@ -8003,9 +8560,11 @@ mod network_and_cache_tests {
             client.lyrics("flaky-track"),
             Err(lyra_core::Error::Network(_))
         ));
+        server.clear_requests();
         flaky_fail.store(false, Ordering::SeqCst);
         let recovered = client.lyrics("flaky-track").unwrap();
         assert_eq!(recovered.lines[0].text, "Recovered");
+        wait_for_request_count(&server, 2);
         server.clear_requests();
         assert_eq!(
             client.lyrics("flaky-track").unwrap().lines[0].text,
@@ -8068,6 +8627,137 @@ mod network_and_cache_tests {
     }
 
     #[test]
+    fn lyrics_returns_syllable_without_waiting_for_a_slow_line_request() {
+        let sf_json = fixture("storefront.json");
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let line_arrived = Arc::new(AtomicBool::new(false));
+        let release_bg = Arc::clone(&release);
+        let arrived_bg = Arc::clone(&line_arrived);
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.contains("/songs/slow-track/syllable-lyrics") {
+                Some((
+                    200,
+                    r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Syllable</p>"}}]}"#.into(),
+                ))
+            } else if path.contains("/songs/slow-track/lyrics") {
+                arrived_bg.store(true, Ordering::SeqCst);
+                let (lock, ready) = &*release_bg;
+                let released = lock.lock().unwrap();
+                let _ = ready
+                    .wait_timeout_while(released, Duration::from_secs(3), |released| !*released)
+                    .unwrap();
+                Some((
+                    200,
+                    r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Line</p>"}}]}"#.into(),
+                ))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+        forbid_retries_on_this_thread();
+
+        let started = Instant::now();
+        let lyrics = client.lyrics("slow-track").unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(lyrics.lines[0].text, "Syllable");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "syllable lyrics waited {elapsed:?} for the speculative line request"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !line_arrived.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            line_arrived.load(Ordering::SeqCst),
+            "the speculative line request should still start"
+        );
+        let (lock, ready) = &*release;
+        *lock.lock().unwrap() = true;
+        ready.notify_all();
+    }
+
+    #[test]
+    fn successful_syllable_ignores_a_refused_speculative_line_request() {
+        let sf_json = fixture("storefront.json");
+        let line_requests = Arc::new(AtomicUsize::new(0));
+        let count_bg = Arc::clone(&line_requests);
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.contains("/songs/refused-line/syllable-lyrics") {
+                Some((
+                    200,
+                    r#"{"data":[{"attributes":{"ttml":"<p begin='0s'>Syllable</p>"}}]}"#.into(),
+                ))
+            } else if path.contains("/songs/refused-line/lyrics") {
+                count_bg.fetch_add(1, Ordering::SeqCst);
+                Some((401, "{}".into()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        *lock(&client.inner.next_token) = Some("next-token".into());
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+        forbid_retries_on_this_thread();
+
+        let lyrics = client.lyrics("refused-line").unwrap();
+        assert_eq!(lyrics.lines[0].text, "Syllable");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while line_requests.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            line_requests.load(Ordering::SeqCst),
+            2,
+            "the line request should exhaust its 401 retry"
+        );
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !client.session_ended(),
+            "speculative line 401 must not end a session with successful syllable lyrics"
+        );
+        assert_eq!(client.credentials().media_user_token, "mut-test");
+    }
+
+    #[test]
+    fn refused_speculative_line_request_expires_session_when_fallback_is_needed() {
+        let sf_json = fixture("storefront.json");
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.contains("/songs/fallback-refused/syllable-lyrics") {
+                Some((404, "{}".into()))
+            } else if path.contains("/songs/fallback-refused/lyrics") {
+                Some((401, "{}".into()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        *lock(&client.inner.next_token) = Some("next-token".into());
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+        forbid_retries_on_this_thread();
+
+        assert!(matches!(
+            client.lyrics("fallback-refused"),
+            Err(lyra_core::Error::SessionExpired)
+        ));
+        assert!(client.session_ended());
+        assert!(client.credentials().media_user_token.is_empty());
+        assert_eq!(server.count_matching("/songs/fallback-refused/lyrics"), 2);
+    }
+
+    #[test]
     fn lyrics_cache_clears_for_refresh_and_account_credentials() {
         let sf_json = fixture("storefront.json");
         let version = Arc::new(AtomicUsize::new(0));
@@ -8102,6 +8792,7 @@ mod network_and_cache_tests {
             client.lyrics("cached-track").unwrap().lines[0].text,
             "Syllable0"
         );
+        wait_for_request_count(&server, 2);
         server.clear_requests();
         assert_eq!(
             client.lyrics("cached-track").unwrap().lines[0].text,
@@ -8116,7 +8807,7 @@ mod network_and_cache_tests {
             client.lyrics("cached-track").unwrap().lines[0].text,
             "Syllable1"
         );
-        assert_eq!(server.total_requests(), 2);
+        wait_for_request_count(&server, 2);
 
         version.store(2, Ordering::SeqCst);
         let creds = Credentials {
@@ -8130,7 +8821,7 @@ mod network_and_cache_tests {
             client.lyrics("cached-track").unwrap().lines[0].text,
             "Syllable2"
         );
-        assert_eq!(server.total_requests(), 2);
+        wait_for_request_count(&server, 2);
     }
 
     #[test]
@@ -8485,7 +9176,12 @@ mod network_and_cache_tests {
                     .and_then(|s| s.split('&').next())
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(100);
-                (RTT, 200, cat_pl_pages[off / 100].clone())
+                let body = if off < 1000 {
+                    cat_pl_pages[off / 100].clone()
+                } else {
+                    r#"{"data":[]}"#.to_string()
+                };
+                (RTT, 200, body)
             } else if path.contains("/playlists/pl.bench?") {
                 (RTT, 200, cat_pl_pages[0].clone())
             } else if path.contains("/playlists/p.bench/tracks?offset=") {
@@ -8495,7 +9191,12 @@ mod network_and_cache_tests {
                     .and_then(|s| s.split('&').next())
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(100);
-                (RTT, 200, lib_pl_pages[off / 100].clone())
+                let body = if off < 1000 {
+                    lib_pl_pages[off / 100].clone()
+                } else {
+                    r#"{"data":[]}"#.to_string()
+                };
+                (RTT, 200, body)
             } else if path.contains("/playlists/p.bench?") {
                 (RTT, 200, lib_pl_pages[0].clone())
             } else {
@@ -8780,7 +9481,7 @@ mod network_and_cache_tests {
             }]
         })
         .to_string();
-        let catalog_json = serde_json::json!({
+        let mut catalog_value = serde_json::json!({
             "data": [{
                 "id": "alb.catalog",
                 "type": "albums",
@@ -8791,12 +9492,32 @@ mod network_and_cache_tests {
                     "genreNames": ["Pop"]
                 },
                 "relationships": {
+                    "artists": {"data": [{"id": "art.cat", "type": "artists"}]},
                     "tracks": {
                         "data": [
                             {"id": "cat1", "type": "songs", "attributes": {"name": "Catalog One", "playParams": {"id": "cat1", "kind": "song"}}},
                             {"id": "cat2", "type": "songs", "attributes": {"name": "Catalog Two", "playParams": {"id": "cat2", "kind": "song"}}}
                         ]
                     }
+                }
+            }]
+        });
+        let catalog_json = catalog_value.to_string();
+        catalog_value["data"][0]["views"] = serde_json::json!({
+            "related-albums": {"data": [{"id": "rel.1", "type": "albums", "attributes": {"name": "Related", "artistName": "Other"}}]},
+            "other-versions": {"data": [{"id": "alt.1", "type": "albums", "attributes": {"name": "Deluxe", "artistName": "Catalog Artist"}}]}
+        });
+        let catalog_views_json = catalog_value.to_string();
+        let artist_json = serde_json::json!({
+            "data": [{
+                "id": "art.cat",
+                "type": "artists",
+                "attributes": {"name": "Catalog Artist"},
+                "relationships": {
+                    "albums": {"data": [{"id": "more.1", "type": "albums", "attributes": {"name": "More", "artistName": "Catalog Artist"}}]}
+                },
+                "views": {
+                    "top-songs": {"data": [{"id": "cat1", "type": "songs", "attributes": {"name": "Catalog One", "artistName": "Catalog Artist", "playParams": {"id": "cat1", "kind": "song"}}}]}
                 }
             }]
         })
@@ -8806,8 +9527,14 @@ mod network_and_cache_tests {
                 Some((200, sf_json.clone()))
             } else if path.contains("/me/library/albums/l.libalbum") {
                 Some((200, lib_json.clone()))
+            } else if path.contains("/artists/art.cat") {
+                Some((200, artist_json.clone()))
             } else if path.contains("/albums/alb.catalog") {
-                Some((200, catalog_json.clone()))
+                if path.contains("views=") {
+                    Some((200, catalog_views_json.clone()))
+                } else {
+                    Some((200, catalog_json.clone()))
+                }
             } else {
                 Some((404, "{}".into()))
             }
@@ -8817,9 +9544,13 @@ mod network_and_cache_tests {
         server.clear_requests();
 
         let core = client.album_summary("l.libalbum").unwrap();
-        assert!(!core.needs_details, "library albums arrive fully resolved");
+        assert!(
+            core.needs_details,
+            "linked library albums defer secondary details"
+        );
         assert!(core.extra_tracks_next.is_none());
         assert_eq!(core.album.id, "alb.catalog");
+        assert_eq!(core.catalog_id.as_deref(), Some("alb.catalog"));
         assert!(core.album.in_library);
         assert_eq!(
             core.album.date_added.as_deref(),
@@ -8841,17 +9572,159 @@ mod network_and_cache_tests {
                 .collect::<Vec<_>>(),
             ["Catalog One", "Catalog Two"]
         );
+        assert!(core.album.more_by.is_empty());
+        assert!(core.album.related.is_empty());
+        assert!(core.album.other_versions.is_empty());
         assert_eq!(server.count_matching("/me/library/albums/l.libalbum"), 1);
         assert_eq!(server.count_matching("/albums/alb.catalog"), 1);
+        assert_eq!(
+            server.count_matching("/artists/art.cat"),
+            0,
+            "summary must defer artist enrichment"
+        );
+        assert_eq!(
+            server.total_requests(),
+            2,
+            "library album summary must take 2 RTTs"
+        );
+        assert!(
+            !server
+                .paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, p)| p.contains("/albums/alb.catalog") && p.contains("views=")),
+            "summary must defer album views to details"
+        );
 
         server.clear_requests();
         let details = client.album_details("l.libalbum", &core).unwrap();
-        assert!(details.catalog_album.is_none());
+        assert!(
+            details.catalog_album.is_none(),
+            "library album enrichment must not replace tracks after Ready"
+        );
         assert!(details.extra_tracks.is_empty());
+        assert!(!details.more_by.is_empty());
+        assert!(!details.related.is_empty());
+        assert!(!details.other_versions.is_empty());
+        assert!(!details.top_songs.is_empty());
+        assert!(!details.incomplete);
+        assert_eq!(server.count_matching("/albums/alb.catalog"), 1);
+        assert!(
+            server
+                .paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, p)| p.contains("/albums/alb.catalog") && p.contains("views="))
+        );
+        assert_eq!(server.count_matching("/artists/art.cat"), 1);
+        assert_eq!(server.total_requests(), 2);
+        assert_eq!(
+            core.album
+                .tracks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["cat1", "cat2"]
+        );
+    }
+
+    #[test]
+    fn album_summary_loads_every_library_catalog_track_page_before_returning() {
+        let sf_json = fixture("storefront.json");
+        let lib_json = serde_json::json!({
+            "data": [{
+                "id": "l.pagedlib",
+                "type": "library-albums",
+                "attributes": {
+                    "name": "Library Copy",
+                    "artistName": "Paged Artist",
+                    "dateAdded": "2025-01-01T00:00:00Z"
+                },
+                "relationships": {
+                    "catalog": {"data": [{"id": "alb.pagedcat", "type": "albums"}]}
+                }
+            }]
+        })
+        .to_string();
+        let song = |id: &str, name: &str| {
+            serde_json::json!({
+                "id": id,
+                "type": "songs",
+                "attributes": {
+                    "name": name,
+                    "playParams": {"id": id, "kind": "song"}
+                }
+            })
+        };
+        let page1 = serde_json::json!({
+            "data": [{
+                "id": "alb.pagedcat",
+                "type": "albums",
+                "attributes": {
+                    "name": "Paged Catalog Album",
+                    "artistName": "Paged Artist",
+                    "genreNames": ["Electronic"],
+                    "releaseDate": "2024-01-02"
+                },
+                "relationships": {
+                    "tracks": {
+                        "data": [song("1", "One"), song("2", "Two")],
+                        "next": "/v1/catalog/us/albums/alb.pagedcat/tracks?offset=2"
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let page2 = serde_json::json!({
+            "data": [song("3", "Three")]
+        })
+        .to_string();
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.contains("/me/library/albums/l.pagedlib") {
+                Some((200, lib_json.clone()))
+            } else if path.contains("/albums/alb.pagedcat/tracks") {
+                Some((200, page2.clone()))
+            } else if path.contains("/albums/alb.pagedcat") {
+                Some((200, page1.clone()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+
+        let core = client.album_summary("l.pagedlib").unwrap();
+        assert!(core.needs_details);
+        assert!(core.extra_tracks_next.is_none());
+        assert_eq!(core.album.id, "alb.pagedcat");
+        assert_eq!(
+            core.album
+                .tracks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "2", "3"]
+        );
+        assert!(core.album.tracks.iter().all(|t| {
+            t.album == "Paged Catalog Album"
+                && t.album_id.as_deref() == Some("alb.pagedcat")
+                && t.artist == "Paged Artist"
+                && t.genre.as_deref() == Some("Electronic")
+                && t.release_date.as_deref() == Some("2024-01-02")
+        }));
+        assert_eq!(server.count_matching("/me/library/albums/l.pagedlib"), 1);
+        assert_eq!(server.count_matching("/albums/alb.pagedcat?"), 1);
+        assert_eq!(server.count_matching("/albums/alb.pagedcat/tracks"), 1);
+        assert_eq!(server.count_matching("/artists/"), 0);
         assert_eq!(
             server.total_requests(),
-            0,
-            "library album enrichment must not replace tracks after Ready"
+            3,
+            "library album summary waits for every catalog track page before returning"
         );
     }
 
@@ -8894,6 +9767,8 @@ mod network_and_cache_tests {
                 Some((200, page2.clone()))
             } else if path.contains("offset=2") {
                 Some((200, page3.clone()))
+            } else if path.contains("/playlists/pl.stream/tracks?offset=") {
+                Some((200, r#"{"data":[]}"#.into()))
             } else if path.contains("/playlists/pl.stream?") {
                 Some((200, page1.clone()))
             } else {
@@ -8920,10 +9795,353 @@ mod network_and_cache_tests {
                 .iter()
                 .all(|t| t.source == Some(lyra_core::PlaySource::Playlist("pl.stream".into())))
         );
-        assert_eq!(server.count_matching("/tracks?offset="), 2);
-        assert_eq!(server.total_requests(), 3, "page 1 plus both next pages");
-        let first_path = &server.paths.lock().unwrap()[0].1;
+        let paths = server.paths.lock().unwrap();
+        let track_requests = paths
+            .iter()
+            .filter(|(_, path)| path.contains("/tracks?offset="))
+            .count();
+        assert!(
+            (2..=4).contains(&track_requests),
+            "required pages plus at most one speculative batch: {track_requests}"
+        );
+        assert_eq!(
+            paths.len(),
+            1 + track_requests,
+            "page 1 plus the speculative parallel track batch"
+        );
+        let first_path = &paths[0].1;
         assert!(!first_path.contains("albums"));
+    }
+
+    #[test]
+    fn playlist_returns_multi_page_tracks_in_order_across_parallel_batches() {
+        fn track(n: usize) -> serde_json::Value {
+            let id = n.to_string();
+            serde_json::json!({
+                "id": id.clone(),
+                "type": "songs",
+                "attributes": {
+                    "name": format!("Track {n}"),
+                    "artistName": "A",
+                    "playParams": {"id": id, "kind": "song"}
+                }
+            })
+        }
+        const TOTAL: usize = 14;
+        let sf_json = fixture("storefront.json");
+        let first_page = serde_json::json!({
+            "data": [{
+                "id": "pl.multi",
+                "type": "playlists",
+                "attributes": {"name": "Multi"},
+                "relationships": {
+                    "tracks": {
+                        "data": [track(0), track(1)],
+                        "next": "/v1/catalog/us/playlists/pl.multi/tracks?offset=2"
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.contains("/playlists/pl.multi/tracks?offset=") {
+                let off: usize = path
+                    .split("offset=")
+                    .nth(1)
+                    .and_then(|s| s.split('&').next())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(TOTAL);
+                let data: Vec<_> = (off..(off + 2).min(TOTAL)).map(track).collect();
+                let mut page = serde_json::json!({"data": data});
+                if off + 2 < TOTAL {
+                    page["next"] = serde_json::json!(format!(
+                        "/v1/catalog/us/playlists/pl.multi/tracks?offset={}",
+                        off + 2
+                    ));
+                }
+                Some((200, page.to_string()))
+            } else if path.contains("/playlists/pl.multi?") {
+                Some((200, first_page.clone()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&server.base, "us");
+        let _ = client.locale_tag().unwrap();
+        server.clear_requests();
+
+        let playlist = client.playlist("pl.multi").unwrap();
+        assert_eq!(playlist.id, "pl.multi");
+        assert_eq!(
+            playlist
+                .tracks
+                .iter()
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>(),
+            (0..TOTAL).map(|n| n.to_string()).collect::<Vec<_>>()
+        );
+        assert!(
+            playlist
+                .tracks
+                .iter()
+                .all(|t| t.source == Some(lyra_core::PlaySource::Playlist("pl.multi".into())))
+        );
+        let paths = server.paths.lock().unwrap();
+        let track_requests = paths
+            .iter()
+            .filter(|(_, path)| path.contains("/tracks?offset="))
+            .count();
+        assert!(
+            (7..=8).contains(&track_requests),
+            "required pages plus at most one speculative batch: {track_requests}"
+        );
+        assert_eq!(
+            paths.len(),
+            1 + track_requests,
+            "page 1 plus two parallel batches"
+        );
+    }
+
+    #[test]
+    fn speculative_playlist_401_does_not_end_the_session_unless_the_cursor_needs_it() {
+        let sf_json = fixture("storefront.json");
+        let track = |id: &str| {
+            serde_json::json!({
+                "id": id,
+                "type": "songs",
+                "attributes": {
+                    "name": format!("Track {id}"),
+                    "artistName": "Artist",
+                    "playParams": {"id": id, "kind": "song"}
+                }
+            })
+        };
+        let first_page = serde_json::json!({
+            "data": [{
+                "id": "pl.spec",
+                "type": "playlists",
+                "attributes": {"name": "Speculative"},
+                "relationships": {
+                    "tracks": {
+                        "data": [track("0"), track("1")],
+                        "next": "/v1/catalog/us/playlists/pl.spec/tracks?offset=2"
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let page_full = serde_json::json!({
+            "data": [track("2"), track("3")],
+            "next": "/v1/catalog/us/playlists/pl.spec/tracks?offset=4"
+        })
+        .to_string();
+        let page_short = serde_json::json!({
+            "data": [track("4")]
+        })
+        .to_string();
+        let unused_sf = sf_json.clone();
+        let unused_first = first_page.clone();
+        let unused_full = page_full.clone();
+        let unused_server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, unused_sf.clone()))
+            } else if path.contains("/playlists/pl.spec/tracks?offset=") {
+                if path.contains("offset=2") {
+                    Some((200, unused_full.clone()))
+                } else if path.contains("offset=4") {
+                    Some((200, page_short.clone()))
+                } else {
+                    Some((401, "{}".into()))
+                }
+            } else if path.contains("/playlists/pl.spec?") {
+                Some((200, unused_first.clone()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&unused_server.base, "us");
+        *lock(&client.inner.next_token) = Some("next-token".into());
+        let _ = client.locale_tag().unwrap();
+        unused_server.clear_requests();
+        forbid_retries_on_this_thread();
+
+        let playlist = client.playlist("pl.spec").unwrap();
+        assert_eq!(
+            playlist
+                .tracks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["0", "1", "2", "3", "4"]
+        );
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while (unused_server.count_matching("offset=6") < 2
+            || unused_server.count_matching("offset=8") < 2)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(unused_server.count_matching("offset=6"), 2);
+        assert_eq!(unused_server.count_matching("offset=8"), 2);
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !client.session_ended(),
+            "unused speculative 401 pages must not end the session"
+        );
+        assert_eq!(client.credentials().media_user_token, "mut-test");
+
+        let required_server = FakeAmp::start(move |_, path, _| {
+            if path.starts_with("/v1/storefronts/") {
+                Some((200, sf_json.clone()))
+            } else if path.contains("/playlists/pl.spec/tracks?offset=") {
+                if path.contains("offset=2") {
+                    Some((200, page_full.clone()))
+                } else if path.contains("offset=4") {
+                    Some((401, "{}".into()))
+                } else {
+                    Some((404, "{}".into()))
+                }
+            } else if path.contains("/playlists/pl.spec?") {
+                Some((200, first_page.clone()))
+            } else {
+                Some((404, "{}".into()))
+            }
+        });
+        let client = test_client(&required_server.base, "us");
+        *lock(&client.inner.next_token) = Some("next-token".into());
+        let _ = client.locale_tag().unwrap();
+        forbid_retries_on_this_thread();
+
+        assert!(matches!(
+            client.playlist("pl.spec"),
+            Err(lyra_core::Error::SessionExpired)
+        ));
+        assert!(client.session_ended());
+        assert!(client.credentials().media_user_token.is_empty());
+    }
+
+    #[test]
+    fn album_details_keeps_successful_enrichment_and_flags_retryable_failures() {
+        let sf_json = fixture("storefront.json");
+        let views_json = serde_json::json!({
+            "data": [{
+                "id": "alb.part",
+                "type": "albums",
+                "attributes": {"name": "Partial", "artistName": "Part Artist"},
+                "views": {
+                    "related-albums": {
+                        "data": [{"id": "rel-1", "type": "albums", "attributes": {"name": "Related", "artistName": "Other"}}]
+                    },
+                    "other-versions": {
+                        "data": [{"id": "alt-1", "type": "albums", "attributes": {"name": "Deluxe", "artistName": "Part Artist"}}]
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let artist_json = serde_json::json!({
+            "data": [{
+                "id": "art.part",
+                "type": "artists",
+                "attributes": {"name": "Part Artist"},
+                "relationships": {
+                    "albums": {
+                        "data": [{"id": "more-1", "type": "albums", "attributes": {"name": "More Album", "artistName": "Part Artist"}}]
+                    }
+                },
+                "views": {
+                    "top-songs": {
+                        "data": [{
+                            "id": "10000",
+                            "type": "songs",
+                            "attributes": {
+                                "name": "Popular",
+                                "artistName": "Part Artist",
+                                "playParams": {"id": "10000", "kind": "song"}
+                            }
+                        }]
+                    }
+                }
+            }]
+        })
+        .to_string();
+        for fail_views in [true, false] {
+            let sf_json = sf_json.clone();
+            let views_json = views_json.clone();
+            let artist_json = artist_json.clone();
+            let server = FakeAmp::start(move |_, path, _| {
+                if path.starts_with("/v1/storefronts/") {
+                    Some((200, sf_json.clone()))
+                } else if path.contains("/albums/alb.part") {
+                    if fail_views {
+                        Some((500, "{}".into()))
+                    } else {
+                        Some((200, views_json.clone()))
+                    }
+                } else if path.contains("/artists/art.part") {
+                    if fail_views {
+                        Some((200, artist_json.clone()))
+                    } else {
+                        Some((500, "{}".into()))
+                    }
+                } else {
+                    Some((404, "{}".into()))
+                }
+            });
+            let client = test_client(&server.base, "us");
+            let _ = client.locale_tag().unwrap();
+            forbid_retries_on_this_thread();
+            let core = AlbumCore {
+                album: Album {
+                    id: "alb.part".into(),
+                    title: "Partial".into(),
+                    artist_id: Some("art.part".into()),
+                    ..Album::default()
+                },
+                extra_tracks_next: None,
+                catalog_id: None,
+                needs_details: true,
+            };
+            let details = client.album_details("alb.part", &core).unwrap();
+            assert!(
+                details.incomplete,
+                "retryable enrichment failure must be flagged"
+            );
+            if fail_views {
+                assert!(details.related.is_empty());
+                assert!(details.other_versions.is_empty());
+                assert_eq!(
+                    details
+                        .more_by
+                        .iter()
+                        .map(|a| a.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["more-1"]
+                );
+                assert_eq!(details.top_songs.len(), 1);
+            } else {
+                assert!(details.more_by.is_empty());
+                assert!(details.top_songs.is_empty());
+                assert_eq!(
+                    details
+                        .related
+                        .iter()
+                        .map(|a| a.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["rel-1"]
+                );
+                assert_eq!(
+                    details
+                        .other_versions
+                        .iter()
+                        .map(|a| a.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["alt-1"]
+                );
+            }
+        }
     }
 
     fn library_item_page(

@@ -1915,10 +1915,9 @@ mod tests {
         let started = Instant::now();
         let mut snapshot_checksum = 0usize;
         for _ in 0..frames {
-            let (matched, count, total_ms, _traits, _revision) =
+            let (_, count, total_ms, _traits, _revision) =
                 app.evaluate_smart_playlist_snapshot(&sp);
-            snapshot_checksum =
-                snapshot_checksum.wrapping_add(count + matched.len() + total_ms as usize);
+            snapshot_checksum = snapshot_checksum.wrapping_add(count + total_ms as usize);
         }
         let snapshot_ms = started.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(legacy_checksum, snapshot_checksum);

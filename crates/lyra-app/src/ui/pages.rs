@@ -3977,7 +3977,7 @@ fn album_shelf_titles(album: &Album) -> Vec<String> {
     titles
 }
 
-fn album_shelves(s: &Lyra, album: &Album, w: f32, t: Theme) -> Option<El> {
+fn album_shelves(s: &Lyra, page_key: &str, album: &Album, w: f32, t: Theme) -> Option<El> {
     if album.more_by.is_empty() && album.related.is_empty() && album.other_versions.is_empty() {
         return None;
     }
@@ -4006,14 +4006,16 @@ fn album_shelves(s: &Lyra, album: &Album, w: f32, t: Theme) -> Option<El> {
     ] {
         if !list.is_empty() {
             let key = format!("{base_key}-{}", album.id);
-            let album_id: Rc<str> = Rc::from(album.id.as_str());
+            // Linked library albums resolve to a catalog ID, but stay cached under the
+            // requested page key, so the live shelf lookup must use that key.
+            let page_key: Rc<str> = Rc::from(page_key);
             body = body.child(shelf_row_at(
                 s,
                 &key,
                 title,
                 list.len(),
                 move |s: &Lyra, idx| {
-                    let album = s.albums.get(album_id.as_ref()).and_then(Load::ready)?;
+                    let album = s.albums.get(page_key.as_ref()).and_then(Load::ready)?;
                     let list = match list_kind {
                         0 => &album.more_by,
                         1 => &album.related,
@@ -4132,7 +4134,7 @@ fn album_page(
                 is_departing_stage,
                 h,
                 Some(foot),
-                album_shelves(s, a, w, t),
+                album_shelves(s, id, a, w, t),
                 &a.tracks,
                 false,
                 None,
@@ -4749,6 +4751,52 @@ mod tests {
             assert!(elements.iter().any(|e| e.text.as_deref() == Some("Jan 22")));
             rt.click(ready);
             assert_eq!(rt.state.now.as_ref().unwrap().id, "ready");
+        }
+    }
+
+    #[test]
+    fn linked_library_album_shelves_render_from_the_requested_page_key() {
+        use rune::{Env, Runtime};
+        let mut app = Lyra::new(crate::backend::Backend::mock(), Default::default());
+        app.sync = true;
+        app.boot();
+        app.albums.insert(
+            "l.library-album".into(),
+            Load::Ready(Album {
+                id: "catalog-album-1".into(),
+                title: "Library Copy".into(),
+                artist: "Library Artist".into(),
+                more_by: vec![Album {
+                    id: "album-0".into(),
+                    title: "After Hours".into(),
+                    ..Album::default()
+                }],
+                related: vec![Album {
+                    id: "album-1".into(),
+                    title: "City Static".into(),
+                    ..Album::default()
+                }],
+                other_versions: vec![Album {
+                    id: "album-2".into(),
+                    title: "Deluxe".into(),
+                    ..Album::default()
+                }],
+                ..Album::default()
+            }),
+        );
+        app.go(Page::Album("l.library-album".into()));
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+        for prefix in [
+            "card-more-by-",
+            "card-related-albums-",
+            "card-other-versions-",
+        ] {
+            assert!(
+                keys.iter().any(|key| key.starts_with(prefix)),
+                "linked library album shelf {prefix} is missing: {keys:?}"
+            );
         }
     }
 

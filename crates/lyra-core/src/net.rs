@@ -9,8 +9,9 @@
 //! that may take a little longer to answer on a recently used connection. Both need an agent
 //! built with [`connector`].
 
-use std::cell::Cell;
-use std::sync::{Mutex, MutexGuard};
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 use ureq::unversioned::transport::{
@@ -116,6 +117,33 @@ thread_local! {
     static ASKING: Cell<Option<Asking>> = const { Cell::new(None) };
     /// The longest silence this thread accepts while it reads a body.
     static SILENCE: Cell<Option<Duration>> = const { Cell::new(None) };
+    /// Set when a catalog request actually starts on a reused kept connection.
+    static REUSE_SIGNAL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Tells the catalog hedge whether the request really started on a kept connection.
+struct ReuseSignalGuard(Option<Arc<AtomicBool>>);
+
+impl ReuseSignalGuard {
+    fn set(flag: Arc<AtomicBool>) -> Self {
+        let previous = REUSE_SIGNAL.with(|slot| slot.borrow_mut().replace(flag));
+        Self(previous)
+    }
+}
+
+impl Drop for ReuseSignalGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        REUSE_SIGNAL.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+fn mark_connection_reused() {
+    REUSE_SIGNAL.with(|slot| {
+        if let Some(flag) = slot.borrow().as_ref() {
+            flag.store(true, Ordering::Release);
+        }
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -160,22 +188,183 @@ pub fn ask<T>(
 /// instead of being given the longer wait. Like [`ask`], a dead kept connection is retried once
 /// on a new connection; a new connection keeps the agent's own time limits.
 ///
-/// A connection that died silently but was reused within the recent window cannot be told apart
-/// from a slow healthy response, so it may take up to [`CATALOG_FIRST_ANSWER`] to notice.
-pub fn ask_catalog<T>(
-    most_idle: Duration,
-    send: impl FnMut() -> Result<T, ureq::Error>,
-) -> Result<T, ureq::Error> {
+/// A kept connection that was already closed is rejected when it is reused, and one closed while
+/// a request is waiting is retried as soon as the close is read. If a reused kept connection has
+/// still not answered after [`FIRST_ANSWER`], a second request starts in parallel on a fresh
+/// connection without aborting the first; whichever succeeds first is returned. The losing
+/// request's response is dropped without touching session or token state.
+pub fn ask_catalog<T, F>(most_idle: Duration, send: F) -> Result<T, ureq::Error>
+where
+    T: Send + 'static,
+    F: Fn() -> Result<T, ureq::Error> + Send + Sync + 'static,
+{
     ask_catalog_within(CATALOG_FIRST_ANSWER, CATALOG_RECENT, most_idle, send)
 }
 
-fn ask_catalog_within<T>(
+fn ask_catalog_within<T, F>(
     answer_within: Duration,
     recent: Duration,
     most_idle: Duration,
-    send: impl FnMut() -> Result<T, ureq::Error>,
+    send: F,
+) -> Result<T, ureq::Error>
+where
+    T: Send + 'static,
+    F: Fn() -> Result<T, ureq::Error> + Send + Sync + 'static,
+{
+    ask_catalog_hedged(answer_within, recent, most_idle, FIRST_ANSWER, send)
+}
+
+fn ask_catalog_hedged<T, F>(
+    answer_within: Duration,
+    recent: Duration,
+    most_idle: Duration,
+    hedge_after: Duration,
+    send: F,
+) -> Result<T, ureq::Error>
+where
+    T: Send + 'static,
+    F: Fn() -> Result<T, ureq::Error> + Send + Sync + 'static,
+{
+    let send = Arc::new(send);
+    let result = catalog_attempt(
+        answer_within,
+        most_idle.min(recent),
+        hedge_after,
+        Arc::clone(&send),
+    );
+    match result {
+        Err(err) if is_dead(&err) => with(
+            &ASKING,
+            Some(Asking {
+                most_idle: Duration::ZERO,
+                answer_within,
+            }),
+            || send.as_ref()(),
+        ),
+        result => result,
+    }
+}
+
+fn catalog_attempt<T, F>(
+    answer_within: Duration,
+    most_idle: Duration,
+    hedge_after: Duration,
+    send: Arc<F>,
+) -> Result<T, ureq::Error>
+where
+    T: Send + 'static,
+    F: Fn() -> Result<T, ureq::Error> + Send + Sync + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    let reused = Arc::new(AtomicBool::new(false));
+    let reused_orig = Arc::clone(&reused);
+    let send_orig = Arc::clone(&send);
+    let tx_orig = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("catalog request".into())
+        .spawn(move || {
+            let result = with(
+                &ASKING,
+                Some(Asking {
+                    most_idle,
+                    answer_within,
+                }),
+                || {
+                    let _reuse = ReuseSignalGuard::set(reused_orig);
+                    send_orig.as_ref()()
+                },
+            );
+            let _ = tx_orig.send((false, result));
+        });
+    if spawned.is_err() {
+        return with(
+            &ASKING,
+            Some(Asking {
+                most_idle,
+                answer_within,
+            }),
+            || send.as_ref()(),
+        );
+    }
+
+    let mut hedge_started = false;
+    let mut original_done = false;
+    let mut hedge_error: Option<ureq::Error> = None;
+    loop {
+        if !hedge_started {
+            match rx.recv_timeout(hedge_after) {
+                Ok((_, result)) => return result,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !reused.load(Ordering::Acquire) {
+                        return receive_result(&rx);
+                    }
+                    hedge_started = true;
+                    let send_hedge = Arc::clone(&send);
+                    let tx_hedge = tx.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("catalog hedge".into())
+                        .spawn(move || {
+                            let result = with(
+                                &ASKING,
+                                Some(Asking {
+                                    most_idle: Duration::ZERO,
+                                    answer_within,
+                                }),
+                                || send_hedge.as_ref()(),
+                            );
+                            let _ = tx_hedge.send((true, result));
+                        });
+                    if spawned.is_err() {
+                        return receive_result(&rx);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(worker_stopped()),
+            }
+        } else {
+            match rx.recv() {
+                Ok((is_hedge, result)) => match (is_hedge, result) {
+                    (_, Ok(value)) => return Ok(value),
+                    (true, Err(err)) => {
+                        if original_done {
+                            return Err(err);
+                        }
+                        hedge_error = Some(err);
+                    }
+                    (false, Err(err)) => {
+                        if !is_dead(&err) {
+                            return Err(err);
+                        }
+                        original_done = true;
+                        if let Some(hedge_err) = hedge_error.take() {
+                            return Err(hedge_err);
+                        }
+                        // The hedge is the fresh retry; wait for its answer.
+                    }
+                },
+                Err(_) => {
+                    return match hedge_error.take() {
+                        Some(err) => Err(err),
+                        None => Err(worker_stopped()),
+                    };
+                }
+            }
+        }
+    }
+}
+
+fn receive_result<T>(
+    rx: &mpsc::Receiver<(bool, Result<T, ureq::Error>)>,
 ) -> Result<T, ureq::Error> {
-    ask_within(answer_within, most_idle.min(recent), send)
+    rx.recv()
+        .map_or_else(|_| Err(worker_stopped()), |(_, result)| result)
+}
+
+fn worker_stopped() -> ureq::Error {
+    ureq::Error::Io(std::io::Error::other("catalog request worker stopped"))
+}
+
+fn is_dead(err: &ureq::Error) -> bool {
+    matches!(err, ureq::Error::Io(e) if e.get_ref().is_some_and(|e| e.is::<Dead>()))
 }
 
 fn ask_within<T>(
@@ -190,9 +379,7 @@ fn ask_within<T>(
         })
     };
     match with(&ASKING, asking(most_idle), &mut send) {
-        Err(ureq::Error::Io(e)) if e.get_ref().is_some_and(|e| e.is::<Dead>()) => {
-            with(&ASKING, asking(Duration::ZERO), send)
-        }
+        Err(err) if is_dead(&err) => with(&ASKING, asking(Duration::ZERO), send),
         result => result,
     }
 }
@@ -256,6 +443,7 @@ impl<T: Transport> Watched<T> {
         let Some(asking) = ASKING.get().filter(|_| self.kept.is_some()) else {
             return run(&mut self.inner, timeout);
         };
+        mark_connection_reused();
         let asked = *self.asked.get_or_insert_with(Instant::now);
         let left = asking.answer_within.saturating_sub(asked.elapsed());
         if left.is_zero() {
@@ -371,6 +559,15 @@ mod tests {
             .unwrap();
     }
 
+    fn answer_body(mut socket: &TcpStream, body: &str) {
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    }
+
     /// Runs `serve` on the connections made to the returned URL.
     fn server(serve: impl FnOnce(TcpListener) + Send + 'static) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -423,13 +620,26 @@ mod tests {
         answer_within: Duration,
         recent: Duration,
     ) -> (Result<String, ureq::Error>, usize) {
-        let mut sent = 0;
-        let body = ask_catalog_within(answer_within, recent, MOST, || {
-            sent += 1;
-            agent.get(url).call()
+        get_catalog_hedged(agent, url, answer_within, recent, FIRST_ANSWER)
+    }
+
+    fn get_catalog_hedged(
+        agent: &ureq::Agent,
+        url: &str,
+        answer_within: Duration,
+        recent: Duration,
+        hedge_after: Duration,
+    ) -> (Result<String, ureq::Error>, usize) {
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sent_bg = Arc::clone(&sent);
+        let agent = agent.clone();
+        let url = url.to_string();
+        let body = ask_catalog_hedged(answer_within, recent, MOST, hedge_after, move || {
+            sent_bg.fetch_add(1, Ordering::SeqCst);
+            agent.get(&url).call()
         })
         .and_then(|mut response| response.body_mut().read_to_string());
-        (body, sent)
+        (body, sent.load(Ordering::SeqCst))
     }
 
     #[test]
@@ -612,6 +822,215 @@ mod tests {
     }
 
     #[test]
+    fn a_recent_dead_catalog_connection_is_retried_once_after_the_limit() {
+        let _alone = alone();
+        reset_shared_state();
+        let recent = Duration::from_millis(500);
+        let answer_within = Duration::from_millis(900);
+        let (seen, connections) = mpsc::channel();
+        let url = server(move |listener| {
+            let (first, _) = listener.accept().unwrap();
+            let _ = seen.send(());
+            std::thread::spawn(move || {
+                if !read_request(&first) {
+                    return;
+                }
+                answer(&first);
+                if read_request(&first) {
+                    // Keep the socket open but never answer the reused request.
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            });
+            if let Ok((second, _)) = listener.accept() {
+                let _ = seen.send(());
+                if read_request(&second) {
+                    answer(&second);
+                }
+            }
+        });
+        let agent = agent();
+        assert_eq!(
+            get_catalog_within(&agent, &url, answer_within, recent)
+                .0
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(connections.try_iter().count(), 1);
+        // Still inside the recent window, so the kept connection is reused.
+        std::thread::sleep(recent / 2);
+        let began = Instant::now();
+        let (body, sent) = get_catalog_within(&agent, &url, answer_within, recent);
+        let took = began.elapsed();
+        assert_eq!((body.unwrap().as_str(), sent), ("ok", 2));
+        assert!(
+            took >= answer_within && took < answer_within * 3,
+            "waited {took:?} on a recent dead connection"
+        );
+        assert_eq!(connections.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn a_recent_dead_catalog_connection_is_hedged_after_first_answer() {
+        let _alone = alone();
+        reset_shared_state();
+        let recent = Duration::from_millis(600);
+        let answer_within = Duration::from_millis(900);
+        let hedge_after = Duration::from_millis(250);
+        let (seen, connections) = mpsc::channel();
+        let url = server(move |listener| {
+            let (first, _) = listener.accept().unwrap();
+            let _ = seen.send(());
+            std::thread::spawn(move || {
+                if !read_request(&first) {
+                    return;
+                }
+                answer(&first);
+                if read_request(&first) {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            });
+            if let Ok((second, _)) = listener.accept() {
+                let _ = seen.send(());
+                if read_request(&second) {
+                    answer(&second);
+                }
+            }
+        });
+        let agent = agent();
+        assert_eq!(
+            get_catalog_hedged(&agent, &url, answer_within, recent, hedge_after)
+                .0
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(connections.try_iter().count(), 1);
+        std::thread::sleep(recent / 2);
+        let began = Instant::now();
+        let (body, sent) = get_catalog_hedged(&agent, &url, answer_within, recent, hedge_after);
+        let took = began.elapsed();
+        assert_eq!((body.unwrap().as_str(), sent), ("ok", 2));
+        assert!(
+            took >= hedge_after && took < answer_within,
+            "hedge waited {took:?} for a dead recent connection"
+        );
+        assert_eq!(connections.try_iter().count(), 1);
+        // Let the detached original worker reach its limit before the next test.
+        std::thread::sleep(answer_within.saturating_sub(took) + Duration::from_millis(100));
+        reset_shared_state();
+    }
+
+    #[test]
+    fn a_healthy_slow_answer_on_a_recent_connection_wins_over_a_slower_hedge() {
+        let _alone = alone();
+        reset_shared_state();
+        let recent = Duration::from_millis(800);
+        let answer_within = Duration::from_millis(1000);
+        let hedge_after = Duration::from_millis(150);
+        let url = server(move |listener| {
+            let (first, _) = listener.accept().unwrap();
+            if !read_request(&first) {
+                return;
+            }
+            answer_body(&first, "original");
+            std::thread::spawn(move || {
+                if read_request(&first) {
+                    std::thread::sleep(Duration::from_millis(350));
+                    answer_body(&first, "original");
+                }
+            });
+            if let Ok((second, _)) = listener.accept() {
+                if read_request(&second) {
+                    std::thread::sleep(Duration::from_millis(650));
+                    answer_body(&second, "hedge");
+                }
+            }
+        });
+        let agent = agent();
+        assert_eq!(
+            get_catalog_hedged(&agent, &url, answer_within, recent, hedge_after)
+                .0
+                .unwrap(),
+            "original"
+        );
+        let began = Instant::now();
+        let (body, sent) = get_catalog_hedged(&agent, &url, answer_within, recent, hedge_after);
+        let took = began.elapsed();
+        assert_eq!((body.unwrap().as_str(), sent), ("original", 2));
+        assert!(
+            took >= Duration::from_millis(350) && took < Duration::from_millis(700),
+            "wait {took:?}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        reset_shared_state();
+    }
+
+    #[test]
+    fn a_slow_fresh_catalog_connection_does_not_start_a_hedge() {
+        let _alone = alone();
+        reset_shared_state();
+        let recent = Duration::from_millis(800);
+        let answer_within = Duration::from_millis(900);
+        let hedge_after = Duration::from_millis(150);
+        let url = server(move |listener| {
+            let (socket, _) = listener.accept().unwrap();
+            if read_request(&socket) {
+                std::thread::sleep(Duration::from_millis(400));
+                answer(&socket);
+            }
+        });
+        let began = Instant::now();
+        let (body, sent) = get_catalog_hedged(&agent(), &url, answer_within, recent, hedge_after);
+        let took = began.elapsed();
+        assert_eq!((body.unwrap().as_str(), sent), ("ok", 1));
+        assert!(took >= Duration::from_millis(400), "waited {took:?}");
+        reset_shared_state();
+    }
+
+    #[test]
+    fn a_recent_catalog_connection_closed_while_waiting_is_retried_without_the_limit() {
+        let _alone = alone();
+        reset_shared_state();
+        let recent = Duration::from_secs(2);
+        let answer_within = Duration::from_secs(2);
+        let (seen, connections) = mpsc::channel();
+        let url = server(move |listener| {
+            let (first, _) = listener.accept().unwrap();
+            let _ = seen.send(());
+            std::thread::spawn(move || {
+                if !read_request(&first) {
+                    return;
+                }
+                answer(&first);
+                // Closing after the reused request is read wakes the reader without waiting.
+                let _ = read_request(&first);
+            });
+            if let Ok((second, _)) = listener.accept() {
+                let _ = seen.send(());
+                if read_request(&second) {
+                    answer(&second);
+                }
+            }
+        });
+        let agent = agent();
+        assert_eq!(
+            get_catalog_within(&agent, &url, answer_within, recent)
+                .0
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(connections.try_iter().count(), 1);
+        let began = Instant::now();
+        let (body, sent) = get_catalog_within(&agent, &url, answer_within, recent);
+        let took = began.elapsed();
+        assert_eq!((body.unwrap().as_str(), sent), ("ok", 2));
+        assert!(
+            took < answer_within / 2,
+            "waited {took:?} on a recently closed connection"
+        );
+        assert_eq!(connections.try_iter().count(), 1);
+    }
+
+    #[test]
     fn a_connection_idle_for_too_long_is_replaced() {
         let _alone = alone();
         let (seen, connections) = mpsc::channel();
@@ -784,14 +1203,18 @@ mod tests {
         assert!(trial_took >= CATALOG_FIRST_ANSWER && trial_attempts == 2);
 
         reset_shared_state();
-        let mut final_attempts = 0;
+        let final_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let final_attempts_bg = Arc::clone(&final_attempts);
+        let final_agent_bg = final_agent.clone();
+        let final_url_bg = final_url.clone();
         let began = Instant::now();
-        let body = ask_catalog(BENCH_MAX_IDLE, || {
-            final_attempts += 1;
-            get(&final_agent, &final_url)
+        let body = ask_catalog(BENCH_MAX_IDLE, move || {
+            final_attempts_bg.fetch_add(1, Ordering::SeqCst);
+            get(&final_agent_bg, &final_url_bg)
         });
         let final_took = began.elapsed();
         assert_eq!(body.unwrap(), "ok");
+        let final_attempts = final_attempts.load(Ordering::SeqCst);
         println!(
             "stale_silent_final:    elapsed={:>5}ms attempts={} connections={}",
             final_took.as_millis(),
@@ -814,20 +1237,24 @@ mod tests {
         });
         let healthy_agent = bench_agent();
         assert_eq!(get(&healthy_agent, &healthy_url).unwrap(), "ok");
-        let mut healthy_attempts = 0;
+        let healthy_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let healthy_attempts_bg = Arc::clone(&healthy_attempts);
+        let healthy_agent_bg = healthy_agent.clone();
+        let healthy_url_bg = healthy_url.clone();
         let began = Instant::now();
-        let body = ask_catalog(BENCH_MAX_IDLE, || {
-            healthy_attempts += 1;
-            get(&healthy_agent, &healthy_url)
+        let body = ask_catalog(BENCH_MAX_IDLE, move || {
+            healthy_attempts_bg.fetch_add(1, Ordering::SeqCst);
+            get(&healthy_agent_bg, &healthy_url_bg)
         });
         let healthy_took = began.elapsed();
         assert_eq!(body.unwrap(), "ok");
+        let healthy_attempts = healthy_attempts.load(Ordering::SeqCst);
         println!(
             "warm_healthy_2300ms:  elapsed={:>5}ms attempts={}",
             healthy_took.as_millis(),
             healthy_attempts
         );
-        assert!(healthy_took >= BENCH_WARM_DELAY && healthy_attempts == 1);
+        assert!(healthy_took >= BENCH_WARM_DELAY && healthy_took < Duration::from_secs(4));
     }
 
     const MOST: Duration = Duration::from_secs(90);

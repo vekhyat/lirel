@@ -3,14 +3,16 @@
 //! The first page always comes from the caller so it can be shown immediately. Later offsets
 //! are fetched in small parallel batches only when the server gave an unambiguous offset step
 //! (an explicit `limit`, or a regular cursor delta when no limit is known). Order is kept by
-//! processing each batch in offset order; the first short page ends the batch and discards any
-//! later speculative responses. Every cursor is normalised, host-checked and loop-checked.
+//! processing each batch in offset order; a short page ends the regular offset run, discards any
+//! later speculative responses, and follows its own cursor when it still carries one. Every
+//! cursor is normalised, host-checked and loop-checked.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 
 use lyra_core::{Error, Result};
 
-use crate::spawn_inheriting;
+use crate::spawn_owned_inheriting;
 
 /// Maximum later pages fetched in one parallel batch.
 pub(crate) const PAGE_BATCH: usize = 4;
@@ -117,48 +119,50 @@ fn accept_new_url<A, L>(
     seen: &mut HashSet<String>,
     to_absolute: &A,
     allow: &L,
-) -> Result<Option<String>>
+) -> Result<String>
 where
     A: Fn(&str) -> String,
     L: Fn(&str) -> bool,
 {
     let Some(canonical) = canonical_candidate(url, to_absolute, allow)? else {
-        return Ok(None);
+        return Err(Error::Other(
+            "pagination next link is not on amp-api".into(),
+        ));
     };
     if !seen.insert(canonical.clone()) {
         return Err(Error::Other("pagination loop".into()));
     }
-    Ok(Some(canonical))
+    Ok(canonical)
 }
 
-fn fetch_batch<T, F>(fetch: &F, urls: &[(String, usize)]) -> Vec<Result<Page<T>>>
+fn budget_error(max_pages: usize) -> Error {
+    Error::Other(format!(
+        "pagination page budget exhausted after {max_pages} pages"
+    ))
+}
+
+fn spawn_batch<T, E, F>(
+    fetch: &Arc<F>,
+    urls: &[(String, usize)],
+) -> VecDeque<std::thread::JoinHandle<std::result::Result<Page<T>, E>>>
 where
-    T: Send,
-    F: Fn(&str) -> Result<Page<T>> + Sync,
+    T: Send + 'static,
+    E: Send + 'static,
+    F: Fn(&str) -> std::result::Result<Page<T>, E> + Send + Sync + 'static,
 {
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = urls
-            .iter()
-            .map(|(url, _)| {
-                let url = url.as_str();
-                spawn_inheriting(scope, move || fetch(url))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|_| Err(Error::Other("pagination worker panicked".into())))
-            })
-            .collect()
-    })
+    urls.iter()
+        .map(|(url, _)| {
+            let fetch = Arc::clone(fetch);
+            let url = url.clone();
+            spawn_owned_inheriting(move || fetch(&url))
+        })
+        .collect()
 }
 
 /// Streams pages from `start`, mapping each raw item and handing each mapped page to `on_page`.
 /// `max_pages` counts pages fetched/delivered by this call. Returning `false` stops at once.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn stream_pages<T, U, F, M, A, L>(
+pub(crate) fn stream_pages<T, U, F, M, A, L, E>(
     start: PageStart<T>,
     limit_hint: Option<usize>,
     max_pages: usize,
@@ -167,17 +171,19 @@ pub(crate) fn stream_pages<T, U, F, M, A, L>(
     to_absolute: A,
     allow: L,
     on_page: &mut dyn FnMut(Vec<U>) -> bool,
-) -> Result<()>
+) -> std::result::Result<(), E>
 where
-    T: Send,
-    F: Fn(&str) -> Result<Page<T>> + Sync,
+    T: Send + 'static,
+    F: Fn(&str) -> std::result::Result<Page<T>, E> + Send + Sync + 'static,
     M: FnMut(T) -> Option<U>,
     A: Fn(&str) -> String,
     L: Fn(&str) -> bool,
+    E: From<Error> + Send + 'static,
 {
     if max_pages == 0 {
         return Ok(());
     }
+    let fetch = Arc::new(fetch);
     let mut seen = HashSet::new();
     let mut current_url;
     let mut current_offset;
@@ -188,9 +194,7 @@ where
 
     match start {
         PageStart::Fetched { page, url, offset } => {
-            let Some(url) = accept_new_url(&url, &mut seen, &to_absolute, &allow)? else {
-                return Ok(());
-            };
+            let url = accept_new_url(&url, &mut seen, &to_absolute, &allow)?;
             current_offset = offset.or_else(|| offset_of(&url));
             current_url = url;
             pending_page = Some(page);
@@ -201,9 +205,7 @@ where
             offset,
             next,
         } => {
-            let Some(url) = accept_new_url(&url, &mut seen, &to_absolute, &allow)? else {
-                return Ok(());
-            };
+            let url = accept_new_url(&url, &mut seen, &to_absolute, &allow)?;
             current_offset = offset.or_else(|| offset_of(&url));
             current_url = url;
             current_raw_len = previous_len;
@@ -214,7 +216,7 @@ where
     loop {
         if let Some(page) = pending_page.take() {
             if accepted >= max_pages {
-                return Ok(());
+                return Err(budget_error(max_pages).into());
             }
             let raw_len = page.items.len();
             let next = page.next;
@@ -225,7 +227,10 @@ where
             }
             current_raw_len = raw_len;
             if accepted >= max_pages {
-                return Ok(());
+                return match next.filter(|next| !next.is_empty()) {
+                    Some(_) => Err(budget_error(max_pages).into()),
+                    None => Ok(()),
+                };
             }
             match next {
                 Some(next) if !next.is_empty() => pending_cursor = Some(next),
@@ -237,7 +242,7 @@ where
             return Ok(());
         };
         if accepted >= max_pages {
-            return Ok(());
+            return Err(budget_error(max_pages).into());
         }
 
         let page_limit = limit_of(&current_url).or(limit_hint);
@@ -277,37 +282,50 @@ where
                         url
                     };
                     let Some(url) = canonical_candidate(&candidate, &to_absolute, &allow)? else {
+                        if k == 0 {
+                            return Err(Error::Other(
+                                "pagination next link is not on amp-api".into(),
+                            )
+                            .into());
+                        }
                         break;
                     };
                     if seen.contains(&url) {
-                        return Err(Error::Other("pagination loop".into()));
+                        return Err(Error::Other("pagination loop".into()).into());
                     }
                     urls.push((url, target_offset));
                 }
                 if urls.is_empty() {
-                    return Ok(());
+                    return Err(Error::Other("pagination next link unavailable".into()).into());
                 }
                 if urls.len() == 1 {
                     let (url, offset) = urls.pop().unwrap();
                     seen.insert(url.clone());
-                    let page = fetch(&url)?;
+                    let page = fetch.as_ref()(&url)?;
                     current_url = url;
                     current_offset = Some(offset);
                     pending_page = Some(page);
                     continue;
                 }
 
-                let results = fetch_batch(&fetch, &urls);
+                let mut handles = spawn_batch(&fetch, &urls);
                 let mut next_cursor = None;
                 let mut retry_cursor = None;
-                for (index, result) in results.into_iter().enumerate() {
+                for (index, (url, offset)) in urls.iter().enumerate() {
+                    let handle = handles
+                        .pop_front()
+                        .ok_or_else(|| Error::Other("missing pagination worker".into()))?;
+                    let result: std::result::Result<Page<T>, E> =
+                        handle.join().unwrap_or_else(|_| {
+                            Err(Error::Other("pagination worker panicked".into()).into())
+                        });
                     let page = result?;
                     if accepted >= max_pages {
-                        return Ok(());
+                        return Err(budget_error(max_pages).into());
                     }
                     let raw_len = page.items.len();
                     let next = page.next;
-                    let (url, offset) = urls[index].clone();
+                    let (url, offset) = (url.clone(), *offset);
                     // Only pages actually accepted count as seen; discarded speculative
                     // URLs must stay usable if a later server cursor points at them.
                     seen.insert(url.clone());
@@ -320,12 +338,20 @@ where
                     current_offset = Some(offset);
                     current_raw_len = raw_len;
                     if raw_len < step {
-                        // A short page is the end of the list. Later speculative pages and
-                        // its cursor are intentionally ignored.
+                        // A short page ends the regular offset run. Later speculative pages in
+                        // this batch are discarded, but a server `next` cursor still points at
+                        // valid pages and must be followed in cursor order.
+                        if let Some(next) = next.filter(|next| !next.is_empty()) {
+                            retry_cursor = Some(next);
+                            break;
+                        }
                         return Ok(());
                     }
                     if accepted >= max_pages {
-                        return Ok(());
+                        return match next.filter(|next| !next.is_empty()) {
+                            Some(_) => Err(budget_error(max_pages).into()),
+                            None => Ok(()),
+                        };
                     }
                     if index + 1 < urls.len() {
                         let Some(next) = next else {
@@ -358,10 +384,8 @@ where
             }
         }
 
-        let Some(url) = accept_new_url(&cursor, &mut seen, &to_absolute, &allow)? else {
-            return Ok(());
-        };
-        let page = fetch(&url)?;
+        let url = accept_new_url(&cursor, &mut seen, &to_absolute, &allow)?;
+        let page = fetch.as_ref()(&url)?;
         current_url = url;
         current_offset = offset_of(&current_url);
         pending_page = Some(page);
@@ -388,7 +412,8 @@ mod tests {
 
     #[test]
     fn stream_pages_keeps_order_stops_at_short_page_and_rejects_loops() {
-        let requested = std::sync::Mutex::new(Vec::new());
+        let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requested_bg = Arc::clone(&requested);
         let mut got = Vec::new();
         stream_pages(
             PageStart::Fetched {
@@ -401,8 +426,8 @@ mod tests {
             },
             Some(2),
             100,
-            |url: &str| {
-                requested.lock().unwrap().push(url.to_string());
+            move |url: &str| -> Result<Page<usize>> {
+                requested_bg.lock().unwrap().push(url.to_string());
                 let offset = offset_of(url).unwrap();
                 let items = match offset {
                     0 | 2 => vec![offset, offset + 1],
@@ -427,6 +452,16 @@ mod tests {
         assert_eq!(got, [0, 1, 2, 3, 4]);
         // First page + speculative batch (2,4,6,8): offset 4 is short, so 6/8 are
         // requested with the batch but never delivered.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !requested
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|url| url.contains("offset=8"))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert!(
             requested
                 .lock()
@@ -448,7 +483,7 @@ mod tests {
             },
             Some(2),
             10,
-            |url: &str| {
+            |url: &str| -> Result<Page<usize>> {
                 let offset = offset_of(url).unwrap();
                 Ok(Page {
                     items: if offset == 0 { vec![0, 1] } else { vec![2, 3] },
@@ -482,7 +517,7 @@ mod tests {
             },
             Some(2),
             100,
-            |url: &str| {
+            |url: &str| -> Result<Page<usize>> {
                 let offset = offset_of(url).unwrap();
                 let (items, next) = if url.contains("filter=changed") {
                     (vec![4], None)
@@ -511,5 +546,198 @@ mod tests {
         )
         .unwrap();
         assert_eq!(got, [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn stream_pages_follows_cursor_after_short_page_in_batch() {
+        let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requested_bg = Arc::clone(&requested);
+        let mut got = Vec::new();
+        stream_pages(
+            PageStart::Fetched {
+                page: Page {
+                    items: vec![0, 1],
+                    next: Some("/v1/me/library/albums?limit=2&offset=2".into()),
+                },
+                url: "/v1/me/library/albums?limit=2&offset=0".into(),
+                offset: Some(0),
+            },
+            Some(2),
+            100,
+            move |url: &str| -> Result<Page<usize>> {
+                requested_bg.lock().unwrap().push(url.to_string());
+                let offset = offset_of(url).unwrap();
+                let (items, next) = match offset {
+                    0 => (
+                        vec![0, 1],
+                        Some("/v1/me/library/albums?limit=2&offset=2".into()),
+                    ),
+                    2 => (
+                        vec![2, 3],
+                        Some("/v1/me/library/albums?limit=2&offset=4".into()),
+                    ),
+                    4 => (
+                        vec![4],
+                        Some("/v1/me/library/albums?limit=2&offset=6".into()),
+                    ),
+                    6 => (
+                        vec![6, 7],
+                        Some("/v1/me/library/albums?limit=2&offset=8".into()),
+                    ),
+                    8 => (vec![8, 9], None),
+                    _ => (Vec::new(), None),
+                };
+                Ok(Page { items, next })
+            },
+            Some,
+            |url: &str| format!("https://amp-api.music.apple.com{url}"),
+            |_| true,
+            &mut |page| {
+                got.extend(page);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(got, [0, 1, 2, 3, 4, 6, 7, 8, 9]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while requested
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|url| url.contains("offset=6"))
+            .count()
+            < 2
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let requested = requested.lock().unwrap();
+        assert!(requested.iter().any(|url| url.contains("offset=8")));
+        assert_eq!(
+            requested
+                .iter()
+                .filter(|url| url.contains("offset=6"))
+                .count(),
+            2,
+            "offset 6 is refetched after the short page's cursor sends us there"
+        );
+    }
+
+    #[test]
+    fn stream_pages_fails_on_required_off_host_cursor_and_exhausted_budget() {
+        let mut got = Vec::new();
+        let rejected: std::result::Result<(), Error> = stream_pages(
+            PageStart::Fetched {
+                page: Page {
+                    items: vec![0, 1],
+                    next: Some("https://evil.example/next?offset=2".into()),
+                },
+                url: "/v1/me/library/albums?limit=2&offset=0".into(),
+                offset: Some(0),
+            },
+            Some(2),
+            10,
+            |_: &str| -> std::result::Result<Page<usize>, Error> {
+                panic!("off-host cursor must not be fetched")
+            },
+            Some,
+            |url: &str| {
+                if url.starts_with("https://") {
+                    url.to_string()
+                } else {
+                    format!("https://amp-api.music.apple.com{url}")
+                }
+            },
+            |url: &str| url.starts_with("https://amp-api.music.apple.com/"),
+            &mut |page| {
+                got.extend(page);
+                true
+            },
+        );
+        assert!(rejected.unwrap_err().to_string().contains("not on amp-api"));
+        assert_eq!(got, [0, 1]);
+
+        let exhausted: std::result::Result<(), Error> = stream_pages(
+            PageStart::Fetched {
+                page: Page {
+                    items: vec![0, 1],
+                    next: Some("/v1/me/library/albums?limit=2&offset=2".into()),
+                },
+                url: "/v1/me/library/albums?limit=2&offset=0".into(),
+                offset: Some(0),
+            },
+            Some(2),
+            1,
+            |_: &str| -> std::result::Result<Page<usize>, Error> {
+                panic!("budget is exhausted before the next page")
+            },
+            Some,
+            |url: &str| format!("https://amp-api.music.apple.com{url}"),
+            |_| true,
+            &mut |_| true,
+        );
+        assert!(
+            exhausted
+                .unwrap_err()
+                .to_string()
+                .contains("budget exhausted")
+        );
+    }
+
+    #[test]
+    fn stream_pages_does_not_wait_for_or_propagate_skipped_speculative_workers() {
+        let mut got = Vec::new();
+        let began = std::time::Instant::now();
+        let result: std::result::Result<(), Error> = stream_pages(
+            PageStart::Fetched {
+                page: Page {
+                    items: vec![0, 1],
+                    next: Some("/v1/me/library/albums?limit=2&offset=2".into()),
+                },
+                url: "/v1/me/library/albums?limit=2&offset=0".into(),
+                offset: Some(0),
+            },
+            Some(2),
+            100,
+            |url: &str| -> std::result::Result<Page<usize>, Error> {
+                let offset = offset_of(url).unwrap();
+                match offset {
+                    2 => Ok(Page {
+                        items: vec![2, 3],
+                        next: Some("/v1/me/library/albums?limit=2&offset=4".into()),
+                    }),
+                    4 => Ok(Page {
+                        items: vec![4],
+                        next: None,
+                    }),
+                    6 => {
+                        std::thread::sleep(std::time::Duration::from_millis(800));
+                        Err(Error::Other("unused speculative failure".into()))
+                    }
+                    8 => {
+                        std::thread::sleep(std::time::Duration::from_millis(800));
+                        Err(Error::SessionExpired)
+                    }
+                    _ => Ok(Page {
+                        items: vec![offset],
+                        next: None,
+                    }),
+                }
+            },
+            Some,
+            |url: &str| format!("https://amp-api.music.apple.com{url}"),
+            |_| true,
+            &mut |page| {
+                got.extend(page);
+                true
+            },
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(got, [0, 1, 2, 3, 4]);
+        assert!(
+            began.elapsed() < std::time::Duration::from_millis(500),
+            "terminal page waited for speculative workers: {:?}",
+            began.elapsed()
+        );
     }
 }

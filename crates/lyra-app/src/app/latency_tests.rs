@@ -43,6 +43,8 @@ struct SlowCatalog {
     album_edition: AtomicUsize,
     album_summary_requests: AtomicUsize,
     album_details_requests: AtomicUsize,
+    album_details_failures: AtomicUsize,
+    album_details_incomplete: AtomicUsize,
 }
 
 impl SlowCatalog {
@@ -176,6 +178,13 @@ impl Catalog for SlowCatalog {
     }
     fn album_details(&self, id: &str, _core: &AlbumCore) -> Result<AlbumDetails> {
         self.album_details_requests.fetch_add(1, Ordering::SeqCst);
+        if self
+            .album_details_failures
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(lyra_core::Error::Network("details timeout".into()));
+        }
         let edition = self.album_edition.load(Ordering::SeqCst);
         let full = self.inner.album(id)?;
         let first = full.tracks[0].clone();
@@ -214,6 +223,10 @@ impl Catalog for SlowCatalog {
                 ..Album::default()
             }],
             top_songs: vec![first],
+            incomplete: self
+                .album_details_incomplete
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok(),
         })
     }
     fn playlist(&self, id: &str) -> Result<Playlist> {
@@ -1000,6 +1013,7 @@ fn album_summary_renders_tracks_before_details_and_merges_shelves_and_popular_ma
                     ..Album::default()
                 }],
                 top_songs: vec![popular_hit],
+                incomplete: false,
             })
         }
         fn artist_summary(&self, id: &str) -> Result<Option<Artist>> {
@@ -1334,4 +1348,306 @@ fn stale_album_core_after_eviction_reopen_cannot_replace_the_newer_load() {
     let enriched = album_signature(&app, "album-0");
     assert!(enriched.1.iter().any(|(id, _, _)| id == "e1-extra"));
     assert_eq!(enriched.2, vec!["more-1".to_string()]);
+}
+
+#[test]
+fn refreshed_cached_album_reissues_unfinished_details_on_reopen_with_a_fresh_token() {
+    let (mut app, catalog) = slow();
+    app.defer_spawns = true;
+    app.load_album("album-0");
+    let core = app.deferred_spawns.remove(0);
+    core(&mut app);
+    let old_details = app.deferred_spawns.remove(0);
+    let old_token = app
+        .album_loads
+        .get("album-0")
+        .copied()
+        .expect("details token before refresh");
+    assert!(app.album_loading_more.contains("album-0"));
+
+    app.page = Page::Home;
+    catalog.album_edition.store(1, Ordering::SeqCst);
+    app.refresh_startup_catalog();
+    app.deferred_spawns.clear();
+    assert!(
+        app.albums.get("album-0").and_then(Load::ready).is_some(),
+        "a cached album stays visible across refresh"
+    );
+    assert!(!app.album_loads.contains_key("album-0"));
+    assert!(!app.album_loading_more.contains("album-0"));
+
+    let details_before = catalog.album_details_requests.load(Ordering::SeqCst);
+    app.go(Page::Album("album-0".into()));
+    assert_eq!(
+        catalog.album_details_requests.load(Ordering::SeqCst),
+        details_before + 1,
+        "reopening a cached partial album requests its details again"
+    );
+    assert!(app.album_loading_more.contains("album-0"));
+    let new_token = app
+        .album_loads
+        .get("album-0")
+        .copied()
+        .expect("fresh details token");
+    assert_ne!(new_token, old_token);
+    let new_details = app.deferred_spawns.pop().expect("reissued details");
+
+    old_details(&mut app);
+    assert!(
+        app.album_loading_more.contains("album-0"),
+        "the older details response must not clear the new request"
+    );
+    assert_eq!(app.album_loads.get("album-0").copied(), Some(new_token));
+
+    new_details(&mut app);
+    assert!(!app.album_loading_more.contains("album-0"));
+    assert!(!app.album_loads.contains_key("album-0"));
+    let enriched = app
+        .albums
+        .get("album-0")
+        .and_then(Load::ready)
+        .expect("enriched album");
+    assert!(enriched.tracks.iter().any(|track| track.id == "e1-extra"));
+    assert_eq!(
+        enriched
+            .more_by
+            .iter()
+            .map(|album| album.id.as_str())
+            .collect::<Vec<_>>(),
+        ["more-1"]
+    );
+}
+
+#[test]
+fn album_playback_waits_for_remaining_track_pages_before_queueing() {
+    for start in [Start::Play, Start::Track(0), Start::Shuffle] {
+        let (mut app, _catalog) = slow();
+        app.defer_spawns = true;
+        app.load_album("album-0");
+        let core = app.deferred_spawns.remove(0);
+        core(&mut app);
+        let details = app.deferred_spawns.remove(0);
+
+        app.play_album("album-0", start);
+        assert!(
+            app.now.is_none(),
+            "partial album must not start for {start:?}"
+        );
+        assert!(app.queue.track_ids().is_empty());
+        assert!(matches!(app.pending_play, Some(PendingPlay::Album { .. })));
+        assert_eq!(
+            app.albums
+                .get("album-0")
+                .and_then(Load::ready)
+                .expect("album core visible")
+                .tracks
+                .len(),
+            1
+        );
+
+        details(&mut app);
+        assert!(app.pending_play.is_none());
+        assert!(
+            app.now.is_some(),
+            "album starts once its tracks are complete"
+        );
+        let full_len = app
+            .albums
+            .get("album-0")
+            .and_then(Load::ready)
+            .expect("album enriched")
+            .tracks
+            .len();
+        assert!(full_len > 1);
+        assert_eq!(app.queue.track_ids().len(), full_len);
+        assert_eq!(app.queue.shuffle(), matches!(start, Start::Shuffle));
+    }
+}
+
+#[test]
+fn failed_remaining_album_tracks_do_not_start_partial_playback_and_reopen_retries() {
+    let (mut app, catalog) = slow();
+    app.defer_spawns = true;
+    catalog.album_details_failures.store(1, Ordering::SeqCst);
+    app.load_album("album-0");
+    let core = app.deferred_spawns.remove(0);
+    core(&mut app);
+    let failed_details = app.deferred_spawns.remove(0);
+
+    app.play_album("album-0", Start::Play);
+    assert!(app.now.is_none());
+    failed_details(&mut app);
+    assert!(
+        app.now.is_none(),
+        "a failed track page must not start the partial album"
+    );
+    assert!(app.pending_play.is_none());
+    assert!(app.queue.track_ids().is_empty());
+    assert!(app.toast.is_some(), "the failed play request says why");
+    assert_eq!(
+        app.albums
+            .get("album-0")
+            .and_then(Load::ready)
+            .expect("partial page stays visible")
+            .tracks
+            .len(),
+        1
+    );
+
+    let details_before = catalog.album_details_requests.load(Ordering::SeqCst);
+    app.go(Page::Album("album-0".into()));
+    assert_eq!(
+        catalog.album_details_requests.load(Ordering::SeqCst),
+        details_before + 1,
+        "reopening retries the unfinished details"
+    );
+    assert!(app.album_loading_more.contains("album-0"));
+    let retried = app.deferred_spawns.pop().expect("retried details");
+    retried(&mut app);
+    assert!(!app.album_loading_more.contains("album-0"));
+    let full_len = app
+        .albums
+        .get("album-0")
+        .and_then(Load::ready)
+        .expect("album enriched")
+        .tracks
+        .len();
+    assert_eq!(full_len, 10);
+
+    app.play_album("album-0", Start::Play);
+    assert!(app.now.is_some());
+    assert_eq!(app.queue.track_ids().len(), full_len);
+}
+
+#[test]
+fn confirmed_delete_prunes_the_persisted_playlists_snapshot_for_next_launch() {
+    let (mut app, _catalog) = slow();
+    app.sync = true;
+    let temp = tempfile::tempdir().unwrap();
+    app.startup.set_directory(temp.path().to_path_buf());
+    app.load_library_playlists();
+    let deleted = app
+        .lib_playlists
+        .ready()
+        .unwrap()
+        .iter()
+        .find(|playlist| playlist.title == "Chill Mix")
+        .expect("editable mix")
+        .id
+        .clone();
+    let stale = app.be.catalog.library_playlists().unwrap();
+    assert!(stale.iter().any(|playlist| playlist.id == deleted));
+
+    // An older refresh worker saved its list before the epoch check, and may try again after.
+    let stale_ticket = app.startup.ticket("playlists").unwrap();
+    stale_ticket.write(&stale).unwrap();
+    app.defer_spawns = true;
+    app.open_delete_playlist(&deleted);
+    app.confirm_delete_playlist();
+    assert_eq!(app.deferred_spawns.len(), 1);
+    app.deferred_spawns.remove(0)(&mut app);
+    app.defer_spawns = false;
+    stale_ticket.write(&stale).unwrap();
+
+    let reopened = app.startup.read::<Vec<Playlist>>("playlists");
+    let snapshot = reopened.ready().expect("pruned snapshot remains readable");
+    assert!(
+        snapshot.iter().any(|playlist| playlist.id != deleted),
+        "unrelated playlists stay cached"
+    );
+    assert!(
+        !snapshot.iter().any(|playlist| playlist.id == deleted),
+        "a deleted playlist must not return from the startup snapshot"
+    );
+}
+
+#[test]
+fn incomplete_album_enrichment_stays_pending_and_reissues_on_reopen() {
+    let (mut app, catalog) = slow();
+    catalog.album_details_incomplete.store(1, Ordering::SeqCst);
+    app.defer_spawns = true;
+    app.load_album("album-0");
+    let core = app.deferred_spawns.remove(0);
+    core(&mut app);
+    let first_details = app.deferred_spawns.pop().expect("details request");
+    first_details(&mut app);
+
+    assert!(
+        app.startup.pending_album_details.contains_key("album-0"),
+        "incomplete enrichment must stay pending for a retry"
+    );
+    let enriched = app
+        .albums
+        .get("album-0")
+        .and_then(Load::ready)
+        .expect("enriched album");
+    assert!(!enriched.more_by.is_empty());
+    assert!(!enriched.related.is_empty());
+    assert!(!enriched.other_versions.is_empty());
+    assert!(!app.album_loads.contains_key("album-0"));
+
+    let before = catalog.album_details_requests.load(Ordering::SeqCst);
+    app.go(Page::Album("album-0".into()));
+    assert_eq!(
+        catalog.album_details_requests.load(Ordering::SeqCst),
+        before + 1,
+        "reopening retries the incomplete enrichment"
+    );
+    let retried = app.deferred_spawns.pop().expect("retried details");
+    retried(&mut app);
+    assert!(!app.startup.pending_album_details.contains_key("album-0"));
+    assert!(!app.album_loading_more.contains("album-0"));
+}
+
+#[test]
+fn confirmed_delete_prunes_deleted_playlist_from_recent_and_its_snapshot() {
+    let (mut app, _catalog) = slow();
+    app.sync = true;
+    let temp = tempfile::tempdir().unwrap();
+    app.startup.set_directory(temp.path().to_path_buf());
+    app.load_library_playlists();
+    let playlists = app.lib_playlists.ready().unwrap();
+    let deleted = playlists
+        .iter()
+        .find(|playlist| playlist.title == "Chill Mix")
+        .expect("editable mix")
+        .clone();
+    let kept = playlists
+        .iter()
+        .find(|playlist| playlist.id != deleted.id)
+        .expect("another playlist")
+        .clone();
+    let recent_items = vec![
+        Item::Playlist(deleted.clone()),
+        Item::Playlist(kept.clone()),
+    ];
+    app.recent = Load::Ready(recent_items.clone());
+    let stale_recent = app.startup.ticket("recent").unwrap();
+    stale_recent.write(&recent_items).unwrap();
+
+    app.defer_spawns = true;
+    app.open_delete_playlist(&deleted.id);
+    app.confirm_delete_playlist();
+    assert_eq!(app.deferred_spawns.len(), 1);
+    app.deferred_spawns.remove(0)(&mut app);
+    app.defer_spawns = false;
+    stale_recent.write(&recent_items).unwrap();
+
+    let check = |items: &[Item]| {
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, Item::Playlist(p) if p.id == deleted.id)),
+            "the deleted playlist must not remain in Recently Added"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item, Item::Playlist(p) if p.id == kept.id)),
+            "other Recently Added playlists stay"
+        );
+    };
+    check(app.recent.ready().expect("recent list remains readable"));
+    let persisted = app.startup.read::<Vec<Item>>("recent");
+    check(persisted.ready().expect("recent snapshot remains readable"));
 }

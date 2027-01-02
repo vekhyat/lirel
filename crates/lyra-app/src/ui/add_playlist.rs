@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use lyra_core::{Playlist, Track};
-use rune::{GrowthSpec, VirtualFill, col, text};
+use rune::{GrowthSpec, Key, KeyEvent, Tx, VirtualFill, col, text};
 
 use crate::app::Lyra;
 use crate::theme::{self, Theme};
@@ -125,6 +125,60 @@ fn menu_model(s: &Lyra) -> Arc<AddMenuModel> {
     model
 }
 
+const NEW_PLAYLIST_KEY: &str = "add-pl-new";
+const MENU_SCOPE: &str = "add-pl";
+
+fn playlist_key(id: &str) -> String {
+    format!("add-pl-{id}")
+}
+
+/// The next keyboard destination in the menu's logical order: New Playlist, then each
+/// editable library playlist, wrapping at both ends. Disabled playlists are skipped even when
+/// they lie outside the virtual list's mounted window and so are absent from Rune's Tab order.
+fn next_destination(
+    s: &Lyra,
+    indices: &[usize],
+    focused: Option<&str>,
+    forward: bool,
+) -> Option<String> {
+    let list = s.lib_playlists.ready()?;
+    let enabled_key = |index: usize| -> Option<String> {
+        let playlist = list.get(index)?;
+        can_add(playlist).then(|| playlist_key(&playlist.id))
+    };
+    if focused == Some(NEW_PLAYLIST_KEY) {
+        let next = if forward {
+            indices.iter().copied().find_map(enabled_key)
+        } else {
+            indices.iter().rev().copied().find_map(enabled_key)
+        };
+        return Some(next.unwrap_or_else(|| NEW_PLAYLIST_KEY.to_owned()));
+    }
+    let focused = focused?;
+    let current_id = focused.strip_prefix("add-pl-")?;
+    let current = indices.iter().position(|&index| {
+        list.get(index)
+            .is_some_and(|playlist| playlist.id == current_id)
+    })?;
+    let next = if forward {
+        indices
+            .get(current + 1..)
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+            .find_map(enabled_key)
+    } else {
+        indices
+            .get(..current)
+            .unwrap_or(&[])
+            .iter()
+            .rev()
+            .copied()
+            .find_map(enabled_key)
+    };
+    Some(next.unwrap_or_else(|| NEW_PLAYLIST_KEY.to_owned()))
+}
+
 /// Pins in pin order, then the other library playlists newest `dateAdded` first.
 /// Playlists with no date stay in library order after the dated ones.
 pub fn rows(s: &Lyra) -> Vec<AddRow> {
@@ -165,7 +219,7 @@ pub fn menu(s: &Lyra, open: &AddPlaylistMenu, t: Theme) -> rune::El {
                 .pb(6.0),
         )
         .child(kit::menu_row(
-            "add-pl-new",
+            NEW_PLAYLIST_KEY,
             new_playlist_label(open.tracks.len()),
             true,
             28.0,
@@ -209,7 +263,7 @@ pub fn menu(s: &Lyra, open: &AddPlaylistMenu, t: Theme) -> rune::El {
                         return rune::el();
                     };
                     let id: Rc<str> = Rc::from(playlist.id.as_str());
-                    let key = format!("add-pl-{}", playlist.id);
+                    let key = playlist_key(&playlist.id);
                     kit::menu_row(
                         &key,
                         &playlist.title,
@@ -230,9 +284,23 @@ pub fn menu(s: &Lyra, open: &AddPlaylistMenu, t: Theme) -> rune::El {
             .virtual_fill(VirtualFill::Lazy);
         list = list.child(rows);
     }
+    let nav_indices = Arc::clone(&model.indices);
+    list = list.on_key(move |s: &mut Lyra, ev: &KeyEvent, tx: &mut Tx| {
+        if ev.key != Key::Tab || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+            return false;
+        }
+        let Some(target) = next_destination(s, &nav_indices, tx.focused(), !ev.mods.shift) else {
+            return false;
+        };
+        // A destination may be an unmounted virtual row. Scroll the menu to it first, then focus
+        // its key once the row is mounted.
+        tx.scroll_into_view_in(MENU_SCOPE, target.clone());
+        tx.focus_when_shown_in(MENU_SCOPE, target, true);
+        true
+    });
     kit::menu_popover(
         list,
-        "add-pl",
+        MENU_SCOPE,
         Some(tr!("action.add_to_playlist")),
         open.anchor.clone(),
         t,
@@ -335,5 +403,95 @@ mod tests {
         let updated = rows(&lyra);
         assert_eq!(updated[0].id, "pl-135");
         assert_eq!(updated[1].id, "pl-000");
+    }
+
+    #[test]
+    fn tab_skips_a_long_run_of_disabled_playlists_and_reveals_the_next_enabled_one() {
+        use crate::app::Page;
+        use rune::{Env, KeyEvent, Mods, Runtime};
+
+        fn settle(rt: &mut Runtime<Lyra>) {
+            for _ in 0..120 {
+                if !rt.frame(0.02) {
+                    break;
+                }
+            }
+        }
+
+        let mut list = Vec::with_capacity(162);
+        list.push(playlist("first", "First Editable", true, None));
+        for i in 0..160 {
+            list.push(playlist(
+                &format!("locked-{i:03}"),
+                &format!("Locked {i:03}"),
+                false,
+                None,
+            ));
+        }
+        list.push(playlist("last", "Last Editable", true, None));
+
+        let mut app = Lyra::new(Backend::mock(), Saved::default());
+        app.sync = true;
+        app.boot();
+        app.load_album("album-0");
+        app.go(Page::Album("album-0".into()));
+        app.reduce_motion = true;
+        app.lib_playlists = Load::Ready(list);
+        app.add_playlist = Some(AddPlaylistMenu {
+            anchor: "hero-more-album-0".into(),
+            tracks: Vec::new(),
+        });
+
+        let mut rt = Runtime::new(app, crate::ui::view, (1440.0, 900.0), Env::default());
+        rt.frame(0.0);
+        settle(&mut rt);
+        assert!(rt.find("add-pl").is_some(), "Add to Playlist menu renders");
+        assert!(
+            rt.find("add-pl-first").is_some(),
+            "the first editable playlist starts mounted"
+        );
+        assert!(
+            rt.find("add-pl-last").is_none(),
+            "the last editable playlist starts outside the mounted window"
+        );
+
+        rt.update(|_, tx| tx.focus(NEW_PLAYLIST_KEY, true));
+        settle(&mut rt);
+        assert_eq!(rt.presented_focus_key(), Some(NEW_PLAYLIST_KEY));
+
+        let tab = |rt: &mut Runtime<Lyra>, shift: bool| {
+            rt.key(KeyEvent {
+                key: rune::Key::Tab,
+                mods: if shift { Mods::SHIFT } else { Mods::NONE },
+            });
+            settle(rt);
+        };
+
+        tab(&mut rt, false);
+        assert_eq!(rt.presented_focus_key(), Some("add-pl-first"));
+
+        // The 160 disabled rows exceed the mounted window; Tab must still reach the enabled row
+        // after them instead of wrapping back to the top of the menu.
+        tab(&mut rt, false);
+        assert_eq!(rt.presented_focus_key(), Some("add-pl-last"));
+        let row = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("add-pl-last"))
+            .expect("the jumped-to playlist row mounts");
+        assert!(row.focused, "the revealed playlist row takes focus");
+        let menu = rt.presented("add-pl").expect("menu").0;
+        let rect = rt.presented("add-pl-last").expect("revealed row").0;
+        assert!(
+            rect[1] >= menu[1] - 0.5 && rect[1] + rect[3] <= menu[1] + menu[3] + 0.5,
+            "the revealed row is scrolled into the menu viewport: row={rect:?}, menu={menu:?}"
+        );
+
+        tab(&mut rt, true);
+        assert_eq!(rt.presented_focus_key(), Some("add-pl-first"));
+        tab(&mut rt, true);
+        assert_eq!(rt.presented_focus_key(), Some(NEW_PLAYLIST_KEY));
+        tab(&mut rt, true);
+        assert_eq!(rt.presented_focus_key(), Some("add-pl-last"));
     }
 }
