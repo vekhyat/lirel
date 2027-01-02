@@ -1932,6 +1932,48 @@ mod tests {
     }
 
     #[test]
+    fn search_reads_singular_snake_music_video_section_from_server_bubbles() {
+        let raw = r#"{
+            "results": {
+                "songs": { "data": [{
+                    "id": "42",
+                    "type": "songs",
+                    "attributes": {
+                        "name": "Not audio",
+                        "artistName": "Video Artist",
+                        "playParams": { "id": "42", "kind": "musicVideo" }
+                    }
+                }, {
+                    "id": "43",
+                    "type": "songs",
+                    "attributes": {
+                        "name": "Real Song",
+                        "artistName": "Song Artist",
+                        "playParams": { "id": "43", "kind": "song" }
+                    }
+                }] },
+                "music_video": { "data": [{
+                    "id": "1445892385",
+                    "type": "music-videos",
+                    "attributes": {
+                        "playParams": { "id": "1445892385", "kind": "musicVideo" },
+                        "name": "Server Bubble Clip",
+                        "artistName": "Video Artist"
+                    }
+                }] }
+            }
+        }"#;
+        let results = map_search(&serde_json::from_str(raw).unwrap());
+        assert_eq!(results.songs.len(), 1);
+        assert_eq!(results.songs[0].title, "Real Song");
+        assert_eq!(results.music_videos.len(), 1);
+        assert_eq!(results.music_videos[0].id, "1445892385");
+        assert_eq!(results.music_videos[0].title, "Server Bubble Clip");
+        assert!(results.music_videos[0].is_music_video);
+        assert!(!results.music_videos[0].is_playable_song());
+    }
+
+    #[test]
     fn search_keeps_music_videos_out_of_songs_and_maps_kebab_sections() {
         let raw = r#"{
             "results": {
