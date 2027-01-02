@@ -277,11 +277,16 @@ fn q_from_wheel(q: f32, dy: f32, precise: bool, touch: bool) -> f32 {
     if !q.is_finite() || !dy.is_finite() || dy == 0.0 {
         return q;
     }
-    let unit = if precise || touch { 48.0 } else { 120.0 };
+    let unit = if touch {
+        48.0
+    } else if precise {
+        960.0
+    } else {
+        120.0
+    };
     let steps = (-dy / unit).clamp(-4.0, 4.0);
     let factor = 1.2_f64.powf(f64::from(steps)) as f32;
-    let next = (q * factor).clamp(EQ_PARAM_Q_MIN, EQ_PARAM_Q_MAX);
-    (next * 100.0).round() / 100.0
+    (q * factor).clamp(EQ_PARAM_Q_MIN, EQ_PARAM_Q_MAX)
 }
 
 fn kind_label(kind: ParamFilterKind) -> &'static str {
@@ -658,7 +663,7 @@ fn wheel_adjust(s: &mut Lyra, layout: &GraphLayout, e: rune::WheelEvent, tx: &mu
         return false;
     };
     let next_q = q_from_wheel(current_q, e.dy, e.precise, e.touch);
-    if (next_q - current_q).abs() > 1e-4 {
+    if next_q != current_q {
         s.set_equalizer_filter_q_preview(target, next_q);
         s.commit_equalizer_filter();
         tx.instant();
@@ -712,6 +717,7 @@ fn handle_el(
         .absolute(rect[0], rect[1])
         .size(HANDLE_HIT, HANDLE_HIT)
         .radius(HANDLE_HIT * 0.5)
+        .instant_changes()
         .paint_order(if selected { 2 } else { 1 })
         .role("slider")
         .label(handle_description(index, filter))
